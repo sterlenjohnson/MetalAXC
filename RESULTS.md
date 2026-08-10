@@ -189,6 +189,23 @@ The N=12 point was rerun with `--no-mmap --mlock` (the Prism binary exposes `--m
 
 The decode result is effectively unchanged from the earlier N=12 result (6.51 tok/s). This was a warm-cache recheck, so the 9.20-second load should not be compared with the earlier cold matrix load time.
 
+## GPT-OSS batching and Q8-KV measurements (2026-08-10)
+
+Using the Prism Vulkan `llama-bench` at `$HOME/llama.cpp/build-prism-vulkan/bin` and `$HOME/llama.cpp/models/gpt-oss-20b-Q4_K_M.gguf`, AMD `Vulkan0`, `--n-cpu-moe 12`, `-ngl 99`, `-sm none`, `-mg 0`, `--device Vulkan0`, `--no-host 1`, `t/tb=8`, `p=512`, `n=16`, one repetition, and no warmup. The final timing command used llama-bench's `--no-host 1`, but not the completion tensor override because this build rejected `token_embd.weight=Vulkan0` for llama-bench. It also used the default mmap setting; llama-bench has `-mmp 0` rather than the completion binary's `--no-mmap` spelling, and has no `--mlock` option. Therefore these timing rows are not no-mmap/mlock measurements; the matching completion memory checks below used the full placement, `--no-mmap`, and `--mlock` flags. Initial attempts with incompatible aliases/flag spellings failed at argument parsing; all corrected matrix runs completed successfully.
+
+| KV | FA | batch/ubatch | Prompt tok/s | Generation tok/s |
+|---|---:|---:|---:|---:|
+| f16/f16 | off | 64/64 | 20.77 | 14.20 |
+| f16/f16 | off | 128/128 | 28.11 | 14.34 |
+| f16/f16 | off | 256/256 | 30.48 | 13.26 |
+| f16/f16 | off | 512/512 | **34.95** | 13.76 |
+| q8_0/q8_0 | on | 64/64 | 13.62 | **5.62** |
+| q8_0/q8_0 | on | 128/128 | 15.81 | 5.24 |
+| q8_0/q8_0 | on | 256/256 | 18.65 | 5.25 |
+| q8_0/q8_0 | on | 512/512 | **19.31** | 5.21 |
+
+Short matching verbose `llama-completion` checks at `-c 1024` with `--no-mmap --mlock` and the full Vulkan0/tensor-placement flags passed. Q8 K/V with FA on confirmed `mmap = false`, 25/25 layers on Vulkan0, CPU_REPACK expert buffer 4,841.02 MiB, Vulkan0 model buffer 6,220.16 MiB, Vulkan0 compute buffer 99.59 MiB, Vulkan0 KV buffers 12.75 MiB and 3.19 MiB (K/V allocations), Vulkan_Host output 0.77 MiB and compute 13.04 MiB, and CPU compute 0 MiB. The matched f16 K/V, FA-off check used the same model placement and measured 24.00 MiB K plus 6.00 MiB V, with 14.28 MiB Vulkan_Host compute. Thus Q8 reduced the KV allocation from 30.00 MiB to 15.94 MiB at this context, about 47%, but reduced generation speed substantially. The Q8 V cache requires flash attention in this build; Q8 with FA off is unsupported and was not used. The 16-token generation is short and results are hardware/thermal-sensitive. Recommendation: f16 K/V with 512/512 for prompt throughput (or 128/128 as a balanced setting); use Q8 K/V primarily when memory capacity requires it.
+
 ## Backend feasibility research
 
 ROCm was not benchmarked because this macOS installation has no ROCm/HIP toolchain, CMake cannot find a HIP root, and AMD's current official ROCm requirements target supported Linux/Windows systems and GPUs—not this Radeon Pro 5600M. Vulkan remains the viable GPU comparison: the installed MoltenVK 1.4.1 layer exposes the AMD device and has produced correct output. See [BACKEND_RESEARCH.md](BACKEND_RESEARCH.md) for sources and the completed Vulkan follow-up.
