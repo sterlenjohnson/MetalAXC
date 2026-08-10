@@ -78,7 +78,7 @@ A separate Vulkan tuning pass on a cool system produced these observations for t
 
 These are short single-pass measurements; laptop thermals can move the result substantially. Keep `THREADS=8`, `THREADS_BATCH=8`, `BATCH=128`, `UBATCH=128`, and `FLASH_ATTN=0` as the starting profile. The harness now exposes these settings and pauses between backends during `BACKEND=all` to reduce heat-related skew.
 
-The table above is an older historical baseline. The 2026-08-10 MoltenVK 1.4.2 Flash Attention recheck is recorded in [RESULTS.md](RESULTS.md).
+The table above is an older historical baseline. The 2026-08-10 MoltenVK 1.4.2 Flash Attention recheck, including both Bonsai formats, is recorded in [RESULTS.md](RESULTS.md).
 
 ## Building a GPU-enabled copy
 

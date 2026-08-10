@@ -61,7 +61,7 @@ Leave it unset. The default host-visible video-memory path is beneficial on this
 
 ### Flash Attention and partial KV quantization
 
-- Normal F16 KV: keep it off for Llama/Gemma speed. Earlier Gemma testing showed generation falling from about 18.8 to 9.6 tok/s with Flash Attention enabled; the 2026-08-10 MoltenVK 1.4.2 recheck confirmed the same direction. See [RESULTS.md](RESULTS.md) for the current A/B rows.
+- Normal F16 KV: keep it off for Llama/Gemma speed. Earlier Gemma testing showed generation falling from about 18.8 to 9.6 tok/s with Flash Attention enabled; the 2026-08-10 MoltenVK 1.4.2 recheck confirmed the same direction. The same recheck found FA on about 60% slower for Q1_0 Bonsai 8B but about 22% faster for Q2_0 Ternary Bonsai 27B, so FA performance is model/kernel-shape dependent. See [RESULTS.md](RESULTS.md) for the current A/B rows.
 - Q8 K with F16 V is accepted with `-fa off`, but it was slower in a controlled Gemma test: 9.58 prompt / 11.25 generation tok/s versus the F16-K/F16-V baseline of 10.64 / 17.76. The 2026-08-10 recheck measured Q8 K/F16 V at 10.6847 prompt / 11.8543 generation tok/s with FA off and 10.7114 / 9.6611 with FA on. A Jinja smoke produced coherent thought text, so this is a memory option, not a speed option.
 - Q8 V cache: Flash Attention is required by this Prism build. `q8_0/q8_0 -fa off` emitted `V cache quantization requires flash_attn` and then hit a branch-level crash. Use `-fa on` only with the Q8-KV profile and a correctness smoke test.
 

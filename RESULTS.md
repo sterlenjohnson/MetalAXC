@@ -183,6 +183,10 @@ The two rows for each model differ only in `-fa off` versus `-fa on`; KV cache w
 | Ornith 9B, F16/F16, local Gated Delta Net `gl_LocalInvocationID` patch | on | 15.7751 | 23.0571 |
 | GPT-OSS 20B Q4_K_M, F16/F16, `--n-cpu-moe 12` | off | 15.7824 | 11.9497 |
 | GPT-OSS 20B Q4_K_M, F16/F16, `--n-cpu-moe 12` | on | 23.3311 | 10.9902 |
+| Bonsai 8B Q1_0, F16/F16 | off | 14.9220 | 40.4358 |
+| Bonsai 8B Q1_0, F16/F16 | on | 14.6580 | 16.1960 |
+| Ternary Bonsai 27B Q2_0, F16/F16 | off | 3.77655 | 6.08989 |
+| Ternary Bonsai 27B Q2_0, F16/F16 | on | 4.03554 | 7.44956 |
 
 An additional Gemma Q8 K/F16 V-cache isolation run was accepted in both modes:
 
@@ -191,7 +195,7 @@ An additional Gemma Q8 K/F16 V-cache isolation run was accepted in both modes:
 | Q8 K / F16 V | off | 10.6847 | 11.8543 |
 | Q8 K / F16 V | on | 10.7114 | 9.6611 |
 
-Llama, Ornith, and GPT-OSS smoke outputs passed/started coherently in both modes. Gemma chat mode also started coherently in both modes, while a raw `--no-conversation` smoke returned `[end of text]`; do not call that latter result a full semantic pass.
+Llama, Bonsai 8B, Ternary Bonsai 27B, Ornith, and GPT-OSS smoke outputs passed/started coherently in both modes. Gemma chat mode also started coherently in both modes, while a raw `--no-conversation` smoke returned `[end of text]`; do not call that latter result a full semantic pass.
 
 Reproducibility notes for the Homebrew runtime and clean external Prism build:
 
@@ -219,7 +223,7 @@ cmake --build build-prism-vulkan --parallel 8
 export VK_ICD_FILENAMES=/usr/local/opt/molten-vk/etc/vulkan/icd.d/MoltenVK_icd.json
 ```
 
-Conclusion: in this recheck, MoltenVK 1.4.2 fixes/avoids the AMD subgroup correctness failure; its reported AMD subgroup is 32 lanes and no garbage output was observed. It does not restore FA to FA-off speed on Llama or Gemma, where FA remains a performance regression. Ornith and GPT-OSS show smaller FA deltas; Ornith still depends on the local Gated Delta Net shader patch. Laptop thermals are sensitive, and this single run is not directly comparable to older results.
+Conclusion: in this recheck, MoltenVK 1.4.2 fixes/avoids the AMD subgroup correctness failure; its reported AMD subgroup is 32 lanes and no garbage output was observed. It does not restore FA to FA-off speed on Llama or Gemma, where FA remains a performance regression. Bonsai shows why the Vulkan FA path needs model/kernel-shape specialization: FA on was about 60% slower for Q1_0 Bonsai 8B but about 22% faster for Q2_0 Ternary Bonsai 27B. Ornith and GPT-OSS show smaller FA deltas; Ornith still depends on the local Gated Delta Net shader patch. Laptop thermals are sensitive, and this single run is not directly comparable to older results.
 
 ## GPT-OSS 20B MoE offload matrix (2026-08-10)
 
