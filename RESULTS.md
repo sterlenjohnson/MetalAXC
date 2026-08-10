@@ -179,6 +179,16 @@ All seven processes exited 0 and produced coherent English beginning `A mixture-
 
 The Vulkan0 figures are the final model buffer plus compute allocations; CPU_REPACK is the final expert-weight buffer. The separate `Vulkan_Host` staging buffer was 2.78 MiB for N=0 and about 14.03–14.08 MiB for the other rows. The surprising N=0 behavior (exit 0 but 259-second generation and an 11,073.83 MiB Vulkan model buffer on an 8,176 MiB GPU) makes it unsuitable rather than a useful baseline; it was not retried. N=12 was the fastest controlled point, while increasing CPU placement beyond 12 progressively slowed decode. `--cpu-moe` is distinct from N=24 because the model has 24 layers but retains the same rounded buffer footprint in this build.
 
+### GPT-OSS 20B N=12 no-mmap/mlock recheck
+
+The N=12 point was rerun with `--no-mmap --mlock` (the Prism binary exposes `--mlock`; `--memlock` is not a supported spelling), keeping the other matrix flags and seed unchanged. The run loaded with `mmap = false`, reported no mlock error, offloaded 25/25 layers to Vulkan0, and returned coherent output:
+
+| Setting | Vulkan0 / CPU_REPACK buffers | Load time | Generation wall / approx tok/s | Result |
+|---|---:|---:|---:|---|
+| `--n-cpu-moe 12 --no-mmap --mlock` | 6,220.16 / 4,841.02 MiB | 9.20 s | 2.25 s / 6.66 | PASS |
+
+The decode result is effectively unchanged from the earlier N=12 result (6.51 tok/s). This was a warm-cache recheck, so the 9.20-second load should not be compared with the earlier cold matrix load time.
+
 ## Backend feasibility research
 
 ROCm was not benchmarked because this macOS installation has no ROCm/HIP toolchain, CMake cannot find a HIP root, and AMD's current official ROCm requirements target supported Linux/Windows systems and GPUs—not this Radeon Pro 5600M. Vulkan remains the viable GPU comparison: the installed MoltenVK 1.4.1 layer exposes the AMD device and has produced correct output. See [BACKEND_RESEARCH.md](BACKEND_RESEARCH.md) for sources and the completed Vulkan follow-up.
