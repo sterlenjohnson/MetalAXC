@@ -161,6 +161,66 @@ The matched batched benchmark (`npp=128`, `ntg=32`, shared prompt) reported:
 
 Q8 V-cache requires flash attention in this Prism build. The initial `q8_0/q8_0` test with `-fa off` emitted `V cache quantization requires flash_attn` and then hit a branch-level segmentation fault; do not use that combination. The successful Q8 runs used `-fa on`.
 
+## MoltenVK 1.4.2 Flash Attention recheck (2026-08-10)
+
+A clean Prism Vulkan rebuild at commit `9ca265a57` (`9ca265a57f85f2117942490f421f64a226dd9847`) was rechecked on AMD `Vulkan0` with MoltenVK `1.4.2` and Vulkan loader `1.4.357.0`. `VK_ICD_FILENAMES` selected `/usr/local/opt/molten-vk/etc/vulkan/icd.d/MoltenVK_icd.json`; `vulkaninfo` reported AMD `subgroupSize = 32` (with `minSubgroupSize = maxSubgroupSize = 32`). These are observed single-run results. The common controlled setup was:
+
+```text
+--device Vulkan0 -ngl 99 -sm none -mg 0 --no-host
+-ot token_embd.weight=Vulkan0
+-t 8 -tb 8 -p 128 -n 32 -r 1 -b 128 -ub 128 --no-warmup
+```
+
+The two rows for each model differ only in `-fa off` versus `-fa on`; KV cache was F16/F16. The llama-bench rows used `t8`, while completion smokes used `t8/tb8`. GPT-OSS used Q4_K_M with `--n-cpu-moe 12`.
+
+| Model | FA | Prompt tok/s | Generation tok/s |
+|---|---|---:|---:|
+| Llama 3 8B, F16/F16 | off | 12.3995 | 18.3725 |
+| Llama 3 8B, F16/F16 | on | 16.9639 | 15.7134 |
+| Gemma 4 12B, F16/F16 | off | 10.6036 | 19.2491 |
+| Gemma 4 12B, F16/F16 | on | 9.90705 | 9.40706 |
+| Ornith 9B, F16/F16, local Gated Delta Net `gl_LocalInvocationID` patch | off | 15.0075 | 26.8045 |
+| Ornith 9B, F16/F16, local Gated Delta Net `gl_LocalInvocationID` patch | on | 15.7751 | 23.0571 |
+| GPT-OSS 20B Q4_K_M, F16/F16, `--n-cpu-moe 12` | off | 15.7824 | 11.9497 |
+| GPT-OSS 20B Q4_K_M, F16/F16, `--n-cpu-moe 12` | on | 23.3311 | 10.9902 |
+
+An additional Gemma Q8 K/F16 V-cache isolation run was accepted in both modes:
+
+| KV | FA | Prompt tok/s | Generation tok/s |
+|---|---|---:|---:|
+| Q8 K / F16 V | off | 10.6847 | 11.8543 |
+| Q8 K / F16 V | on | 10.7114 | 9.6611 |
+
+Llama, Ornith, and GPT-OSS smoke outputs passed/started coherently in both modes. Gemma chat mode also started coherently in both modes, while a raw `--no-conversation` smoke returned `[end of text]`; do not call that latter result a full semantic pass.
+
+Reproducibility notes for the Homebrew runtime and clean external Prism build:
+
+```bash
+# Existing installation used for this recheck:
+brew update
+brew upgrade molten-vk vulkan-loader
+brew install vulkan-tools   # install separately if it is not already installed
+brew info molten-vk vulkan-loader vulkan-tools
+
+cd "$HOME/llama.cpp"
+rm -rf build-prism-vulkan
+cmake -S . -B build-prism-vulkan \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_VULKAN=ON \
+  -DGGML_METAL=OFF \
+  -DGGML_BLAS=ON \
+  -DGGML_BLAS_VENDOR=Apple \
+  -DGGML_NATIVE=ON \
+  -DGGML_CCACHE=OFF \
+  -DGGML_BUILD_TESTS=OFF \
+  -DLLAMA_BUILD_TESTS=OFF
+cmake --build build-prism-vulkan --parallel 8
+
+export VK_ICD_FILENAMES=/usr/local/opt/molten-vk/etc/vulkan/icd.d/MoltenVK_icd.json
+```
+
+Conclusion: in this recheck, MoltenVK 1.4.2 fixes/avoids the AMD subgroup correctness failure; its reported AMD subgroup is 32 lanes and no garbage output was observed. It does not restore FA to FA-off speed on Llama or Gemma, where FA remains a performance regression. Ornith and GPT-OSS show smaller FA deltas; Ornith still depends on the local Gated Delta Net shader patch. Laptop thermals are sensitive, and this single run is not directly comparable to older results.
+
 ## GPT-OSS 20B MoE offload matrix (2026-08-10)
 
 Controlled runs used `$HOME/llama.cpp/models/gpt-oss-20b-Q4_K_M.gguf` with `$HOME/llama.cpp/build-prism-vulkan/bin/llama-completion` on `Vulkan0` (AMD Radeon Pro 5600M). Exact common flags were: `--device Vulkan0 -ngl 99 -sm none -mg 0 --no-host -ot token_embd.weight=Vulkan0 -t 8 -tb 8 -c 512 -b 128 -ub 128 -fa off -no-cnv -st --jinja --no-display-prompt --no-perf --color off`; verbose logs were redirected outside the repository. The fixed seed was `123`, with a fixed concise-explanation prompt and `-n 16`. `--n-cpu-moe N` means the first N layers' MoE expert weights remain CPU-side; `--cpu-moe` keeps all MoE expert weights CPU-side. Each run was allowed to load fully and had a 15–20 second cooldown.
@@ -208,7 +268,7 @@ Short matching verbose `llama-completion` checks at `-c 1024` with `--no-mmap --
 
 ## Backend feasibility research
 
-ROCm was not benchmarked because this macOS installation has no ROCm/HIP toolchain, CMake cannot find a HIP root, and AMD's current official ROCm requirements target supported Linux/Windows systems and GPUs—not this Radeon Pro 5600M. Vulkan remains the viable GPU comparison: the installed MoltenVK 1.4.1 layer exposes the AMD device and has produced correct output. See [BACKEND_RESEARCH.md](BACKEND_RESEARCH.md) for sources and the completed Vulkan follow-up.
+ROCm was not benchmarked because this macOS installation has no ROCm/HIP toolchain, CMake cannot find a HIP root, and AMD's current official ROCm requirements target supported Linux/Windows systems and GPUs—not this Radeon Pro 5600M. Vulkan remains the viable GPU comparison: the older baseline used MoltenVK 1.4.1, while the 2026-08-10 recheck used MoltenVK 1.4.2 and produced no garbage output. See [BACKEND_RESEARCH.md](BACKEND_RESEARCH.md) for sources and the completed Vulkan follow-up.
 
 ## Installed Homebrew build
 

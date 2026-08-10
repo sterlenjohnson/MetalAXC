@@ -8,7 +8,8 @@ Local checks found:
 
 - No `rocminfo`, `hipcc`, `hipconfig`, or `rocm-smi` executable.
 - No Homebrew ROCm/HIP runtime was installed.
-- `molten-vk 1.4.1` is installed at `/usr/local/opt/molten-vk`.
+- Earlier checks used `molten-vk 1.4.1`; the 2026-08-10 recheck used `molten-vk 1.4.2` at `/usr/local/opt/molten-vk`.
+- With the MoltenVK ICD selected explicitly, `vulkaninfo` reported AMD `subgroupSize = 32` and `minSubgroupSize = maxSubgroupSize = 32`.
 - llama.cpp's Vulkan build enumerates both `Vulkan0: AMD Radeon Pro 5600M` and `Vulkan1: Intel UHD Graphics 630` through MoltenVK.
 - A no-build CMake probe with `-DGGML_HIP=ON` fails because CMake cannot find a HIP root directory; it does not produce a usable ROCm build.
 
@@ -33,7 +34,7 @@ That distinction matters:
 - Vulkan still ultimately uses Apple's Metal driver through MoltenVK, so it is not independent of the graphics stack.
 - The installed MoltenVK ICD and `Vulkan0` AMD device are valid for testing.
 
-The previously measured mainline Vulkan winner remains the useful comparison baseline: 8 threads, batch/ubatch 128, flash attention off, AMD `Vulkan0`.
+The previously measured mainline Vulkan winner remains the useful historical comparison baseline: 8 threads, batch/ubatch 128, flash attention off, AMD `Vulkan0`. The 2026-08-10 Prism/MoltenVK 1.4.2 recheck also measured FA on and off; keep FA off for Llama/Gemma speed, not because FA is unvalidated.
 
 ## Model/backend implications
 

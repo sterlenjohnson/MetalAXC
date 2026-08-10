@@ -59,7 +59,7 @@ The main table records one run; the later tuning pass below was run after coolin
 
 The older installed Homebrew build (b7060, BLAS-only) also worked on CPU. Its thread sweep showed 8 threads was better than 4 or 16 for generation on this 8-core/16-thread CPU: approximately 1.44, 0.93, and 1.36 tokens/s respectively with its older CPU backend and settings. Start with `THREADS=8`; retest after changing builds.
 
-The default Metal failure is important: benchmark throughput alone is not sufficient. The same fixed prompt/seed returned normal English on CPU and Vulkan, but output similar to `A:* the/. -, is/h from-s C c.ant` on Metal. Setting `GGML_METAL_CONCURRENCY_DISABLE=1` corrected the output in this test; this is the workaround described in [llama.cpp issue #19601](https://github.com/ggml-org/llama.cpp/issues/19601). A separate report documents the same class of discrete-AMD correctness problem on a Radeon Pro 5300M: [issue #19563](https://github.com/ggml-org/llama.cpp/issues/19563). Keep flash attention off until it is separately validated on this GPU.
+The default Metal failure is important: benchmark throughput alone is not sufficient. The same fixed prompt/seed returned normal English on CPU and Vulkan, but output similar to `A:* the/. -, is/h from-s C c.ant` on Metal. Setting `GGML_METAL_CONCURRENCY_DISABLE=1` corrected the output in this test; this is the workaround described in [llama.cpp issue #19601](https://github.com/ggml-org/llama.cpp/issues/19601). A separate report documents the same class of discrete-AMD correctness problem on a Radeon Pro 5300M: [issue #19563](https://github.com/ggml-org/llama.cpp/issues/19563). The 2026-08-10 Prism/MoltenVK 1.4.2 recheck now records both FA modes; keep FA off for Llama/Gemma speed because FA remained slower there. See [RESULTS.md](RESULTS.md) for the dated comparison.
 
 ### Tuning pass
 
@@ -77,6 +77,8 @@ A separate Vulkan tuning pass on a cool system produced these observations for t
 | flash attention on | 16.68 | 16.39 | correct in the short smoke test, but much slower |
 
 These are short single-pass measurements; laptop thermals can move the result substantially. Keep `THREADS=8`, `THREADS_BATCH=8`, `BATCH=128`, `UBATCH=128`, and `FLASH_ATTN=0` as the starting profile. The harness now exposes these settings and pauses between backends during `BACKEND=all` to reduce heat-related skew.
+
+The table above is an older historical baseline. The 2026-08-10 MoltenVK 1.4.2 Flash Attention recheck is recorded in [RESULTS.md](RESULTS.md).
 
 ## Building a GPU-enabled copy
 

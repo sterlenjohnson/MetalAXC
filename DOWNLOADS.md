@@ -78,4 +78,6 @@ For Gemma chat correctness, the Vulkan completion binary required `--jinja`; wit
 
 These are single-pass measurements and were taken while the laptop was thermally loaded. Use `THREADS=8`, `THREADS_BATCH=8`, `BATCH=128`, `UBATCH=128`, `FLASH_ATTN=0`, and a 2048 context as the conservative starting profile.
 
+These optimized rows are retained as historical baselines; the 2026-08-10 MoltenVK 1.4.2 Flash Attention recheck is recorded in [RESULTS.md](RESULTS.md).
+
 See [`GGUF_INVENTORY.txt`](GGUF_INVENTORY.txt) for all non-empty `.gguf` files found under `$HOME` (including vocabulary files and duplicate source-checkout files).
