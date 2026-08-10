@@ -161,6 +161,24 @@ The matched batched benchmark (`npp=128`, `ntg=32`, shared prompt) reported:
 
 Q8 V-cache requires flash attention in this Prism build. The initial `q8_0/q8_0` test with `-fa off` emitted `V cache quantization requires flash_attn` and then hit a branch-level segmentation fault; do not use that combination. The successful Q8 runs used `-fa on`.
 
+## GPT-OSS 20B MoE offload matrix (2026-08-10)
+
+Controlled runs used `$HOME/llama.cpp/models/gpt-oss-20b-Q4_K_M.gguf` with `$HOME/llama.cpp/build-prism-vulkan/bin/llama-completion` on `Vulkan0` (AMD Radeon Pro 5600M). Exact common flags were: `--device Vulkan0 -ngl 99 -sm none -mg 0 --no-host -ot token_embd.weight=Vulkan0 -t 8 -tb 8 -c 512 -b 128 -ub 128 -fa off -no-cnv -st --jinja --no-display-prompt --no-perf --color off`; verbose logs were redirected outside the repository. The fixed seed was `123`, with a fixed concise-explanation prompt and `-n 16`. `--n-cpu-moe N` means the first N layers' MoE expert weights remain CPU-side; `--cpu-moe` keeps all MoE expert weights CPU-side. Each run was allowed to load fully and had a 15–20 second cooldown.
+
+All seven processes exited 0 and produced coherent English beginning `A mixture-of-experts model is...`; the short completion reached 15 generated runs before the model's stopping behavior. “Generation wall” is the logged post-load total for the 29 prompt+generated tokens (the prompt was only 14 tokens), with approximate generated tok/s calculated as 15 / wall seconds. Placement is from verbose `load_tensors`/memory logs; non-expert layers and token embedding remained Vulkan0. For N>0, the first N layers' MoE expert weights moved to CPU_REPACK; N=0 attempted to keep all experts on Vulkan0.
+
+| Setting | Layer placement | Vulkan0 / CPU_REPACK buffers | Generation wall / approx tok/s | Result |
+|---|---|---:|---:|---|
+| `--n-cpu-moe 0` | 25/25 layers Vulkan0; experts GPU | 11,073.83 / 0 MiB | 259.24 s / 0.06 | PASS, but effectively infeasible/VRAM pressure |
+| `--n-cpu-moe 8` | 25/25 layers Vulkan0; first 8 experts CPU | 7,838.05 / 3,227.34 MiB | 66.70 s / 0.22 | PASS |
+| `--n-cpu-moe 12` | 25/25 layers Vulkan0; first 12 experts CPU | 6,220.16 / 4,841.02 MiB | 2.30 s / 6.51 | PASS |
+| `--n-cpu-moe 16` | 25/25 layers Vulkan0; first 16 experts CPU | 4,602.27 / 6,454.69 MiB | 4.46 s / 3.36 | PASS |
+| `--n-cpu-moe 20` | 25/25 layers Vulkan0; first 20 experts CPU | 2,984.38 / 8,068.36 MiB | 8.45 s / 1.78 | PASS |
+| `--n-cpu-moe 24` | 25/25 layers Vulkan0; first 24 experts CPU | 1,366.48 / 9,682.03 MiB | 16.01 s / 0.94 | PASS |
+| `--cpu-moe` (all) | 25/25 layers Vulkan0; all experts CPU | 1,366.48 / 9,682.03 MiB | 19.86 s / 0.76 | PASS |
+
+The Vulkan0 figures are the final model buffer plus compute allocations; CPU_REPACK is the final expert-weight buffer. The separate `Vulkan_Host` staging buffer was 2.78 MiB for N=0 and about 14.03–14.08 MiB for the other rows. The surprising N=0 behavior (exit 0 but 259-second generation and an 11,073.83 MiB Vulkan model buffer on an 8,176 MiB GPU) makes it unsuitable rather than a useful baseline; it was not retried. N=12 was the fastest controlled point, while increasing CPU placement beyond 12 progressively slowed decode. `--cpu-moe` is distinct from N=24 because the model has 24 layers but retains the same rounded buffer footprint in this build.
+
 ## Backend feasibility research
 
 ROCm was not benchmarked because this macOS installation has no ROCm/HIP toolchain, CMake cannot find a HIP root, and AMD's current official ROCm requirements target supported Linux/Windows systems and GPUs—not this Radeon Pro 5600M. Vulkan remains the viable GPU comparison: the installed MoltenVK 1.4.1 layer exposes the AMD device and has produced correct output. See [BACKEND_RESEARCH.md](BACKEND_RESEARCH.md) for sources and the completed Vulkan follow-up.
