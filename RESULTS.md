@@ -1,0 +1,207 @@
+# Review run results
+
+Model: Meta-Llama-3-8B-Instruct GGUF, Q4_K_M, 8.03B parameters, 4.58 GiB.
+
+Benchmark settings: `-p 128 -n 32 -r 1 -t 8 -b 128 -ub 128 -fa 0 --no-warmup`.
+
+## Source build
+
+Source was cloned from `ggml-org/llama.cpp` at commit `687e7789271ec1276e3470f158428e11a4f80b6f` and built with AppleClang for x86_64.
+
+| Build | Device | Prompt tok/s | Generation tok/s | Smoke result |
+|---|---|---:|---:|---|
+| `GGML_METAL=ON`, default concurrency | `MTL0` AMD Radeon Pro 5600M | 3.03 | 0.98 | **FAIL**; corrupt text |
+| `GGML_METAL=ON`, `GGML_METAL_CONCURRENCY_DISABLE=1` | `MTL0` AMD Radeon Pro 5600M | 3.00 | 0.98 | **PASS** with `-fa off` |
+| `GGML_VULKAN=ON`, `GGML_METAL=OFF`, `GGML_BLAS=ON` | `Vulkan0` AMD Radeon Pro 5600M via MoltenVK | 16.32 | 20.45 | **PASS**; normal English |
+| `GGML_VULKAN=ON`, `GGML_METAL=OFF`, `--device none` | CPU/Accelerate | 14.84 | 5.49 | **PASS**; normal English |
+
+Device discovery from the source builds:
+
+```text
+Metal:  MTL0: AMD Radeon Pro 5600M (8176 MiB)
+Vulkan: Vulkan0: AMD Radeon Pro 5600M (8176 MiB)
+        Vulkan1: Intel(R) UHD Graphics 630 (shared)
+CPU:    BLAS: Accelerate / Intel Core i9-9880H
+```
+
+Fixed-seed smoke prompt: `Explain quantization in one sentence.`
+
+- CPU: returned a coherent explanation.
+- Vulkan: returned a coherent explanation.
+- Metal with default concurrency: returned `A:* the/. -, is/h from-s C c.ant`.
+- Metal with `GGML_METAL_CONCURRENCY_DISABLE=1`: returned a coherent explanation.
+
+The workaround is described in [llama.cpp issue #19601](https://github.com/ggml-org/llama.cpp/issues/19601). The harness keeps Metal disabled unless explicitly requested, enables this workaround by default when requested, and still requires a smoke test because a model-load benchmark alone is not a correctness test.
+
+## Tuning pass
+
+Vulkan, same model, `-p 128 -n 32 -r 1 -b 128 -ub 128 -fa 0` unless noted:
+
+| Setting | Prompt tok/s | Generation tok/s |
+|---|---:|---:|
+| 4 threads | 16.81 | 30.27 |
+| 8 threads | 17.19 | 30.35 |
+| 16 threads | 17.14 | 25.78 |
+| batch 128, prompt 512 | 15.79 | 28.21 |
+| batch 256, prompt 512 | 15.12 | 28.21 |
+| batch 512, prompt 512 | 13.29 | 28.07 |
+| flash attention off | 16.66 | 29.79 |
+| flash attention on | 16.68 | 16.39 |
+
+The chosen starting profile is 8 threads, 8 batch threads, batch/ubatch 128, flash attention off, context 2048. Repeated sweeps caused temporary thermal limiting, so these numbers should not be treated as fixed machine-wide ratings.
+
+## Downloaded model tests
+
+The additional models and exact file hashes are recorded in [DOWNLOADS.md](DOWNLOADS.md). The Vulkan rows use the earlier mainline b10330 Vulkan build; the Bonsai rows use the Prism ML branch build at `9ca265a57f85f2117942490f421f64a226dd9847`.
+
+| Model / build | Device | Prompt tok/s | Generation tok/s | Result |
+|---|---|---:|---:|---|
+| Gemma 4 12B QAT, mainline Vulkan, `fa=off` | Vulkan0 / AMD Radeon Pro 5600M | 9.27 | **18.81** | Chat smoke passed with `--jinja` |
+| Gemma 4 12B QAT, mainline Vulkan, `fa=on` | Vulkan0 / AMD Radeon Pro 5600M | 9.69 | 9.61 | Rejected; slower generation |
+| Bonsai 8B Q1_0, Prism ML | MTL0 / AMD Radeon Pro 5600M | 10.21 | 3.90 | **Pass** with concurrency disabled |
+| Ternary Bonsai 27B Q2_0, Prism ML | BLAS / CPU | 0.261 | 0.240 | Pass; compatibility fallback only |
+
+The Gemma completion wrapper needed `--jinja` for its custom chat template. Without it, raw completion returned end-of-text and conversation mode could abort with “this custom template is not supported.” The successful smoke was intentionally short and produced meaningful thought output before truncation.
+
+## Correct Prism ML fork recheck
+
+The correct [PrismML-Eng/llama.cpp](https://github.com/PrismML-Eng/llama.cpp) `prism` branch is active at commit `9ca265a57f85f2117942490f421f64a226dd9847`. It was built with Metal and CPU/Accelerate support, and its Metal build contains the `Q1_0_g128` kernel required by the downloaded Bonsai 8B file.
+
+The existing `Bonsai-8B-Q1_0.gguf` loaded directly; no recoding was needed with this official fork. With `GGML_METAL_CONCURRENCY_DISABLE=1`, the recheck completed both an output smoke test and the optimized benchmark:
+
+| Official Prism ML build / model | Device | Prompt tok/s | Generation tok/s | Result |
+|---|---|---:|---:|---|
+| `9ca265a`, Bonsai 8B Q1_0 | MTL0 / AMD Radeon Pro 5600M | 10.30 | 3.36 | **Pass** with concurrency disabled |
+
+An earlier cooled run reached 10.21 prompt / 3.90 generation tok/s; the difference is normal single-pass thermal variance. The practical fix is the official Prism branch plus `GGML_METAL_CONCURRENCY_DISABLE=1`; do not use the Mintplex fork for this setup.
+
+The official Prism branch also reads the Ternary Bonsai 27B Q2_0 file on CPU, but its Metal execution still fails with a Radeon command-buffer internal error. Keep that model off Metal.
+
+## Official Prism ML Vulkan recheck
+
+A separate clean build was made from the official Prism `prism` branch at `9ca265a57f85f2117942490f421f64a226dd9847`:
+
+```text
+GGML_VULKAN=ON GGML_METAL=OFF GGML_BLAS=ON GGML_BLAS_VENDOR=Apple
+build: $HOME/llama.cpp/build-prism-vulkan
+```
+
+The AMD device was selected explicitly with `--device Vulkan0`, `-ngl 99`, `-sm none`, and `-mg 0`. To prevent the default CPU-repack choice for each model's `token_embd.weight`, the pure-Vulkan runs also used:
+
+```text
+--no-host -ot token_embd.weight=Vulkan0
+```
+
+This is important: without the tensor override, the model layers still offload, but the large token-embedding tensor remains in a CPU-mapped buffer. With the override, verbose logs showed every model layer on Vulkan0, no CPU model buffer, and `CPU compute buffer size = 0.00 MiB`. CPU threads still handle tokenization/sampling and Vulkan_Host remains a host staging/output buffer; neither is model inference fallback.
+
+| Official Prism model | Prompt tok/s | Generation tok/s | Vulkan model buffer | Result |
+|---|---:|---:|---:|---|
+| Bonsai 8B Q1_0 | 16.33 | **39.09** | 1,099.30 MiB | Pass; 37/37 layers on Vulkan0 |
+| Ternary Bonsai 27B Q2_0 | 4.00 | **10.58** | 6,822.71 MiB | Pass; 65/65 layers on Vulkan0 |
+| Gemma 4 12B QAT | 10.64 | **17.76** | 6,930.13 MiB | Pass; 49/49 layers on Vulkan0 |
+
+Settings: `p128/n32`, one repetition, `t8/tb8`, `b128/ub128`, flash attention off, no warmup, `--no-host`, explicit `token_embd.weight=Vulkan0` override. The JSON records the official Prism commit and `devices: Vulkan0`; the build also contains BLAS for CPU support, but the verbose runs reported zero CPU compute buffer.
+
+### Ornith 1.0 9B Q4_K_M
+
+The downloaded `ornith-1.0-9b-Q4_K_M.gguf` is a Qwen3.5-family (`qwen35`) model. Before the fix, CPU/Accelerate was coherent but pure Vulkan/MoltenVK produced non-language Unicode/gibberish with F16 KV and Q8 K/V. The current mainline Vulkan build reproduced the failure. `GGML_VK_DISABLE_F16`, async/fusion/MMVQ toggles, and the upstream MoltenVK Flash Attention workaround did not fix it.
+
+A local Prism patch changes the shared-memory Gated Delta Net shader to use `gl_LocalInvocationID.x` rather than `gl_SubgroupInvocationID` for lane/column addressing. After rebuilding the Vulkan shaders and executables, the requested pure-Vulkan `-c 32768 -ctk q8_0 -ctv q8_0 -fa on` configuration passed deterministic reasoning and Python-code smokes. The final 64-token run measured 94.59 prompt tok/s and 23.28 generation tok/s. All model weights remained on Vulkan0 using `--no-host -ot token_embd.weight=Vulkan0`; the patch is local/experimental and should remain covered by correctness smoke tests.
+
+A controlled Gemma 12B A/B test set `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1` while keeping every other setting unchanged. It reached 9.42 prompt / 15.07 generation tok/s versus the default 10.64 / 17.76, so the variable is left unset in the recommended profile. A second one-variable test with Q8 K and F16 V (`-ctk q8_0 -ctv f16 -fa off`) reached 9.58 prompt / 11.25 generation tok/s; a Jinja smoke passed, but it is a memory option rather than a speed option.
+
+### Unified-KV parallel test
+
+Gemma 12B was also run with the requested parallel flags:
+
+```text
+llama-parallel --parallel 2 --sequences 2 --kv-unified -pps --fit off -c 2048 -b 320 -ub 128
+```
+
+with the same Vulkan0/no-host/tensor-override settings. It completed two concurrent requests with coherent output. The verbose log confirmed:
+
+```text
+n_seq_max = 3                 # two clients plus the shared system sequence
+n_ctx = 2048
+n_ctx_seq = 2048
+kv_unified = true
+Vulkan0 KV buffer = 640 MiB  # 2048 cells, shared unified cache
+CPU compute buffer = 0.00 MiB
+```
+
+Thus the context was not divided into one half-sized cache per client. The `-pps` shared prompt and `--kv-unified` cache used one 2048-cell KV pool; parallel sequences consume cells from that pool. The final safe run returned coherent output for both clients at 2.95 tok/s per client for four generated tokens (short-run result; use the batched benchmark below for throughput comparisons).
+
+For a repeatable throughput-oriented parallel measurement, `llama-batched-bench` with `-kvu -pps -npp 128 -ntg 32 -npl 1,2` reported:
+
+| Parallel sequences | Prompt tok/s | Generation tok/s | Total tok/s |
+|---:|---:|---:|---:|
+| 1 | 9.27 | 5.34 | 8.08 |
+| 2 | 9.07 | **14.46** | **10.36** |
+
+These parallel numbers use shared prompt accounting and are not directly comparable with the single-sequence `llama-bench` rows above.
+
+### Four-way parallel with Q8 KV cache
+
+Gemma was tested with four parallel sequences and both KV cache types quantized:
+
+```text
+--parallel 4 --sequences 4 --kv-unified -pps --fit off
+--cache-type-k q8_0 --cache-type-v q8_0 -fa on
+```
+
+`llama-parallel` completed four concurrent requests with coherent output. Verbose placement remained pure Vulkan: `n_seq_max=5` (four clients plus the shared system sequence), `n_ctx=2048`, `n_ctx_seq=2048`, `kv_unified=true`, Vulkan0 KV buffer 340 MiB, and CPU compute buffer 0 MiB.
+
+The matched batched benchmark (`npp=128`, `ntg=32`, shared prompt) reported:
+
+| Parallel sequences | Prompt tok/s | Aggregate generation tok/s | Total tok/s |
+|---:|---:|---:|---:|
+| 1 | 9.67 | 10.41 | 9.81 |
+| 2 | 8.38 | 11.12 | 9.13 |
+| 4 | 5.00 | **13.35** | 7.28 |
+
+Q8 V-cache requires flash attention in this Prism build. The initial `q8_0/q8_0` test with `-fa off` emitted `V cache quantization requires flash_attn` and then hit a branch-level segmentation fault; do not use that combination. The successful Q8 runs used `-fa on`.
+
+## Backend feasibility research
+
+ROCm was not benchmarked because this macOS installation has no ROCm/HIP toolchain, CMake cannot find a HIP root, and AMD's current official ROCm requirements target supported Linux/Windows systems and GPUs—not this Radeon Pro 5600M. Vulkan remains the viable GPU comparison: the installed MoltenVK 1.4.1 layer exposes the AMD device and has produced correct output. See [BACKEND_RESEARCH.md](BACKEND_RESEARCH.md) for sources and the completed Vulkan follow-up.
+
+## Installed Homebrew build
+
+Homebrew `llama.cpp` b7060 was built for x86_64 with Accelerate/BLAS and exposed no GPU device:
+
+```text
+Available devices:
+  BLAS: Accelerate
+```
+
+Using the same 8B Q4_K_M model with `-ngl 0`, `-p 128`, `-n 32`, and one repetition:
+
+| Threads | Prompt tok/s | Generation tok/s |
+|---:|---:|---:|
+| 4 | 10.57 | 0.93 |
+| 8 | 10.70 | 1.44 |
+| 16 | 9.84 | 1.36 |
+
+The old build favored 8 threads. The newer source CPU build is faster, so always record the build commit with benchmark results.
+
+## Thermal observations
+
+- After cumulative source builds and inference tests, `pmset -g thermlog` recorded `CPU_Speed_Limit = 62` and `CPU_Scheduler_Limit = 100`.
+- During the later aggressive tuning sweep, the CPU speed limit briefly reached 29 and GPU thermal level reached 96; after roughly 60 seconds idle, CPU/GPU thermal levels returned to 100/50.
+- `pmset` reported no thermal warning or performance warning.
+- The unprivileged battery sensor reported roughly 31–32 °C; this is not CPU/GPU core temperature.
+
+### Controlled Ornith thermal run
+
+After a 60-second cooldown, a fresh router `/completion` request generated exactly 256 tokens from a 50-token prompt with `cache_prompt=false` and `ignore_eos=true`. The request returned HTTP 200:
+
+```text
+server prompt:     50 tokens / 3,901.79 ms = 12.81 tok/s
+server generation: 256 tokens / 11,508.05 ms = 22.25 tok/s
+server total:      306 tokens / 15,409.84 ms
+curl wall time:    22.741 s
+```
+
+Unprivileged thermal sysctls sampled every two seconds showed `cpu_thermal_level=100` throughout, while `gpu_thermal_level` rose from **50 → 65 → 82 → 100** during generation and remained at 100 through the final sample. Decode checkpoints declined only modestly from 22.91 to 22.37 tok/s across the run. This short test therefore shows GPU heat buildup but **no severe within-request performance collapse**. These levels are thermal-management indicators, not core temperatures; `powermetrics` requires root on this installation.
+
+See [README.md](README.md) for interpretation and external heat references.

@@ -1,0 +1,4 @@
+# Benchmark logs contain local paths and can be large.
+results/*.log
+results/*.json
+results/*.md

@@ -1,0 +1,48 @@
+GGUF inventory (paths redacted to $HOME)
+Generated after the Hugging Face downloads.
+
+Bytes\tPath
+29	$HOME/llama.cpp/llama-3-8b-instruct.Q4_K_M.gguf
+627549	$HOME/llama.cpp/models/ggml-vocab-bert-bge.gguf
+627549	$HOME/src/llama.cpp/models/ggml-vocab-bert-bge.gguf
+723869	$HOME/llama.cpp/models/ggml-vocab-llama-spm.gguf
+723869	$HOME/src/llama.cpp/models/ggml-vocab-llama-spm.gguf
+726019	$HOME/llama.cpp/models/ggml-vocab-phi-3.gguf
+726019	$HOME/src/llama.cpp/models/ggml-vocab-phi-3.gguf
+1156067	$HOME/llama.cpp/models/ggml-vocab-deepseek-coder.gguf
+1156067	$HOME/src/llama.cpp/models/ggml-vocab-deepseek-coder.gguf
+1340998	$HOME/llama.cpp/models/ggml-vocab-baichuan.gguf
+1340998	$HOME/src/llama.cpp/models/ggml-vocab-baichuan.gguf
+1719346	$HOME/llama.cpp/models/ggml-vocab-starcoder.gguf
+1719346	$HOME/src/llama.cpp/models/ggml-vocab-starcoder.gguf
+1720710	$HOME/llama.cpp/models/ggml-vocab-refact.gguf
+1720710	$HOME/src/llama.cpp/models/ggml-vocab-refact.gguf
+1766807	$HOME/llama.cpp/models/ggml-vocab-gpt-2.gguf
+1766807	$HOME/src/llama.cpp/models/ggml-vocab-gpt-2.gguf
+1771393	$HOME/llama.cpp/models/ggml-vocab-mpt.gguf
+1771393	$HOME/src/llama.cpp/models/ggml-vocab-mpt.gguf
+1771431	$HOME/llama.cpp/models/ggml-vocab-gpt-neox.gguf
+1771431	$HOME/src/llama.cpp/models/ggml-vocab-gpt-neox.gguf
+2287728	$HOME/llama.cpp/models/ggml-vocab-falcon.gguf
+2287728	$HOME/src/llama.cpp/models/ggml-vocab-falcon.gguf
+3970167	$HOME/llama.cpp/models/ggml-vocab-deepseek-llm.gguf
+3970167	$HOME/src/llama.cpp/models/ggml-vocab-deepseek-llm.gguf
+4825676	$HOME/llama.cpp/models/ggml-vocab-aquila.gguf
+4825676	$HOME/src/llama.cpp/models/ggml-vocab-aquila.gguf
+5928681	$HOME/llama.cpp/models/ggml-vocab-qwen2.gguf
+5928681	$HOME/src/llama.cpp/models/ggml-vocab-qwen2.gguf
+5928682	$HOME/llama.cpp/models/ggml-vocab-qwen35.gguf
+6821877	$HOME/llama.cpp/models/ggml-vocab-nomic-bert-moe.gguf
+6821877	$HOME/src/llama.cpp/models/ggml-vocab-nomic-bert-moe.gguf
+7818140	$HOME/llama.cpp/models/ggml-vocab-llama-bpe.gguf
+7818140	$HOME/src/llama.cpp/models/ggml-vocab-llama-bpe.gguf
+10874545	$HOME/llama.cpp/models/ggml-vocab-command-r.gguf
+10874545	$HOME/src/llama.cpp/models/ggml-vocab-command-r.gguf
+15776467	$HOME/llama.cpp/models/ggml-vocab-gemma-4.gguf
+1158654496	$HOME/llama.cpp/models/Bonsai-8B-Q1_0.gguf
+4215693760	$HOME/llama.cpp/models/gemma-4-e4b-it-qat-UD-Q4_K_XL.gguf
+4920733984	$HOME/Library/Caches/llama.cpp/xiangw21_ggml-meta-llama-3-8b-Q4_K_M.gguf_ggml-meta-llama-3-8b-Q4_K_M.gguf
+5027783488	$HOME/.models/Qwen3-8B-Q4_K_M.gguf
+5629108704	$HOME/llama.cpp/models/ornith-1.0-9b-Q4_K_M.gguf
+6716356800	$HOME/llama.cpp/models/gemma-4-12b-it-qat-UD-Q4_K_XL.gguf
+7165121600	$HOME/llama.cpp/models/Ternary-Bonsai-27B-Q2_0.gguf
