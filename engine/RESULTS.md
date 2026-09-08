@@ -430,3 +430,27 @@ The approved all-model sweep used Vulkan0, FA off, F16/F16 KV, `p128/n32`, `n_de
 | Ternary Bonsai 27B Q2_0 | — | — | Timed out after thermal throttling began |
 
 Battery fell from full charge to about 41% during the run. The machine ended on AC power with `CPU_Speed_Limit=20` and `CPU_Scheduler_Limit=54`, so this was not a valid cross-model performance comparison. Raw logs are in `results/all-models-vulkan-partial-20260819T111257Z.json` and `.log`; rerun the larger models only after cooling on AC power.
+
+## Cross-model sweep retry: GPT-OSS, smaller Bonsai, Gemma 4 12B QAT (2026-09-08)
+
+The 2026-08-19 sweep left five models unmeasured after thermal/power throttling; this retry covers the MoE model, the untested smaller ternary Bonsai sizes, and Gemma 4 12B QAT, deliberately excluding Ternary Bonsai 27B (largest, highest thermal risk, not part of this request). Each model ran as its own `llama-bench` invocation — not one combined sweep — with an explicit cooldown to `machdep.xcpm.gpu_thermal_level=50` (the documented resting baseline) between runs, starting from AC power at 100% battery with both thermal sysctls at their idle floor. Settings matched the 2026-08-19 sweep exactly for comparability:
+
+```text
+llama-bench -m MODEL -p 128 -n 32 -d 4096 -r 3 --delay 3 -t 8 -b 128 -ub 128 \
+  -ctk f16 -ctv f16 --device Vulkan0 -ngl 99 -sm none -mg 0 -fa off --no-host 0 \
+  -ot token_embd.weight=Vulkan0 --no-warmup -o json
+GGML_VK_AMD_MOLTENVK_SINGLE_SUBMIT=1
+```
+
+GPT-OSS additionally used `--n-cpu-moe 12`, the offload point this repo already established as fastest in the "GPT-OSS 20B MoE offload matrix" above. Its absence is almost certainly why GPT-OSS timed out in the original sweep: with `--n-cpu-moe` at its default of 0, every MoE expert stays GPU-resident, which the offload matrix already showed produces an ~11 GB Vulkan model buffer on an 8 GB card and a multi-minute stall rather than a hang — llama-bench's fixed timeout simply cut it off first.
+
+| Model | Prompt tok/s | Generation tok/s | GPU thermal after | Result |
+|---|---:|---:|---:|---|
+| Ternary Bonsai 4B Q2_0 | 24.57 | 32.69 (18.15, 39.97, 39.94) | 95 | Pass; high sample variance, first rep is a cold-cache outlier |
+| Ternary Bonsai 8B Q2_0 | 16.22 | 28.98 | 78 | Pass |
+| Gemma 4 12B QAT | 9.74 | 18.45 (17.57, 18.84, 18.93) | 71 | Pass; roughly in line with the earlier no-depth baseline of 10.64/17.76, though depth-4096 prefill and cold `p128/n32` are not a like-for-like comparison |
+| GPT-OSS 20B Q4_K_M, `--n-cpu-moe 12` | 19.50 | 13.65 (10.22, 15.38, 15.36) | 100 | Pass; previously timed out with the default `--n-cpu-moe 0` |
+
+All four completed cleanly with no timeouts, and the machine stayed on AC power at full charge throughout — the deliberate one-model-at-a-time cadence with cooldowns avoided the thermal/power collapse that invalidated the earlier combined sweep. Ternary Bonsai 4B and 8B Q2_0 had no prior benchmark numbers in this file at all (only 1.7B and 27B were previously measured); both are now covered. GPT-OSS 20B's generation number here (13.65 tok/s at depth 4096, `p128/n32/r3`) is not directly comparable to the shallower-context `p512/n16` batching-matrix numbers above; use this row for cross-model-sweep comparisons and the batching matrix for tuning `-ncmoe`/batch size in isolation.
+
+Raw JSON is in `results/bonsai4b-20260908T161833Z.json`, `results/bonsai8b-20260908T162437Z.json`, `results/gemma12b-20260908T163146Z.json`, and `results/gptoss20b-20260908T164253Z.json`.
