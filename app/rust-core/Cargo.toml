@@ -1,0 +1,17 @@
+[package]
+name = "assistant-core"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "assistant-core"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", features = ["json", "stream"], default-features = false }
+tokio = { version = "1", features = ["full"] }
+axum = "0.7"
+futures = "0.3"
+async-stream = "0.3"

@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.apple-intel.searxng</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/podman</string>
+        <string>run</string>
+        <string>--rm</string>
+        <string>--name</string><string>apple-intel-searxng</string>
+        <string>-p</string><string>9090:8080</string>
+        <string>-e</string><string>SEARXNG_BASE_URL=http://localhost:9090/</string>
+        <string>docker.io/searxng/searxng:latest</string>
+    </array>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
+    <key>StandardOutPath</key><string>/tmp/searxng.log</string>
+    <key>StandardErrorPath</key><string>/tmp/searxng.log</string>
+</dict>
+</plist>

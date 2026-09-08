@@ -1,0 +1,19 @@
+[Unit]
+Description=Apple Intel SearXNG (private search for Intel Mac Apple Intelligence)
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+Image=docker.io/searxng/searxng:latest
+ContainerName=apple-intel-searxng
+PublishPort=9090:8080
+Environment=SEARXNG_BASE_URL=http://localhost:9090/
+Volume=%h/.cache/searxng:/var/cache/searxng:z
+AutoUpdate=registry
+
+[Service]
+Restart=always
+TimeoutStartSec=60
+
+[Install]
+WantedBy=default.target

@@ -1,4 +1,16 @@
-# Benchmark logs contain local paths and can be large.
-results/*.log
-results/*.json
-results/*.md
+# Engine benchmark logs contain local paths and can be large.
+engine/results/*.log
+engine/results/*.json
+engine/results/*.md
+
+# App build artifacts
+app/swift/.build
+app/rust-core/target
+app/dist
+app/docs.sqlite
+# Large model weights are never committed.
+app/models/
+
+# macOS / stray local files
+.DS_Store
+/docs.sqlite

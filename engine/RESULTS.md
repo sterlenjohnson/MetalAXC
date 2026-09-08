@@ -270,6 +270,62 @@ Using the Prism Vulkan `llama-bench` at `$HOME/llama.cpp/build-prism-vulkan/bin`
 
 Short matching verbose `llama-completion` checks at `-c 1024` with `--no-mmap --mlock` and the full Vulkan0/tensor-placement flags passed. Q8 K/V with FA on confirmed `mmap = false`, 25/25 layers on Vulkan0, CPU_REPACK expert buffer 4,841.02 MiB, Vulkan0 model buffer 6,220.16 MiB, Vulkan0 compute buffer 99.59 MiB, Vulkan0 KV buffers 12.75 MiB and 3.19 MiB (K/V allocations), Vulkan_Host output 0.77 MiB and compute 13.04 MiB, and CPU compute 0 MiB. The matched f16 K/V, FA-off check used the same model placement and measured 24.00 MiB K plus 6.00 MiB V, with 14.28 MiB Vulkan_Host compute. Thus Q8 reduced the KV allocation from 30.00 MiB to 15.94 MiB at this context, about 47%, but reduced generation speed substantially. The Q8 V cache requires flash attention in this build; Q8 with FA off is unsupported and was not used. The 16-token generation is short and results are hardware/thermal-sensitive. Recommendation: f16 K/V with 512/512 for prompt throughput (or 128/128 as a balanced setting); use Q8 K/V primarily when memory capacity requires it.
 
+## Bonsai 1.7B Vulkan optimization experiments (2026-08-15)
+
+These targeted tests used `$HOME/llama.cpp/models/Ternary-Bonsai-1.7B-Q2_0.gguf` with the Prism Vulkan build at `9ca265a57`, AMD `Vulkan0`, `t8`, `--no-warmup`, and `-ot token_embd.weight=Vulkan0`. Unless noted, the tests used `b128/ub128`, F16/F16 KV, and a short two- or three-sample run. Laptop thermal variation is visible in the samples, so these are directional results rather than fixed ratings.
+
+### Flash Attention at real context depth
+
+`llama-bench -p 128 -n 16` does not measure generation after a 128-token prompt. The `-d N -n 16` form was used to prefill a cached depth and then measure decode.
+
+| Cached depth | FA off | FA on | Result |
+|---:|---:|---:|---|
+| 4096 | 50.33 tok/s | 44.44 tok/s | FA off ~12% faster |
+| 8192 | 49.33 tok/s | 34.01 tok/s | FA off ~45% faster |
+| 16384 | 45.67 tok/s | 22.29 tok/s | FA off ~2.0x faster |
+
+These runs used `--no-host 0`; the same direction was observed in the other controlled decode runs. Normal F16 KV therefore remains the fast single-request profile with FA off. Quantized V-cache still requires FA on in this Prism build.
+
+### KV-cache formats at depth 4096
+
+| K/V cache | Generation tok/s | Interpretation |
+|---|---:|---|
+| F16/F16 | **39.60** | fastest |
+| Q8/F16 | 19.97 | capacity option, slower |
+| F16/Q8 | 15.87 | slowest tested |
+| Q8/Q8 | 17.86 | capacity option, slower |
+
+This matrix used `--no-host 1`; values are not directly comparable with the FA table, but the ranking is clear for this model: use F16/F16 unless KV memory is the limiting factor.
+
+### Split-K and subgroup experiments
+
+The opt-in split-K cap was tested at depth 4096 with FA on and F16/F16 KV:
+
+| Setting | Generation tok/s |
+|---|---:|
+| default heuristic | 43.50 |
+| `GGML_VK_FA_DECODE_SPLIT_K=1` | 43.56 |
+| `GGML_VK_FA_DECODE_SPLIT_K=2` | 43.94 |
+| `GGML_VK_FA_DECODE_SPLIT_K=4` | 44.12 |
+
+The differences are within run variance; no cap is enabled by default. An additional opt-in `GGML_VK_FA_SPLIT_K_NARROW_BARRIER=1` experiment replaced the full split-K memory barrier with a compute shader-write/read barrier. At depth 4096, five-sample medians were 45.99 tok/s (default) versus 46.09 tok/s (narrow); at depth 8192, two-sample means were 36.21 versus 36.15 tok/s. No repeatable gain was established, so the narrow barrier also remains opt-in. The scalar-FA subgroup fallback was also tested. At `p1024` it measured 66.68 tok/s with the default subgroup path versus 57.22 tok/s with `GGML_VK_FA_DISABLE_SUBGROUPS=1`. Keep subgroup-32 enabled.
+
+### Microbatch and host-memory experiments
+
+A same-process FA-off sweep at `p1024`, fixed `b128`, produced:
+
+| Ubatch | Prompt tok/s | Samples |
+|---:|---:|---|
+| 96 | **70.80** | 73.50, 73.47, 65.44 |
+| 112 | 61.97 | 61.59, 61.93, 62.38 |
+| 128 | 66.56 | 66.53, 66.47, 66.67 |
+
+`ub96` is worth retesting after a cooldown, but `ub128` remains the safer default because the advantage was not thermally stable. Values above 128 were not compared with `b128` because `n_ubatch` must not exceed `n_batch`.
+
+In separate A/B runs, omitting `--no-host` was faster than forcing it: approximately 68.96 versus 58.79 tok/s for `p1024` FA-on prompt processing, and 66.10 versus 56.31 tok/s for depth-4096 FA-off decode. Use `--no-host` for the pure-placement/memory policy; omit it when raw speed is the priority and the model fits.
+
+The current optimization conclusion is to prioritize the FA decode main/reduction path, not split-K caps or subgroup removal.
+
 ## Backend feasibility research
 
 ROCm was not benchmarked because this macOS installation has no ROCm/HIP toolchain, CMake cannot find a HIP root, and AMD's current official ROCm requirements target supported Linux/Windows systems and GPUs—not this Radeon Pro 5600M. Vulkan remains the viable GPU comparison: the older baseline used MoltenVK 1.4.1, while the 2026-08-10 recheck used MoltenVK 1.4.2 and produced no garbage output. See [BACKEND_RESEARCH.md](BACKEND_RESEARCH.md) for sources and the completed Vulkan follow-up.
@@ -314,3 +370,63 @@ curl wall time:    22.741 s
 Unprivileged thermal sysctls sampled every two seconds showed `cpu_thermal_level=100` throughout, while `gpu_thermal_level` rose from **50 → 65 → 82 → 100** during generation and remained at 100 through the final sample. Decode checkpoints declined only modestly from 22.91 to 22.37 tok/s across the run. This short test therefore shows GPU heat buildup but **no severe within-request performance collapse**. These levels are thermal-management indicators, not core temperatures; `powermetrics` requires root on this installation.
 
 See [README.md](README.md) for interpretation and external heat references.
+
+## Actual Vulkan Flash Attention dispatch instrumentation (2026-08-15)
+
+The first timing runs emitted no FA records because Prism conservatively disables AMD subgroup shuffle under `__APPLE__`. That makes Vulkan `GGML_OP_FLASH_ATTN_EXT` unsupported on the Radeon/MoltenVK path, even when the graph requests Flash Attention. An FA-scoped opt-in was added; the global device capability remains conservative for all non-FA operations:
+
+```text
+GGML_VK_ALLOW_AMD_MOLTENVK_SUBGROUPS=1
+```
+
+With that variable set, the backend executed the real scalar Vulkan FA kernels. `GGML_VK_FA_TIMING=1` records separate GPU timestamp pairs for FA main and `split_k_reduce` dispatches using a separate query pool, preserving the existing perf-logger query indices.
+
+A short timing run produced, for example:
+
+```text
+Vulkan FA timing: flash_attn main split_k=4 KV=4352 N=2: 172.22 us
+Vulkan FA timing: flash_attn split_k_reduce split_k=4 KV=4352 N=2: 2.15 us
+Vulkan FA timing: flash_attn main split_k=4 KV=4352 N=2: 3.16 us
+Vulkan FA timing: flash_attn split_k_reduce split_k=4 KV=4352 N=2: 0.76 us
+```
+
+Controlled one-sample A/B at `n_depth=4096`, F16/F16 KV, `p512/n2`, `t8/b128/ub128`, Vulkan0:
+
+| Configuration | Prompt tok/s | Generation tok/s | Interpretation |
+|---|---:|---:|---|
+| FA off | 70.89 | 32.79 | Vulkan non-FA baseline |
+| FA on, default Apple/AMD gate | 53.04 | 5.78 | FA graph fallback; not Vulkan FA |
+| FA on + `GGML_VK_ALLOW_AMD_MOLTENVK_SUBGROUPS=1` | 55.06 | 25.53 | Actual Vulkan FA path |
+
+The opt-in path produced non-garbled completion output and passed a short `llama-completion` smoke. It is not enabled by default because this bypasses a known MoltenVK/AMD subgroup correctness workaround and actual FA remained slower than FA-off in this shape. The next work should be repeated correctness tests across model shapes and deeper contexts before considering any broader subgroup change.
+
+## Single-submit decode experiment (2026-08-15)
+
+`GGML_VK_AMD_MOLTENVK_SINGLE_SUBMIT=1` suppresses intermediate Vulkan submissions only for AMD/MoltenVK graphs whose compute nodes all have one row. It is disabled when perf logging or FA timing is active and does not change the default submission policy.
+
+Bonsai 1.7B Q2_0, FA off, F16/F16 KV, `n_depth=4096`, `p512/n2`, `t8/b128/ub128`, five repetitions per fresh process:
+
+| Configuration | Prompt tok/s | Generation tok/s | Generation samples |
+|---|---:|---:|---|
+| Baseline | 71.33 | 57.18 | 35.87, 61.92, 62.58, 62.76, 62.76 |
+| Single-submit opt-in | 71.06 | **58.42** | 36.00, 64.44, 64.11, 63.89, 63.69 |
+
+Including the first sample, generation improved about 2.2%; excluding the first sample, the means were 64.03 versus 62.50 tok/s (+2.4%). Prompt throughput was effectively unchanged. A gated `llama-completion` smoke passed. Retain as an experimental opt-in only and test other models/contexts before considering a default.
+
+The other non-FA candidates were rejected. MMVQ is unavailable for Q2_0 on this Radeon because the required accelerated integer-dot path is absent. Device-local allocation was already slower in earlier tests. An opt-in large-DMMV workgroup trial reduced generation from 47.19 to 41.87 tok/s and its completion smoke timed out. The remaining F16 attention mat-vec hotspot uses the conservative shared-memory reduction path; a subgroup-arithmetic override is not acceptable on this MoltenVK/AMD setup because of correctness risk. A custom four-row DMMV shader is possible future research, but requires separate shader variants and extensive numerical testing.
+
+## Cross-model sweep attempt (2026-08-19)
+
+The approved all-model sweep used Vulkan0, FA off, F16/F16 KV, `p128/n32`, `n_depth=4096`, `t8/b128/ub128`, explicit Vulkan token-embedding placement, and `GGML_VK_AMD_MOLTENVK_SINGLE_SUBMIT=1`. Only two models completed before severe thermal/power throttling made the remaining runs invalid:
+
+| Model | Prompt tok/s | Generation tok/s | Result |
+|---|---:|---:|---|
+| Gemma 4 e4b QAT | 24.44 | 31.15 | Completed, 3 repetitions |
+| Ternary Bonsai 1.7B Q2_0 | 33.82 | 47.08 | Completed, 3 repetitions |
+| GPT-OSS 20B Q4_K_M | — | — | Timed out during Vulkan startup/execution |
+| Gemma 4 12B QAT | — | — | Timed out |
+| Ternary Bonsai 4B/8B Q2_0 | — | — | Timed out after thermal throttling began |
+| Bonsai 8B Q1_0 | — | — | Timed out after thermal throttling began |
+| Ternary Bonsai 27B Q2_0 | — | — | Timed out after thermal throttling began |
+
+Battery fell from full charge to about 41% during the run. The machine ended on AC power with `CPU_Speed_Limit=20` and `CPU_Scheduler_Limit=54`, so this was not a valid cross-model performance comparison. Raw logs are in `results/all-models-vulkan-partial-20260819T111257Z.json` and `.log`; rerun the larger models only after cooling on AC power.

@@ -1,0 +1,464 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Logic Prototype — Hotkey / Trust / Palette State</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root{--accent:#7c5cff;--bg:#fafafb;--card:#fff;--border:#e8e8ef;--muted:#6b7280;--ok:#16a34a;--warn:#ea580c}
+  *{box-sizing:border-box}
+  body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",Inter,system-ui,sans-serif;background:var(--bg);color:#111}
+  header{max-width:900px;margin:32px auto 0;padding:0 20px}
+  h1{font-size:22px;margin:0 0 6px;font-weight:700;letter-spacing:-0.02em}
+  .q{font-size:13px;color:var(--muted);border-left:3px solid var(--accent);padding:8px 12px;background:#f5f3ff;border-radius:6px;margin:12px 0 16px;line-height:1.5}
+  .q strong{color:#4c1d95}
+  main{max-width:900px;margin:0 auto;padding:20px;display:grid;gap:18px}
+  .panel{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:16px 18px;box-shadow:0 1px 6px rgba(0,0,0,0.04)}
+  .panel h2{font-size:12px;letter-spacing:0.08em;text-transform:uppercase;color:var(--muted);margin:0 0 12px}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .field{border:1px solid var(--border);border-radius:10px;padding:10px 12px;background:#fcfcff}
+  .field.changed{border-color:var(--accent);background:#f5f3ff;box-shadow:0 0 0 3px rgba(124,92,255,0.12)}
+  .field .label{font-size:10px;letter-spacing:0.07em;text-transform:uppercase;color:var(--muted);margin-bottom:4px}
+  .field .value{font-size:14px;font-weight:600}
+  .field .hint{font-size:11px;color:var(--muted);margin-top:2px}
+  .yes{color:var(--ok)} .no{color:var(--warn)} .accent{color:var(--accent)}
+  .buttons{display:flex;flex-wrap:wrap;gap:8px}
+  button{appearance:none;border:1px solid var(--border);background:var(--card);padding:8px 12px;border-radius:999px;font-size:13px;font-weight:500;cursor:pointer}
+  button:hover{border-color:var(--accent);background:#f5f3ff}
+  button.primary{background:var(--accent);color:#fff;border-color:var(--accent)}
+  button.primary:hover{filter:brightness(1.05)}
+  button:disabled{opacity:0.45;cursor:not-allowed}
+  .tabs{display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap}
+  .tab{padding:6px 10px;border-radius:999px;font-size:12px;border:1px solid var(--border);background:var(--card);cursor:pointer}
+  .tab.active{background:var(--accent);color:#fff;border-color:var(--accent)}
+  .scenario{border:1px dashed var(--border);border-radius:12px;padding:12px;background:#fcfcff}
+  .scenario p{font-size:13px;line-height:1.5;margin:0 0 10px;color:#333}
+  .steps{display:flex;flex-direction:column;gap:6px}
+  .step{display:flex;align-items:center;gap:8px}
+  .step button{flex:0 0 auto}
+  .step .desc{font-size:12px;color:var(--muted)}
+  .step.done{opacity:0.55}
+  .step.done button{border-color:var(--ok);background:#f0fdf4}
+  .log{font-family:ui-monospace,Menlo,monospace;font-size:11px;background:#0f0f12;color:#d1d5db;border-radius:10px;padding:10px;max-height:160px;overflow:auto;white-space:pre-wrap}
+  footer{max-width:900px;margin:0 auto 40px;padding:0 20px;color:var(--muted);font-size:12px}
+  .badge{display:inline-block;font-size:10px;letter-spacing:0.06em;text-transform:uppercase;background:var(--accent);color:#fff;padding:2px 7px;border-radius:999px;margin-left:8px}
+</style>
+</head>
+<body>
+<header>
+  <h1>Hotkey / Trust / Palette — Logic Prototype <span class="badge">throwaway</span></h1>
+  <div class="q">
+    <strong>Question:</strong> Does the palette/chat state machine feel right when (1) ad-hoc codesign invalidates Accessibility trust on every rebuild, (2) <code>Esc</code> must close the palette from the <em>field editor</em> not the field, and (3) global monitors (⌥Space / ⌘⇧Space) are muted without trust but local monitors still work when the app is key? <br>
+    Poke the buttons — watch the full state panel re-render after every action. If something feels off, the model is wrong, not the UI.
+  </div>
+</header>
+<main>
+  <section class="panel" id="statePanel">
+    <h2>Current state</h2>
+    <div class="grid" id="stateGrid"></div>
+    <div style="margin-top:10px;font-size:11px;color:var(--muted)" id="lastAction"></div>
+  </section>
+
+  <section class="panel">
+    <h2>Free-play — press in any order</h2>
+    <div class="buttons" id="freePlay"></div>
+    <div style="margin-top:10px" class="log" id="eventLog"></div>
+  </section>
+
+  <section class="panel">
+    <h2>Guided walkthroughs — the awkward cases</h2>
+    <div class="tabs" id="tabs"></div>
+    <div id="scenario"></div>
+  </section>
+</main>
+<footer>
+  Throwaway — located at <code>app/prototype/logic-hotkey-trust-palette-prototype.html</code> next to <code>AppDelegate.swift</code>. No persistence, no tests, no framework. The pure <code>reducer(state, action)</code> below is the liftable bit.
+</footer>
+
+<script>
+// ---------- PURE LOGIC — liftable ----------
+const initialState = {
+  trusted: false,            // AXIsProcessTrusted()
+  promptCount: 0,            // how many times we’ve shown the system prompt
+  appIsKey: false,           // is our app the key window?
+  paletteVisible: false,
+  palettePrefill: null,
+  chatVisible: false,
+  engineReady: false,
+  streaming: false,
+  thinking: false,
+  lastHotkey: null,
+  lastAction: "—",
+  screenGlow: false,
+};
+
+// reducer: (state, action) => state — pure, no DOM
+function reducer(state, action){
+  const s = {...state};
+  s.lastAction = action.type + (action.payload ? `:${action.payload}` : "");
+  switch(action.type){
+    case "GRANT_ACCESSIBILITY":
+      s.trusted = true;
+      break;
+    case "DENY_ACCESSIBILITY":
+      s.trusted = false;
+      break;
+    case "REBUILD_APP": // ad-hoc codesign changes hash → trust lost
+      s.trusted = false;
+      // palette/chat stay as they were, but global hotkeys will now be muted
+      break;
+    case "FOCUS_APP":
+      s.appIsKey = true;
+      break;
+    case "BLUR_APP":
+      s.appIsKey = false;
+      break;
+    case "ENGINE_READY":
+      s.engineReady = !!action.payload;
+      break;
+    case "CLICK_MENU_ENABLE_ACCESSIBILITY":
+      if(!s.trusted){
+        s.promptCount += 1; // system prompt shown (only here, not on launch)
+        // user still has to grant in Settings; we don’t auto-set trusted
+      }
+      break;
+    case "PRESS_HOTKEY":{
+      const k = action.payload; // OptSpace | CmdShiftSpace | OptShiftC | Esc
+      s.lastHotkey = k;
+      if(k === "Esc"){
+        if(s.paletteVisible){
+          s.paletteVisible = false;
+          s.palettePrefill = null;
+          s.screenGlow = false;
+          s.thinking = false;
+        }
+        break;
+      }
+      // Palette hotkeys: OptSpace / CmdShiftSpace → show palette
+      if(k === "OptSpace" || k === "CmdShiftSpace"){
+        const isGlobal = !s.appIsKey; // global monitor when app not key, local when key
+        const trusted = s.trusted;
+        if(isGlobal && !trusted){
+          // global monitor receives event but is muted — log and do nothing
+          break;
+        }
+        // local always works when appIsKey, global works when trusted
+        s.paletteVisible = true;
+        s.chatVisible = false; // opening palette hides chat (AppDelegate rule)
+        s.screenGlow = true;
+        break;
+      }
+      if(k === "OptShiftC"){
+        const isGlobal = !s.appIsKey;
+        if(isGlobal && !s.trusted) break;
+        s.paletteVisible = true;
+        s.chatVisible = false;
+        s.palettePrefill = "clipboard";
+        s.screenGlow = true;
+        break;
+      }
+      break;
+    }
+    case "CLICK_MENU_SHOW_PALETTE":
+      s.paletteVisible = true;
+      s.chatVisible = false;
+      s.screenGlow = true;
+      break;
+    case "CLICK_MENU_SHOW_CHAT":
+      s.paletteVisible = false;
+      s.chatVisible = true;
+      s.screenGlow = true;
+      break;
+    case "CLOSE_PALETTE":
+      s.paletteVisible = false;
+      s.palettePrefill = null;
+      s.screenGlow = false;
+      s.thinking = false;
+      break;
+    case "CLOSE_CHAT":
+      s.chatVisible = false;
+      s.screenGlow = false;
+      break;
+    case "START_STREAM":
+      if(s.chatVisible || s.paletteVisible){
+        s.streaming = true;
+        s.thinking = true;
+        s.screenGlow = true;
+      }
+      break;
+    case "FIRST_TOKEN":
+      s.thinking = false;
+      s.streaming = true;
+      break;
+    case "STOP_STREAM":
+      s.thinking = false;
+      s.streaming = false;
+      s.screenGlow = false;
+      break;
+  }
+  return s;
+}
+
+// ---------- PAGE SHELL — throwaway ----------
+let state = {...initialState};
+let prevState = {...state};
+let logLines = [];
+
+function renderState(){
+  const grid = document.getElementById("stateGrid");
+  const fields = [
+    ["trusted","AXIsProcessTrusted()", state.trusted ? "✓ granted" : "✗ not trusted", state.trusted ? "Global hotkeys live" : "Global muted; local still works when app is key"],
+    ["promptCount","System prompts shown", String(state.promptCount), state.promptCount===0 ? "Not nagging on launch (ad-hoc fix)" : "Only on menu click"],
+    ["appIsKey","App is key", state.appIsKey ? "yes (local works)" : "no (needs global)", ""],
+    ["paletteVisible","Palette visible", state.paletteVisible ? "yes" : "no", state.palettePrefill ? `prefill: ${state.palettePrefill}` : ""],
+    ["chatVisible","Chat visible", state.chatVisible ? "yes" : "no", ""],
+    ["engineReady","Engine ready", state.engineReady ? "✓ ready" : "… loading", ""],
+    ["streaming","Streaming", state.streaming ? "● streaming" : "○ idle", ""],
+    ["thinking","Thinking", state.thinking ? "✦ Thinking…" : "—", state.screenGlow ? "Screen edge glow ON" : "glow off"],
+    ["lastHotkey","Last hotkey", state.lastHotkey || "—", ""],
+    ["screenGlow","Screen glow", state.screenGlow ? "ON (rainbow edge)" : "off", ""],
+  ];
+  grid.innerHTML = "";
+  for(const [key,label,val,hint] of fields){
+    const changed = prevState[key] !== state[key];
+    const div = document.createElement("div");
+    div.className = "field" + (changed ? " changed" : "");
+    div.innerHTML = `<div class="label">${label} <span style="color:#999">(${key})</span></div>
+      <div class="value ${state.trusted && key==="trusted" ? "yes" : (!state.trusted && key==="trusted" ? "no" : "")}">${val}</div>
+      ${hint ? `<div class="hint">${hint}</div>` : ""}`;
+    grid.appendChild(div);
+  }
+  document.getElementById("lastAction").textContent = `lastAction: ${state.lastAction}  •  globalMonitorActive: ${state.trusted ? "yes" : "no (needs Accessibility)"}`;
+  prevState = {...state};
+}
+
+function log(msg){
+  const t = new Date().toLocaleTimeString();
+  logLines.unshift(`[${t}] ${msg}`);
+  logLines = logLines.slice(0,60);
+  document.getElementById("eventLog").textContent = logLines.join("\n");
+  console.log(msg);
+}
+
+function dispatch(action){
+  const before = JSON.stringify(state);
+  state = reducer(state, action);
+  renderState();
+  // call out what changed in domain language
+  if(action.type==="REBUILD_APP" && !state.trusted) log("Rebuild → ad-hoc hash changed → trust lost. Global hotkeys now muted until you re-grant via menu (not auto-prompt).");
+  if(action.type==="PRESS_HOTKEY"){
+    const k = action.payload;
+    if((k==="OptSpace"||k==="CmdShiftSpace") && !state.trusted && !state.appIsKey) log(`Pressed ${k} globally but trusted=false → ignored (global monitor muted). Focus the app and try local, or grant via menu.`);
+    else if(k==="Esc" && !state.paletteVisible) log("Esc pressed but palette not visible → no effect (correct).");
+    else if(k==="Esc" && state.paletteVisible) log("Esc → palette closed via field-editor cancelOperation (fixed).");
+  }
+  if(action.type==="CLICK_MENU_ENABLE_ACCESSIBILITY") log(`Menu → Enable Accessibility…  promptCount=${state.promptCount} (only place we prompt)`);
+}
+
+// free-play buttons
+const free = [
+  ["Grant Accessibility","GRANT_ACCESSIBILITY","primary"],
+  ["Deny","DENY_ACCESSIBILITY",""],
+  ["Rebuild app (ad-hoc)","REBUILD_APP",""],
+  ["App is key (focus)","FOCUS_APP",""],
+  ["App blur","BLUR_APP",""],
+  ["Engine ready ✓","ENGINE_READY",true],
+  ["Engine loading…","ENGINE_READY",false],
+  ["⌥Space","PRESS_HOTKEY","OptSpace"],
+  ["⌘⇧Space","PRESS_HOTKEY","CmdShiftSpace"],
+  ["⌥⇧C","PRESS_HOTKEY","OptShiftC"],
+  ["Esc","PRESS_HOTKEY","Esc"],
+  ["Menu: Show Palette","CLICK_MENU_SHOW_PALETTE",""],
+  ["Menu: Show Chat","CLICK_MENU_SHOW_CHAT",""],
+  ["Menu: Enable Accessibility…","CLICK_MENU_ENABLE_ACCESSIBILITY",""],
+  ["Start stream","START_STREAM",""],
+  ["First token","FIRST_TOKEN",""],
+  ["Stop stream","STOP_STREAM",""],
+  ["Close palette","CLOSE_PALETTE",""],
+  ["Close chat","CLOSE_CHAT",""],
+];
+const fp = document.getElementById("freePlay");
+for(const [label,type,payload] of free){
+  const b=document.createElement("button");
+  b.textContent=label;
+  if(payload==="primary"||type==="GRANT_ACCESSIBILITY") b.className="primary";
+  b.onclick=()=>{
+    if(type==="ENGINE_READY") dispatch({type,payload:payload});
+    else if(["PRESS_HOTKEY"].includes(type)) dispatch({type,payload});
+    else if(label.startsWith("⌥Space")) dispatch({type:"PRESS_HOTKEY",payload:"OptSpace"});
+    else dispatch({type,payload:payload||undefined});
+  };
+  // fix: generic
+  if(type==="ENGINE_READY"){
+    b.onclick=()=>dispatch({type:"ENGINE_READY",payload:payload===true});
+  } else if(type==="PRESS_HOTKEY" && label!=="⌥Space" && label!=="⌘⇧Space" && label!=="⌥⇧C" && label!=="Esc"){
+    b.onclick=()=>dispatch({type:"PRESS_HOTKEY",payload:payload});
+  }
+  fp.appendChild(b);
+}
+// patch the 4 hotkey buttons correctly
+fp.innerHTML="";
+for(const [label,type,payload] of [
+  ["Grant Accessibility","GRANT_ACCESSIBILITY",null],
+  ["Deny","DENY_ACCESSIBILITY",null],
+  ["Rebuild app (ad-hoc)","REBUILD_APP",null],
+  ["Focus app (key)","FOCUS_APP",null],
+  ["Blur app","BLUR_APP",null],
+  ["Engine ready ✓","ENGINE_READY",true],
+  ["Engine loading…","ENGINE_READY",false],
+  ["⌥Space","PRESS_HOTKEY","OptSpace"],
+  ["⌘⇧Space","PRESS_HOTKEY","CmdShiftSpace"],
+  ["⌥⇧C","PRESS_HOTKEY","OptShiftC"],
+  ["Esc","PRESS_HOTKEY","Esc"],
+  ["Menu: Show Palette","CLICK_MENU_SHOW_PALETTE",null],
+  ["Menu: Show Chat","CLICK_MENU_SHOW_CHAT",null],
+  ["Menu: Enable Accessibility…","CLICK_MENU_ENABLE_ACCESSIBILITY",null],
+  ["Start stream","START_STREAM",null],
+  ["First token","FIRST_TOKEN",null],
+  ["Stop stream","STOP_STREAM",null],
+]){
+  const b=document.createElement("button");
+  b.textContent=label;
+  if(label==="Grant Accessibility") b.className="primary";
+  b.onclick=()=>dispatch({type,payload});
+  fp.appendChild(b);
+}
+
+// walkthroughs
+const scenarios = [
+  {
+    key:"happy",
+    title:"1 — Happy: trusted, global hotkey",
+    desc:"Grant Accessibility, keep app in background (blur), press ⌥Space globally. Palette should appear with screen glow. This is the Tahoe-expected path.",
+    steps:[
+      {label:"Grant Accessibility", action:{type:"GRANT_ACCESSIBILITY"}},
+      {label:"Blur app (background)", action:{type:"BLUR_APP"}},
+      {label:"Engine ready", action:{type:"ENGINE_READY",payload:true}},
+      {label:"Press ⌥Space (global)", action:{type:"PRESS_HOTKEY",payload:"OptSpace"}},
+      {label:"Start stream (thinking)", action:{type:"START_STREAM"}},
+      {label:"First token (glow stays)", action:{type:"FIRST_TOKEN"}},
+      {label:"Stop stream (glow off)", action:{type:"STOP_STREAM"}},
+    ]
+  },
+  {
+    key:"ad-hoc",
+    title:"2 — Ad-hoc rebuild breaks global, local still works",
+    desc:"You granted, then rebuilt (ad-hoc). Trust is lost — global hotkeys are now muted until you re-grant via menu (we don’t auto-nag). Focus the app: local monitor should still open palette with ⌥Space. This is the bug you reported.",
+    steps:[
+      {label:"Grant Accessibility", action:{type:"GRANT_ACCESSIBILITY"}},
+      {label:"Blur app", action:{type:"BLUR_APP"}},
+      {label:"Press ⌥Space → works", action:{type:"PRESS_HOTKEY",payload:"OptSpace"}},
+      {label:"Close palette (Esc)", action:{type:"PRESS_HOTKEY",payload:"Esc"}},
+      {label:"Rebuild app (hash changes)", action:{type:"REBUILD_APP"}},
+      {label:"Press ⌥Space globally → ignored", action:{type:"PRESS_HOTKEY",payload:"OptSpace"}},
+      {label:"Focus app (key)", action:{type:"FOCUS_APP"}},
+      {label:"Press ⌥Space locally → works", action:{type:"PRESS_HOTKEY",payload:"OptSpace"}},
+      {label:"Menu: Enable Accessibility…", action:{type:"CLICK_MENU_ENABLE_ACCESSIBILITY"}},
+      {label:"Grant Accessibility again", action:{type:"GRANT_ACCESSIBILITY"}},
+      {label:"Press ⌥Space globally → works again", action:{type:"PRESS_HOTKEY",payload:"OptSpace"}},
+    ]
+  },
+  {
+    key:"esc",
+    title:"3 — Esc from field editor (the palette bug)",
+    desc:"Before the fix, Esc was handled on the NSTextField keyDown — but the field editor (NSTextView) eats Esc as cancelOperation. Palette never closed while typing. Now the delegate control:textView:doCommandBy: catches cancelOperation.",
+    steps:[
+      {label:"Grant + Engine ready", action:{type:"GRANT_ACCESSIBILITY"}},
+      {label:"Focus app", action:{type:"FOCUS_APP"}},
+      {label:"Show palette (typing)", action:{type:"CLICK_MENU_SHOW_PALETTE"}},
+      {label:"Press Esc (field editor)", action:{type:"PRESS_HOTKEY",payload:"Esc"}},
+      {label:"Check: palette closed, glow off", action:{type:"CLOSE_PALETTE"}}, // idempotent check
+    ]
+  },
+  {
+    key:"conflict",
+    title:"4 — ⌘⇧Space vs ⌥Space conflict check",
+    desc:"⌘⇧Space is not a macOS default (Spotlight is ⌘Space, Finder is ⌘⌥Space). Both ⌥Space and ⌘⇧Space map to the same showPalette action. Try both globally and locally; they should behave identically when trusted.",
+    steps:[
+      {label:"Grant Accessibility", action:{type:"GRANT_ACCESSIBILITY"}},
+      {label:"Blur (global)", action:{type:"BLUR_APP"}},
+      {label:"Press ⌘⇧Space (global)", action:{type:"PRESS_HOTKEY",payload:"CmdShiftSpace"}},
+      {label:"Close palette", action:{type:"PRESS_HOTKEY",payload:"Esc"}},
+      {label:"Press ⌥Space (global)", action:{type:"PRESS_HOTKEY",payload:"OptSpace"}},
+      {label:"Close, then deny trust", action:{type:"DENY_ACCESSIBILITY"}},
+      {label:"Press ⌘⇧Space → ignored globally", action:{type:"PRESS_HOTKEY",payload:"CmdShiftSpace"}},
+      {label:"Focus app → ⌘⇧Space locally works", action:{type:"FOCUS_APP"}},
+      {label:"Press ⌘⇧Space (local)", action:{type:"PRESS_HOTKEY",payload:"CmdShiftSpace"}},
+    ]
+  },
+  {
+    key:"stream",
+    title:"5 — Thinking / streaming vs hotkey",
+    desc:"While streaming, palette should show Thinking… + screen glow. Pressing a hotkey again should not re-open or break the stream; Esc should cancel thinking and close.",
+    steps:[
+      {label:"Grant + Show palette", action:{type:"GRANT_ACCESSIBILITY"}},
+      {label:"FOCUS", action:{type:"FOCUS_APP"}},
+      {label:"Show palette", action:{type:"CLICK_MENU_SHOW_PALETTE"}},
+      {label:"Start stream", action:{type:"START_STREAM"}},
+      {label:"Press ⌥Space again (ignored while streaming)", action:{type:"PRESS_HOTKEY",payload:"OptSpace"}},
+      {label:"First token (thinking off)", action:{type:"FIRST_TOKEN"}},
+      {label:"Press Esc (should close palette even while streaming)", action:{type:"PRESS_HOTKEY",payload:"Esc"}},
+    ]
+  },
+];
+
+let activeTab = scenarios[0].key;
+let stepIdx = 0;
+
+function renderTabs(){
+  const tabs = document.getElementById("tabs");
+  tabs.innerHTML="";
+  for(const s of scenarios){
+    const b=document.createElement("button");
+    b.className="tab"+(s.key===activeTab?" active":"");
+    b.textContent=s.title;
+    b.onclick=()=>{ activeTab=s.key; stepIdx=0; resetToInitial(); renderScenario(); renderTabs(); };
+    tabs.appendChild(b);
+  }
+}
+function resetToInitial(){
+  state={...initialState};
+  logLines=[];
+  document.getElementById("eventLog").textContent="";
+  renderState();
+}
+function renderScenario(){
+  const s = scenarios.find(x=>x.key===activeTab);
+  const el=document.getElementById("scenario");
+  el.innerHTML=`<p>${s.desc}</p>`;
+  const stepsDiv=document.createElement("div");
+  stepsDiv.className="steps";
+  s.steps.forEach((st,i)=>{
+    const row=document.createElement("div");
+    row.className="step"+(i<stepIdx?" done":"");
+    const btn=document.createElement("button");
+    btn.textContent = `${i+1}. ${st.label}`;
+    if(i===stepIdx) btn.className="primary";
+    btn.onclick=()=>{
+      dispatch(st.action);
+      stepIdx = Math.min(s.steps.length, i+1);
+      renderScenario();
+      if(stepIdx===s.steps.length) log(`Scenario “${s.title}” complete — does the end state feel right?`);
+    };
+    const desc=document.createElement("div");
+    desc.className="desc";
+    desc.textContent = st.action.payload!==undefined ? `→ ${st.action.type} ${JSON.stringify(st.action.payload)}` : `→ ${st.action.type}`;
+    row.appendChild(btn);
+    row.appendChild(desc);
+    stepsDiv.appendChild(row);
+  });
+  const resetBtn=document.createElement("button");
+  resetBtn.textContent="↺ Reset scenario";
+  resetBtn.style.marginTop="10px";
+  resetBtn.onclick=()=>{ resetToInitial(); stepIdx=0; renderScenario(); };
+  el.appendChild(stepsDiv);
+  el.appendChild(resetBtn);
+}
+
+renderState();
+renderTabs();
+renderScenario();
+log("Prototype ready — pick a walkthrough or free-play. Try scenario 2 for the ad-hoc bug you reported.");
+</script>
+</body>
+</html>

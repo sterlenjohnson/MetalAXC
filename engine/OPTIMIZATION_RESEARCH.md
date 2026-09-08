@@ -31,9 +31,9 @@ Validated pure-Vulkan single-sequence results at `p128/n32` from the earlier bas
 ### High-confidence defaults
 
 - `--device Vulkan0 -ngl 99 -sm none -mg 0`: select only the Radeon and offload all layers.
-- `--no-host -ot token_embd.weight=Vulkan0`: avoid the default CPU-mapped embedding when pure GPU placement is required.
+- `--no-host -ot token_embd.weight=Vulkan0`: use this for a strict pure-GPU placement/memory test. Recent Bonsai 1.7B A/B runs were faster when `--no-host` was omitted, so it is not a universal speed setting; test both when the model fits.
 - `-t 8 -tb 8`: best measured CPU-thread setting on this eight-core Intel CPU. More threads add heat and did not improve generation.
-- `-b 128 -ub 128`: conservative interactive setting. Larger batches can help prompt throughput but are not automatically faster for token generation.
+- `-b 128 -ub 128`: safe interactive setting. A recent FA-off `p1024` sweep saw `ub96` reach 70.80 tok/s versus 66.56 at `ub128`, but the advantage was thermally unstable; retest `ub96` after cooldown before changing the default.
 - `-fa off` with the normal F16 KV cache: the reliable single-request profile on this Radeon/MoltenVK path.
 - `--fit off` after manually confirming that the model fits: avoids startup probing; it does not change steady-state kernels.
 - Keep `--repack`, `--op-offload`, and KV offload enabled. Do not use `--no-kv-offload`: it moves the KV cache off the GPU and violates the pure-Vulkan profile.
@@ -80,6 +80,23 @@ The current Vulkan source has `GGML_VK_DISABLE_GRAPH_OPTIMIZE`, `GGML_VK_DISABLE
 - BLAS and OpenMP mainly affect CPU work and larger prompt batches; they are unlikely to improve steady-state GPU token generation. Keep BLAS for prompt processing, but do not expect it to fix decode speed.
 - LTO/IPO may reduce CPU dispatch overhead, but GPU kernels dominate these measurements. It is a low-priority A/B build, not a justified default patch.
 - Do not mix Prism GGML libraries with stock llama.cpp. Keep the separate `build-prism-vulkan` tree.
+
+## Latest Bonsai 1.7B optimization findings (2026-08-15)
+
+Targeted Prism Vulkan tests on AMD `Vulkan0` found:
+
+- F16/F16 KV remained fastest at cached depth 4096: 39.60 tok/s versus 19.97 for Q8-K/F16-V, 15.87 for F16-K/Q8-V, and 17.86 for Q8/Q8.
+- The earlier F16/F16 `FA on` rows were not measuring the Vulkan Flash Attention shader on this Apple/AMD build: the backend's conservative `__APPLE__` gate disabled subgroup shuffle, so `GGML_OP_FLASH_ATTN_EXT` was rejected and the graph fell back. Those rows must not be used as Vulkan FA kernel comparisons.
+- With the new opt-in `GGML_VK_ALLOW_AMD_MOLTENVK_SUBGROUPS=1`, actual Vulkan FA timing became visible. At `n_depth=4096`, F16/F16, `p512/n2`, one cooled sample measured FA off at 70.89/32.79 prompt/generation tok/s versus actual FA on at 55.06/25.53 tok/s. This confirms the real FA path is slower in this shape, while avoiding the previous fallback comparison.
+- `GGML_VK_FA_DECODE_SPLIT_K=1/2/4` produced no repeatable gain over the default heuristic. Keep the control opt-in.
+- `GGML_VK_FA_SPLIT_K_NARROW_BARRIER=1` also produced no repeatable gain versus the full barrier: depth-4096 medians were 45.99 versus 46.09 tok/s, and depth-8192 means were 36.21 versus 36.15 tok/s. Keep this barrier experiment opt-in.
+- `GGML_VK_FA_DISABLE_SUBGROUPS=1` reduced `p1024` prompt speed from 66.68 to 57.22 tok/s. Keep subgroup-32 enabled.
+- A same-process FA-off microbatch sweep measured `ub96=70.80`, `ub112=61.97`, and `ub128=66.56` tok/s at `p1024`; `ub96` is a candidate, not yet a stable default.
+- Omitting `--no-host` was faster in the latest A/B runs, while `--no-host -ot token_embd.weight=Vulkan0` remains the strict-placement configuration. Do not conflate placement correctness with speed.
+- An opt-in AMD/MoltenVK single-submit decode mode (`GGML_VK_AMD_MOLTENVK_SINGLE_SUBMIT=1`) reduced intermediate queue submissions for one-row graphs. A five-repeat A/B measured 58.42 versus 57.18 tok/s (+2.2%) including the first sample; excluding the first sample, the means were 64.03 versus 62.50 tok/s (+2.4%). Prompt throughput was effectively unchanged (71.06 versus 71.33 tok/s). Keep it opt-in pending more models and contexts; do not make it a default yet.
+- Follow-up non-FA investigation found no additional safe toggle: MMVQ is unavailable for Q2_0 on this device, device-local memory was previously slower, and the AMD/MoltenVK large-DMMV experiment reduced generation from 47.19 to 41.87 tok/s in its two-repeat trial. The remaining F16 attention mat-vec hotspot uses the conservative shared-memory reduction path; re-enabling subgroup arithmetic is not justified because of MoltenVK/AMD correctness risk. A custom four-row DMMV shader remains a high-risk research prototype, not a default candidate.
+
+The actual FA path is now instrumented: `GGML_VK_FA_TIMING=1` uses a separate Vulkan timestamp query pool and reports main/reduction dispatches without disturbing `GGML_VK_PERF_LOGGER`. The AMD/MoltenVK subgroup opt-in is scoped to FA support/tuning; the global device capability remains conservative for non-FA shaders. More split-K heuristics or subgroup disabling are not justified by current measurements, and the FA opt-in remains pending broader correctness testing.
 
 ## Useful source-level changes
 

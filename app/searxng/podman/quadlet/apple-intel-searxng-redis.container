@@ -1,0 +1,11 @@
+[Unit]
+Description=Apple Intel SearXNG Redis
+After=network-online.target
+
+[Container]
+Image=docker.io/library/redis:alpine
+ContainerName=apple-intel-searxng-redis
+Exec=redis-server --save "" --appendonly no
+
+[Install]
+WantedBy=default.target

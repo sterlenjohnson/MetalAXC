@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UI Prototype — Apple Intelligence Chat / Palette — 3 Variants</title>
+<style>
+  :root{--accent:#7c5cff;--bg:#eef1f6;--card:#ffffffcc;--border:#ffffff66;--muted:#6b7280}
+  *{box-sizing:border-box}
+  body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display",Inter,system-ui,sans-serif;background:radial-gradient(1200px 600px at 20% -10%, #dbeafe 0%, transparent 50%), radial-gradient(900px 500px at 90% 10%, #fce7f3 0%, transparent 45%), radial-gradient(800px 600px at 50% 100%, #e0e7ff 0%, transparent 50%), #eef1f6;color:#111;min-height:100vh}
+  .badge{position:fixed;top:10px;left:10px;background:#111;color:#fff;font-size:10px;letter-spacing:0.07em;text-transform:uppercase;padding:4px 8px;border-radius:999px;z-index:50}
+  .badge span{opacity:0.7}
+  /* Switcher */
+  .switcher{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);display:flex;align-items:center;gap:10px;background:rgba(15,15,20,0.92);color:#fff;padding:6px 10px;border-radius:999px;box-shadow:0 8px 24px rgba(0,0,0,0.22);z-index:40;backdrop-filter:blur(16px)}
+  .switcher button{appearance:none;border:0;background:#2a2a33;color:#fff;width:28px;height:28px;border-radius:999px;cursor:pointer;font-size:14px}
+  .switcher button:hover{background:#3a3a48}
+  .switcher .label{font-size:12px;font-weight:600;letter-spacing:0.02em;min-width:160px;text-align:center}
+  .switcher .hint{font-size:10px;opacity:0.6}
+  /* Shared */
+  .wrap{max-width:980px;margin:0 auto;padding:28px 18px 90px}
+  .intro{max-width:780px;margin:0 auto 18px;text-align:center}
+  .intro h1{font-size:22px;margin:0 0 6px;font-weight:700;letter-spacing:-0.02em}
+  .intro p{font-size:13px;color:var(--muted);line-height:1.5;margin:6px 0}
+  /* Variant A: Glass Pill */
+  .variantA{display:flex;flex-direction:column;align-items:center;gap:16px;padding:40px 0}
+  .a-pill{width:min(560px,92vw);height:52px;background:rgba(255,255,255,0.82);backdrop-filter:blur(22px) saturate(1.4);border:1px solid rgba(255,255,255,0.6);border-radius:999px;display:flex;align-items:center;gap:12px;padding:0 16px;box-shadow:0 8px 32px rgba(0,0,0,0.08), inset 0 1px 0 rgba(255,255,255,0.9);position:relative}
+  .a-pill::before{content:"";position:absolute;inset:-1px;border-radius:999px;padding:1.5px;background:linear-gradient(90deg,#3b82f6,#8b5cf6,#ec4899,#14b8a6);-webkit-mask:linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);-webkit-mask-composite:xor;mask-composite:exclude;pointer-events:none}
+  .a-pill .icon{width:28px;height:28px;border-radius:999px;background:linear-gradient(135deg,#7c5cff,#ec4899);display:grid;place-items:center;color:#fff;font-size:13px}
+  .a-pill input{flex:1;border:0;background:transparent;outline:0;font-size:15px}
+  .a-pill .kbd{font-size:11px;color:var(--muted);border:1px solid #e5e7eb;border-bottom-width:2px;padding:2px 6px;border-radius:6px;background:#fff}
+  .a-card{width:min(560px,92vw);background:rgba(255,255,255,0.78);backdrop-filter:blur(18px);border:1px solid rgba(255,255,255,0.6);border-radius:18px;padding:14px 16px;box-shadow:0 8px 24px rgba(0,0,0,0.06)}
+  .a-card .cap{font-size:10px;letter-spacing:0.08em;text-transform:uppercase;color:var(--muted);margin-bottom:6px}
+  .a-card p{font-size:13.5px;line-height:1.6;margin:0}
+  .edge{position:fixed;inset:0;pointer-events:none;border:10px solid transparent;border-radius:0;opacity:0.7}
+  .edge::before{content:"";position:absolute;inset:0;border-radius:0;padding:10px;background:linear-gradient(90deg,#3b82f6,#8b5cf6,#ec4899,#14b8a6);-webkit-mask:linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);-webkit-mask-composite:xor;mask-composite:exclude;filter:blur(12px);opacity:0.35}
+  /* Variant B: Split Glass (header + card + pill + chips) */
+  .b-shell{width:min(680px,96vw);margin:0 auto;background:rgba(255,255,255,0.72);backdrop-filter:blur(22px) saturate(1.3);border:1px solid rgba(255,255,255,0.6);border-radius:20px;overflow:hidden;box-shadow:0 16px 40px rgba(0,0,0,0.08)}
+  .b-header{height:56px;display:flex;align-items:center;gap:12px;padding:0 16px;background:rgba(255,255,255,0.55);border-bottom:1px solid rgba(255,255,255,0.6);position:relative}
+  .b-header .logo{width:28px;height:28px;border-radius:999px;background:linear-gradient(135deg,#7c5cff,#ec4899);display:grid;place-items:center;color:#fff}
+  .b-header h2{font-size:14px;font-weight:600;margin:0}
+  .b-header p{font-size:11px;color:var(--muted);margin:0}
+  .b-header::after{content:"";position:absolute;left:0;right:0;bottom:0;height:1px;background:linear-gradient(90deg,#3b82f6,#8b5cf6,#ec4899,#14b8a6)}
+  .b-body{padding:16px;display:flex;flex-direction:column;gap:12px;max-height:420px;overflow:auto;background:linear-gradient(180deg, rgba(255,255,255,0.2), transparent)}
+  .b-msg{padding:10px 12px;border-radius:14px;font-size:13.5px;line-height:1.6;max-width:88%}
+  .b-user{background:rgba(59,130,246,0.10);border:1px solid rgba(59,130,246,0.15);align-self:flex-start}
+  .b-assistant{background:rgba(255,255,255,0.9);border:1px solid rgba(255,255,255,0.8);box-shadow:0 1px 6px rgba(0,0,0,0.04)}
+  .b-thinking{font-size:12px;color:var(--muted)}
+  .b-input{padding:12px;border-top:1px solid rgba(0,0,0,0.06);background:rgba(255,255,255,0.6)}
+  .b-pill{display:flex;align-items:center;gap:8px;background:#fff;border:1px solid #e5e7eb;border-radius:999px;padding:8px 12px}
+  .b-pill input{flex:1;border:0;outline:0;font-size:14px}
+  .b-chips{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
+  .chip{font-size:11px;font-weight:600;padding:6px 10px;border-radius:999px;border:1px solid rgba(0,0,0,0.08);background:rgba(255,255,255,0.9);cursor:pointer}
+  .chip.purple{color:#7c5cff;background:rgba(124,92,255,0.10);border-color:rgba(124,92,255,0.18)}
+  .chip.blue{color:#2563eb;background:rgba(37,99,235,0.10);border-color:rgba(37,99,235,0.18)}
+  /* Variant C: Messenger Bubbles */
+  .c-shell{width:min(900px,96vw);margin:0 auto;display:grid;grid-template-columns:220px 1fr;background:rgba(255,255,255,0.78);backdrop-filter:blur(20px);border:1px solid rgba(255,255,255,0.6);border-radius:20px;overflow:hidden;box-shadow:0 16px 40px rgba(0,0,0,0.08);min-height:520px}
+  .c-side{border-right:1px solid rgba(0,0,0,0.06);padding:14px;background:rgba(255,255,255,0.45)}
+  .c-side h3{font-size:11px;letter-spacing:0.08em;text-transform:uppercase;color:var(--muted);margin:0 0 10px}
+  .c-item{padding:8px 10px;border-radius:10px;font-size:13px;margin-bottom:6px;cursor:pointer}
+  .c-item.active{background:#111;color:#fff}
+  .c-main{display:flex;flex-direction:column}
+  .c-chat{flex:1;padding:18px;display:flex;flex-direction:column;gap:12px;overflow:auto}
+  .bubble{max-width:72%;padding:10px 14px;border-radius:18px;font-size:13.5px;line-height:1.6;position:relative}
+  .bubble.user{align-self:flex-end;background:linear-gradient(135deg,#3b82f6,#6366f1);color:#fff;border-bottom-right-radius:6px}
+  .bubble.assistant{align-self:flex-start;background:#fff;border:1px solid #e5e7eb;border-bottom-left-radius:6px}
+  .bubble .meta{font-size:10px;opacity:0.6;margin-bottom:4px}
+  .c-input{padding:12px;border-top:1px solid rgba(0,0,0,0.06);display:flex;gap:8px;align-items:center;background:rgba(255,255,255,0.6)}
+  .c-input input{flex:1;border:1px solid #e5e7eb;border-radius:999px;padding:10px 14px;outline:0;font-size:14px}
+  .c-input button{width:36px;height:36px;border-radius:999px;border:0;background:#111;color:#fff;display:grid;place-items:center;cursor:pointer}
+  @media (max-width:720px){ .c-shell{grid-template-columns:1fr} .c-side{display:none} }
+</style>
+</head>
+<body>
+<div class="badge">throwaway — ui prototype</div>
+<div class="wrap">
+  <div class="intro">
+    <h1>Apple Intelligence — 3 chat/palette directions</h1>
+    <p><strong>Question:</strong> What should the Intel-Mac Apple Intelligence palette + chat look like under Liquid Glass (Tahoe)? Try the 3 structurally different shells — pill, split card, messenger — and pick what to steal. Switch via <code>?variant=A</code> / bottom bar / ← → keys. Located at <code>app/prototype/ui-apple-intelligence-prototype.html</code> next to <code>PaletteController.swift</code>/<code>ChatController.swift</code>.</p>
+    <p style="font-size:11px;color:var(--muted)">All variants use the same data and “✦ Thinking…” + rainbow edge glow, but layout, hierarchy and primary affordance differ. No persistence, no framework — double-click to run.</p>
+  </div>
+  <div id="variantRoot"></div>
+</div>
+
+<div class="switcher" id="switcher" aria-label="Variant switcher">
+  <button id="prev" aria-label="Previous variant">‹</button>
+  <div class="label"><span id="variantName">A</span> <span class="hint" id="variantHint"></span></div>
+  <button id="next" aria-label="Next variant">›</button>
+</div>
+
+<script>
+const variants = {
+  A: {name:"Glass Pill — Siri Type-to-Siri", hint:"centered pill, minimal"},
+  B: {name:"Split Glass — Header + Card + Chips", hint:"current chat direction"},
+  C: {name:"Messenger Bubbles — Sidebar + Bubbles", hint:"Messages-like"},
+};
+const order = ["A","B","C"];
+
+function getVariant(){
+  const p = new URLSearchParams(location.search).get("variant");
+  return order.includes(p) ? p : "B";
+}
+function setVariant(v){
+  const url = new URL(location.href);
+  url.searchParams.set("variant", v);
+  history.replaceState(null,"",url);
+  render();
+}
+
+function render(){
+  const v = getVariant();
+  document.getElementById("variantName").textContent = `${v} — ${variants[v].name}`;
+  document.getElementById("variantHint").textContent = `(${variants[v].hint})`;
+  const root = document.getElementById("variantRoot");
+  if(v==="A") root.innerHTML = variantA();
+  if(v==="B") root.innerHTML = variantB();
+  if(v==="C") root.innerHTML = variantC();
+  // edge glow for all
+  if(!document.querySelector(".edge")) {
+    const e=document.createElement("div"); e.className="edge"; document.body.appendChild(e);
+  }
+}
+function variantA(){
+  return `
+  <div class="variantA">
+    <div class="a-pill">
+      <div class="icon">✦</div>
+      <input placeholder="Ask anything —  ↵ send · Esc close" value="weather in Berlin">
+      <span class="kbd">↵</span>
+    </div>
+    <div class="a-card">
+      <div class="cap">✦ Thinking… — Apple Intelligence on Intel Mac</div>
+      <p><strong>Berlin — 18.8°C, wind 12.8 km/h, light rain.</strong> Today 18.8–26.1°C / 0.6mm. Tomorrow 17.5–26.1°C / 5.6mm. Private, on-device — Ternary 8B via Vulkan/MoltenVK. <em style="color:#7c5cff">Liquid Glass pill, no sidebar, just ask.</em></p>
+      <div style="margin-top:10px;display:flex;gap:8px">
+        <span style="font-size:11px;background:#f5f3ff;border:1px solid #e9e5ff;padding:4px 8px;border-radius:999px">✓ Copied</span>
+        <span style="font-size:11px;color:var(--muted)">Esc to close • Screen edge glows while thinking</span>
+      </div>
+    </div>
+    <div style="font-size:11px;color:var(--muted)">Variant A is structurally a <em>single pill + one card</em>. No header, no history, no chips. Fastest to invoke.</div>
+  </div>`;
+}
+function variantB(){
+  return `
+  <div class="b-shell">
+    <div class="b-header">
+      <div class="logo">✦</div>
+      <div><h2>Apple Intelligence</h2><p>Private • On-device • Intel Mac • Liquid Glass</p></div>
+      <div style="margin-left:auto;font-size:10px;background:rgba(0,0,0,0.06);padding:4px 8px;border-radius:999px">Ternary 8B • Vulkan</div>
+    </div>
+    <div class="b-body">
+      <div class="b-msg b-user"><strong>◉ You</strong><br>weather in Berlin</div>
+      <div class="b-msg b-assistant"><strong style="color:#7c5cff">✦ Apple Intelligence</strong><br><strong>Berlin — 18.8°C, wind 12.8 km/h, light rain (code 3).</strong> Today 18.8–26.1°C. Tomorrow showers. <code style="background:rgba(0,0,0,0.06);padding:1px 4px;border-radius:4px">Open-Meteo</code> live data, cited. <span style="color:#7c5cff">Header + card + pill + capsule chips — the “real app” feel.</span></div>
+      <div class="b-thinking">✦ Thinking… — Screen edge rainbow is ON</div>
+    </div>
+    <div class="b-input">
+      <div class="b-pill"><span style="color:#7c5cff">✦</span><input placeholder="Message Apple Intelligence… (↵ to send)"><span style="font-size:11px;color:var(--muted)">⌥Space</span></div>
+      <div class="b-chips">
+        <span class="chip">⧉ Copy</span><span class="chip">↻ Retry</span><span class="chip purple">✦ Summarize</span><span class="chip blue">🔍 Search</span>
+      </div>
+    </div>
+  </div>
+  <p style="text-align:center;font-size:11px;color:var(--muted);margin-top:10px">Variant B keeps the existing window chrome but splits into <em>header, scroll card, pill input, chips</em>. Most familiar for a desktop assistant.</p>`;
+}
+function variantC(){
+  return `
+  <div class="c-shell">
+    <div class="c-side">
+      <h3>History</h3>
+      <div class="c-item active">✦ weather in Berlin — now</div>
+      <div class="c-item">◉ write a 1000 word story</div>
+      <div class="c-item">◉ hi</div>
+      <h3 style="margin-top:16px">Shortcuts</h3>
+      <div style="font-size:12px;color:var(--muted);line-height:1.6">⌥Space — Quick Ask<br>⌘⇧Space — alias<br>⌥⇧C — clipboard</div>
+    </div>
+    <div class="c-main">
+      <div class="c-chat">
+        <div class="bubble user"><div class="meta">You • now</div>weather in Berlin</div>
+        <div class="bubble assistant"><div class="meta">✦ Apple Intelligence • Intel Mac • Private</div><strong>Berlin — 18.8°C, light rain.</strong> Today 18.8–26.1°C. This is the <em>messenger</em> structure — bubbles left/right, avatars, persistent sidebar history like the Siri app on macOS 27 (Golden Gate). Great for multi-turn, worse for “just ask” speed.</div>
+        <div class="bubble assistant" style="background:#f5f3ff;border-color:#e9e5ff"><div class="meta">✦ Thinking…</div>Rainbow edge glow is on while streaming — screen border pulses.</div>
+      </div>
+      <div class="c-input"><input placeholder="Message Apple Intelligence…"><button>↗</button></div>
+    </div>
+  </div>
+  <p style="text-align:center;font-size:11px;color:var(--muted);margin-top:10px">Variant C is <em>messenger-style</em>: sidebar history + left/right bubbles. Best for long conversations, heaviest chrome.</p>`;
+}
+
+document.getElementById("prev").onclick=()=>{ const i=order.indexOf(getVariant()); setVariant(order[(i-1+order.length)%order.length]); };
+document.getElementById("next").onclick=()=>{ const i=order.indexOf(getVariant()); setVariant(order[(i+1)%order.length]); };
+document.addEventListener("keydown", e=>{
+  if(e.target.tagName==="INPUT" || e.target.tagName==="TEXTAREA" || e.target.isContentEditable) return;
+  if(e.key==="ArrowLeft") document.getElementById("prev").click();
+  if(e.key==="ArrowRight") document.getElementById("next").click();
+});
+render();
+</script>
+</body>
+</html>

@@ -1,0 +1,7 @@
+/target
+dist
+*.app
+swift/.build
+rust-core/target
+models/
+docs.sqlite

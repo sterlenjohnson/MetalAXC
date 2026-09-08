@@ -1,0 +1,16 @@
+services:
+  searxng:
+    image: searxng/searxng:latest
+    container_name: apple-intel-searxng
+    ports:
+      - "9090:8080"
+    environment:
+      - SEARXNG_BASE_URL=http://localhost:9090/
+    volumes:
+      - ./cache:/var/cache/searxng
+    restart: unless-stopped
+  searxng-redis:
+    image: redis:alpine
+    container_name: apple-intel-searxng-redis
+    restart: unless-stopped
+    command: redis-server --save "" --appendonly no
