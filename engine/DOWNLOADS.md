@@ -8,8 +8,12 @@ Downloaded/verified from Hugging Face into `$HOME/llama.cpp/models`:
 | Bonsai 8B 1-bit | [`prism-ml/Bonsai-8B-gguf`](https://huggingface.co/prism-ml/Bonsai-8B-gguf) / `Bonsai-8B-Q1_0.gguf` | 1,158,654,496 | `284a335aa3fb2ced3b1b01fcb40b08aa783e3b70832767f0dd2e3fdfa134bd54` |
 | Bonsai 27B ternary | [`prism-ml/Ternary-Bonsai-27B-gguf`](https://huggingface.co/prism-ml/Ternary-Bonsai-27B-gguf) / `Ternary-Bonsai-27B-Q2_0.gguf` | 7,165,121,600 | `868c11714cf8fe47f5ec9eeb2be0ab1a337112886f92ee0ede6b855c4fa31757` |
 | Ornith 1.0 9B | [`ornith-ai/Ornith-1.0-9B-GGUF`](https://huggingface.co/ornith-ai/Ornith-1.0-9B-GGUF) / `ornith-1.0-9b-Q4_K_M.gguf` | 5,629,108,704 | `5720d1f671b4996481274fffe01868c3c36e87c135cc8538471cc7bd6087b106` |
+| Qwen3.5 0.8B Q8_0 | [`unsloth/Qwen3.5-0.8B-GGUF`](https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF) / `Qwen3.5-0.8B-Q8_0.gguf` | 811,843,840 | `0ad885ffd4bb022fc4f0d33a3308fa108ef8613159d3b3a67e23abca056b7a6c` |
+| Qwen3.5 0.8B Q4_K_M | [`unsloth/Qwen3.5-0.8B-GGUF`](https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF) / `Qwen3.5-0.8B-Q4_K_M.gguf` | 532,517,120 | `bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517` |
 
 The Gemma file was already present but was refreshed from Hugging Face because the remote file had a newer size/hash. The Hugging Face Xet transfer cache was removed after downloading; the model files were retained.
+
+The two Qwen3.5 0.8B quants were pulled as speculative-decoding draft-model candidates for the Ternary Bonsai 27B target (Qwen3.6-hybrid-backbone, per its model card), on the theory that Qwen3.5 is a closer generation to that base than the plain-Qwen3 smaller Bonsai sizes, whose vocab (151,669 tokens) is incompatible with the 27B's (248,320 tokens). Both quants passed the vocab check but hit an unrelated M-RoPE decode bug in `llama-speculative`; see the "Speculative decoding: rejected" section in [OPTIMIZATION_RESEARCH.md](OPTIMIZATION_RESEARCH.md) for the full result.
 
 ## Prism ML branch
 

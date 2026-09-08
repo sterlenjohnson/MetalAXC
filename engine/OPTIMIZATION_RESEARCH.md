@@ -156,6 +156,36 @@ Checked Hugging Face for a mixture-of-experts Ternary Bonsai variant before spen
 
 This flag exists in the Prism tree (`ggml-vulkan.cpp`, device-queue-selection block) and forces Vulkan to use the graphics queue family instead of a dedicated compute queue. The source comment ties its benefit explicitly to RADV ("can increase performance on RADV"), and outside reports found the same: a small (~1%, "noise"-level) gain on RADV/Linux. RADV is the Linux/Mesa AMD driver; this Mac runs MoltenVK, an unrelated driver stack with a different queue implementation. Deprioritized without a benchmark run — it is not expected to transfer, consistent with this file's existing "do not force ... without a model-specific benchmark" guidance.
 
+## Speculative decoding: rejected (2026-09-08)
+
+`llama-speculative` is built in the Prism Vulkan tree and fully supports independent `--device`/`--n-gpu-layers`/KV-cache settings per draft/target model. Tested two draft/target pairings as a candidate speedup for the slowest model in this repo's lineup (Ternary Bonsai 27B, ~10.6 tok/s solo at a fresh `p128/n32`). Both `--fit off` (manually reasoned VRAM budget, since `--fit on` refuses to honor a pinned `-ngl 99` on both models) and `GGML_VK_AMD_MOLTENVK_SINGLE_SUBMIT=1` were used throughout, `-c` kept small (1024–2048), single fixed prompt/seed, no cooldown needed between these since the models involved are all small-to-mid and the GPU stayed under thermal level 100 throughout.
+
+### Bonsai 27B target, Qwen3.5-0.8B draft — vocab-compatible, but broken
+
+Ternary Bonsai 1.7B (same "Bonsai" family, 151,669-token vocab) was tried first as a draft for the 27B target (248,320-token vocab, `qwen3.6`-hybrid-attention backbone per its model card) and failed immediately: `llama-speculative`'s hard vocab-compatibility check refused the pair (`difference 96651, max allowed 128`) — despite sharing a product name, the two Bonsai sizes are not the same base architecture. Downloaded the real `unsloth/Qwen3.5-0.8B-GGUF` (Q8_0, 812 MB, and separately Q4_K_M, 508 MB — both verified byte-exact against the HF `content-length`) on the theory that Qwen3.5 is a closer generation to the 27B's Qwen3.6 base than plain Qwen3, and vocab compatibility passed with no error using either quant.
+
+But a second, more fundamental problem surfaced: every `llama_decode` call after the first few tokens failed with an M-RoPE positional-consistency error (`the last position stored ... is X = N`, `starting position ... Y = N`, `it is required that X < Y`), repeating continuously for the rest of generation and visibly corrupting the output stream (the completion text is cut off mid-word and interleaved with the error text). This is `llama-speculative`'s KV-cache rewind-on-rejection logic conflicting with the 27B's M-RoPE position bookkeeping, which enforces a strictly-increasing-position invariant that ordinary (non-multimodal) RoPE models don't have. The bug reproduced identically regardless of which draft quant was used:
+
+| Draft | Decoded tok/s | Draft accept rate | Notes |
+|---|---:|---:|---|
+| Qwen3.5-0.8B Q8_0 | 1.29 | 15.2% (10/66 drafted) | Output visibly corrupted by interleaved decode-failure spam |
+| Qwen3.5-0.8B Q4_K_M | 15.04 | 17.5% (11/63 drafted) | Same bug; wall-clock varies wildly run-to-run (this is not a stable win — see below) |
+
+The wall-clock swing between the two runs (1.29 vs 15.04 tok/s) is not a real precision-driven speedup — it reflects how many costly decode-failure/retry cycles happened to occur in each run, not a repeatable property of the quant. Both runs produced corrupted, truncated output. **Conclusion: do not use `llama-speculative` with Ternary Bonsai 27B as the target in this Prism build, regardless of draft model.** This is a target-architecture bug, not something a different draft fixes.
+
+### Bonsai 8B target, Bonsai 1.7B draft — correct, but still slower than solo decode
+
+Same-family pairing (both plain Qwen3-architecture Ternary Bonsai, no M-RoPE) loaded and ran with **no errors** and coherent, uncorrupted output — draft acceptance was a healthy 42.9% (18/42 drafted). But a matched solo-decode baseline (`llama-completion`, identical `-c 2048`, `-t 8/-tb 8`, `-b/-ub 128`, `-fa off`, same prompt/seed) came in faster than the speculative pair:
+
+| Configuration | Decode tok/s |
+|---|---:|
+| Bonsai 8B solo (`llama-completion`) | **39.48** |
+| Bonsai 1.7B draft → Bonsai 8B target (`llama-speculative`) | 22.06 |
+
+Speculative decoding was **~44% slower** than just running the 8B model alone, despite a good acceptance rate. Root cause: this GPU has no matrix cores and no accelerated integer-dot product (`int dot: 0` in the Vulkan device report), so batched verification of drafted tokens is not meaningfully cheaper per-token than sequential single-token decode on this hardware — there's no batching speedup to amortize the draft model's own compute cost against. Speculative decoding's benefit fundamentally depends on the target GPU being able to verify a batch of N tokens for close to the cost of verifying 1; that assumption doesn't hold on the 5600M.
+
+**Overall conclusion: speculative decoding is not a viable optimization on this hardware with the models currently in this repo.** One pairing is blocked by a target-model architecture bug; the other works correctly but is a net slowdown due to the GPU's lack of batch-verification acceleration. Do not pursue this further without first confirming batched-verify throughput scales sub-linearly on this device (it currently doesn't, per the batching-matrix numbers elsewhere in this file).
+
 ## Next bounded experiments
 
 Run one-variable, cooled tests rather than changing several flags at once:
