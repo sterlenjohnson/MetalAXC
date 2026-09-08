@@ -454,3 +454,16 @@ GPT-OSS additionally used `--n-cpu-moe 12`, the offload point this repo already 
 All four completed cleanly with no timeouts, and the machine stayed on AC power at full charge throughout — the deliberate one-model-at-a-time cadence with cooldowns avoided the thermal/power collapse that invalidated the earlier combined sweep. Ternary Bonsai 4B and 8B Q2_0 had no prior benchmark numbers in this file at all (only 1.7B and 27B were previously measured); both are now covered. GPT-OSS 20B's generation number here (13.65 tok/s at depth 4096, `p128/n32/r3`) is not directly comparable to the shallower-context `p512/n16` batching-matrix numbers above; use this row for cross-model-sweep comparisons and the batching matrix for tuning `-ncmoe`/batch size in isolation.
 
 Raw JSON is in `results/bonsai4b-20260908T161833Z.json`, `results/bonsai8b-20260908T162437Z.json`, `results/gemma12b-20260908T163146Z.json`, and `results/gptoss20b-20260908T164253Z.json`.
+
+## Sweep completion: Ternary Bonsai 27B and Bonsai 8B Q1_0 (2026-09-08)
+
+The two models intentionally skipped in the retry above — the largest-parameter, highest thermal-risk ones from the original 2026-08-19 sweep — were run the same day, same one-model-at-a-time cadence with cooldown to `gpu_thermal_level=50` between runs, same command as above (`p128/n32/d4096/r3`, `-fa off`, `--n-cpu-moe` not applicable to either). This completes the full seven-model 2026-08-19 sweep list.
+
+| Model | Prompt tok/s | Generation tok/s | GPU thermal after | Result |
+|---|---:|---:|---:|---|
+| Ternary Bonsai 27B Q2_0 | 2.66 (2.75, 2.66, 2.56) | 6.28 (6.28, 6.29, 6.28) | 70 | Pass; consistent with the earlier depth-4096 baseline of 3.78/6.09 within run-to-run variance |
+| Bonsai-8B-Q1_0 | 11.76 (10.26, 12.53, 12.48) | 26.07 (23.85, 26.22, 28.15) | — | Pass |
+
+The full `llama-bench` run for Ternary Bonsai 27B took about 27 minutes wall-clock (17:30:25–17:57:51 UTC) — it is a genuinely slow model on this hardware at depth 4096, not something that was timing out due to a fixable configuration issue. **Metadata correction:** the GGUF's own `model_type` field reports `qwen35 27B Q2_0` — this is the Qwen3.5 architecture family, not "Qwen3.6" as an earlier web-search summary (cited in `OPTIMIZATION_RESEARCH.md`'s speculative-decoding section) implied about its "hybrid-attention backbone." Treat that Qwen3.6 mention as an unverified secondary-source claim, not a model-card fact confirmed from the file itself.
+
+Raw JSON is in `results/bonsai27b-20260908T173019Z.json` and `results/bonsai8b-q1-20260908T175903Z.json`.
