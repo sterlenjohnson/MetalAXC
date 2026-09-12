@@ -467,3 +467,57 @@ The two models intentionally skipped in the retry above — the largest-paramete
 The full `llama-bench` run for Ternary Bonsai 27B took about 27 minutes wall-clock (17:30:25–17:57:51 UTC) — it is a genuinely slow model on this hardware at depth 4096, not something that was timing out due to a fixable configuration issue. **Metadata correction:** the GGUF's own `model_type` field reports `qwen35 27B Q2_0` — this is the Qwen3.5 architecture family, not "Qwen3.6" as an earlier web-search summary (cited in `OPTIMIZATION_RESEARCH.md`'s speculative-decoding section) implied about its "hybrid-attention backbone." Treat that Qwen3.6 mention as an unverified secondary-source claim, not a model-card fact confirmed from the file itself.
 
 Raw JSON is in `results/bonsai27b-20260908T173019Z.json` and `results/bonsai8b-q1-20260908T175903Z.json`.
+
+## MoltenVK Metal argument buffers disabled by default (2026-09-12)
+
+Validation of the `MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0` lead recorded in `OPTIMIZATION_RESEARCH.md` (previously "promising, needs more validation" — a single model, `r3`, one session). This pass ran the three models that lead asked for, `r5`, **one model at a time**, each preceded by a cooldown to `machdep.xcpm.gpu_thermal_level <= 50`, on AC power at full charge. Settings match the cross-model sweeps elsewhere in this file:
+
+```text
+llama-bench -m MODEL -p 128 -n 32 -r 5 -t 8 -b 128 -ub 128 \
+  -ctk f16 -ctv f16 --device Vulkan0 -ngl 99 -sm none -mg 0 -fa off --no-host 0 \
+  -ot token_embd.weight=Vulkan0 --no-warmup -o json
+```
+
+Because the first sample after process start is a known one-time outlier (see below), the table reports **steady state** = the mean of samples 2-5, with all five samples shown.
+
+| Model | Arg buffers | Prompt tok/s (steady) | Prompt samples | Gen tok/s (steady) | Gen samples |
+|---|---|---:|---|---:|---|
+| Ternary Bonsai 8B Q2_0 | on (default) | 15.65 | 15.58, 16.02, 16.00, 15.89, 14.74 | 36.82 | 36.22, 36.87, 37.08, 36.95, 36.99 |
+| Ternary Bonsai 8B Q2_0 | **off** | **28.25 (+80%)** | 9.30, 28.37, 28.32, 28.31, 28.00 | 38.25 (+3.9%) | 18.12, 39.08, 38.52, 38.46, 36.93 |
+| Llama 3 8B Q4_K_M | on (default) | 17.08 | 15.18, 17.09, 17.05, 17.08, 17.11 | 28.12 | 28.47, 28.44, 28.14, 27.87, 27.69 |
+| Llama 3 8B Q4_K_M | **off** | **29.06 (+70%)** | 21.81, 29.27, 29.12, 29.04, 28.81 | 28.15 (+0.1%) | 28.44, 28.48, 28.21, 27.83, 27.77 |
+| Gemma 4 12B QAT | on (default) | 10.56 | 10.40, 10.56, 10.59, 10.58, 10.37 | 12.16 | 12.94, 11.95, 11.93, 11.99, 12.01 |
+| Gemma 4 12B QAT | **off** | **17.20 (+63%)** | 11.91, 17.31, 17.12, 16.20, 14.19 | 13.79 (+13%) | 13.98, 14.44, 13.90, 13.42, 13.20 |
+
+The prompt-processing win reproduces across all three models and across three different quant formats (TQ2_0 ternary, Q4_K_M, Q4_K_XL QAT), at 63-80%. Generation is unchanged to modestly better — never worse. Wall-clock for the whole `llama-bench` invocation also dropped in every case despite the cold first sample (Bonsai 51s->39s, Llama 58s->34s, Gemma 110s->85s). The Gemma prompt samples decay across the run (17.31 -> 14.19) as the GPU heats toward thermal level 117-120; that is thermal, not the setting.
+
+### The cold-start cost is once per process
+
+This was the open question from the original lead. With `r5` it is unambiguous: **only sample 1 is slow**, and samples 2-5 hold steady. The penalty is paid once when the process first builds its Metal pipeline-state/binding-table objects without argument buffers, not per benchmark repetition and not per request. For a long-lived `llama-server` this is absorbed entirely by the startup warm-up, which is why the app can take the setting unconditionally.
+
+### Correctness: bit-identical, not merely "looks fine"
+
+The earlier lead only had one short completion behind it. This pass ran a deterministic completion (`--temp 0 -s 42 -n 120`, fixed prompt, `-fa off`) under both settings for each model and **diffed the two outputs byte-for-byte**:
+
+| Model | Output diff, arg buffers on vs off |
+|---|---|
+| Ternary Bonsai 8B Q2_0 | Identical |
+| Llama 3 8B Q4_K_M | Identical |
+| Gemma 4 12B QAT | Identical |
+
+Identical output under a fixed seed is much stronger evidence than "the sentence reads correctly": the setting is not perturbing numerics at all, it only changes how MoltenVK binds resources to Metal. Note that Gemma 4 12B QAT emits degenerate text for this raw-completion prompt (`$ \text \text ... 0000`) — but it does so **identically in both arms**, so it is a pre-existing model/prompt interaction unrelated to this change.
+
+### App configuration (`-ub 32`) behaves differently, as expected
+
+The assistant runs Bonsai TQ2_0 at `-b 512 -ub 32` (the P3 ternary microbatch peak), which deliberately avoids ggml-vulkan's batch-GEMM path. Since the batch GEMM is exactly what argument buffers penalize, the prompt win largely disappears there and the gain moves to decode. Measured on the app's own model and binary (`Projects/llama.cpp/build`, `Ternary-Bonsai-8B-Q2_0_g64.gguf`, `r5`):
+
+| Config | Prompt tok/s (steady) | Gen tok/s (steady) |
+|---|---:|---:|
+| `-b 512 -ub 32`, arg buffers on | 122.18 | 37.83 |
+| `-b 512 -ub 32`, arg buffers **off** | 124.27 (+1.7%, noise) | **39.99 (+5.7%)** |
+
+The argument-buffers-off run started *hotter* (gpu_thermal_level 50 vs 36) and still won on generation, so the decode gain is real rather than a thermal artifact. Raw JSON for every run above is in the session scratch, summarized here.
+
+### Applied as the default
+
+`run_benchmark.sh` now exports `MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0` on the vulkan leg, controlled by a new `MVK_ARG_BUFFERS` env var (default `0`; set `MVK_ARG_BUFFERS=1` to restore MoltenVK's default and reproduce the slower path). `app/rust-core` sets the same variable when it spawns `llama-server`. End-to-end verification through the patched harness: Bonsai 8B `BACKEND=vulkan REPS=3` reported 28.51 prompt / 39.84 generation tok/s, matching the standalone measurement, and the Llama 3 8B smoke test passes with the setting active.

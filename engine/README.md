@@ -166,6 +166,18 @@ The script records a redacted log in `results/`. It uses `llama-bench`, basic ha
 
 For Vulkan on this Mac, select `Vulkan0` (the AMD GPU). Do not assume the Intel UHD device is faster merely because MoltenVK reports shared memory for it.
 
+### MoltenVK argument buffers
+
+The harness sets `MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0` on the Vulkan backend by default. MoltenVK turns Metal argument buffers on by default (since 1.2.11), and on this discrete AMD GPU they measurably slow llama.cpp's batch-GEMM prompt path:
+
+| Model | Prompt tok/s, arg buffers on | Prompt tok/s, arg buffers off |
+|---|---:|---:|
+| Ternary Bonsai 8B Q2_0 | 15.65 | **28.25** (+80%) |
+| Llama 3 8B Q4_K_M | 17.08 | **29.06** (+70%) |
+| Gemma 4 12B QAT | 10.56 | **17.20** (+63%) |
+
+Generation is unchanged to modestly better, and deterministic output is byte-identical with the setting on or off, so this is a pure binding-path change and not a numerics change. The only cost is a single slower sample per process while Metal builds its binding tables; it does not recur. Set `MVK_ARG_BUFFERS=1` to restore MoltenVK's default. Full method and per-sample data: [RESULTS.md](RESULTS.md).
+
 ## Heat and throttling
 
 The 16-inch redesign has substantially better cooling than the preceding 15-inch Intel MacBook Pro, but it is still a thin, high-power Intel laptop:

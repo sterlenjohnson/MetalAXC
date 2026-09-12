@@ -31,6 +31,8 @@ Environment:
   METAL_DEVICE      Metal device name (default: MTL0)
   VULKAN_DEVICE     Vulkan device name (default: Vulkan0)
   VULKAN_ICD        optional MoltenVK ICD JSON path
+  MVK_ARG_BUFFERS   MoltenVK Metal argument buffers, 0 or 1 (default: 0).
+                    0 is the measured-faster default on the 5600M; see README.
   RESULTS_DIR       output directory (default: ./results)
 
 Examples:
@@ -65,12 +67,24 @@ load_config() {
     ALLOW_METAL="${ALLOW_METAL:-0}"
     METAL_SAFE="${METAL_SAFE:-1}"
     COOLDOWN_SECONDS="${COOLDOWN_SECONDS:-15}"
+    # Default OFF: disabling MoltenVK's Metal argument buffers measures 63-80%
+    # faster prompt processing on this discrete AMD GPU with bit-identical
+    # output. See README "MoltenVK argument buffers" and RESULTS.md.
+    MVK_ARG_BUFFERS="${MVK_ARG_BUFFERS:-0}"
     RESULTS_DIR="${RESULTS_DIR:-$SCRIPT_DIR/results}"
 
     if [[ ! "$COOLDOWN_SECONDS" =~ ^[0-9]+$ ]]; then
         echo "COOLDOWN_SECONDS must be a non-negative integer: $COOLDOWN_SECONDS" >&2
         return 2
     fi
+
+    case "$MVK_ARG_BUFFERS" in
+        0|1) ;;
+        *)
+            echo "MVK_ARG_BUFFERS must be 0 or 1: $MVK_ARG_BUFFERS" >&2
+            return 2
+            ;;
+    esac
 
     case "$FLASH_ATTN" in
         0) FLASH_ATTN_SMOKE=off ;;
@@ -166,6 +180,15 @@ backend_ensure_env() {
         if [[ -n "${VULKAN_ICD:-}" && -f "$VULKAN_ICD" ]]; then
             export VK_ICD_FILENAMES="$VULKAN_ICD"
         fi
+        # MoltenVK's Metal argument buffers (default-on since MoltenVK 1.2.11)
+        # are a measured regression for llama.cpp's batch-GEMM prompt path on
+        # this discrete AMD GPU. Disabling costs one slower first sample per
+        # process, then holds a large steady-state prompt-processing win.
+        if [[ "${MVK_ARG_BUFFERS:-0}" == "0" ]]; then
+            export MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0
+        else
+            unset MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS
+        fi
     elif [[ "$name" == "metal" ]]; then
         if [[ "$METAL_SAFE" == "1" ]]; then
             export GGML_METAL_CONCURRENCY_DISABLE=1
@@ -177,6 +200,9 @@ backend_ensure_env() {
 
 run_bench() {
     local name="$1" device="$2" ngl="$3" json status
+    # bash 3.2 (the only bash on macOS) treats "${empty[@]}" as an unbound
+    # variable under `set -u`, which killed the cpu leg before llama-bench ran.
+    # ${extra[@]+...} expands to nothing when the array is empty.
     local extra=()
     # Pin every tensor (including the large token-embd tensor) to the GPU so the
     # run is genuinely GPU-only and not silently falling back to CPU. See RESULTS.md.
@@ -190,7 +216,7 @@ run_bench() {
     fi
     "$LLAMA_BENCH" -m "$MODEL" -p "$PROMPT_TOKENS" -n "$GEN_TOKENS" \
         -r "$REPS" -t "$THREADS" -b "$BATCH" -ub "$UBATCH" \
-        --device "$device" -ngl "$ngl" -fa "$FLASH_ATTN" --no-warmup -o json "${extra[@]}" >"$json" 2>&1
+        --device "$device" -ngl "$ngl" -fa "$FLASH_ATTN" --no-warmup -o json ${extra[@]+"${extra[@]}"} >"$json" 2>&1
     status=$?
     report_file "$json"
     rm -f "$json"

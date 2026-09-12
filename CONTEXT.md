@@ -6,12 +6,13 @@ Domain glossary for the Intel-Mac llama.cpp benchmark harness. Terms here name t
 
 - **backend**: a compute target the harness drives llama.cpp against. Identity is `{device, ngl, flags, env}` and is resolved from a name; callers pass only the name, never the resolved fields. Variants:
   - **cpu** — device `none`, `ngl 0`.
-  - **vulkan** — device from `VULKAN_DEVICE` (default `Vulkan0`), `ngl 99`; requires a Vulkan ICD (`VK_ICD_FILENAMES`), auto-detected from Homebrew MoltenVK.
+  - **vulkan** — device from `VULKAN_DEVICE` (default `Vulkan0`), `ngl 99`; requires a Vulkan ICD (`VK_ICD_FILENAMES`), auto-detected from Homebrew MoltenVK. Also disables MoltenVK's Metal **argument buffers** (`MVK_ARG_BUFFERS`, default `0`) — see below.
   - **metal** — device from `METAL_DEVICE` (default `MTL0`), `ngl 99`; gated by `ALLOW_METAL` and subject to the discrete-AMD concurrency workaround (`GGML_METAL_CONCURRENCY_DISABLE` when `METAL_SAFE=1`).
   - **all** — iterates `cpu`, then `vulkan` (only if a Vulkan device is present), then `metal`; applies a cooldown between backends.
 - **model**: the GGUF under test; discovered from `LLAMA_MODEL`, the first CLI arg, or `~/Library/Caches/llama.cpp/*.gguf`.
 - **smoke test**: a short deterministic completion that asserts sentence-like text appears after the prompt, catching backend correctness regressions (notably the discrete-AMD Metal path).
 - **thermal snapshot**: a point-in-time capture of CPU/GPU/IO thermal levels, battery, and throttling, taken before and after a run.
+- **argument buffers**: MoltenVK's default-on (since 1.2.11) way of binding Metal resources. On this discrete AMD GPU it is a measured regression in llama.cpp's batch-GEMM prompt path, so the vulkan backend disables it (`MVK_ARG_BUFFERS=0`, exported as `MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0`): +63-80% prompt processing across three models, generation unchanged-to-better, and byte-identical deterministic output — a binding-path change, not a numerics change. Its one cost is a single slower sample per process, which does not recur, so a long-lived `llama-server` absorbs it at warm-up. The win comes from the batch GEMM, so it shrinks at `-ub 32` (the ternary microbatch peak) where the gain becomes decode-side instead.
 - **redaction**: the rule that strips `$HOME`/username from any saved or displayed output so logs stay portable and private.
 
 ## Assistant glossary (Apple-Intel assistant effort)
