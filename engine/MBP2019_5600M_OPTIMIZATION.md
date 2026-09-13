@@ -117,6 +117,19 @@ Net effect at the chosen setting: **~9x** faster cold prompt processing (12.3 �
 - `GGML_VK_AMD_MOLTENVK_SINGLE_SUBMIT=1` — opt-in single-submit decode; ~+2.4% generation in a 5-repeat A/B on Bonsai 1.7B (`RESULTS.md`). Not a default.
 - `GGML_VK_FA_DECODE_SPLIT_K`, `GGML_VK_FA_SPLIT_K_NARROW_BARRIER`, `GGML_VK_FA_DISABLE_SUBGROUPS` — no repeatable gain in repo tests; leave default.
 - Do **not** disable graph optimization / fusion / F16 / async, and do not force MMVQ or a graphics queue without a model-specific benchmark (`OPTIMIZATION_RESEARCH.md`).
+- `GGML_VK_SHADER_CORE_COUNT` / `GGML_VK_FORCE_ARCHITECTURE` (local patch, [`VULKAN_DEVICE_OVERRIDES.patch`](VULKAN_DEVICE_OVERRIDES.patch)) — **tested, no benefit; leave unset.** MoltenVK reports no CU count and a subgroup range that makes this GPU detect as `OTHER` rather than RDNA1, but correcting either changes nothing measurable here (2026-09-12).
+- `GGML_VK_MAX_NODES_PER_SUBMIT` (upstream tree only) — the maintained replacement for the lost `GGML_VK_AMD_MOLTENVK_SINGLE_SUBMIT` patch. No measured gain on Bonsai 8B; available without patching.
+
+### P11 — Diagnostics: `GGML_VK_PERF_LOGGER=1`
+
+Per-op GPU timings, invocation counts and GFLOPS for the whole graph — the replacement for the lost `GGML_VK_FA_TIMING` patch, and the right first tool for any Vulkan performance question on this machine:
+
+```bash
+GGML_VK_PERF_LOGGER=1 llama-bench -m "$MODEL" -p 32 -n 4 -r 1 \
+  --device Vulkan0 -ngl 99 -sm none -mg 0 -fa off --no-warmup
+```
+
+It is how the `m=256` f16 batched-attention matmul cliff (~22-25% of the prompt graph on Bonsai 8B and Gemma 12B) was found; see `OPTIMIZATION_RESEARCH.md`. Requires the upstream build (`~/Projects/llama.cpp`), not the prism tree.
 
 ---
 

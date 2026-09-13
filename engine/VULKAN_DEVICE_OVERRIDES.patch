@@ -1,0 +1,45 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 75132c0..6f15eb9 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -6467,6 +6467,23 @@ static vk_device ggml_vk_get_device(size_t idx) {
+         const std::vector<vk::ExtensionProperties> ext_props = device->physical_device.enumerateDeviceExtensionProperties();
+ 
+         device->architecture = get_device_architecture(device->physical_device);
++        // Architecture detection keys off the reported subgroup size range, which
++        // some drivers do not report faithfully. MoltenVK reports min == max == 32
++        // for AMD RDNA parts, matching neither the GCN (64/64) nor the RDNA (64/32)
++        // branch, so they fall through to OTHER and miss RDNA-specific tuning.
++        if (const char * arch = getenv("GGML_VK_FORCE_ARCHITECTURE")) {
++            if (!strcmp(arch, "gcn")) {
++                device->architecture = vk_device_architecture::AMD_GCN;
++            } else if (!strcmp(arch, "rdna1")) {
++                device->architecture = vk_device_architecture::AMD_RDNA1;
++            } else if (!strcmp(arch, "rdna2")) {
++                device->architecture = vk_device_architecture::AMD_RDNA2;
++            } else if (!strcmp(arch, "rdna3")) {
++                device->architecture = vk_device_architecture::AMD_RDNA3;
++            } else {
++                GGML_LOG_WARN("ggml_vulkan: ignoring unknown GGML_VK_FORCE_ARCHITECTURE=%s\n", arch);
++            }
++        }
+ 
+         const char* GGML_VK_PREFER_HOST_MEMORY = getenv("GGML_VK_PREFER_HOST_MEMORY");
+         device->prefer_host_memory = GGML_VK_PREFER_HOST_MEMORY != nullptr;
+@@ -6687,6 +6704,16 @@ static vk_device ggml_vk_get_device(size_t idx) {
+         } else {
+             device->shader_core_count = 0;
+         }
++        // Some drivers do not expose a compute-unit count at all: MoltenVK, for
++        // example, implements neither VK_AMD_shader_core_properties nor its v2,
++        // so every AMD GPU on macOS lands here with a count of 0. That silently
++        // disables the split-k heuristic in ggml_vk_guess_split_k(), which is
++        // gated on shader_core_count != 0, so large-k matmuls never split even
++        // when the GPU is left mostly idle. Let the user supply the count the
++        // driver won't.
++        if (const char * cores = getenv("GGML_VK_SHADER_CORE_COUNT")) {
++            device->shader_core_count = (uint32_t) std::max(0L, strtol(cores, nullptr, 10));
++        }
+         device->float_controls_rte_fp16 = vk12_props.shaderRoundingModeRTEFloat16;
+         device->float_controls_denorm_preserve_fp16 = vk12_props.shaderDenormPreserveFloat16;
+ 

@@ -219,6 +219,66 @@ Speculative decoding was **~44% slower** than just running the 8B model alone, d
 
 **Overall conclusion: speculative decoding is not a viable optimization on this hardware with the models currently in this repo.** One pairing is blocked by a target-model architecture bug; the other works correctly but is a net slowdown due to the GPU's lack of batch-verification acceleration. Do not pursue this further without first confirming batched-verify throughput scales sub-linearly on this device (it currently doesn't, per the batching-matrix numbers elsewhere in this file).
 
+## Device-property misdetection under MoltenVK (2026-09-12)
+
+Read `ggml-vulkan.cpp` in the upstream tree (`~/Projects/llama.cpp`, the build the app uses) to check what the Vulkan backend actually believes about this GPU, rather than what it should believe. Two properties are wrong, both verified live with `vulkaninfo`, not inferred:
+
+- **Architecture is detected as `OTHER`, not `AMD_RDNA1`.** `get_device_architecture()` distinguishes AMD parts purely by the reported subgroup-size range: GCN is `max==64 && min==64`, RDNA is `max==64 && min==32`. MoltenVK 1.4.2 reports **`minSubgroupSize == maxSubgroupSize == 32`** for the 5600M (confirmed: `vulkaninfo` and the repo's own `VP_VULKANINFO_*.json` agree), which matches neither branch, so the function falls through to `OTHER`. Note this is a *consequence of* the MoltenVK #2755 fix this repo tracked — correcting the 64→32 misreport is what moved the device out of the RDNA branch.
+- **`shader_core_count` is 0.** It is populated from `VK_AMD_shader_core_properties2` (`activeComputeUnitCount`), and MoltenVK implements neither that extension nor its v1. The 5600M is Navi 12 with 40 CUs; the backend thinks it has none.
+
+`shader_core_count == 0` has a concrete consequence: `ggml_vk_guess_split_k()` is gated on `shader_core_count != 0`, so the **matmul split-K heuristic never runs on this machine**. This is a different code path from the FA decode split-K (`GGML_VK_FA_DECODE_SPLIT_K`) tested in RESULTS.md — that one is about flash attention; this one is the tiled GEMM used for prompt processing, and it has never been exercised here.
+
+### Tested: both overrides, no benefit (negative result)
+
+A small patch adding two env overrides — `GGML_VK_SHADER_CORE_COUNT` and `GGML_VK_FORCE_ARCHITECTURE` — was written, built, and A/B'd. It is saved as [`VULKAN_DEVICE_OVERRIDES.patch`](VULKAN_DEVICE_OVERRIDES.patch) so it is not lost the way earlier local patches were, and is **inert unless one of its env vars is set**. Results on Bonsai 8B Q2_0 `_g64` (`p128`, `r4`, `-b 128 -ub 128`, argument buffers off, each arm cooled to `gpu_thermal_level <= 50`):
+
+| Setting | pp128 steady tok/s |
+|---|---:|
+| baseline (`shader_core_count = 0`) | 27.08 |
+| `GGML_VK_SHADER_CORE_COUNT=40` (true CU count) | 27.29 |
+| `GGML_VK_SHADER_CORE_COUNT=1024` (forces split-K to engage) | 27.67 |
+| `GGML_VK_MAX_NODES_PER_SUBMIT=100000` | 26.99 |
+| `MVK_CONFIG_FAST_MATH_ENABLED=1` | 25.90 |
+
+All within run-to-run noise. Even the deliberately absurd core count, chosen so `split_k` is guaranteed to trigger, moved nothing — at these shapes `m_tiles * n_tiles` far exceeds `shader_core_count / 2`, so the heuristic would return `split_k = 1` at the true count of 40 anyway. **Do not pursue split-K on this hardware without first changing the matmul shapes.**
+
+Forcing the architecture is provably inert here, by source inspection rather than benchmark: every architecture-specific branch in the file requires `AMD_GCN`, `AMD_RDNA3`, coopmat support, or `driver_id == eAmdProprietary` (the Windows driver). `OTHER` and `AMD_RDNA1` take identical paths on this device. The FA occupancy-limiting tweak that *does* apply (`limit_occupancy_shmem`) is gated on `architecture != AMD_GCN`, which is already true for `OTHER`, so it is active either way.
+
+**Caveat on the generation numbers from this session:** decode throughput drifted across runs (a repeated baseline moved from 36.20 to 29.45 tok/s as the machine heat-soaked), so no decode conclusion should be drawn from the table above. Prompt processing at `p128` was stable across every run and is the only column worth reading. Anything claiming a decode effect at this cadence needs much longer cooldowns than were used.
+
+## Upstream now ships replacements for two patches this repo lost (2026-09-12)
+
+The process note above records that `GGML_VK_AMD_MOLTENVK_SINGLE_SUBMIT` and `GGML_VK_FA_TIMING` were wiped as uncommitted edits and never restored. Both now have first-class upstream equivalents in `~/Projects/llama.cpp`, so **they do not need to be rewritten**:
+
+- **`GGML_VK_MAX_NODES_PER_SUBMIT`** replaces the single-submit patch. `device->max_nodes_per_submit` defaults to 100 and is the primary trigger in the submit decision; setting it very high approximates one submission per graph. Measured at 100000 on Bonsai 8B: no change (26.99 vs 27.08 baseline pp128), so the old patch's reported ~2.4% is not reproducible here — but the capability is available without patching.
+- **`GGML_VK_PERF_LOGGER=1`** replaces (and far exceeds) the FA timing patch: it prints per-op GPU timings with invocation counts and GFLOPS for the whole graph. This is now the right tool for any Vulkan performance question on this machine.
+
+Also present upstream but absent from the prism tree: `GGML_VK_SERIALIZE_SUBMISSIONS`, `GGML_VK_DISABLE_DOT2`, `GGML_VK_DISABLE_OCP_FP4`. Note the prism tree still has `GGML_VK_ALLOW_AMD_MOLTENVK_SUBGROUPS`, which upstream does not — the two trees are not interchangeable for env-var experiments.
+
+## Top lead: a mis-tiled f16 attention matmul burns ~22-25% of the prompt graph (2026-09-12)
+
+`GGML_VK_PERF_LOGGER=1` on a `p32` prompt immediately surfaced a single pathological op, and it reproduces across two different model families and quant formats:
+
+| Model | Op | Invocations | Total | Share of prompt graph | Throughput |
+|---|---|---:|---:|---:|---:|
+| Bonsai 8B Q2_0 | `MUL_MAT f16 m=256 n=32 k=128 batch=32` | 36 | 71,024 us | ~22% | **33.5 GFLOPS/s** |
+| Bonsai 8B Q2_0 | `MUL_MAT f16 m=128 n=32 k=256 batch=32` | 36 | 447 us | 0.1% | 5,394 GFLOPS/s |
+| Gemma 4 12B QAT | `MUL_MAT f16 m=256 n=32 k=256 batch=16` | 80 | 125,603 us | ~25% | **42.7 GFLOPS/s** |
+| Gemma 4 12B QAT | `MUL_MAT f16 m=512 n=32 k=256 batch=16` | 8 | 14 us | ~0% | 74,198 GFLOPS/s |
+
+These are the batched f16 attention matmuls (one pair per layer, `batch` = head count), run with `-fa off`. Within a single model the two members of the pair move the *same* amount of data, yet differ by 150x on Bonsai and ~1700x on Gemma. The slow member is `m == 256` in every case; `m == 128` and `m == 512` are both fast. That points at a workgroup-tile/alignment cliff at `m = 256` for the f16 batched path on this GPU — the same *class* of effect as the already-documented TQ2_0 `-ub 32` cliff (P3), not a bandwidth limit. The accompanying `CONT` op (26,574 us on Gemma) suggests layout conversions are being inserted around it.
+
+This is the single largest identified inefficiency in the prompt path on this machine, and unlike the split-K idea it is measured rather than theorized. Reproduce with:
+
+```bash
+GGML_VK_PERF_LOGGER=1 llama-bench -m MODEL -p 32 -n 4 -r 1 \
+  --device Vulkan0 -ngl 99 -sm none -mg 0 -fa off --no-warmup
+```
+
+**Not yet attempted:** identifying which pipeline/tile is selected for `m=256` and whether forcing a different one fixes it. That is the recommended next piece of work.
+
+**Ruled out as the fix:** flash attention. `-fa on` removes this op entirely, and the perf logger's per-graph totals drop dramatically, which looks like a win until it is measured end to end — actual throughput on Bonsai 8B is tg32 15.07 tok/s with FA on versus ~29-36 with FA off. The per-graph "Total time" lines are not comparable across FA modes (different graph decomposition and evaluation counts). FA stays off; P4 is unchanged.
+
 ## Next bounded experiments
 
 Run one-variable, cooled tests rather than changing several flags at once:
@@ -226,6 +286,8 @@ Run one-variable, cooled tests rather than changing several flags at once:
 1. `-t 4,8,12,16` and `-b 64,128,256` with the same `p128/n32` workload.
 2. `--cpu-mask`/`--cpu-strict` versus the default if CPU orchestration is measurable; pinning can also increase heat.
 3. `--poll 0,50,100` and `GGML_VK_ASYNC_USE_TRANSFER_QUEUE=1` versus the default/`GGML_VK_DISABLE_ASYNC=1`; retain a change only if it improves repeated runs and smoke correctness. A first sequential poll sweep was thermally confounded, so it is not a recommendation.
+   1. **Highest-value open item:** chase the `m=256` f16 batched-attention matmul cliff documented above — find the pipeline selected for that shape in `ggml_vk_guess_matmul_pipeline`/the mul_mat dispatch and test forcing an alternative tile. Worth ~22-25% of the prompt graph on two models.
+   2. Any decode-side A/B from now on needs a cooldown protocol strong enough to hold a repeated baseline stable; this session's could not (36.20 -> 29.45 on an unchanged config).
 4. A source bisect for MoltenVK prompt/decode regressions, with thermals and exact commit recorded.
 5. ~~Replace the blanket compile-time AMD/MoltenVK subgroup disable with a runtime MoltenVK-version check~~ — **done and rejected 2026-09-08**: implemented, rebuilt, and correctness-smoke-tested; it corrupts Llama 3 8B and Gemma 12B FA output even though Bonsai 8B is fine. See "Follow-up tested and rejected" above. Do not retry without a per-model-shape correctness check, which is exactly what this attempt already failed.
 6. ~~Rerun Ternary Bonsai 27B Q2_0 and Bonsai 8B Q1_0~~ — **done 2026-09-08**: 27B reached 2.66 prompt / 6.28 generation tok/s at depth 4096 (consistent with the earlier 3.78/6.09 baseline); Bonsai 8B Q1_0 reached 11.76 / 26.07. See RESULTS.md.
