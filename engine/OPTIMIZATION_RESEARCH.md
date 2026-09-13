@@ -164,6 +164,11 @@ Only Bonsai came out correct; Llama 3 8B and Gemma 12B — two of this repo's co
 
 **Process note for future sessions:** `GGML_VK_ALLOW_AMD_MOLTENVK_SUBGROUPS`, and two other local patches this repo had accumulated in `ggml-vulkan.cpp` — `GGML_VK_AMD_MOLTENVK_SINGLE_SUBMIT` (the single-submit decode optimization from 2026-08-15) and `GGML_VK_FA_TIMING` (the GPU timestamp-pair FA instrumentation) — exist only as **uncommitted working-tree edits** in `~/llama.cpp`, not as commits on the local `prism` branch. A `git checkout -- ggml-vulkan.cpp` during this session's revert wiped all three at once, not just the new version-check patch. `GGML_VK_ALLOW_AMD_MOLTENVK_SUBGROUPS` was restored exactly (its code was read and recorded earlier in this same session); `GGML_VK_AMD_MOLTENVK_SINGLE_SUBMIT` and `GGML_VK_FA_TIMING` were **not** restored — reconstructing them from a one-line env-var reference and a prose description would mean guessing at correctness-sensitive Vulkan submission/query-pool code, which wasn't done. Anyone wanting that tooling back needs to rewrite it from the behavioral description in the 2026-08-15 sections above. **If this file ever needs reverting again, diff and hand-revert the specific lines instead of `git checkout --`.**
 
+> **Update 2026-09-13: `GGML_VK_FA_TIMING` has been rewritten and is now committed as
+> [`VULKAN_FA_TIMING.patch`](VULKAN_FA_TIMING.patch)**, so it can no longer be lost with the working
+> tree. See "Flash attention timing instrumentation rewritten" in [RESULTS.md](RESULTS.md).
+> `GGML_VK_AMD_MOLTENVK_SINGLE_SUBMIT` is still unreconstructed.
+
 ## MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS: validated and now the default (2026-09-12)
 
 > **Status: adopted.** The 2026-09-08 lead below was validated on 2026-09-12 across three models at `r5` with byte-identical correctness diffs, and is now the harness default (`MVK_ARG_BUFFERS=0`) and the app default. See "MoltenVK Metal argument buffers disabled by default" in [RESULTS.md](RESULTS.md) for the full tables. Summary: prompt processing +63-80% on Bonsai 8B / Llama 3 8B / Gemma 12B, generation unchanged-to-better, output bit-identical under a fixed seed, and the cold-start cost confirmed to be **once per process** (only sample 1), so a long-lived `llama-server` absorbs it at warm-up.

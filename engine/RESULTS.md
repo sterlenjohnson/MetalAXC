@@ -521,3 +521,69 @@ The argument-buffers-off run started *hotter* (gpu_thermal_level 50 vs 36) and s
 ### Applied as the default
 
 `run_benchmark.sh` now exports `MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0` on the vulkan leg, controlled by a new `MVK_ARG_BUFFERS` env var (default `0`; set `MVK_ARG_BUFFERS=1` to restore MoltenVK's default and reproduce the slower path). `app/rust-core` sets the same variable when it spawns `llama-server`. End-to-end verification through the patched harness: Bonsai 8B `BACKEND=vulkan REPS=3` reported 28.51 prompt / 39.84 generation tok/s, matching the standalone measurement, and the Llama 3 8B smoke test passes with the setting active.
+
+## Qwen3.6-28B-REAP20-A3B IQ3_XXS partial-offload (2026-09-12)
+
+`barozp/Qwen3.6-28B-REAP20-A3B-GGUF`, `Qwen3.6-28B-REAP20-A3B-IQ3_XXS.gguf` (10.0 GiB file, GGUF reports `qwen35moe 35B.A3B IQ3_XXS`, 28.2B params, 3.06 bpw, 40 blocks, 205 experts/layer with 8 active, 2048 embedding, 262K native ctx). Mainline `Projects/llama.cpp/build` (`67672dc`), `p128/n32/r3`, `t8/b128/ub128`, `-fa off`, `--device Vulkan0 -ngl 99 -sm none -mg 0`, `c2048`:
+
+| Config | Prompt tok/s | Generation tok/s | Result |
+|---|---:|---:|---|
+| `--n-cpu-moe 20` (20 layers' experts on GPU) | — | — | **Crash**: `matmul_id_subgroup_iq3_xxs_*` compute-pipeline creation fails (`ErrorInitializationFailed`, SIGABRT) — the IQ3_XXS MoE-expert subgroup kernel does not compile on MoltenVK/AMD. Same failure class as #13450. `--n-cpu-moe 12` re-verified 2026-09-12: identical abort in ~39s, so *any* GPU-resident expert count below 40 is fatal, not just 20. |
+| `--n-cpu-moe 40` (all experts CPU) | 12.80 | 4.04 | Pass; smoke coherent on both mainline and Prism trees |
+| `--n-cpu-moe 40` + default op-offload, `p128` | — | — | **Crash**: with op-offload on (default), 128-row prompt batches migrate CPU expert ops back to Vulkan and hit the same broken kernel. Small prompts/decode (≤13 rows) stay CPU-side and survive. |
+
+Two mandatory flags for this model, both non-obvious: `--n-cpu-moe 40` (any GPU-resident expert aborts) **and** `--no-op-offload 1` (otherwise long prompts re-trigger the crash even with all experts CPU-placed). The Prism tree predates `--no-op-offload` and runs the model fine at small prompts. Thermals stayed clean (`CPU_Speed_Limit=100`, no warnings). At 4.04 gen tok/s it trails Ternary 27B Q2_0 (10.58, full GPU) and GPT-OSS 20B Q4 partial (13.65) — the all-CPU-expert placement plus mainline's unpatched hybrid-attention path cost real speed. It is a reasoning-quality option, not a speed pick.
+
+Raw logs: `results/qwen36-iq3xxs-n20-smoke-*.log` (crash), `results/qwen36-iq3xxs-cpumoe-smoke-*.log` (pass), `results/qwen36-iq3xxs-ncmoe40-nopo-bench-*.log` (numbers), `results/qwen36-iq3xxs-prism-probe*.log`.
+
+## Flash attention timing instrumentation rewritten (2026-09-13)
+
+`GGML_VK_FA_TIMING`, lost with the working tree on 2026-09-08, has been re-implemented from the
+behavioral description in the 2026-08-15 section above and is now committed as
+[`VULKAN_FA_TIMING.patch`](VULKAN_FA_TIMING.patch) rather than left as an uncommitted edit.
+Applies to the prism tree (`~/llama.cpp`, `9ca265a57`), not the upstream tree.
+
+It records a GPU timestamp pair around each flash attention dispatch — the main kernel and, when
+`split_k > 1`, the `split_k_reduce` pass — in **its own query pool**, so the `GGML_VK_PERF_LOGGER`
+query indices are untouched and both can be enabled in the same run. Output matches the original
+format:
+
+```text
+Vulkan FA timing: flash_attn main split_k=4 KV=4352 N=2: 6.78 us
+Vulkan FA timing: flash_attn split_k_reduce split_k=4 KV=4352 N=2: 2.62 us
+```
+
+### One required change beyond the original description
+
+The restored `GGML_VK_ALLOW_AMD_MOLTENVK_SUBGROUPS` opt-in was **incomplete**: it covered the FA
+tuning-params path but not `ggml_backend_vk_supports_op`, which gates `GGML_OP_FLASH_ATTN_EXT` on
+the *global* `device->subgroup_shuffle`. The device-init blanket AMD/MoltenVK disable sets that
+false, so FA was rejected before any tuning-params opt-in could run and the Vulkan graph contained
+no FA op at all — reproducing the "first timing runs emitted no FA records" symptom from
+2026-08-15 exactly. The patch routes that gate through `ggml_vk_fa_subgroup_shuffle_enabled()` as
+well. Behavior with the env var unset is unchanged, which was verified directly (see below).
+
+### Verification (Ternary Bonsai 1.7B Q2_0, Vulkan0, `-ngl 99 -sm none -mg 0`, cooled, `gpu_thermal_level` 39)
+
+| Check | Result |
+|---|---|
+| `GGML_VK_FA_TIMING=1` + subgroups opt-in, `-fa 1 -p 32 -n 4` | 252 records, `split_k=1 KV=256 N=32` |
+| Same at `-d 4096 -n 2` (split_k path) | both labels emit, `split_k=4 KV=4352 N=2`, main ~6.8 us / reduce ~2.5 us |
+| No env vars, `-fa 0` | 0 records |
+| `GGML_VK_FA_TIMING=1` alone, no subgroups opt-in | 0 records, clean exit (FA correctly unsupported) |
+| `GGML_VK_PERF_LOGGER=1` + `GGML_VK_FA_TIMING=1` together | both print; perf-logger table intact incl. its own `FLASH_ATTN_EXT` row |
+| `llama-completion`, seed 1234, FA on + instrumented vs FA off baseline | **byte-identical output** |
+
+The shape recorded at depth 4096 (`split_k=4 KV=4352 N=2`) matches the 2026-08-15 log exactly, and
+the reduce/main ratio is the same order, so this is the original tool's behavior rather than a
+lookalike.
+
+### Caveat on what the numbers mean
+
+Timestamps use `eAllCommands`, so like the perf logger each pair measures "everything submitted so
+far has drained" rather than an isolated dispatch; under concurrent dispatch the leading edge can
+absorb prior overlapping work. Treat the values as relative, within one run.
+
+The correctness smoke here covers **Bonsai only**. `GGML_VK_ALLOW_AMD_MOLTENVK_SUBGROUPS=1` remains
+Llama/Gemma-unsafe per the 2026-09-08 rejection, and this patch does not change that — it only makes
+the existing opt-in reach the gate that was blocking it.

@@ -1,0 +1,182 @@
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1783,6 +1783,11 @@
+ 
+ static bool vk_perf_logger_enabled = false;
+ static bool vk_perf_logger_concurrent = false;
++// GGML_VK_FA_TIMING=1: record a GPU timestamp pair around each flash attention
++// dispatch (the main kernel and, when split_k > 1, the split_k_reduce pass).
++// Uses its own query pool, so the GGML_VK_PERF_LOGGER query indices are
++// untouched and both can be enabled in the same run.
++static bool vk_fa_timing_enabled = false;
+ static bool vk_enable_sync_logger = false;
+ // number of calls between perf logger prints
+ static uint32_t vk_perf_logger_frequency = 1;
+@@ -2020,6 +2025,12 @@
+     std::vector<int> query_node_idx;
+     int32_t num_queries {};
+     int32_t query_idx {};
++
++    // for GGML_VK_FA_TIMING
++    vk::QueryPool fa_query_pool;
++    std::vector<std::string> fa_query_labels;
++    int32_t fa_num_queries {};
++    int32_t fa_query_idx {};
+ };
+ 
+ static void * const vk_ptr_base = (void *)(uintptr_t) 0x1000;  // NOLINT
+@@ -6554,6 +6565,7 @@
+ 
+     vk_perf_logger_enabled = getenv("GGML_VK_PERF_LOGGER") != nullptr;
+     vk_perf_logger_concurrent = getenv("GGML_VK_PERF_LOGGER_CONCURRENT") != nullptr;
++    vk_fa_timing_enabled = getenv("GGML_VK_FA_TIMING") != nullptr;
+     vk_enable_sync_logger = getenv("GGML_VK_SYNC_LOGGER") != nullptr;
+     vk_memory_logger_enabled = getenv("GGML_VK_MEMORY_LOGGER") != nullptr;
+     const char* GGML_VK_PIPELINE_STATS = getenv("GGML_VK_PIPELINE_STATS");
+@@ -9745,8 +9757,39 @@
+     VK_LOG_DEBUG("ggml_vk_flash_attn_coopmat_shmem_support(HSK=" << hsk << ", HSV=" << hsv << ", f32acc=" << f32acc << ", total_size=" << total_size << ", supported=" << supported);
+ 
+     return supported;
++}
++
++static std::string ggml_vk_fa_timing_label(const char * kernel, uint32_t split_k, uint32_t KV, uint32_t N) {
++    return std::string("flash_attn ") + kernel +
++           " split_k=" + std::to_string(split_k) +
++           " KV=" + std::to_string(KV) +
++           " N=" + std::to_string(N);
++}
++
++// Bracket a flash attention dispatch with a timestamp pair in the FA query
++// pool. Timestamps use eAllCommands, so like the perf logger they measure
++// "everything submitted so far has drained" rather than an isolated dispatch;
++// with concurrent dispatch the leading edge can absorb prior overlapping work.
++static void ggml_vk_fa_timing_begin(ggml_backend_vk_context * ctx, vk_context& subctx, const std::string & label) {
++    if (!vk_fa_timing_enabled || !ctx->fa_query_pool) {
++        return;
++    }
++    if (ctx->fa_query_idx + 2 > ctx->fa_num_queries) {
++        return;
++    }
++    ctx->fa_query_labels[ctx->fa_query_idx / 2] = label;
++    subctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->fa_query_pool, ctx->fa_query_idx++);
+ }
+ 
++static void ggml_vk_fa_timing_end(ggml_backend_vk_context * ctx, vk_context& subctx) {
++    // Only close a pair that was actually opened; begin() drops out when the
++    // pool is full, and the odd index is what says a begin was recorded.
++    if (!vk_fa_timing_enabled || !ctx->fa_query_pool || (ctx->fa_query_idx % 2) != 1) {
++        return;
++    }
++    subctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->fa_query_pool, ctx->fa_query_idx++);
++}
++
+ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
+     VK_LOG_DEBUG("ggml_vk_flash_attn((" << q << ", name=" << q->name << ", type=" << q->type << ", ne0=" << q->ne[0] << ", ne1=" << q->ne[1] << ", ne2=" << q->ne[2] << ", ne3=" << q->ne[3] << ", nb0=" << q->nb[0] << ", nb1=" << q->nb[1] << ", nb2=" << q->nb[2] << ", nb3=" << q->nb[3];
+     std::cerr << "), (" << k << ", name=" << k->name << ", type=" << k->type << ", ne0=" << k->ne[0] << ", ne1=" << k->ne[1] << ", ne2=" << k->ne[2] << ", ne3=" << k->ne[3] << ", nb0=" << k->nb[0] << ", nb1=" << k->nb[1] << ", nb2=" << k->nb[2] << ", nb3=" << k->nb[3];
+@@ -10017,24 +10060,30 @@
+         }
+ 
+         vk_subbuffer split_k_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_split_k, 0);
++        ggml_vk_fa_timing_begin(ctx, subctx, ggml_vk_fa_timing_label("main", split_k, KV, N));
+         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                                     {q_buf, k_buf, v_buf, mask_buf, sinks_buf, split_k_buf, mask_opt_buf},
+                                     pc, { dispatch_x, workgroups_y, workgroups_z });
++        ggml_vk_fa_timing_end(ctx, subctx);
+ 
+         ggml_vk_sync_buffers(ctx, subctx);
+         const vk_op_flash_attn_split_k_reduce_push_constants pc2 = { HSV, (uint32_t)ne1, (uint32_t)ne2, (uint32_t)ne3, split_k, (sinks != nullptr) };
++        ggml_vk_fa_timing_begin(ctx, subctx, ggml_vk_fa_timing_label("split_k_reduce", split_k, KV, N));
+         ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_flash_attn_split_k_reduce,
+                                     {split_k_buf, sinks_buf, dst_buf},
+                                     pc2, { (uint32_t)ne1, HSV, (uint32_t)(ne2 * ne3) });
++        ggml_vk_fa_timing_end(ctx, subctx);
+         ctx->prealloc_split_k_need_sync = true;
+     } else {
+         if (gqa_ratio > 1) {
+             // When using gqa, we want one actual workgroup per batch, so cancel out wg_denoms
+             workgroups_x *= pipeline->wg_denoms[0];
+         }
++        ggml_vk_fa_timing_begin(ctx, subctx, ggml_vk_fa_timing_label("main", split_k, KV, N));
+         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                                     {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, mask_opt_buf},
+                                     pc, { workgroups_x, workgroups_y, workgroups_z });
++        ggml_vk_fa_timing_end(ctx, subctx);
+     }
+ }
+ 
+@@ -15591,6 +15640,25 @@
+         ctx->query_idx = 0;
+         compute_ctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->query_pool, ctx->query_idx++);
+         ggml_vk_sync_buffers(ctx, compute_ctx);
++    }
++
++    if (vk_fa_timing_enabled) {
++        // Worst case is two dispatches per node, each bracketed by a pair.
++        const int32_t needed = cgraph->n_nodes * 4 + 4;
++        if (ctx->fa_num_queries < needed) {
++            if (ctx->fa_query_pool) {
++                ctx->device->device.destroyQueryPool(ctx->fa_query_pool);
++            }
++            vk::QueryPoolCreateInfo fa_query_create_info;
++            fa_query_create_info.queryType = vk::QueryType::eTimestamp;
++            fa_query_create_info.queryCount = needed;
++            ctx->fa_query_pool = ctx->device->device.createQueryPool(fa_query_create_info);
++            ctx->fa_num_queries = needed;
++            ctx->fa_query_labels.resize(needed / 2);
++        }
++
++        ctx->device->device.resetQueryPool(ctx->fa_query_pool, 0, ctx->fa_num_queries);
++        ctx->fa_query_idx = 0;
+     }
+ 
+     ctx->prealloc_y_last_pipeline_used = nullptr;
+@@ -15925,6 +15993,34 @@
+         ctx->perf_logger->print_timings();
+     }
+ 
++    if (vk_fa_timing_enabled && ctx->fa_query_idx > 0) {
++        // Drop a trailing unterminated pair rather than reading a query that
++        // was never written.
++        const int32_t num_written = ctx->fa_query_idx & ~1;
++        if (num_written > 0) {
++            // The perf logger path already ended, submitted and waited; without
++            // it the last batch is submitted but not yet waited on.
++            if (!vk_perf_logger_enabled) {
++                ggml_vk_synchronize(ctx);
++            }
++
++            std::vector<uint64_t> fa_timestamps(num_written);
++            VK_CHECK(ctx->device->device.getQueryPoolResults(ctx->fa_query_pool, 0, num_written,
++                                                             num_written * sizeof(uint64_t), fa_timestamps.data(),
++                                                             sizeof(uint64_t),
++                                                             vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait),
++                     "get flash attention timestamp results");
++
++            for (int32_t i = 0; i + 1 < num_written; i += 2) {
++                const double us = (fa_timestamps[i + 1] - fa_timestamps[i]) *
++                                  ctx->device->properties.limits.timestampPeriod / 1000.0;
++                std::cerr << "Vulkan FA timing: " << ctx->fa_query_labels[i / 2] << ": "
++                          << std::fixed << std::setprecision(2) << us << " us" << std::endl;
++            }
++        }
++        ctx->fa_query_idx = 0;
++    }
++
+     if (!ctx->device->support_async) {
+         ggml_vk_synchronize(ctx);
+     }
+@@ -16631,8 +16727,12 @@
+                 if ((op->src[1]->type == GGML_TYPE_BF16) != (op->src[2]->type == GGML_TYPE_BF16)) {
+                     return false;
+                 }
+-                if (!coopmat2 && !(device->subgroup_shuffle && device->subgroup_vote)) {
+-                    // scalar/coopmat1 FA uses subgroupShuffle/subgroupAll
++                if (!coopmat2 && !(ggml_vk_fa_subgroup_shuffle_enabled(device) && device->subgroup_vote)) {
++                    // scalar/coopmat1 FA uses subgroupShuffle/subgroupAll.
++                    // Local patch: honour the FA-scoped AMD/MoltenVK opt-in here too,
++                    // otherwise the blanket device-init disable makes FA unsupported
++                    // before any of the tuning-params opt-in can take effect, and
++                    // GGML_VK_FA_TIMING has nothing to measure.
+                     return false;
+                 }
+                 return true;
