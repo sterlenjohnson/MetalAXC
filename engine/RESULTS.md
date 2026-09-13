@@ -540,7 +540,7 @@ Raw logs: `results/qwen36-iq3xxs-n20-smoke-*.log` (crash), `results/qwen36-iq3xx
 
 `GGML_VK_FA_TIMING`, lost with the working tree on 2026-09-08, has been re-implemented from the
 behavioral description in the 2026-08-15 section above and is now committed as
-[`VULKAN_FA_TIMING.patch`](VULKAN_FA_TIMING.patch) rather than left as an uncommitted edit.
+[`VULKAN_GPU_TIMING.patch`](VULKAN_GPU_TIMING.patch) rather than left as an uncommitted edit.
 Applies to the prism tree (`~/llama.cpp`, `9ca265a57`), not the upstream tree.
 
 It records a GPU timestamp pair around each flash attention dispatch — the main kernel and, when
@@ -587,3 +587,73 @@ absorb prior overlapping work. Treat the values as relative, within one run.
 The correctness smoke here covers **Bonsai only**. `GGML_VK_ALLOW_AMD_MOLTENVK_SUBGROUPS=1` remains
 Llama/Gemma-unsafe per the 2026-09-08 rejection, and this patch does not change that — it only makes
 the existing opt-in reach the gate that was blocking it.
+
+## The `m=256` matmul cliff is a measurement artifact (2026-09-13)
+
+The "top lead" in [OPTIMIZATION_RESEARCH.md](OPTIMIZATION_RESEARCH.md) — a suspected
+workgroup-tile/alignment cliff at `m=256` in the batched f16 attention matmul, claimed to be worth
+22-25% of the prompt graph — was chased and **does not exist**. The recommended fix (force a
+different tile) would have optimized a phantom.
+
+Two temporary diagnostics were added to the prism tree for this, both in
+[`VULKAN_GPU_TIMING.patch`](VULKAN_GPU_TIMING.patch): `GGML_VK_MM_TRACE=1` prints the pipeline and
+conversion flags chosen for every matmul, and `GGML_VK_MM_TIMING` extends the FA timestamp-pair
+mechanism to the matmul path (`=1` brackets each sub-dispatch, `=node` brackets the whole node).
+
+### Step 1: both members select the same tile
+
+```text
+slow  MM f16 m=256 n=32 k=128 batch=32 | pipeline=matmul_f16_aligned_s          wg_denoms=32x32 align=32 aligned=1 split_k=1 x_non_contig=1 y_non_contig=1 qx_deq=1 qy_deq=1
+fast  MM f16 m=128 n=32 k=256 batch=32 | pipeline=matmul_f16_f32_f16acc_aligned_s wg_denoms=32x32 align=32 aligned=1 split_k=1 x_non_contig=0 y_non_contig=0 qx_deq=0 qy_deq=0
+```
+
+Same tile, same alignment, same `split_k`. There is no cliff to force around. In the non-coopmat2
+branch of `ggml_vk_guess_matmul_pipeline` the selection is driven by `n <= 32`, which is true for
+both, so `m` never enters the decision. The only real difference is operand contiguity: the QK^T
+member reads a strided KV-cache view and a permuted Q, so both operands get copied to contiguous
+f16 first.
+
+### Step 2: the copies are not the cost either
+
+Bonsai 8B Q2_0, `p32`, Vulkan0, `-ngl 99 -sm none -mg 0 -fa 0`, cooled (`gpu_thermal_level` 36),
+`GGML_VK_MM_TIMING=1`, per-sub-dispatch brackets on the `m=256` node:
+
+| Region | total | mean | share of node |
+|---|---:|---:|---:|
+| **pre** (node entry → first dispatch) | **62,510.6 us** | 1736.41 us | **96%** |
+| x_copy (strided K → contiguous f16) | 611.0 us | 16.97 us | 0.9% |
+| y_copy (permuted Q → contiguous f16) | 955.7 us | 26.55 us | 1.5% |
+| matmul | 1,182.5 us | 32.85 us | 1.8% |
+
+The matmul this lead proposed to re-tile is **1.8% of the node it was blamed for**.
+
+### Step 3: the node total is real, so the perf logger was not wrong — its attribution was
+
+`GGML_VK_MM_TIMING=node` brackets the whole function, and in the same process it agrees with the
+perf logger to within 0.1%: 62,228.9 us (bracket) vs 62,281.8 us (perf logger). So the node really
+does cost ~62 ms; that cost simply isn't in any of its three dispatches. Running with
+`GGML_VK_DISABLE_ASYNC=1` did not move it (75,166.7 us), so it is not async overlap.
+
+The `pre` region contains the `prealloc_x`/`prealloc_y` scratch-buffer checks,
+`ggml_pipeline_request_descriptor_sets`, and the `prealloc_*_need_sync` barriers. The QK^T node is
+the **only** node in the graph that needs both scratch buffers (both operands non-contiguous), so it
+is the node that waits on them. Every other shape shows the same `pre` region at smaller size
+(`m=12288`: 19,379.6 us; `m=4096 k=12288`: 15,256.0 us), which is what a general per-node
+serialization point looks like rather than anything specific to `m=256`.
+
+### What this means for earlier numbers
+
+Per-op GFLOPS figures from `GGML_VK_PERF_LOGGER` on this MoltenVK device are **not** per-op costs —
+they include whatever the node stalls on. The impossible entry in the original table is the tell:
+Gemma's "fast" member was reported at 74,198 GFLOPS/s, roughly 7x this GPU's f16 peak. Treat the
+perf logger as a node-level attribution tool, not an op-level one, and confirm anything surprising
+with dispatch-level brackets.
+
+### Replacement lead (not yet attempted)
+
+The shared `prealloc_x`/`prealloc_y` scratch buffers are reused by every layer, so each layer's
+attention node must wait for the previous layer's users of those buffers — a WAR hazard that
+serializes at exactly one point per layer. Whether any of that ~62 ms is *recoverable* is the open
+question: a drain is only waste if the work being drained could have overlapped with something.
+Double-buffering the scratch allocations, or giving each layer a distinct offset, would test it.
+That should be measured before being believed, given what this section just found.

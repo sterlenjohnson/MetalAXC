@@ -165,7 +165,7 @@ Only Bonsai came out correct; Llama 3 8B and Gemma 12B — two of this repo's co
 **Process note for future sessions:** `GGML_VK_ALLOW_AMD_MOLTENVK_SUBGROUPS`, and two other local patches this repo had accumulated in `ggml-vulkan.cpp` — `GGML_VK_AMD_MOLTENVK_SINGLE_SUBMIT` (the single-submit decode optimization from 2026-08-15) and `GGML_VK_FA_TIMING` (the GPU timestamp-pair FA instrumentation) — exist only as **uncommitted working-tree edits** in `~/llama.cpp`, not as commits on the local `prism` branch. A `git checkout -- ggml-vulkan.cpp` during this session's revert wiped all three at once, not just the new version-check patch. `GGML_VK_ALLOW_AMD_MOLTENVK_SUBGROUPS` was restored exactly (its code was read and recorded earlier in this same session); `GGML_VK_AMD_MOLTENVK_SINGLE_SUBMIT` and `GGML_VK_FA_TIMING` were **not** restored — reconstructing them from a one-line env-var reference and a prose description would mean guessing at correctness-sensitive Vulkan submission/query-pool code, which wasn't done. Anyone wanting that tooling back needs to rewrite it from the behavioral description in the 2026-08-15 sections above. **If this file ever needs reverting again, diff and hand-revert the specific lines instead of `git checkout --`.**
 
 > **Update 2026-09-13: `GGML_VK_FA_TIMING` has been rewritten and is now committed as
-> [`VULKAN_FA_TIMING.patch`](VULKAN_FA_TIMING.patch)**, so it can no longer be lost with the working
+> [`VULKAN_GPU_TIMING.patch`](VULKAN_GPU_TIMING.patch)**, so it can no longer be lost with the working
 > tree. See "Flash attention timing instrumentation rewritten" in [RESULTS.md](RESULTS.md).
 > `GGML_VK_AMD_MOLTENVK_SINGLE_SUBMIT` is still unreconstructed.
 
@@ -280,7 +280,13 @@ GGML_VK_PERF_LOGGER=1 llama-bench -m MODEL -p 32 -n 4 -r 1 \
   --device Vulkan0 -ngl 99 -sm none -mg 0 -fa off --no-warmup
 ```
 
-**Not yet attempted:** identifying which pipeline/tile is selected for `m=256` and whether forcing a different one fixes it. That is the recommended next piece of work.
+**Attempted and closed 2026-09-13 — this lead was a measurement artifact.** The pipeline actually
+selected for `m=256` was traced (`GGML_VK_MM_TRACE=1`) and it is the *same* tile as the fast member:
+`matmul_f16_aligned_s`, `wg_denoms=32x32`, `aligned=1`, `split_k=1`. There is no tile cliff to force
+around. Timestamp-bracketing the node's individual dispatches showed 96% of its cost sits in the
+region *before* its first dispatch, not in the matmul or the operand copies. See "The `m=256`
+matmul cliff is a measurement artifact" in [RESULTS.md](RESULTS.md) for the full breakdown and
+the replacement lead.
 
 **Ruled out as the fix:** flash attention. `-fa on` removes this op entirely, and the perf logger's per-graph totals drop dramatically, which looks like a win until it is measured end to end — actual throughput on Bonsai 8B is tg32 15.07 tok/s with FA on versus ~29-36 with FA off. The per-graph "Total time" lines are not comparable across FA modes (different graph decomposition and evaluation counts). FA stays off; P4 is unchanged.
 
@@ -291,7 +297,7 @@ Run one-variable, cooled tests rather than changing several flags at once:
 1. `-t 4,8,12,16` and `-b 64,128,256` with the same `p128/n32` workload.
 2. `--cpu-mask`/`--cpu-strict` versus the default if CPU orchestration is measurable; pinning can also increase heat.
 3. `--poll 0,50,100` and `GGML_VK_ASYNC_USE_TRANSFER_QUEUE=1` versus the default/`GGML_VK_DISABLE_ASYNC=1`; retain a change only if it improves repeated runs and smoke correctness. A first sequential poll sweep was thermally confounded, so it is not a recommendation.
-   1. **Highest-value open item:** chase the `m=256` f16 batched-attention matmul cliff documented above — find the pipeline selected for that shape in `ggml_vk_guess_matmul_pipeline`/the mul_mat dispatch and test forcing an alternative tile. Worth ~22-25% of the prompt graph on two models.
+   1. ~~**Highest-value open item:** chase the `m=256` f16 batched-attention matmul cliff~~ — **done and closed 2026-09-13**: same tile as the fast member, no cliff. Replaced by the pre-dispatch stall lead in RESULTS.md.
    2. Any decode-side A/B from now on needs a cooldown protocol strong enough to hold a repeated baseline stable; this session's could not (36.20 -> 29.45 on an unchanged config).
 4. A source bisect for MoltenVK prompt/decode regressions, with thermals and exact commit recorded.
 5. ~~Replace the blanket compile-time AMD/MoltenVK subgroup disable with a runtime MoltenVK-version check~~ — **done and rejected 2026-09-08**: implemented, rebuilt, and correctness-smoke-tested; it corrupts Llama 3 8B and Gemma 12B FA output even though Bonsai 8B is fine. See "Follow-up tested and rejected" above. Do not retry without a per-model-shape correctness check, which is exactly what this attempt already failed.
