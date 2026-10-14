@@ -887,3 +887,21 @@ a smarter static split still can't out-run a PCIe link with no bandwidth to spar
 evidence yet that a frequency-ranked split would actually reduce total bytes moved versus a
 layer-prefix split enough to matter at this bus's throughput. Telemetry now exists to test that claim
 properly if it's worth pursuing further; it wasn't tested this session.
+
+## Fully VRAM-resident small-active MoE — the best decode result on this machine
+
+Every earlier MoE result here was PCIe-bound because the expert set did not fit in 8 GiB. A MoE whose
+*whole* expert set fits reads only its active parameters per token and never touches PCIe. Tested with
+`llama-bench -ngl 99 -fa 0 -p 128 -n 128 -r 2` on the `bonsai2-vulkan-5600m` build (657685ac6), Vulkan0 only,
+no `--n-cpu-moe`:
+
+| Model | Quant | File | Active | pp128 | tg128 |
+|---|---|---|---|---|---|
+| OLMoE-1B-7B-0924-Instruct | Q4_K_M | 3.92 GiB | 1.7B | 68.8 | **112.7** |
+| LFM2.5-24B-A2B (unsloth UD) | IQ2_XXS | 6.95 GiB | ~2B | 25.2 | **35.7** |
+
+For scale: dense 8–9B Q4_K_M decodes at 20–27 tok/s, and the dense 27B ternary at 6.4–7.9. The 24B MoE is
+~5x the 27B dense at a similar file size. Caveats: IQ2_XXS quality is unmeasured (run a quality check before
+adopting), and prompt processing is weak (`mul_mat_id` batched path), so long prompts are the new bottleneck.
+Candidate next steps: quality-check LFM2.5 at IQ2_M / Q2_K_XL (7.0 / 7.5 GiB, tight for KV), and profile
+`mul_mat_id` prompt eval, which is the highest-value kernel target for MoE here.

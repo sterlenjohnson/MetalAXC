@@ -12,6 +12,7 @@ A local, on-device "Apple Intelligence"-style **conversational assistant** for I
 - **Start conversational** (chat, summarise, rewrite, answer over local docs). Agentic / system-aware features are later growth, **not** in the first slice.
 - **New project**: this repo stays the lean benchmark/inference foundation; the product is a separate project that builds on it.
 - Consult `CONTEXT.md` (backend, model, smoke test, redaction, and the Assistant glossary added for this effort).
+- Model research for the 5600M (dense/low-bit shortlist, VRAM budget, speculative-decoding lever): [engine/MODEL_RESEARCH_5600M.md](../../engine/MODEL_RESEARCH_5600M.md). Does **not** reopen ticket 01 — the MVP model stays Bonsai 8B; the 27B-class dense candidates there are post-MVP quality upgrades.
 - Skills every session should consult: `grilling`, `domain-modeling`, `research`, `prototype`.
 
 ## Decisions so far
