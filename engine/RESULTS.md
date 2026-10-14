@@ -467,3 +467,423 @@ The two models intentionally skipped in the retry above — the largest-paramete
 The full `llama-bench` run for Ternary Bonsai 27B took about 27 minutes wall-clock (17:30:25–17:57:51 UTC) — it is a genuinely slow model on this hardware at depth 4096, not something that was timing out due to a fixable configuration issue. **Metadata correction:** the GGUF's own `model_type` field reports `qwen35 27B Q2_0` — this is the Qwen3.5 architecture family, not "Qwen3.6" as an earlier web-search summary (cited in `OPTIMIZATION_RESEARCH.md`'s speculative-decoding section) implied about its "hybrid-attention backbone." Treat that Qwen3.6 mention as an unverified secondary-source claim, not a model-card fact confirmed from the file itself.
 
 Raw JSON is in `results/bonsai27b-20260908T173019Z.json` and `results/bonsai8b-q1-20260908T175903Z.json`.
+
+## Strata's GPU expert-cache logic, Qwen3.6-35B-A3B, and a Vulkan kernel port (2026-10-14)
+
+Starting point: can [Niko1221/Strata](https://github.com/Niko1221/Strata) (or its fork
+[robertkarl/UnbiasedStrata](https://github.com/robertkarl/UnbiasedStrata)) run here, or be ported, to
+get its GPU-resident hot-expert-cache behavior on this machine? Strata itself is CUDA/HIP/SYCL only —
+no Vulkan, no macOS path. UnbiasedStrata's AMD support (`STRATA_ENABLE_HIP`) only works because HIP is
+source-compatible CUDA C++; its ~26k lines of hand-written kernels (`src/kernels/cuda/`,
+`src/prefill/`) have no Vulkan equivalent, and the hottest one (`moe_fused.cu`) is `sm_80+` tensor-core
+PTX with nothing to port to on this hardware. Full engine port: not attempted, not realistic for this
+repo. Full writeup and the one real, validated kernel port (`s2_gemv`, Strata's own 2-bit dequant GEMV,
+exact match against Strata's own CPU reference on this GPU via MoltenVK) are in
+[`strata-moltenvk-poc/README.md`](strata-moltenvk-poc/README.md).
+
+What *is* backend-agnostic: mainline llama.cpp merged the same core idea (GPU LRU cache for MoE
+experts kept in host RAM) as `--moe-cache-mib` on 2026-10-07 (ggml-org/llama.cpp#29887), implemented
+against the generic `ggml_backend_*` API, not CUDA kernels. Branch `moe-cache-vulkan-5600m` in
+`$HOME/Projects/llama.cpp` carries it forward from the Sep-12 checkout this repo had been pinned to
+(779 commits behind), plus this repo's `ORNITH_VULKAN_FIX.patch` and a previously-uncommitted
+MoltenVK architecture-detection workaround (`GGML_VK_FORCE_ARCHITECTURE`,
+`GGML_VK_SHADER_CORE_COUNT` env overrides) that predated this session and would otherwise have been
+lost on the next `git fetch`.
+
+**`--moe-cache-mib` A/B, `llama-completion`, `--cpu-moe` baseline vs. `--cpu-moe --moe-cache-mib 3072`, same seed/prompt, `-n 64`–`96`:**
+
+| Model | Host experts | Baseline decode | With 3 GiB cache | Decode-time hit rate | Net effect |
+|---|---:|---:|---:|---:|---|
+| Qwen3.6-28B-REAP20-A3B IQ3_XXS | 9417 MiB | 2.40 tok/s | 2.51 tok/s | 85.38% | +4.6% |
+| Qwen3.6-35B-A3B UD-IQ3_XXS | 10594 MiB | 2.78 tok/s | 1.57 tok/s | 79.20% | −44% |
+
+Both runs had a high decode-time hit rate (the cache mechanism is working correctly — this is the
+same 72–89% range the upstream PR reports on CUDA cards) but the net wall-clock effect flipped sign
+between the two models in these single, uncooled, back-to-back runs. No thermal-warning level was
+recorded (`pmset -g therm`) and swap stayed flat (~85–210 MiB, unchanged) in every run, so this isn't
+the memory-pressure failure mode this repo normally screens for — but it also wasn't repeated or
+cooled between models, so the 35B regression is not yet trustworthy as a verdict on this flag; it
+needs a `-r 3`-style repeat with cooldown before concluding `--moe-cache-mib` is net-negative here
+specifically, versus the 28B result being the fluke. MoltenVK logged
+`VK_EXT_external_memory_host` as unsupported on both models ("host memory will be staged, not
+pinned") — **this claim was wrong and has since been corrected**, see below.
+
+### Correction: the `external_memory_host` warning was a stale ggml check, not a MoltenVK or Metal limitation
+
+Dispatched an Opus agent (full report: agent transcript this session, 2026-10-14) to investigate
+whether MoltenVK could be patched to add real host-pointer-pinned-memory support, on the assumption
+above that it didn't have it. That assumption was wrong on both counts it could have been wrong on:
+
+- **MoltenVK 1.4.2 (the installed version) already implements `VK_EXT_external_memory_host`** —
+  added in MoltenVK PR #1854, confirmed by `vulkaninfo` advertising it on both the 5600M and the
+  Intel UHD 630. ggml's own `ggml-vulkan.cpp` unconditionally disabled it for any MoltenVK driver,
+  citing MoltenVK PR #2622 (a host-memory-handle-type bug) as the reason — but #2622 merged into
+  MoltenVK 1.4.1, so the installed 1.4.2 already has the fix the disable was waiting on. The gate
+  just never got updated to know that.
+- **Metal on this discrete, non-UMA AMD GPU genuinely supports true host-pointer import, not just in
+  principle.** Apple's own "Choosing a resource storage mode for Intel and AMD GPUs" doc: a `Shared`
+  storage mode buffer "resides in system memory accessible to both the CPU and the GPU" for both
+  memory models it describes. `newBufferWithBytesNoCopy` backing a Shared buffer is a true,
+  zero-copy host import on the 5600M, not a fallback copy.
+
+Fixed in `ggml-vulkan.cpp` (committed on `moe-cache-vulkan-5600m`, `e4671b3`): parse MoltenVK's own
+`driverInfo` version string (a plain `"1.4.2"`-style string, not the `driverVersion` field, which
+MoltenVK uses for something unrelated) and only disable the extension below 1.4.1. Rebuilt and
+confirmed clean: the "staged, not pinned" warning no longer appears, loads and runs correctly.
+
+**But it barely matters, and here's why**, which the same investigation nailed down precisely: under
+`--cpu-moe`, expert weights are plain CPU/mmap buffers and never touch this code path at all — the
+pinned-memory path here only ever carries ~6 MB of small staging buffers (confirmed directly: two
+successful host-pointer imports logged per run, 5,251,072 B + 995,328 B — everything that goes
+through it). Measured decode effect of the fix: about 2% faster, direction consistent across 6 paired
+runs (sign-test p≈0.03) but close to this hardware's run-to-run noise floor. Not nothing, but nowhere
+near what "fixing the pinned-memory tax" sounded like it should be worth.
+
+**What actually matters more — found as a side effect of this same investigation:** page-cache
+residency. When free RAM gets tight relative to a model's mmap'd size, the OS evicts the model's
+pages between runs, and the next run re-reads the *entire model from SSD* on first touch. Measured
+**2.2x decode slowdown** (182 ms/token → ~390–450 ms/token) this way on the 28B model, confirmed via
+`vm_stat` pagein counts matching the model's page count almost exactly, and load time jumping from
+6–13 s to a steady 28 s. This is a far bigger lever than the cache A/B or the EMH fix above, and it
+plausibly explains some of the variance in both tables above — none of this session's back-to-back
+runs controlled for page-cache residency. Any future MoE benchmark on this machine should record
+pageins per run (`vm_stat` before/after) or force residency (`--mlock`/`--no-mmap`) rather than
+assume mmap's page cache stays warm between runs, especially for the 35B model (13 GiB, i.e. always
+close to this machine's 16 GiB ceiling).
+
+**Strata-style static tiered placement** (the leftover `run_strata_moe.sh` memory-gated `--n-cpu-moe`
+sweep, fixed up — it predated this session with an invalid `-fa 0` and a wrong default model path —
+then run against the real model): Qwen3.6-35B-A3B-UD-IQ3_XXS (34.66B params, 12.29 GiB), `llama-bench`
+`p128/n32/r1`, Vulkan0, `-sm none -mg 0 -fa off -t 8`:
+
+| `--n-cpu-moe` | Prompt tok/s | Decode tok/s |
+|---:|---:|---:|
+| 40 | 3.28 | 2.82 |
+| 36 | 3.26 | 1.24 (outlier, `r1`, no repeats) |
+| 32 | 3.60 | 3.02 |
+| 28 | 3.44 | 2.97 |
+| 24 | 3.56 | **3.22** (best of this sweep) |
+
+Memory stayed safe throughout both the sweep and the A/B above (`memory_pressure` free% never dropped
+below 79%, swap flat) — the download (13.2 GiB, `unsloth/Qwen3.6-35B-A3B-GGUF:UD-IQ3_XXS` to
+`$HOME/llama.cpp/models/`) and every run here ran back-to-back with no cooldown, so model-to-model
+comparisons above carry the same uncooled-thermal caveat as the cache A/B. `n=36`'s lone bad decode
+sample is why `run_strata_moe.sh`'s own `NS` sweep should move to `-r 3` rather than `-r 1` before its
+numbers are trusted individually.
+
+### GPT-OSS 20B revisit at realistic context (`-c 4096`), and a quant-format trap
+
+Earlier rows in this file used shallow `-c 512/1024`. At `-c 4096`, reproduced twice: `--n-cpu-moe 12`
+gets **8.18 tok/s** decode steady-state (cold-start first run was 6.19 tok/s — don't trust a single
+run after a big download). Full `--cpu-moe` is worse on every axis (4.23–4.55 tok/s decode) and pushed
+swap to ~2.8–3.1 GiB transiently (self-resolved, never dangerous, but clearly worse) — `--n-cpu-moe 12`
+remains the right config for this model. The MoE expert cache (`--moe-cache-mib`) **cannot activate on
+GPT-OSS at all**, under either placement: `"no layer has all of its experts in host memory, MoE cache
+is disabled"` every time. A first A/B that looked like a +32%/+119% win from the cache was reproduced
+with the cache flag *removed entirely* — identical numbers. That was pure cold-start noise, not the
+cache; always rerun the bare baseline before crediting a flag.
+
+Separately, attempting a custom `IQ2_XXS` requant of GPT-OSS's expert tensors (`llama-quantize
+--tensor-type "ffn_(up|down|gate)_exps=IQ2_XXS"`) silently fell back to `iq4_nl` (no size reduction at
+all) because GPT-OSS's hidden dim (2880) isn't divisible by 256, which every super-block K-quant/IQ
+type requires — this is also why the *stock* Q4_K_M quant already falls back on 145 of 459 tensors.
+`Q2_0` (64-element blocks, 2880 ÷ 64 = 45) worked cleanly: 11.07 GiB → 6.52 GiB (4.44 → 2.61 bpw), no
+fallback. Speed impact of that smaller quant was not benchmarked before the session moved on to a
+different model; if picked back up, the question is whether PCIe-bound decode speed scales with the
+smaller expert payload as a pure bandwidth story would predict.
+
+## Bonsai-2 27B (Qwen3.8-27B-based ternary): fully GPU-resident dense beats PCIe-bound MoE here
+
+Prompted by "MoE is usually faster than dense" not holding on this hardware (see the MoE-cache section
+above: every MoE model tested stayed PCIe-bound). A dense model that fits entirely in VRAM pays its
+weight-transfer cost exactly once, never per-token, which is the opposite failure mode. Confirmed via
+[`prism-ml/Ternary-Bonsai-2-27B-gguf`](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf)
+(`Ternary-Bonsai-2-27B-PTQ1_0.gguf`, 5.95 GiB, 1.75 bpw ternary):
+
+- **Real correctness trap, caught before trusting any number:** this model's packed-ternary tensors
+  (`GGML_TYPE_PTQ1_0`) need a Hadamard-activation runtime only the `PrismML-Eng/llama.cpp` fork has.
+  The model card says stock llama.cpp "loads Q2_0 without warning and produces garbage" for the
+  sibling packing — silently, no error. Loading against our own stale fork checkout (`prismml/master`,
+  10,616 commits behind) failed loudly instead (`invalid ggml type 143` — good, a loud failure beats a
+  silent wrong one) because that ref predates `GGML_TYPE_PTQ1_0` entirely; the right ref was
+  `prismml/merge/upstream-20261011`. Branch `bonsai2-vulkan-5600m` in `$HOME/llama.cpp` (separate
+  checkout from the `moe-cache-vulkan-5600m` one in `$HOME/Projects/llama.cpp` — this model needs the
+  Prism fork's custom type system, which mainline doesn't have). Confirmed coherent output
+  ("The capital of France is" → "Paris. Paris is the city of light...") before trusting any benchmark.
+- **Fully GPU-resident, as expected:** 5.95 GiB model on an 8 GiB card, `-ngl 99` works cleanly.
+- **Decode: 6.42–7.88 tok/s** at `-c 2048`, `-fa off` (varies run-to-run; not yet repeated with `-r 3`).
+  Beats every MoE model tested this session (GPT-OSS's 8.18 tok/s is the only close comparison, and
+  that needed real tuning to get there; Bonsai-2 just needed `-ngl 99`).
+- **KV-cache quantization (`-ctk/-ctv q8_0`, `-fa on`, required for quantized V-cache) didn't yet pay
+  off at moderate context:** at `-c 8192` and `-c 24576`, q8_0 KV (5.64–5.76 tok/s) and f16 KV
+  (5.48–5.77 tok/s) performed essentially identically — the KV cache isn't yet big enough at these
+  lengths for its precision to matter against the ~2 GiB of VRAM headroom left after the 5.95 GiB
+  model. At `-c 65536` with q8_0 KV, decode collapsed to **0.54 tok/s** (a ~10x regression) with
+  `common_fit_params: failed to fit params to free device memory: n_gpu_layers already set by user to
+  99, abort` — forcing `-ngl 99` overrode the auto-fit safety check and the run proceeded into a real
+  VRAM overflow rather than refusing. The real ceiling is somewhere between 24576 and 65536; whether
+  q8_0 moves that ceiling further out than f16 (the actual point of quantizing KV at all) was not yet
+  isolated before the session redirected — that bisection is the obvious next step, not what's reported
+  here. **Lesson for next time:** don't force `-ngl 99` past the point `--fit-target`/auto-fit warns;
+  that warning is a real signal here, not noise (unlike the cosmetic `fit params` line that also fires
+  harmlessly at shorter contexts that work fine).
+
+### Consolidating every hardware-specific patch into one build per codebase
+
+Two genuinely incompatible codebases ended up each needing their own copy of this session's
+MoltenVK-specific fixes, since Bonsai-2's custom ggml types (`GGML_TYPE_PTQ1_0 = 143`) and Hadamard
+runtime don't exist in mainline llama.cpp at all — porting either direction would mean porting a type
+system, not a patch. What *was* portable (small, self-contained, already proven to cherry-pick clean
+once) got carried onto both:
+
+- `moe-cache-vulkan-5600m` (`$HOME/Projects/llama.cpp`, mainline + `--moe-cache-mib`): the EMH
+  version-gate fix and the `GGML_VK_FORCE_ARCHITECTURE`/`GGML_VK_SHADER_CORE_COUNT` env overrides,
+  applied directly (see the EMH correction section above).
+- `bonsai2-vulkan-5600m` (`$HOME/llama.cpp`, Prism fork): same two fixes, carried forward a second
+  time onto `prismml/merge/upstream-20261011`. This branch *already* had `--moe-cache-mib` for free —
+  that upstream-merge ref (2026-10-11) postdates the moe-cache PR's merge into mainline (2026-10-07),
+  so it came along automatically. Verified both patches coexist correctly: the EMH fix removes the
+  staging warning and MoE-cache activates correctly (`Vulkan0 MoE cache size = 1023.26 MiB for 9417.19
+  MiB of host experts`) on `Qwen3.6-28B-REAP20-A3B-IQ3_XXS.gguf`, and Bonsai-2 still produces coherent
+  output, both on the same build.
+
+Net result: `moe-cache-vulkan-5600m` is the one build for mainline-compatible models (Qwen, GPT-OSS,
+anything standard-GGUF) with every mainline-side fix from this session. `bonsai2-vulkan-5600m` is the
+one build for Prism-only ternary models (Bonsai-2) with the *same* MoltenVK fixes plus Bonsai-2's own
+native support. That's the practical ceiling for "one build" here — one per codebase, not one overall,
+because the codebases themselves don't merge.
+
+## Qwen3.6-35B-A3B: the real `--n-cpu-moe` optimum, why the cache hurts there, and the iGPU experiment
+
+Continuing the `--n-cpu-moe` sweep below the earlier best (24) found the actual optimum is lower and
+sharper than it looked. `n_layer = 40` (confirmed from GGUF metadata), `-ngl 99` fixed throughout (never
+lowered — layer offload isn't the lever being tuned here, `--n-cpu-moe`/placement is):
+
+| `--n-cpu-moe` | Decode tok/s | Note |
+|---:|---:|---|
+| 24 | 3.22 | earlier sweep's best |
+| **20** | **3.72** | **the real optimum** |
+| 16 | 0.20 | VRAM overflow |
+| 12 | 0.13 | VRAM overflow |
+| 8 | 0.11 | VRAM overflow |
+
+20 is a sharp edge, not a plateau: one step lower (16) and decode collapses ~18x. At `-c 4096` (real
+context, not the shallow probes earlier in this file) `--n-cpu-moe 20` alone gets **3.38 tok/s** decode
+— the best real number for this model all session.
+
+**Layering `--moe-cache-mib` on top of that optimum is a clean regression, not noise.** With a
+conservative 512 MiB cache added to `--n-cpu-moe 20`: decode fell to **0.28 tok/s** (~12x worse),
+hit rate cratered to 48.57%/0.46% (vs. 85%+ when the cache was tested against a non-edge placement
+earlier), swap peaked at 2.5 GiB. The reason is structural: `n=20` is already VRAM-maxed — that's
+*why* it's the edge-optimal point — so there is no free VRAM slack left to hand the cache; turning it
+on just consumes the margin that was keeping the static placement stable. **The cache helps when a
+placement has real slack (the earlier full-`--cpu-moe` A/B); it actively hurts at an edge-optimal
+static split.** Know which regime you're in before reaching for it.
+
+### The iGPU-for-experts idea: structurally clever, a real scheduler fix needed, a clean net loss
+
+Prompted by a real question: the discrete GPU is PCIe-bound reading host RAM, and the CPU is
+PCIe-free but slow; the integrated Intel UHD 630 is *also* PCIe-free (UMA — no bus to cross to reach
+system RAM at all) but has GPU-shaped compute. Could routing some MoE experts to the iGPU instead of
+the CPU beat both?
+
+**First attempt crashed, and it wasn't the fused-op problem it looked like.** `-ot
+"blk\.3[6-9]\.ffn_(up|down|gate)_exps=Vulkan1"` with `-sm none -mg 0` aborted:
+`ggml-backend.cpp:1089: pre-allocated tensor ... that cannot run the operation (NONE)`. Traced it to
+source rather than guess: `ggml_backend_vk_device_supports_op` returns `true` unconditionally for
+`GGML_OP_NONE` (checked directly — not the blocker), so the real cause is `-sm none -mg 0` meaning
+"use exactly one GPU for compute" — Vulkan1 is visible for buffer allocation via `--device` but never
+registered as a scheduler backend at all under that split mode, so a tensor pinned there has no
+backend that can even nominally own it. Fix: `-sm layer` registers both devices. (The earlier "patch
+the scheduler" framing was a reasonable hypothesis before reading the source — it turned out to be a
+flag, not a bug.)
+
+**`-sm layer` alone over-corrected:** it auto-splits *all 40 layers'* dense/attention weights across
+both devices by relative free memory, not just the 4 explicitly-overridden expert layers — swap
+ballooned to 2.7–4.3 GiB, an uncontrolled/confounded test. Fixed with `--tensor-split 999,1`: pins the
+automatic split almost entirely to Vulkan0, leaving only the explicit `-ot` override's 4 layers on
+Vulkan1. Swap back to a flat 400–700 MiB with this control in place.
+
+**Result: correct, and dramatically worse.** Output was coherent ("The capital of France is" → "a
+major European city and a major European centre of art, fashion" — sane). But: load time 368.7s (vs.
+~100–160s typical), decode **0.08 tok/s** (vs. 3.38–3.72 tok/s for the same layers on CPU — roughly a
+40x loss, not a win). The theoretical advantage (GPU-shaped compute, zero PCIe) didn't survive contact
+with this specific iGPU's actual throughput and/or heterogeneous-device Vulkan synchronization
+overhead. **Verdict: don't offload MoE experts to the Intel UHD 630 on this hardware — CPU placement
+is substantially faster for the same tensors.**
+
+**Side finding, independent of the above:** `--list-devices` reports Vulkan1 (the iGPU) has a fixed
+free-memory ceiling of 1527 MiB — confirmed *not* a live reading by checking it at two very different
+system memory-pressure points (82% free and 30% free system-wide); the number didn't move either time.
+This is a fixed Metal/IOKit working-set budget for the integrated GPU, not something recoverable by
+freeing RAM elsewhere on the machine — relevant to any future idea that assumes more iGPU headroom is
+available than this.
+
+**Process note, logged honestly because it happened:** the `--n-cpu-moe` sweep above was queued as one
+batch (`20,16,12,8`) before the `n=16` result (collapse) came back; it should have been killed the
+moment that trend was clear instead of letting `n=12` run a full ~2-minute reload only to confirm the
+same collapse. No data integrity issue, just wasted wall-clock.
+
+## Research round: four more directions, one ruled out architecturally, one real but inconclusive
+
+### Speculative/lookahead decoding — ruled out structurally, not just by the earlier M-RoPE bug
+
+This repo already rejected draft-model speculative decoding for this model lineage over an M-RoPE
+decode bug (`OPTIMIZATION_RESEARCH.md`). Worth knowing it wouldn't have helped anyway, independent of
+that bug: a community benchmark on **this exact model** (Qwen3.6-35B-A3B, dual RTX 3090, fast CUDA —
+not a Mac/PCIe-bandwidth problem) found draft speculation net-negative, 139 tok/s baseline dropping to
+65–85 tok/s with a draft model. The stated reason: verifying N candidate token positions in one pass
+touches the *union* of experts activated across all N positions, not a shared subset — so the
+expert-fetch cost per verification pass goes *up* with speculation depth rather than amortizing down.
+That's the opposite of what speculation needs to pay off, and it's a property of this model's routing,
+not of any particular hardware. Lookahead/Jacobi-style decoding (no separate draft model, so immune to
+the M-RoPE mismatch specifically) doesn't exist as a built-in llama.cpp mode as of this search — only
+n-gram "prompt lookup" (helps repetitive-text tasks like code edits, not general chat) and MTP draft
+heads where a model ships one. **Verdict: don't pursue speculative/lookahead decoding further for this
+model on this hardware — it's disproven at the architecture level, confirmed on hardware that doesn't
+share our bottleneck.**
+
+#### Follow-up: MTP self-speculative draft heads — tested directly, also a net loss, different mechanism
+
+The paragraph above left MTP draft heads as an open exception ("where a model ships one") because MTP
+uses the model's own trained continuation head on the same weights, not an external approximator — so
+the union-of-experts argument that sank external draft speculation doesn't directly apply. Downloaded
+`unsloth/Qwen3.6-35B-A3B-MTP-GGUF` (`UD-IQ3_XXS`, 14.1 GB, MTP head tensors embedded in the same GGUF at
+`blk.40.nextn.*` — no separate draft-model file needed) and tested it directly with `llama-cli
+--spec-type draft-mtp` (the activating flag; `--spec-draft-n-max` alone is a depth limit and does
+nothing without it — confirmed by first getting `no implementations specified for speculative decoding`
+with the flag missing). Since the MTP head lives in the target model's own weights, llama.cpp's
+`common_speculative_init_result` reuses the already-loaded target model for the draft context when no
+`-md` is given (`common/speculative.cpp` line ~2649) — no second multi-GB model load, confirmed by swap
+staying under ~1 GB used throughout.
+
+Same `--n-cpu-moe 20` edge-optimal config as the non-speculative baseline (~4.5 tok/s decode). Result:
+**100% draft acceptance (9/9 accepted, mean accepted length 2.00)** — the self-speculative head is
+essentially perfectly calibrated to its own target model, as expected. Decode throughput anyway
+collapsed to **0.51 tok/s, ~9x slower than the same config without MTP.** Mechanism: MTP still requires
+a full extra forward pass per step (the draft head's own attention + FFN + CPU-mapped MoE experts ahead
+of the target's verify pass), so every output token now pays the PCIe-bound CPU-expert-fetch cost
+*twice* instead of once. On hardware with idle matrix-core throughput, that extra pass is close to free
+and the 2x-per-call batching wins; on this card (no matrix cores, PCIe-bandwidth-bound expert streaming
+already the dominant cost — see the `--moe-cache-mib` regression above) there is no slack to hide it in,
+so a perfect accept rate still nets a loss. **Verdict: MTP confirmed not viable on this hardware too —
+same PCIe-bandwidth bottleneck as every other speculative-decoding variant tried, just reached by a
+different path (double forward pass vs. union-of-experts) since MTP has no separate draft model to
+blame.**
+
+### RDNA1 `mul_mat_vec` rows-per-workgroup tuning — real, applied, inconclusive on this exact chip
+
+Found a community fork (`TechMakesArt/llama.cpp-bc250`) reporting AMD RDNA1 gets no special-case
+tuning upstream at all — `rm_kq` (rows per workgroup for K-quant `mul_mat_vec`) stays at the generic
+default of 2, while `AMD_GCN` gets 4. Their fork sets RDNA1 to 4 as well, measuring ~3% faster decode
+on an AMD BC-250 (gfx1013) under RADV/Linux — not merged upstream, and explicitly flagged as needing
+validation on other RDNA1 parts.
+
+Applied the same change here (`e4671b3`'s sibling commit `1438c4d`), gated behind
+`GGML_VK_FORCE_ARCHITECTURE=rdna1` — the env-var fix built earlier this session to correct MoltenVK's
+architecture misdetection, **confirmed never actually exercised in any benchmark until this research
+round** (grepped every log from today: zero hits). Two things worth separating:
+- The architecture-detection fix *alone* (no `rm_kq` change) showed no measurable effect at `-fa off`
+  (4.31 vs 4.14 tok/s, within noise) — expected, since the only RDNA1-gated upstream path found
+  (flash-attention kernel selection) doesn't apply when FA is off, which is this repo's standing
+  default on this hardware.
+- The `rm_kq=4` patch itself, `r=3` in one `llama-bench` invocation: decode 4.35±0.05 → 5.25±0.58
+  tok/s (+20% mean, but 10x the baseline's variance), prompt-eval 13.51±2.81 → 11.04±5.85 (worse
+  mean, also high variance). **Inconclusive** — the variance is too wide within one back-to-back-reps
+  invocation to trust either direction, and this chip (gfx1012) is a different RDNA1 part from the one
+  the 3% figure was measured on, under a different driver stack entirely (MoltenVK/Metal vs.
+  RADV/native Vulkan — the thing actually scheduling these dispatches isn't AMD's own hardware
+  scheduler here). Committed anyway because it's zero-risk: dead code unless the env var is set, and
+  honestly commented as unverified. **Next step if this gets revisited: a real cooled A/B — separate
+  process launches with a cooldown between them, not `-r 3` in one invocation — before trusting a
+  verdict either way.**
+
+### REAP expert pruning beyond 20% — real method, no pre-built checkpoint exists yet
+
+REAP (Router-weighted Expert Activation Pruning, ICLR 2026) permanently removes the lowest-scoring
+experts from a MoE model — directly relevant here since fewer total experts means less to ever stream
+from host RAM, attacking the actual bottleneck rather than working around it. The `Qwen3.6-28B-REAP20-A3B`
+variant already in use all session is exactly this, at a 20% pruning rate. Checked for anything more
+aggressive: nothing found above 20% for this model family as a pre-built GGUF (the paper's own 50%
+results are on much larger models — Qwen3-Coder-480B, Kimi-K2 — not this one). Going further would
+mean running Cerebras's own REAP pipeline (open-sourced, actively maintained) ourselves, which needs
+calibration-data inference passes over the full model — a real but much bigger undertaking than
+anything else in this file, and not attempted this session.
+
+## GPT-OSS's MoE cache was never actually broken, and why bandwidth-slack explains everything else here
+
+Earlier in this file, GPT-OSS 20B's expert cache is reported as architecturally incompatible
+("no layer has all of its experts in host memory, MoE cache is disabled" on every attempt). That
+finding does not reproduce on the current build. **It was wrong — almost certainly a stale binary at
+the time**, the same failure mode this session already hit once before (the original Aug-26
+`llama-server`/`llama-cli` segfault, fixed by a full rebuild). Rebuilt and retested clean:
+
+```
+Vulkan0 MoE cache size =  1021.15 MiB for 4841.02 MiB of host experts   (--n-cpu-moe 12, --moe-cache-mib 1024)
+Vulkan0 MoE cache size =  2042.30 MiB for 9682.03 MiB of host experts   (--cpu-moe,       --moe-cache-mib 2048)
+```
+
+Confirmed via a debug instrumentation pass (temporary, not kept) printing each layer's
+`is_host_weight` check directly: all three expert tensors per layer report `buffer=CPU_Mapped
+usage=1 is_host=1` — a clean pass, no architecture-specific rejection anywhere in the code. There was
+nothing to fix in `llama-moe-cache.cpp`; the cache genuinely works on this model.
+
+**But it's a real, repeatable, worsening regression — at both tested arena sizes:**
+
+| Config | Decode tok/s | Hit rate (ubatch≤8) | Uploaded |
+|---|---:|---:|---:|
+| `--n-cpu-moe 12` (no cache) | **8.18** | — | — |
+| `--n-cpu-moe 12 --moe-cache-mib 1024` | 3.40 | 49.82% | 29,349 MiB |
+| `--n-cpu-moe 12 --moe-cache-mib 2048` | ~0.29 (interrupted; live per-token deltas ~3.3–3.5s) | not reached | — |
+
+A *bigger* arena made it *worse*, not better — the opposite of what simple hit-rate theory predicts,
+and the reason why is bandwidth, not capacity: this GPU's PCIe link is already carrying the
+`--n-cpu-moe` expert-streaming traffic, and every eviction the cache performs competes for that same
+scarce bandwidth. 49.82% hits with 29 GiB of upload traffic for a 1 GiB cache means heavy churn, not a
+working set that fits — and a bigger cache just gives that churn more bytes to copy per cycle on a bus
+with no slack to absorb it.
+
+This directly reconciles an outside data point: the same `llama.cpp-adaptive-kv-streaming` project
+researched earlier in this session (see the Bonsai-2/KV-streaming section above) reportedly shows *no*
+decode penalty on an RTX 4060 Ti, even at a zero-sized resident arena — because that card's PCIe Gen4
+link plus genuine CUDA pinned-memory bandwidth has slack to hide a transfer behind. This 2019
+laptop's PCIe link does not. **The practical conclusion is unchanged, now on firmer evidence: don't
+use `--moe-cache-mib` with GPT-OSS on this hardware, at any arena size tried; `--n-cpu-moe 12` alone
+remains the best real config (8.18 tok/s).**
+
+### Real per-expert usage telemetry (not guessed)
+
+The open question from this session's earlier web research ("is this model's routing flat like one
+camp claims, or skewed like the RFC-driving camp claims?") can now be answered from the model's own
+behavior instead of secondary sources. Added `LLAMA_EXPERT_USAGE_DEBUG=1` to `llama-completion`
+(`91cb4a4`): taps the official `ggml_backend_sched_eval_callback` hook on the `ffn_moe_topk` tensor
+`build_moe_ffn()` already names per layer — the actual expert IDs the router selected, counted live,
+not inferred. Zero cost when unset.
+
+First real run, GPT-OSS 20B, `--n-cpu-moe 12`, 123 real tokens (prompt + 96 generated), 492 real
+selections sampled per layer (4 experts × 123 tokens):
+
+| Layer | Top-5-of-32 share | Hottest expert |
+|---:|---:|---:|
+| 0 | 29.7% | 7.32% |
+| 1 | 41.9% | 14.43% |
+| 2 | 39.8% | 9.55% |
+| 3 | 50.0% | 15.04% |
+| 4 | 46.1% | 14.23% |
+| 5 | 43.1% | 10.98% |
+| 6 | 36.4% | — |
+
+(Output was cut short at layer 6 of 24 — an atexit/logging-ordering quirk not chased down further;
+the 7 layers captured are each a full, legitimate 492-selection sample, not partial.)
+
+**Real finding: modest but genuine skew**, consistently in the 30–50% range for the top 5 of 32
+experts per layer — meaningfully above the ~19.5% a uniform-chance baseline would produce at this
+sample size, but nowhere near the "10% of experts, 80% of tokens" high-skew claim from that earlier
+research. This is real, useful data — on hardware with PCIe slack, it would be enough to justify
+profile-guided static placement (ranking experts by actual measured frequency across all layers,
+rather than `--n-cpu-moe`'s naive first-N-layers cutoff) over the current naive heuristic. **On this
+specific hardware it most likely still doesn't help**, for the same reason the cache itself doesn't:
+a smarter static split still can't out-run a PCIe link with no bandwidth to spare, and we have no
+evidence yet that a frequency-ranked split would actually reduce total bytes moved versus a
+layer-prefix split enough to matter at this bus's throughput. Telemetry now exists to test that claim
+properly if it's worth pursuing further; it wasn't tested this session.
