@@ -905,3 +905,31 @@ For scale: dense 8–9B Q4_K_M decodes at 20–27 tok/s, and the dense 27B terna
 adopting), and prompt processing is weak (`mul_mat_id` batched path), so long prompts are the new bottleneck.
 Candidate next steps: quality-check LFM2.5 at IQ2_M / Q2_K_XL (7.0 / 7.5 GiB, tight for KV), and profile
 `mul_mat_id` prompt eval, which is the highest-value kernel target for MoE here.
+
+## Forced integer-dot (MMQ) on MoltenVK — prompt processing +56–78% on Q4_K, decode unchanged
+
+MoltenVK advertises `VK_KHR_shader_integer_dot_product` and `shaderIntegerDotProduct: true`, but reports
+`integerDotProduct4x8BitPackedSignedAccelerated: false` (Metal exposes no packed dot4 on this AMD GPU), so
+ggml-vulkan turns off its integer-dot pipelines (`int dot: 0`). A new opt-in `GGML_VK_FORCE_INT_DOT=1`
+(branch `bonsai2-vulkan-5600m`, `ggml-vulkan.cpp`) skips that gate so the MMVQ/MMQ shaders are built and
+run with MoltenVK's emulated dot. All runs `-ngl 99 -fa 0`, thermally cooled (`CPU_Speed_Limit=100`),
+separate invocations. The earlier "pp is slower than decode" gap on this card is largely this missing path.
+
+| Model | Config | pp128 | tg |
+|---|---|---:|---:|
+| OLMoE-1B-7B Q4_K_M | baseline | 68.3 | 110.9 |
+| | `FORCE_INT_DOT=1` | 121.8 | 92.7 (MMVQ decode is slower) |
+| | `FORCE_INT_DOT=1 DISABLE_MMVQ=1` | **121.6** | **110.9** |
+| Ornith 1.0 9B Q4_K_M (throttled, relative only) | baseline | 13.8 | 9.6 |
+| | `FORCE_INT_DOT=1 DISABLE_MMVQ=1` | 21.6 | 9.7 |
+| LFM2.5-24B-A2B IQ2_XXS | baseline | 25.5 | 35.6 |
+| | `FORCE_INT_DOT=1 DISABLE_MMVQ=1` | 26.5 | 35.7 |
+
+Recommended setting: `GGML_VK_FORCE_INT_DOT=1 GGML_VK_DISABLE_MMVQ=1` (MMQ for prompts, original dequant mat-vec for decode).
+Correctness: OLMoE wikitext-2 perplexity, 4 chunks at ctx 512, 9.058 baseline vs 9.131 forced (+0.8%), the
+expected cost of quantizing activations to 8 bit. The gain is on Q4_K-class types; IQ2_XXS gains only ~4%.
+
+**Measurement hazard:** this machine throttles hard under sustained load (`CPU_Speed_Limit` fell to 20–27).
+Decode here is bound by CPU-side Vulkan dispatch, so a throttled CPU cut OLMoE decode from 111 to 10–20 tok/s with
+the same binary. Check `pmset -g therm` before trusting any number. Running several GPU jobs at once also drove
+swap to 7.6 GB and caused a Vulkan `ErrorDeviceLost`.
