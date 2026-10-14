@@ -1,0 +1,64 @@
+// s2_gemv.comp - Vulkan/GLSL port of UnbiasedStrata's src/kernels/cuda/s2_gemv.cu (s2_gemv_kernel).
+//
+// Same algorithm, same accumulation order, same block format (Strata's Q2_0: fp16 scale + 16 code
+// bytes = 64 weights, code {0,1,2,3} -> symbol {-1,0,+1,+2}, v = (code-1)*d). One invocation per
+// output row, naive dequant-on-the-fly, FP32 accumulation - the CUDA original's own "Phase 2 naive"
+// reference, not the tensor-core Phase-3 path (which needs sm_80 mma.sync with no Vulkan equivalent).
+//
+// Storage choices made for portability rather than raw speed, called out so they're not mistaken for
+// the CUDA kernel's own layout:
+//   - activations (`x`): float16_t via GL_EXT_shader_16bit_storage/float16 - a straight bit-for-bit
+//     reinterpretation of the fp16 patterns the CUDA kernel reads as uint16, no extension needed on
+//     either side beyond declaring the storage type.
+//   - weight codes (`codes`): exposed as uint32 words (4 packed bytes each) instead of uint8_t,
+//     because sub-byte/8-bit storage buffers need GL_EXT_shader_8bit_storage, which this driver does
+//     not need to support for this port. Byte extraction below reconstructs the exact same bytes.
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf     { float16_t x[]; };
+layout(set = 0, binding = 1) readonly buffer CodesBuf { uint codes[]; };   // 4 code-bytes per word
+layout(set = 0, binding = 2) readonly buffer ScalesBuf{ float scales[]; };
+layout(set = 0, binding = 3) writeonly buffer YBuf    { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint n_in;
+    uint n_out;
+} pc;
+
+const uint QK = 64u;
+const uint CODE_WORDS_PER_BLOCK = 4u; // 16 code bytes / 4 bytes-per-word
+
+void main() {
+    uint o = gl_GlobalInvocationID.x;
+    if (o >= pc.n_out) return;
+
+    uint nb = pc.n_in / QK;
+    uint base_word = o * nb * CODE_WORDS_PER_BLOCK;
+
+    float acc = 0.0;
+    for (uint b = 0u; b < nb; ++b) {
+        float d = scales[o * nb + b];
+        uint w0 = codes[base_word + b * CODE_WORDS_PER_BLOCK + 0u];
+        uint w1 = codes[base_word + b * CODE_WORDS_PER_BLOCK + 1u];
+        uint w2 = codes[base_word + b * CODE_WORDS_PER_BLOCK + 2u];
+        uint w3 = codes[base_word + b * CODE_WORDS_PER_BLOCK + 3u];
+
+        for (uint j = 0u; j < QK; ++j) {
+            uint byte_index = j >> 2u;         // 0..15, matches cb[j >> 2] in the CUDA kernel
+            uint word_index = byte_index >> 2u; // which of w0..w3
+            uint byte_in_word = byte_index & 3u;
+            uint word = (word_index == 0u) ? w0 : (word_index == 1u) ? w1 : (word_index == 2u) ? w2 : w3;
+            uint byte_val = (word >> (8u * byte_in_word)) & 0xFFu;
+            uint bit_offset = (j & 3u) * 2u;    // matches (j & 3) * 2 in the CUDA kernel
+            uint code = (byte_val >> bit_offset) & 0x3u;
+
+            float xv = float(x[b * QK + j]);
+            acc += float(int(code) - 1) * d * xv;
+        }
+    }
+    y[o] = acc;
+}

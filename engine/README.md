@@ -90,10 +90,26 @@ cd /tmp/llama.cpp
 cmake -S . -B build-vulkan -DCMAKE_BUILD_TYPE=Release \
   -DGGML_VULKAN=ON -DGGML_METAL=OFF \
   -DGGML_BLAS=ON -DGGML_BLAS_VENDOR=Apple \
-  -DGGML_NATIVE=ON -DLLAMA_BUILD_TESTS=OFF
+  -DGGML_NATIVE=ON -DLLAMA_BUILD_TESTS=OFF \
+  -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_UI=OFF
 cmake --build build-vulkan --config Release --parallel 8 \
-  --target llama-completion llama-bench
+  --target llama-completion llama-bench llama-server llama-cli llama-quantize
 ```
+
+**Trim every build on this hardware to `GGML_VULKAN=ON`, `GGML_METAL=OFF`, nothing else GPU-side.**
+The 5600M is RDNA1 (Navi 12); confirmed across this repo's own history (`BACKEND_RESEARCH.md`,
+`RESULTS.md`) that Vulkan/MoltenVK wins decisively over Metal (correctness bug, see above) and that
+CUDA/HIP/SYCL/OpenCL/WebGPU/RPC are all irrelevant here (no matching hardware/driver exists on this
+Mac for any of them — HIP/ROCm in particular was dropped by AMD for macOS entirely, so `STRATA_ENABLE_HIP`-style
+code paths some forks ship can never run here regardless of GPU generation). Those backend options
+already default to `OFF` and cost nothing to build when left alone — there is no backend-API fat left
+to cut on this machine beyond `GGML_METAL=OFF`, which is already the standing rule. The actual build-time
+fat is on the llama.cpp side, not the ggml backend side: `LLAMA_BUILD_EXAMPLES` pulls in ~16 unused example
+binaries (`speculative`, `training`, `diffusion`, …) and `LLAMA_BUILD_UI` triggers a full `npm ci` +
+SvelteKit build for a web UI this hardware's CLI-driven workflow never serves — that UI step was the
+single slowest line in every `cmake --build` log collected this session. Both flags are confirmed safe
+to leave off: `llama-completion`/`llama-server`/`llama-cli`/`llama-quantize`/`llama-bench` all build and
+run correctly without them, on both the mainline and Prism-fork checkouts (2026-10-14).
 
 With Homebrew MoltenVK, select the AMD device explicitly:
 
@@ -106,16 +122,26 @@ export LLAMA_COMPLETION=/tmp/llama.cpp/build-vulkan/bin/llama-completion
 For the official Prism ML branch, keep its Vulkan build separate from stock llama.cpp libraries:
 
 ```bash
-cd "$HOME/llama.cpp"              # official Prism `prism` branch
+cd "$HOME/llama.cpp"              # official Prism `prism` branch (or bonsai2-vulkan-5600m, the
+                                   # branch carrying this hardware's patch set forward onto the
+                                   # Prism fork -- see RESULTS.md's "one build per codebase" section)
 cmake -S . -B build-prism-vulkan -DCMAKE_BUILD_TYPE=Release \
   -DGGML_VULKAN=ON -DGGML_METAL=OFF \
   -DGGML_BLAS=ON -DGGML_BLAS_VENDOR=Apple \
   -DGGML_NATIVE=ON -DGGML_CCACHE=OFF \
   -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF \
-  -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_EXAMPLES=ON
+  -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_EXAMPLES=OFF \
+  -DLLAMA_BUILD_UI=OFF -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_APP=ON
 cmake --build build-prism-vulkan --parallel 8 \
-  --target llama-bench llama-completion llama-parallel llama-batched-bench
+  --target llama-bench llama-completion llama-server llama-cli llama-parallel llama-batched-bench
 ```
+
+(`LLAMA_BUILD_EXAMPLES=ON` appeared here in an earlier revision of this recipe — that was a mistake,
+not a requirement; nothing this repo uses lives under `examples/`, and leaving it off is what the
+rationale above is about. `LLAMA_BUILD_SERVER=ON`/`LLAMA_BUILD_APP=ON` need to be explicit here: on
+this fork's CMakeLists.txt they don't reliably default on even for a standalone build, which is why
+`llama-completion`/`llama-server`/`llama-cli` silently failed to appear in `bin/` the first time this
+was built this session.)
 
 To keep model weights and graph execution on the AMD Vulkan device rather than the default CPU-repack embedding buffer, add:
 
