@@ -1093,3 +1093,45 @@ LFM2.5-24B-A2B IQ2_XXS (~37 tok/s), with 3.3x the prefill of Ornith (55 tok/s) a
 It is not caused by today's patches: with int dot, subgroup arithmetic, `rm_kq=4` and the MoE tile selection each disabled in turn the value stays 27.25 (27.38 with int dot off, 27.38 with all four off). Either this
 Q6_K file is simply worse, or a Q6_K path in the stock backend misbehaves for this architecture; Ornith's Q6_K tensors give normal perplexity, which argues for the file. A second Q6_K file of the same model (for example `unsloth/LFM2.5-8B-A1B-GGUF`
 `UD-Q6_K`, 6.6 GiB) or a CPU reference run would settle it; the CPU run was skipped because a CPU model run once OOM-killed this machine. Recommendation stands: use Q5_K_M.
+
+## Where the performance goes: Metal vs MoltenVK vs the hardware ceiling (2026-10-15)
+
+Tools: `engine/bandwidth-probe/` (`metal_bw.swift` native Metal, `vk_bw.cpp` + `vk_bw.comp` the same kernel through MoltenVK, `metal_sustain.swift` a sustained roofline, and `with_gpu_stats.sh`, which samples the card's
+IOAccelerator counters (GPU activity %, memory clock as HBM2 data rate, core clock, board watts, temperature) once a second around any command).
+
+**Streaming read of 1 GiB, burst (best of workgroup/loads-in-flight grid):** native Metal 375-385 GB/s, MoltenVK 359-368 GB/s (about 4% lower). Workgroup size and loads in flight made almost no difference.
+**Per-dispatch cost (1000 tiny dispatches):** Metal 1.5 us with a barrier (0.5 without), MoltenVK 2.5 us either way. About 500 dispatches per token is therefore ~1-1.3 ms of a ~35 ms token (3-4%).
+**Sustained (8 s) streaming:** 340-344 GB/s at about 45 W, memory clock 1366-1408 MHz (spec peak is ~1500), core clock ~1110-1126 MHz. The card is already at its ~45-50 W limit with a trivial kernel.
+**Arithmetic per byte (dependent FMAs per float, 0 / 4 / 16 / 64):** 344 / 340 / 338 / 160 GB/s. Bandwidth holds up to about 4 FMA per byte and halves at 16 per byte; the core clock fell to 856 MHz at 16.
+
+Conclusion: neither Metal nor the MoltenVK translation limits streaming bandwidth (4%), and per-dispatch overhead is a few percent. The real matvec kernels reach 130-225 GB/s against a 340 GB/s sustained ceiling, so the
+shortfall is in the kernels' memory access and dequant work, the small ops around them, and the 45-50 W power limit. A faster translation layer has little to give; kernel work does.
+
+**llama.cpp's Metal backend vs Vulkan, same build, same models** (`-p 128 -n 32 -b 128 -ub 128 -r 2 -t 2 -fa 0`, Metal with `GGML_METAL_CONCURRENCY_DISABLE=1`; GPU counters averaged over samples where activity >= 50%):
+
+| Model | Backend | prefill tok/s | decode tok/s | mem clock | core clock | power |
+|---|---|---:|---:|---:|---:|---:|
+| OLMoE Q4_K_M | Vulkan | 182.2 | 91.4 | 1208 MHz | 913 MHz | 27 W |
+| OLMoE Q4_K_M | Metal | 11.8 | 6.8 | **645 MHz** | 1119 MHz | 23 W |
+| Ornith 9B Q4_K_M | Vulkan | 45.9 | 27.3 | 1087 MHz | 1074 MHz | 35.5 W |
+| Ornith 9B Q4_K_M | Metal | fails: command buffer status 5, "Internal Error" | | | | |
+
+Metal is 15x slower on prefill and 13x slower on decode on OLMoE, and the Qwen3.5-style Ornith model crashes the Metal command buffer. While the Metal run reports 81% GPU activity, the memory clock stays near its 645 MHz
+low state instead of ramping to ~1500, which caps it near 165 GB/s on its own. (The Vulkan counters average over short runs that include load and idle samples, so they understate steady-state clocks.) Verdict: leave Metal off.
+
+## Q8_0 vs Q4_K_M (2026-10-15)
+
+Vulkan, all of today's defaults, `-p 512 -n 128 -b 512 -ub 512 -r 3 -t 2 -fa 0`, GPU cooled to 60 C before each run, order Q4, Q8, Q8, Q4, with `with_gpu_stats.sh` sampling the card once a second (counters averaged over samples with activity >= 50%).
+Perplexity: wikitext-2, ctx 512, 6 chunks. The sampling costs CPU time, which depresses dispatch-bound decode (OLMoE decoded ~121 tok/s unsampled, 80-90 here); compare rows to each other, not to other tables.
+
+| Model | Quant | file | prefill | decode | PPL | mem clock | core clock | power | max temp |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Qwen3-4B (dense) | Q4_K_M | 2.32 GiB | 96.7, 97.1 | 45.1, 45.1 | 15.66 | 1259-1295 MHz | 1030 MHz | 39-40 W | 82-88 C |
+| Qwen3-4B (dense) | Q8_0 | 3.98 GiB | 89.4, 88.5 | 35.0, 34.5 | 13.33 | 1455 MHz | 985 MHz | 47 W | 94-96 C |
+| OLMoE (MoE) | Q4_K_M | 3.92 GiB | 238.7, 239.6 | 87.9, 90.0 | 8.65 | 1107-1121 MHz | 950 MHz | 33-36 W | 80-81 C |
+| OLMoE (MoE) | Q8_0 | 6.85 GiB | 167.7, 172.5 | 81.2, 80.0 | 8.52 | 1446 MHz | 1010 MHz | 43-44 W | 84-87 C |
+
+- Dense 4B: Q8_0 moves 1.71x the bytes for 23% less decode and 8% less prefill (about 148 GB/s of weights vs 112 for Q4_K_M; the memory clock sits at its 1455 MHz maximum). Purely bandwidth-bound, Q4 would be ~1.7x faster (~59 tok/s) rather than 1.30x, so K-quant dequantization costs roughly a quarter of its potential speed. Q8 buys a large quality gain here: Q4_K_M perplexity is 17.5% worse (15.66 vs 13.33).
+- OLMoE: Q8_0 is 9% slower on decode and 29% slower on prefill, with 1.75x the file size and only 1.5% better perplexity (8.52 vs 8.65). MoE decode is latency/dispatch-limited, so extra bytes cost little; the quality gain is also small.
+- Q8_0 runs the card hotter (94-96 C, 47 W: at the power limit) than Q4_K_M (82-88 C, 40 W).
+- Only two models and 6 chunks. Q8_0 does not fit for the 8-9B models (LFM2.5-8B-A1B 8.39 GiB, Ornith 9B ~9.5 GiB), so this comparison covers smaller models only.

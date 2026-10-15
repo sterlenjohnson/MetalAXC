@@ -1,0 +1,57 @@
+#version 450
+// vk_bw.comp - one source, three kernels selected at compile time (see build.sh):
+//   MODE_STREAM  : streaming-read bandwidth kernel (WG and U are specialization constants)
+//   MODE_FILL    : writes the deterministic pattern pat(i) into the 1 GiB buffer
+//   MODE_TRIVIAL : per-dispatch-overhead kernel, writes one uint
+//
+// The stream kernel XORs every loaded uvec4 into acc and writes the folded result to out[tid].
+// The host checks every out[tid] against a CPU-computed XOR of the pattern, so the loads are
+// both observable (cannot be eliminated) and verified to have actually happened.
+
+layout(local_size_x_id = 0) in;               // WG
+layout(constant_id = 1) const uint U = 1u;    // loads in flight per thread
+
+layout(push_constant) uniform PC { uint n; } pc; // element count (uvec4 units)
+
+#if defined(MODE_STREAM)
+layout(std430, set = 0, binding = 0) restrict readonly buffer Data { uvec4 data[]; };
+layout(std430, set = 0, binding = 1) restrict writeonly buffer Out { uint outv[]; };
+
+void main() {
+    const uint tid = gl_GlobalInvocationID.x;
+    const uint T = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    const uint n = pc.n;
+    uvec4 acc = uvec4(0u);
+    for (uint base = tid; base < n; base += T * U) {
+        for (uint k = 0u; k < U; ++k) {
+            const uint idx = base + k * T;
+            if (idx < n) acc ^= data[idx];
+        }
+    }
+    outv[tid] = acc.x ^ acc.y ^ acc.z ^ acc.w;
+}
+
+#elif defined(MODE_FILL)
+layout(std430, set = 0, binding = 0) restrict writeonly buffer Data { uvec4 data[]; };
+
+// Must match pat() in vk_bw.cpp.
+uvec4 pat(uint i) {
+    const uint x = i * 2654435761u;
+    return uvec4(x, x ^ (i >> 3), ~i, i * 40503u + 12345u);
+}
+
+void main() {
+    const uint T = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint i = gl_GlobalInvocationID.x; i < pc.n; i += T) data[i] = pat(i);
+}
+
+#elif defined(MODE_TRIVIAL)
+layout(std430, set = 0, binding = 1) restrict writeonly buffer Out { uint outv[]; };
+
+void main() {
+    if (gl_LocalInvocationIndex == 0u) outv[0] = pc.n;
+}
+
+#else
+#error "define MODE_STREAM, MODE_FILL or MODE_TRIVIAL"
+#endif

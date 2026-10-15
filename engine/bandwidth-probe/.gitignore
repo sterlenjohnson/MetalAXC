@@ -1,0 +1,7 @@
+metal_bw
+metal_sustain
+vk_bw
+*.spv
+gpu_stats/
+metal_stderr.txt
+vk_stderr.txt
