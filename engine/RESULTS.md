@@ -1058,3 +1058,19 @@ Fewer, larger submissions are slower (-5% at 1); the default is near the optimum
 MoltenVK settings on OLMoE (baseline 123.3-123.5): `MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS=0` 121.8 / 120.0 (slightly worse); `MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0` 124.6 / 124.4 (+0.9%, unverified on other models); 
 **`MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS=1` reads 500-503 tok/s, which is not real**: perplexity is 50304 (random output) against 9.1635, and 500 tok/s exceeds the card's bandwidth ceiling for this model. 
 It skips or corrupts the GPU work. A throughput number is only meaningful with a perplexity or output check beside it.
+
+## Requantizing the Q6_K output tensor (ornith-1.0-9B Q4_K_M, 2026-10-15)
+
+`output.weight` (4096 x 248320) is the largest single tensor: 795.7 MiB as Q6_K, about 15% of the file, read once per token. Requantized with
+`llama-quantize --allow-requantize --output-tensor-type <type> in.gguf out.gguf Q4_K_M 2`; only that tensor changed (666.9 MiB as Q5_K, 545.6 MiB as Q4_K; file 5357.9 -> 5229.1 / 5107.8 MiB).
+Files: `models/ornith-1.0-9b-Q4_K_M-outq5_K.gguf`, `-outq4_K.gguf` (not in the repo).
+
+| Output tensor | file | pp512 tok/s | tg96 tok/s | wikitext PPL (6 chunks, ctx 512) |
+|---|---:|---:|---:|---:|
+| Q6_K (original) | 5.23 GiB | 54.83, 54.95 | 28.34, 28.07 (mean 28.21) | 7.6215 |
+| Q5_K | 5.11 GiB | 54.93, 54.93 | 28.95, 28.69 (28.82, +2.2%) | 7.6462 (+0.32%) |
+| Q4_K | 4.99 GiB | 54.79, 54.75 | 29.01, 28.85 (28.93, +2.6%) | 7.6780 (+0.74%) |
+
+Order was orig, q5, q4, q4, q5, orig with the GPU cooled below 60 C before each run; frozen binary; `-ngl 99 -fa 0 -b 512 -ub 512 -r 3 -t 2`. Prefill is unchanged; decode gains match the
+expected saving (the tensor costs ~3.7 ms of a ~35 ms token). Q5_K is the better trade (+2.2% speed for +0.32% perplexity); Q4_K buys 0.4 points more speed for twice the quality cost. Caveats: one
+model, 6 wikitext chunks, and the new tensors were requantized from Q6_K, not from the original weights, so quantizing from the F16 source would likely lose less. Any model with a large vocabulary (Qwen 3.5 and Gemma 4 here) has this big output tensor.
