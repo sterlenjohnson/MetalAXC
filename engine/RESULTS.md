@@ -1135,3 +1135,26 @@ Perplexity: wikitext-2, ctx 512, 6 chunks. The sampling costs CPU time, which de
 - OLMoE: Q8_0 is 9% slower on decode and 29% slower on prefill, with 1.75x the file size and only 1.5% better perplexity (8.52 vs 8.65). MoE decode is latency/dispatch-limited, so extra bytes cost little; the quality gain is also small.
 - Q8_0 runs the card hotter (94-96 C, 47 W: at the power limit) than Q4_K_M (82-88 C, 40 W).
 - Only two models and 6 chunks. Q8_0 does not fit for the 8-9B models (LFM2.5-8B-A1B 8.39 GiB, Ornith 9B ~9.5 GiB), so this comparison covers smaller models only.
+
+## Standalone Q4_K and Q8_0 matvec probes: where the kernel ceiling is (2026-10-15)
+
+`engine/bandwidth-probe/qmv_metal.swift` (native Metal) and `qmv_vk.cpp` + `qmv_vk.comp` (Vulkan through MoltenVK) implement the same y = W x for ggml Q4_K (144-byte blocks) and Q8_0 (34-byte blocks), with a family of kernels
+(rows per workgroup, workgroup width, wide loads, shared-memory or subgroup reduction), checked against a CPU dequantizer, then timed as 10 back-to-back dispatches per command buffer over weight copies larger than any cache. Written by Opus agents; benchmarks run by me with
+`with_gpu_stats.sh`. During both runs the card sat at its limit: 49 W, core clock 686-809 MHz, memory clock ~1520 MHz data rate, up to 87-95 C.
+CSVs: `qmv_metal_result.csv`, `qmv_vk_result.csv`. Metal: 80 rows, all verified. Vulkan: 120 rows; the 9 Q4_K 2560x2560 rows for the A and B kernels were 0.3-0.6% off the reference on one near-zero row and are excluded below (a probable tolerance artifact, not proven).
+
+Best verified variant per shape, GB/s of weight traffic (sustained streaming ceiling on this card: ~340):
+
+| Format | Shape | native Metal | MoltenVK | llama.cpp in-graph |
+|---|---|---:|---:|---:|
+| Q4_K | 4096x4096 | 162 | **183** | ~130 (mid-size tensors) |
+| Q4_K | 12288x4096 | 172 | **211** | 186-195 (145-152 us) |
+| Q4_K | 248320x4096 | 141 | **162** | ~224 (q6_K output tensor) |
+| Q8_0 | 4096x4096 | 271 | **299** | n/a |
+| Q8_0 | 12288x4096 | 275 | **333** | n/a |
+
+Findings:
+1. **The translation layer is not the limit.** Through MoltenVK the best kernels are as fast as or faster than my native Metal kernels (+10-23% on the large shapes); the difference is the kernel design, not the API.
+2. **Q4_K is dequantization-bound at roughly 160-210 GB/s (50-62% of the ceiling).** No variant got past 211. llama.cpp's own Q4_K kernel already reaches 186-195 GB/s on the 12288x4096 tensor, within ~10% of the best variant here, which matches the unroll experiment (under 1% end to end). More memory-level tuning of the Q4_K matvec has little left; a cheaper dequant formulation is the only lever.
+3. **Q8_0 matvec reaches 270-333 GB/s, essentially the memory ceiling.** But whole-model Q8_0 decode on Qwen3-4B only moves ~148 GB/s of weights: weights 4.27 GB at ~300 GB/s would take ~14 ms per token, and a token takes ~29 ms (34.7 tok/s). About half of each token is spent outside the matvec kernels, in the small operations, attention and synchronization around them. That is the largest measured headroom left for dense decode, and it is not in the matrix kernels.
+4. Isolated dispatch costs 2.5 us in MoltenVK, but ~500 dependent dispatches per token would then cost only ~1.3 ms, so the in-graph cost per small operation (descriptor binding, push constants, full-pipeline barriers) must be several times the synthetic figure. This is unexplained and testable: compare per-token time against the sum of kernel times with `GGML_VK_PERF_LOGGER_CONCURRENT=1`.

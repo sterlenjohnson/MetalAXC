@@ -1,0 +1,310 @@
+#version 450
+// qmv_vk.comp - quantized matrix-vector multiply y = W x for ggml Q4_K / Q8_0 weights, float32 x/y.
+// One source, compiled by qmv_build.sh into 8 SPIR-V modules:
+//   -DFMT_Q4K | -DFMT_Q80       weight format
+//   -DFAM_A | -DFAM_B | -DFAM_C kernel family
+//   -DUSE_SG                    FAM_A only: subgroupAdd reduction (else shared-memory tree)
+//   -DUSE16                     16-bit storage loads (FAM_A both formats, FAM_B Q8_0), as llama.cpp does
+// Specialization constants: 0 = WG (workgroup size), 1 = R (rows per workgroup, FAM_A),
+// 2 = U (blocks in flight per lane, FAM_C).
+//
+// Families
+//   A "ggml-like": WG=32, R rows per workgroup, same lane->data mapping and load widths as
+//     llama.cpp mul_mat_vec_q4_k.comp / mul_mat_vec.comp (Q8_0, K_PER_ITER=8).
+//   B "wide": WG 64/128/256, one row per 32-lane subgroup, subgroupAdd. Q4_K: 8 lanes per block,
+//     32-bit loads. Q8_0: 4 lanes per block, 16-bit loads.
+//   C "vector-load": like B, Q4_K reads its block as uvec4 (header uvec4 + one qs uvec4 per lane),
+//     Q8_0 reads 32-bit words and reassembles the 2-byte-misaligned qs; fma accumulation; U blocks
+//     in flight (all loads of an iteration issued before any arithmetic).
+//
+// Layout (bytes, little endian):
+//   Q8_0 block (34 B, 32 weights): f16 d, int8 qs[32]
+//   Q4_K block (144 B, 256 weights): f16 d, f16 dmin, u8 scales[12], u8 qs[128]
+// Rows are contiguous: block (row, b) is block index row*nb + b.
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#if defined(USE_SG) || defined(FAM_B) || defined(FAM_C)
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#endif
+#if defined(USE16)
+#extension GL_EXT_shader_16bit_storage : require
+#endif
+
+layout(constant_id = 0) const uint WG = 32;
+layout(constant_id = 1) const uint R = 1;
+layout(constant_id = 2) const uint U = 1;
+layout(local_size_x_id = 0) in;
+
+layout(push_constant) uniform PC { uint M; uint K; uint nb; } pc;
+
+// Aliased views of the same weight buffer (binding 0), as llama.cpp does with data_a_packed16/32.
+layout(std430, set = 0, binding = 0) readonly buffer W32 { uint w32[]; };
+layout(std430, set = 0, binding = 0) readonly buffer W128 { uvec4 w128[]; };
+#if defined(USE16)
+layout(std430, set = 0, binding = 0) readonly buffer W16 { uint16_t w16[]; };
+#endif
+layout(std430, set = 0, binding = 1) readonly buffer X4 { vec4 x4[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Y { float y[]; };
+
+uint wg_linear() { return gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.y; }
+
+// --- dequant helpers -----------------------------------------------------------------------------
+vec4 lo4(uint w) { return vec4(w & 0xFu, (w >> 8) & 0xFu, (w >> 16) & 0xFu, (w >> 24) & 0xFu); }
+vec4 hi4(uint w) { return vec4((w >> 4) & 0xFu, (w >> 12) & 0xFu, (w >> 20) & 0xFu, w >> 28); }
+vec4 i8x4(uint w) {
+    const int s = int(w);
+    return vec4(bitfieldExtract(s, 0, 8), bitfieldExtract(s, 8, 8), bitfieldExtract(s, 16, 8),
+                bitfieldExtract(s, 24, 8));
+}
+float hsum(vec4 v) { return (v.x + v.y) + (v.z + v.w); }
+
+// Q4_K get_scale_min_k4 for the sub-block pair (2p, 2p+1) of 32-byte qs chunk p.
+// a = scales bytes [2(p&1), +1], b = bytes [4 + 2(p&1), +1], c = bytes [8 + 2(p&1), +1] (16 bits each).
+// lowhalf = (p < 2). Returns sc.x/mn.x for sub-block 2p, sc.y/mn.y for 2p+1.
+void q4k_scmin(bool lowhalf, uint a, uint b, uint c, out vec2 sc, out vec2 mn) {
+    uint s, m;
+    if (lowhalf) {
+        s = a & 0x3F3Fu;
+        m = b & 0x3F3Fu;
+    } else {
+        s = (c & 0x0F0Fu) | ((a & 0xC0C0u) >> 2);
+        m = ((c >> 4) & 0x0F0Fu) | ((b & 0xC0C0u) >> 2);
+    }
+    sc = vec2(float(s & 0xFFu), float(s >> 8));
+    mn = vec2(float(m & 0xFFu), float(m >> 8));
+}
+
+// ==================================================================================================
+#if defined(FAM_A)
+
+shared float red[R][WG];
+
+void reduce_store(float acc[R], uint first_row) {
+    const uint tid = gl_LocalInvocationID.x;
+#if defined(USE_SG)
+    [[unroll]] for (uint n = 0; n < R; ++n) acc[n] = subgroupAdd(acc[n]);
+    if (gl_SubgroupInvocationID == 0)
+        [[unroll]] for (uint n = 0; n < R; ++n) red[n][gl_SubgroupID] = acc[n];
+    barrier();
+    if (tid == 0) {
+        [[unroll]] for (uint n = 0; n < R; ++n) {
+            float s = 0.0;
+            for (uint g = 0; g < gl_NumSubgroups; ++g) s += red[n][g];
+            if (first_row + n < pc.M) y[first_row + n] = s;
+        }
+    }
+#else
+    [[unroll]] for (uint n = 0; n < R; ++n) red[n][tid] = acc[n];
+    barrier();
+    [[unroll]] for (uint s = WG / 2; s > 0; s >>= 1) {
+        if (tid < s)
+            [[unroll]] for (uint n = 0; n < R; ++n) red[n][tid] += red[n][tid + s];
+        barrier();
+    }
+    if (tid == 0)
+        [[unroll]] for (uint n = 0; n < R; ++n)
+            if (first_row + n < pc.M) y[first_row + n] = red[n][0];
+#endif
+}
+
+#if defined(FMT_Q4K)
+// llama.cpp mul_mat_vec_q4_k.comp mapping: 16 lanes per superblock, WG/16 superblocks per step.
+void main() {
+    const uint first_row = wg_linear() * R;
+    if (first_row >= pc.M) return;  // uniform across the workgroup
+    const uint tid = gl_LocalInvocationID.x;
+    const uint itid = tid % 16, ix = tid / 16, it_size = WG / 16;
+    const uint il = itid / 4, ir = itid % 4;
+    const uint v_im = il / 2, v_in = il % 2;
+    const uint l0 = 4 * (2 * ir + v_in);
+    const uint q_off = 32 * v_im + l0;  // byte offset into qs
+    const uint y_off = 64 * v_im + l0;  // weight offset within the superblock
+
+    float acc[R];
+    [[unroll]] for (uint n = 0; n < R; ++n) acc[n] = 0.0;
+
+    for (uint i = ix; i < pc.nb; i += it_size) {
+        const uint xi = (i * 256 + y_off) / 4;
+        const vec4 b0 = x4[xi], b1 = x4[xi + 8], b2 = x4[xi + 32], b3 = x4[xi + 40];
+        const vec4 bs = vec4(hsum(b0), hsum(b1), hsum(b2), hsum(b3));
+        [[unroll]] for (uint n = 0; n < R; ++n) {
+            const uint row = first_row + n;
+            if (row >= pc.M) break;
+            const uint blk = row * pc.nb + i;
+            const vec2 dm = unpackHalf2x16(w32[blk * 36]);
+            const uint sb = blk * 72 + 2;  // scales, in 16-bit units
+            const uint a = uint(w16[sb + v_im]), b = uint(w16[sb + v_im + 2]), c = uint(w16[sb + v_im + 4]);
+            vec2 sc01, mn01, sc45, mn45;
+            q4k_scmin(true, a, b, c, sc01, mn01);
+            q4k_scmin(false, a, b, c, sc45, mn45);
+            const uint q0 = w32[blk * 36 + 4 + q_off / 4];
+            const uint q64 = w32[blk * 36 + 4 + q_off / 4 + 16];
+            const float sx = dot(lo4(q0), b0), sy = dot(hi4(q0), b1);
+            const float sz = dot(lo4(q64), b2), sw = dot(hi4(q64), b3);
+            acc[n] += dm.x * (sc01.x * sx + sc01.y * sy + sc45.x * sz + sc45.y * sw)
+                    - dm.y * (mn01.x * bs.x + mn01.y * bs.y + mn45.x * bs.z + mn45.y * bs.w);
+        }
+    }
+    reduce_store(acc, first_row);
+}
+
+#elif defined(FMT_Q80)
+// llama.cpp mul_mat_vec.comp (K_PER_ITER = 8) mapping: each lane 8 consecutive weights per step,
+// read as four 16-bit qs units + the 16-bit d.
+void main() {
+    const uint first_row = wg_linear() * R;
+    if (first_row >= pc.M) return;
+    const uint tid = gl_LocalInvocationID.x;
+
+    float acc[R];
+    [[unroll]] for (uint n = 0; n < R; ++n) acc[n] = 0.0;
+
+    for (uint c0 = 0; c0 < pc.K; c0 += 8 * WG) {
+        const uint col = c0 + 8 * tid;
+        if (col >= pc.K) break;
+        const vec4 bv0 = x4[col / 4], bv1 = x4[col / 4 + 1];
+        const uint iqs = col % 32, bi = col / 32;
+        [[unroll]] for (uint n = 0; n < R; ++n) {
+            const uint row = first_row + n;
+            if (row >= pc.M) break;
+            const uint base = (row * pc.nb + bi) * 17;  // 16-bit units
+            const float d = unpackHalf2x16(uint(w16[base])).x;
+            const uint q = base + 1 + iqs / 2;
+            const uint p0 = uint(w16[q]) | (uint(w16[q + 1]) << 16);
+            const uint p1 = uint(w16[q + 2]) | (uint(w16[q + 3]) << 16);
+            acc[n] += d * (dot(i8x4(p0), bv0) + dot(i8x4(p1), bv1));
+        }
+    }
+    reduce_store(acc, first_row);
+}
+#endif
+
+// ==================================================================================================
+#elif defined(FAM_B) || defined(FAM_C)
+
+#if defined(FMT_Q4K)
+// Lane l (0..7) of a block owns qs bytes [16l, 16l+16): chunk p = l>>1, sub-blocks 2p (low nibbles)
+// and 2p+1 (high nibbles), elements 16*(l&1) .. +16 of each.
+float q4k_lane(uint s0, uint s1, uint s2, vec2 dm, uvec4 q, uint b, uint l) {
+    const uint p = l >> 1, sh = 16 * (p & 1);
+    vec2 sc, mn;
+    q4k_scmin(p < 2, (s0 >> sh) & 0xFFFFu, (s1 >> sh) & 0xFFFFu, (s2 >> sh) & 0xFFFFu, sc, mn);
+    const uint xb = (b * 256 + 64 * p + 16 * (l & 1)) / 4;
+    const vec4 xl0 = x4[xb], xl1 = x4[xb + 1], xl2 = x4[xb + 2], xl3 = x4[xb + 3];
+    const vec4 xh0 = x4[xb + 8], xh1 = x4[xb + 9], xh2 = x4[xb + 10], xh3 = x4[xb + 11];
+#if defined(FAM_C)
+    float ql = 0.0, qh = 0.0, xl = 0.0, xh = 0.0;
+    vec4 t;
+    t = lo4(q.x); ql = fma(t.x, xl0.x, fma(t.y, xl0.y, fma(t.z, xl0.z, fma(t.w, xl0.w, ql))));
+    t = lo4(q.y); ql = fma(t.x, xl1.x, fma(t.y, xl1.y, fma(t.z, xl1.z, fma(t.w, xl1.w, ql))));
+    t = lo4(q.z); ql = fma(t.x, xl2.x, fma(t.y, xl2.y, fma(t.z, xl2.z, fma(t.w, xl2.w, ql))));
+    t = lo4(q.w); ql = fma(t.x, xl3.x, fma(t.y, xl3.y, fma(t.z, xl3.z, fma(t.w, xl3.w, ql))));
+    t = hi4(q.x); qh = fma(t.x, xh0.x, fma(t.y, xh0.y, fma(t.z, xh0.z, fma(t.w, xh0.w, qh))));
+    t = hi4(q.y); qh = fma(t.x, xh1.x, fma(t.y, xh1.y, fma(t.z, xh1.z, fma(t.w, xh1.w, qh))));
+    t = hi4(q.z); qh = fma(t.x, xh2.x, fma(t.y, xh2.y, fma(t.z, xh2.z, fma(t.w, xh2.w, qh))));
+    t = hi4(q.w); qh = fma(t.x, xh3.x, fma(t.y, xh3.y, fma(t.z, xh3.z, fma(t.w, xh3.w, qh))));
+    xl = hsum(xl0 + xl1 + xl2 + xl3);
+    xh = hsum(xh0 + xh1 + xh2 + xh3);
+    return fma(dm.x, fma(sc.x, ql, sc.y * qh), -dm.y * fma(mn.x, xl, mn.y * xh));
+#else
+    const float ql = dot(lo4(q.x), xl0) + dot(lo4(q.y), xl1) + dot(lo4(q.z), xl2) + dot(lo4(q.w), xl3);
+    const float qh = dot(hi4(q.x), xh0) + dot(hi4(q.y), xh1) + dot(hi4(q.z), xh2) + dot(hi4(q.w), xh3);
+    const float xl = hsum(xl0 + xl1 + xl2 + xl3), xh = hsum(xh0 + xh1 + xh2 + xh3);
+    return dm.x * (sc.x * ql + sc.y * qh) - dm.y * (mn.x * xl + mn.y * xh);
+#endif
+}
+#endif
+
+void main() {
+    const uint row = wg_linear() * gl_NumSubgroups + gl_SubgroupID;
+    if (row >= pc.M) return;  // uniform across the subgroup; no barriers in this family
+    const uint lane = gl_SubgroupInvocationID;
+    const uint nb = pc.nb, rb = row * nb;
+    float acc = 0.0;
+
+#if defined(FMT_Q4K)
+    const uint bo = lane / 8, l = lane % 8;  // 4 blocks per subgroup step, 8 lanes per block
+#if defined(FAM_B)
+    for (uint b = bo; b < nb; b += 4) {
+        const uint w = (rb + b) * 36;
+        const vec2 dm = unpackHalf2x16(w32[w]);
+        const uint s0 = w32[w + 1], s1 = w32[w + 2], s2 = w32[w + 3];
+        const uint qw = w + 4 + 4 * l;
+        const uvec4 q = uvec4(w32[qw], w32[qw + 1], w32[qw + 2], w32[qw + 3]);
+        acc += q4k_lane(s0, s1, s2, dm, q, b, l);
+    }
+#else  // FAM_C
+    for (uint b0 = 0; b0 < nb; b0 += 4 * U) {
+        uvec4 hdr[U], q[U];
+        [[unroll]] for (uint u = 0; u < U; ++u) {  // issue every load first
+            const uint b = b0 + 4 * u + bo;
+            hdr[u] = uvec4(0);
+            q[u] = uvec4(0);
+            if (b < nb) {
+                hdr[u] = w128[(rb + b) * 9];
+                q[u] = w128[(rb + b) * 9 + 1 + l];
+            }
+        }
+        [[unroll]] for (uint u = 0; u < U; ++u) {
+            const uint b = b0 + 4 * u + bo;
+            if (b < nb)
+                acc += q4k_lane(hdr[u].y, hdr[u].z, hdr[u].w, unpackHalf2x16(hdr[u].x), q[u], b, l);
+        }
+    }
+#endif
+
+#elif defined(FMT_Q80)
+    const uint bo = lane / 4, qd = lane % 4;  // 8 blocks per subgroup step, 4 lanes per block
+#if defined(FAM_B)
+    for (uint b = bo; b < nb; b += 8) {
+        const uint base = (rb + b) * 17;  // 16-bit units
+        const float d = unpackHalf2x16(uint(w16[base])).x;
+        const uint q = base + 1 + 4 * qd;
+        const uint p0 = uint(w16[q]) | (uint(w16[q + 1]) << 16);
+        const uint p1 = uint(w16[q + 2]) | (uint(w16[q + 3]) << 16);
+        const uint xb = (b * 32 + 8 * qd) / 4;
+        acc += d * (dot(i8x4(p0), x4[xb]) + dot(i8x4(p1), x4[xb + 1]));
+    }
+#else  // FAM_C
+    for (uint b0 = 0; b0 < nb; b0 += 8 * U) {
+        uint dw[U], w0[U], w1[U], w2[U];
+        [[unroll]] for (uint u = 0; u < U; ++u) {  // issue every load first
+            const uint b = b0 + 8 * u + bo;
+            dw[u] = 0; w0[u] = 0; w1[u] = 0; w2[u] = 0;
+            if (b < nb) {
+                const uint ib = rb + b;
+                const uint wi = (ib * 34 + 2 + 8 * qd) >> 2;
+                dw[u] = w32[(ib * 34) >> 2];
+                w0[u] = w32[wi];
+                w1[u] = w32[wi + 1];
+                w2[u] = w32[wi + 2];  // only needed when misaligned; host pads the buffer
+            }
+        }
+        [[unroll]] for (uint u = 0; u < U; ++u) {
+            const uint b = b0 + 8 * u + bo;
+            if (b < nb) {
+                const uint ib = rb + b;
+                const bool odd = (ib & 1u) != 0u;  // odd block: d in high half, qs word-aligned
+                const vec2 dd = unpackHalf2x16(dw[u]);
+                const float d = odd ? dd.y : dd.x;
+                const uint lo = odd ? w0[u] : ((w0[u] >> 16) | (w1[u] << 16));
+                const uint hi = odd ? w1[u] : ((w1[u] >> 16) | (w2[u] << 16));
+                const uint xb = (b * 32 + 8 * qd) / 4;
+                const vec4 a0 = i8x4(lo), a1 = i8x4(hi), x0 = x4[xb], x1 = x4[xb + 1];
+                float s = 0.0;
+                s = fma(a0.x, x0.x, fma(a0.y, x0.y, fma(a0.z, x0.z, fma(a0.w, x0.w, s))));
+                s = fma(a1.x, x1.x, fma(a1.y, x1.y, fma(a1.z, x1.z, fma(a1.w, x1.w, s))));
+                acc = fma(d, s, acc);
+            }
+        }
+    }
+#endif
+#endif
+
+    acc = subgroupAdd(acc);
+    if (lane == 0) y[row] = acc;
+}
+
+#else
+#error "define FAM_A, FAM_B or FAM_C"
+#endif

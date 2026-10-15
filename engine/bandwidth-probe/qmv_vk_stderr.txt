@@ -1,0 +1,31 @@
+device: AMD Radeon Pro 5600M
+relying on: subgroupSize=32, subgroup basic+arithmetic in compute=yes (GL_KHR_shader_subgroup_arithmetic: A_*_sg, B_*, C_*), storageBuffer16BitAccess=yes (GL_EXT_shader_16bit_storage: A_*, B_* q8_0); no 8-bit storage, no int8/float16 arithmetic
+limits: maxStorageBufferRange=3758096384 maxComputeWorkGroupCount=1073741824,1073741824 timestampPeriod=0.927 ns
+q4_k 2560x2560: 3.5 MiB weights x 8 copies
+  VERIFY FAIL q4_k 2560x2560 A_r1_sg (verify, copy 0): row 112 got -0.019043 want -0.0191087 rel 0.00327
+  ^ A_r1_sg FAILED verification: its timing is meaningless
+  VERIFY FAIL q4_k 2560x2560 A_r1_sm (verify, copy 0): row 112 got -0.019043 want -0.0191087 rel 0.00327
+  ^ A_r1_sm FAILED verification: its timing is meaningless
+  VERIFY FAIL q4_k 2560x2560 A_r2_sg (verify, copy 0): row 112 got -0.0189819 want -0.0191087 rel 0.0063
+  ^ A_r2_sg FAILED verification: its timing is meaningless
+  VERIFY FAIL q4_k 2560x2560 A_r2_sm (verify, copy 0): row 112 got -0.019043 want -0.0191087 rel 0.00327
+  ^ A_r2_sm FAILED verification: its timing is meaningless
+  VERIFY FAIL q4_k 2560x2560 A_r4_sg (verify, copy 0): row 112 got -0.0189819 want -0.0191087 rel 0.0063
+  ^ A_r4_sg FAILED verification: its timing is meaningless
+  VERIFY FAIL q4_k 2560x2560 A_r4_sm (verify, copy 0): row 112 got -0.019043 want -0.0191087 rel 0.00327
+  ^ A_r4_sm FAILED verification: its timing is meaningless
+  VERIFY FAIL q4_k 2560x2560 B_w64 (verify, copy 0): row 112 got -0.019043 want -0.0191087 rel 0.00327
+  ^ B_w64 FAILED verification: its timing is meaningless
+  VERIFY FAIL q4_k 2560x2560 B_w128 (verify, copy 0): row 112 got -0.019043 want -0.0191087 rel 0.00327
+  ^ B_w128 FAILED verification: its timing is meaningless
+  VERIFY FAIL q4_k 2560x2560 B_w256 (verify, copy 0): row 112 got -0.019043 want -0.0191087 rel 0.00327
+  ^ B_w256 FAILED verification: its timing is meaningless
+q4_k 4096x4096: 9.0 MiB weights x 8 copies
+q4_k 12288x4096: 27.0 MiB weights x 8 copies
+q4_k 248320x4096: 545.6 MiB weights x 1 copies
+q8_0 2560x2560: 6.6 MiB weights x 8 copies
+q8_0 4096x4096: 17.0 MiB weights x 8 copies
+q8_0 12288x4096: 51.0 MiB weights x 8 copies
+q8_0 248320x4096: 1030.6 MiB weights x 1 copies
+one or more verifications FAILED; numbers are not trustworthy
+[gpu qmv_vk] samples=39 busy=31  activity mean/max 76/99 %  | while busy: mem clock 1514 MHz (data rate), core clock 686 MHz, power 48.7 W | max temp 95 C

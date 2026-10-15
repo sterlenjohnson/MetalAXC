@@ -5,3 +5,5 @@ vk_bw
 gpu_stats/
 metal_stderr.txt
 vk_stderr.txt
+qmv_metal
+qmv_vk

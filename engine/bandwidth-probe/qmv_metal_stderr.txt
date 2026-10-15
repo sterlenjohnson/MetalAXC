@@ -1,0 +1,2 @@
+device: AMD Radeon Pro 5600M
+[gpu qmv_metal] samples=29 busy=21  activity mean/max 70/99 %  | while busy: mem clock 1528 MHz (data rate), core clock 809 MHz, power 49.4 W | max temp 87 C
