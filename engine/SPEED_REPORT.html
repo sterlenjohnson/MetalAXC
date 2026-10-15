@@ -94,7 +94,7 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
 <header>
   <div class="eyebrow">Intel MacBook Pro 16" 2019 · Radeon Pro 5600M · Vulkan via MoltenVK</div>
   <h1>Decode speed on 8 GB of VRAM</h1>
-  <p class="lede">A model that lives entirely in VRAM decodes at the speed of its active parameters. One that spills to system RAM drops to PCIe speed. The MoE models that fit outright are the fastest per unit of capability measured on this machine.</p>
+  <p class="lede">A model that lives entirely in VRAM decodes at the speed of its active parameters. One that spills to system RAM drops to PCIe speed. The MoE models that fit outright are the fastest per unit of capability measured on this machine. This page now includes the results of 14 to 15 October 2026: faster prompt processing, Q8 against Q4, Metal against Vulkan, and where the remaining speed goes.</p>
   <div class="facts">
     <span><b>8 GB</b> HBM2 · <b>394 GB/s</b></span>
     <span>host link <b>~16 GB/s</b> PCIe</span>
@@ -104,9 +104,9 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
 </header>
 
 <section class="finding" aria-label="Headline numbers">
-  <div class="k-moe"><div class="big">112.7 <small>tok/s</small></div><div class="cap">OLMoE-1B-7B Q4_K_M, 1.7B active, fits in 3.9 GiB</div></div>
-  <div class="k-moe"><div class="big">35.7 <small>tok/s</small></div><div class="cap">LFM2.5-24B-A2B IQ2_XXS, 24B total, fits in 7.0 GiB</div></div>
-  <div class="k-dense"><div class="big">6.3 <small>tok/s</small></div><div class="cap">Ternary Bonsai 27B dense, similar file size</div></div>
+  <div class="k-moe"><div class="big">97.0 <small>tok/s</small></div><div class="cap">LFM2.5-8B-A1B Q5_K_M, 8.5B total, ~1B active, fits in 5.6 GiB</div></div>
+  <div class="k-moe"><div class="big">36.9 <small>tok/s</small></div><div class="cap">LFM2.5-24B-A2B IQ2_XXS, 24B total, fits in 7.0 GiB</div></div>
+  <div class="k-dense"><div class="big">29.9 <small>tok/s</small></div><div class="cap">Ornith 1.0 9B Q4_K_M, dense, 5.2 GiB (the app's model)</div></div>
   <div class="k-spill"><div class="big">3.4 <small>tok/s</small></div><div class="cap">Qwen3.6-35B-A3B Q4_K_M, experts spilled to RAM</div></div>
 </section>
 
@@ -131,8 +131,8 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
 </section>
 
 <section style="display:flex;flex-direction:column;gap:14px">
-  <h2>Prompt speed with integer dot product forced on</h2>
-  <p>MoltenVK reports the 8-bit dot product as not hardware-accelerated, so llama.cpp switches off its integer-dot matmul kernels. Setting <code>GGML_VK_FORCE_INT_DOT=1 GGML_VK_DISABLE_MMVQ=1</code> turns the matmul kernels back on, using MoltenVK's emulated dot, and leaves the decode kernel alone.</p>
+  <h2>Integer dot product, now on by default</h2>
+  <p>MoltenVK reports the 8-bit dot product as not hardware-accelerated, so llama.cpp switches off its integer-dot matmul kernels. On AMD under MoltenVK the build now keeps the emulated dot for the matmul kernels and leaves the decode kernel alone. The table shows the earlier forced runs; <code>GGML_VK_DISABLE_INT_DOT=1</code> switches it off.</p>
   <div class="tablewrap" tabindex="0"><table>
     <thead><tr><th>Model</th><th>Setting</th><th class="n">Prompt tok/s</th><th class="n">Gen tok/s</th></tr></thead>
     <tbody>
@@ -149,6 +149,72 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
 </section>
 
 <section style="display:flex;flex-direction:column;gap:14px">
+  <h2>Before and after, 14 to 15 October</h2>
+  <p>Same models, same flags, GPU cooled before each run, 512-token prompts at the default batch size unless marked. Decode gains are small; the big wins are in prompt processing.</p>
+  <div class="tablewrap" tabindex="0"><table>
+    <thead><tr><th>What</th><th class="n">Before</th><th class="n">After</th><th>Change that did it</th></tr></thead>
+    <tbody>
+      <tr><td>OLMoE prompt, tok/s</td><td class="n">120</td><td class="n"><b>244</b></td><td>emulated int-dot matmul, 2.0x</td></tr>
+      <tr><td>LFM2.5-24B-A2B prompt, tok/s</td><td class="n">56</td><td class="n"><b>165</b></td><td>MoE tile chosen by rows per expert, 2.9x</td></tr>
+      <tr><td>Ternary Bonsai 4B prompt, tok/s</td><td class="n">25 <span class="muted">(210 with the old workaround)</span></td><td class="n"><b>324</b></td><td>small matmul tile forced for Q2_0, 13x at the default batch</td></tr>
+      <tr><td>Ornith 9B prompt, 128 tokens, tok/s</td><td class="n">13.8</td><td class="n">21.6</td><td>int-dot, +56% (throttled pair)</td></tr>
+      <tr><td>OLMoE decode, tok/s</td><td class="n">115</td><td class="n">121</td><td>subgroup arithmetic, +5%</td></tr>
+      <tr><td>LFM2.5-24B decode, tok/s</td><td class="n">35.3</td><td class="n">36.9</td><td>subgroup arithmetic, +4%</td></tr>
+      <tr><td>Ornith 9B decode, tok/s</td><td class="n">28.0</td><td class="n">29.9</td><td>4 rows per workgroup for K-quants, +6%</td></tr>
+      <tr><td>Ornith 9B decode, Q5_K output tensor, tok/s</td><td class="n">28.2</td><td class="n">28.8</td><td>smaller output tensor, +2.2%, perplexity +0.32%</td></tr>
+      <tr><td>Gemma 4 e4b decode, tok/s</td><td class="n">41.2</td><td class="n">42.2</td><td>subgroup arithmetic, +2%</td></tr>
+    </tbody>
+  </table></div>
+  <p class="muted" style="font-size:13px">Tried and rejected, with measurements in <code>engine/RESULTS.md</code>: unrolling the Q4_K loop (under 1%), larger or smaller queue submissions (default is near the optimum), a MoltenVK setting that read 500 tok/s on OLMoE but produced random output (perplexity 50304), and capping GPU watts on macOS (no mechanism found).</p>
+</section>
+
+<section style="display:flex;flex-direction:column;gap:14px">
+  <h2>Q8_0 against Q4_K_M</h2>
+  <p>Only models small enough for Q8_0 to fit in 8 GiB. Perplexity is wikitext-2, 6 chunks, context 512; lower is better. GPU counters were sampled during these runs, which depresses dispatch-bound decode (OLMoE ran 121 tok/s without sampling), so compare rows with each other.</p>
+  <div class="tablewrap" tabindex="0"><table>
+    <thead><tr><th>Model</th><th>Quant</th><th class="n">File GiB</th><th class="n">Prompt</th><th class="n">Decode</th><th class="n">Perplexity</th><th class="n">Memory clock MHz</th><th class="n">Power W</th><th class="n">Max temp C</th></tr></thead>
+    <tbody>
+      <tr><td>Qwen3-4B</td><td>Q4_K_M</td><td class="n">2.32</td><td class="n">96.9</td><td class="n">45.1</td><td class="n">15.66</td><td class="n">1260-1295</td><td class="n">39-40</td><td class="n">82-88</td></tr>
+      <tr><td></td><td>Q8_0</td><td class="n">3.98</td><td class="n">88.9</td><td class="n">34.7</td><td class="n"><b>13.33</b></td><td class="n">1455</td><td class="n">47</td><td class="n">94-96</td></tr>
+      <tr><td>OLMoE-1B-7B</td><td>Q4_K_M</td><td class="n">3.92</td><td class="n">239.2</td><td class="n">89.0</td><td class="n">8.65</td><td class="n">1107-1121</td><td class="n">33-36</td><td class="n">80-81</td></tr>
+      <tr><td></td><td>Q8_0</td><td class="n">6.85</td><td class="n">170.1</td><td class="n">80.6</td><td class="n">8.52</td><td class="n">1446</td><td class="n">43-44</td><td class="n">84-87</td></tr>
+    </tbody>
+  </table></div>
+  <p class="muted" style="font-size:13px">On the dense 4B, Q8_0 moves 1.71x the bytes for 23% less decode, about 148 GB/s of weights against 112 for Q4_K_M. Bandwidth-bound alone, Q4 would be 1.7x faster, not 1.3x, so K-quant dequantization costs roughly a quarter of its potential speed. Q4_K_M perplexity is 17.5% worse than Q8_0 on that model, which is a real quality cost. On OLMoE Q8_0 gains only 1.5% perplexity for 9% less decode and 29% less prefill. Q8_0 also runs the card hotter, at its power limit. The 8 to 9B models do not fit as Q8_0.</p>
+</section>
+
+<section style="display:flex;flex-direction:column;gap:14px">
+  <h2>Where the speed goes</h2>
+  <p>A small probe reads a 1 GiB buffer as fast as it can, written once in native Metal and once as the same kernel through MoltenVK, and a second probe adds arithmetic per byte. This separates what the hardware, Metal and MoltenVK allow from what llama.cpp's kernels reach.</p>
+  <div class="chart" id="roof" role="img" aria-label="Horizontal bar chart of memory bandwidth in GB per second"></div>
+  <div class="axis"><div></div><div><span>0</span><span>100</span><span>200</span><span>300</span><span>400</span></div></div>
+  <div class="tablewrap" tabindex="0"><table>
+    <thead><tr><th>Dependent FMAs per float</th><th class="n">Sustained GB/s</th><th class="n">Core clock MHz</th><th class="n">Power W</th></tr></thead>
+    <tbody>
+      <tr><td>0 (pure streaming)</td><td class="n">344</td><td class="n">1126</td><td class="n">46</td></tr>
+      <tr><td>4</td><td class="n">340</td><td class="n">1122</td><td class="n">48</td></tr>
+      <tr><td>16</td><td class="n">338</td><td class="n">856</td><td class="n">50</td></tr>
+      <tr><td>64</td><td class="n">160</td><td class="n">1082</td><td class="n">50</td></tr>
+    </tbody>
+  </table></div>
+  <p class="muted" style="font-size:13px">Neither Metal nor MoltenVK limits streaming: MoltenVK reaches within 4% of native Metal, and a dispatch costs about 2.5 microseconds against 1.5. Sustained, the card holds about 340 GB/s at 45 to 50 W, so it is already at its power limit with a trivial kernel, and the memory clock sags to 1366 to 1408 MHz. Real decode reaches 110 to 170 GB/s, so the gap is in the kernels and the work around them, not the translation layer. Arithmetic is nearly free up to about 4 FMAs per byte and halves bandwidth at 16.</p>
+</section>
+
+<section style="display:flex;flex-direction:column;gap:14px">
+  <h2>llama.cpp's Metal backend against Vulkan</h2>
+  <div class="tablewrap" tabindex="0"><table>
+    <thead><tr><th>Model</th><th>Backend</th><th class="n">Prompt</th><th class="n">Decode</th><th class="n">Memory clock MHz</th><th class="n">Core clock MHz</th><th class="n">Power W</th></tr></thead>
+    <tbody>
+      <tr><td>OLMoE Q4_K_M</td><td>Vulkan</td><td class="n">182.2</td><td class="n">91.4</td><td class="n">1208</td><td class="n">913</td><td class="n">27</td></tr>
+      <tr><td></td><td>Metal</td><td class="n">11.8</td><td class="n">6.8</td><td class="n"><b>645</b></td><td class="n">1119</td><td class="n">23</td></tr>
+      <tr><td>Ornith 9B Q4_K_M</td><td>Vulkan</td><td class="n">45.9</td><td class="n">27.3</td><td class="n">1087</td><td class="n">1074</td><td class="n">35.5</td></tr>
+      <tr><td></td><td>Metal</td><td class="n" colspan="5">fails: command buffer error, "Internal Error"</td></tr>
+    </tbody>
+  </table></div>
+  <p class="muted" style="font-size:13px">128-token prompt, 32-token decode, Metal with its concurrency workaround. Metal is about 15x slower on prefill and 13x on decode, with the GPU reporting 81% activity while its memory clock stays near the 645 MHz idle state. Vulkan averages are diluted by short runs that include idle samples. Leave Metal off.</p>
+</section>
+
+<section style="display:flex;flex-direction:column;gap:14px">
   <h2>Heat against thread count</h2>
   <p>Sustained decode of the 9B Q4_K_M model for about 70 seconds per run, fully on the GPU, at 1, 2, 4 and 8 llama.cpp threads. Each setting ran twice, in the order 1, 8, 2, 4, 4, 2, 8, 1, with a cooldown to 60 °C between runs. Telemetry came from PowerGovernor every 3 seconds.</p>
   <div class="heat" id="heat" aria-label="Four small bar charts comparing thread counts"></div>
@@ -158,27 +224,34 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
 <section style="display:flex;flex-direction:column;gap:12px">
   <h2>How to read this</h2>
   <ul class="notes">
-    <li>Decode on the dense models runs at about 90 to 130 GB/s of weight traffic, roughly 25 to 35 percent of the 394 GB/s ceiling. The remaining gap is kernel and dispatch overhead, since RDNA1 has no integer dot-product or cooperative-matrix path.</li>
+    <li>Dense decode reaches about 110 to 170 GB/s of weight traffic. A trivial streaming kernel sustains about 340 GB/s on this card, so the headroom is in the matvec kernels, their dequantization work and the operations around them. RDNA1 has no hardware integer dot or cooperative-matrix path under MoltenVK.</li>
     <li>A MoE reads only its active experts per token. When every expert fits in VRAM, nothing crosses PCIe, which is why a 24B MoE outruns a 9B dense model.</li>
-    <li>Prompt processing was the weak side of the MoE models until the expert-matmul tile fix: LFM2.5 now reads a 512-token prompt at 165 tok/s (it was 60). OLMoE is unchanged at about 245.</li>
+    <li>Prompt processing was the weak side of the MoE models until the expert-matmul tile fix: LFM2.5-24B now reads a 512-token prompt at 165 tok/s (it was 60). The default batch size is 512; an earlier 128 setting understated prompt speed by about half.</li>
     <li>Conditions vary by row. Rows marked <code>d4096</code> were measured with 4096 tokens already in context, which lowers decode. Rows marked shallow were measured near an empty context.</li>
-    <li>Quality of the 2-bit LFM2.5 file is a separate question from speed and has not been measured. Only a 2-chunk smoke run exists (perplexity 15.1), which is too short to compare quants.</li>
+    <li>Perplexity checks (3 to 6 wikitext chunks) accompany the speed claims where marked, and every patch was checked for matching output. They are short runs. The LFM2.5-8B-A1B Q6_K file scored worse (27.25) than Q4_K_M and Q5_K_M (25.5); none of the new settings causes it and the cause is unresolved.</li>
     <li>Check <code>pmset -g therm</code> before benchmarking. When <code>CPU_Speed_Limit</code> drops to 20 to 30, decode falls by up to 10x on the same binary, because Vulkan dispatch runs on the CPU.</li>
   </ul>
 </section>
 
-<footer>Source: <code>engine/RESULTS.md</code> and runs on 2026-10-14. Build: llama.cpp <code>bonsai2-vulkan-5600m</code> (657685ac6), Vulkan0 only. Raw logs are under <code>engine/results/</code>.</footer>
+<footer>Source: <code>engine/RESULTS.md</code>, probes in <code>engine/bandwidth-probe/</code>, heat data in <code>engine/heat_threads/</code>. Runs on 14 and 15 October 2026. Build: llama.cpp <code>bonsai2-vulkan-5600m</code> with the commits listed in RESULTS.md, Vulkan0 only; the Q2_0 rows use the <code>prism-intdot-5600m</code> branch. Earlier rows were measured on earlier builds and conditions, as marked.</footer>
 </main>
 
 <script>
 var DATA = [
   // name, sub, type, gib, pp, tg, conditions
-  ["OLMoE-1B-7B","Q4_K_M · 1.7B active","moe",3.92,68.8,112.7,"shallow, p128/n128"],
-  ["LFM2.5-24B-A2B","UD-IQ2_XXS · ~2B active","moe",6.95,165.2,35.7,"p512 ub512 with MoE tile fix; decode p128/n128"],
+  ["OLMoE-1B-7B","Q4_K_M · 1.7B active","moe",3.92,244.1,120.6,"p512 ub512, 14-15 Oct defaults"],
+  ["OLMoE-1B-7B","Q8_0 · 1.7B active","moe",6.85,170.1,80.6,"p512 ub512, GPU counters sampling (Q4_K_M under the same sampling: 239 / 89)"],
+  ["LFM2.5-8B-A1B","Q4_K_M · ~1B active","moe",4.79,193.4,96.7,"p512 ub512, 14-15 Oct defaults"],
+  ["LFM2.5-8B-A1B","Q5_K_M · ~1B active","moe",5.61,182.8,97.0,"p512 ub512, 14-15 Oct defaults"],
+  ["LFM2.5-8B-A1B","Q6_K · ~1B active","moe",6.47,179.7,84.5,"p512 ub512 (perplexity looks odd, see notes)"],
+  ["LFM2.5-24B-A2B","UD-IQ2_XXS · ~2B active","moe",6.95,165.2,36.9,"p512 ub512 with the MoE tile fix"],
   ["Ternary Bonsai 1.7B","Q2_0","dense",0.43,33.8,47.1,"d4096, p128/n32"],
-  ["Ornith 1.0 9B","Q4_K_M","dense",5.24,null,25,"shallow, range 23 to 27"],
-  ["Gemma 4 e4b QAT","UD-Q4_K_XL","dense",3.93,24.4,31.2,"d4096, p128/n32"],
-  ["Ternary Bonsai 4B","Q2_0","dense",1.00,24.6,32.7,"d4096, p128/n32"],
+  ["Qwen3-4B","Q4_K_M","dense",2.32,96.9,45.1,"p512 ub512, GPU counters sampling"],
+  ["Qwen3-4B","Q8_0","dense",3.98,88.9,34.7,"p512 ub512, GPU counters sampling"],
+  ["Gemma 4 e4b QAT","UD-Q4_K_XL","dense",3.93,87.2,42.2,"p512 ub512, 14-15 Oct defaults"],
+  ["Ternary Bonsai 4B","Q2_0","dense",1.00,24.6,32.7,"d4096, p128/n32 (prompt now 324 at ub512 on the Prism build)"],
+  ["Ornith 1.0 9B","Q4_K_M","dense",5.24,54.9,29.9,"p512 ub512, 14-15 Oct defaults"],
+  ["Ornith 1.0 9B","Q4_K_M, Q5_K output tensor","dense",5.11,54.9,28.8,"p512 ub512 (28.2 for the Q6_K original in the same session)"],
   ["Ternary Bonsai 8B","Q2_0","dense",2.03,16.2,29.0,"d4096, p128/n32"],
   ["Bonsai 8B","Q1_0","dense",1.08,11.8,26.1,"d4096, p128/n32"],
   ["Llama-3-8B","Q4_K_M","dense",4.9,null,20.5,"shallow"],
@@ -213,6 +286,22 @@ sorted.forEach(function(d){
     '<td class="n">'+d[5].toFixed(1)+'</td>'+
     '<td class="muted">'+d[6]+'</td>';
   tb.appendChild(tr);
+});
+var ROOF = [ // label, sub, GB/s, class
+  ["Native Metal, burst","1 GiB streaming read",385,"moe"],
+  ["MoltenVK, burst","same kernel through Vulkan",368,"moe"],
+  ["Sustained streaming","8 s, ~45 W, memory clock sags",342,"moe"],
+  ["Ornith 9B decode","Q4_K_M, weights per second",168,"dense"],
+  ["Qwen3-4B Q8_0 decode","simple dequant",148,"dense"],
+  ["Qwen3-4B Q4_K_M decode","K-quant dequant",112,"dense"]
+];
+var roofEl = document.getElementById("roof");
+ROOF.forEach(function(d){
+  var row = document.createElement("div"); row.className = "row";
+  var pct = (d[2]/400*100).toFixed(2);
+  row.innerHTML = '<div class="label">'+d[0]+'<span>'+d[1]+'</span></div>'+
+    '<div class="track"><div class="bar '+d[3]+'" style="width:'+pct+'%"></div><b style="left:'+pct+'%">'+d[2]+'</b></div>';
+  roofEl.appendChild(row);
 });
 var HEAT = [ // threads, tok/s, CPU W, GPU W, GPU C, throttled % of samples (engine/heat_threads/summary.csv)
   [1,24.98,4.4,36.7,74,63],[2,24.69,3.9,40.0,78,72],[4,24.41,4.3,41.5,78,79],[8,23.83,5.3,39.3,79,80]
