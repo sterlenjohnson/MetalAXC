@@ -2,12 +2,15 @@
 set -euo pipefail
 
 # Downloads the GGUF models the assistant needs (skips files already present).
-#   - Ternary-Bonsai-8B-Q2_0.gguf (chat model, 2.18 GiB, served on GPU via llama-server)
+#   - ornith-1.0-9b-Q4_K_M-outq5_K.gguf (chat model, ~5.1 GiB, served on GPU via llama-server). Built here:
+#     the published Q4_K_M is downloaded, then only its Q6_K output tensor is requantized to Q5_K
+#     (decode +2.2% for +0.32% perplexity, see engine/RESULTS.md). Needs llama-quantize from the Vulkan build.
 #   - nomic-embed-text v1.5 Q4_K_M (embeddings, served CPU on a second port)
 # Edit HF_BASE if you mirror to a self-hosted instance.
 
 HF_BASE="https://huggingface.co"
 MODELS_DIR="${MODELS_DIR:-models}"
+LLAMA_QUANTIZE="${LLAMA_QUANTIZE:-$HOME/llama.cpp/build-intdot-vulkan/bin/llama-quantize}"
 mkdir -p "$MODELS_DIR"
 
 fetch() {
@@ -21,7 +24,16 @@ fetch() {
   curl -L -o "$out" "$url"
 }
 
-fetch "prism-ml/Ternary-Bonsai-8B-gguf" "Ternary-Bonsai-8B-Q2_0.gguf" "$MODELS_DIR/Ternary-Bonsai-8B-Q2_0.gguf"
+BASE="$MODELS_DIR/ornith-1.0-9b-Q4_K_M.gguf"
+CHAT="$MODELS_DIR/ornith-1.0-9b-Q4_K_M-outq5_K.gguf"
+if [ -f "$CHAT" ]; then
+  echo "skip (exists): $CHAT"
+else
+  fetch "ornith-ai/Ornith-1.0-9B-GGUF" "ornith-1.0-9b-Q4_K_M.gguf" "$BASE"
+  echo "requantize output tensor -> Q5_K: $CHAT"
+  "$LLAMA_QUANTIZE" --allow-requantize --output-tensor-type q5_K "$BASE" "$CHAT" Q4_K_M 2
+fi
+
 fetch "nomic-ai/nomic-embed-text-v1.5-GGUF" "nomic-embed-text-v1.5-Q4_K_M.gguf" "$MODELS_DIR/nomic-embed-text-v1.5-Q4_K_M.gguf"
 
-echo "done. config.rs points the chat model at models/Ternary-Bonsai-8B-Q2_0.gguf by default."
+echo "done. assistant-core points the chat model at $CHAT by default."

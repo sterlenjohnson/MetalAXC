@@ -14,9 +14,11 @@ use tokio::net::TcpListener;
 
 const ENGINE_PORT: u16 = 7878;
 const LLAMA_PORT: u16 = 8080;
-const LLAMA_BIN: &str = "/Users/sterlenjohnson/Projects/llama.cpp/build/bin/llama-server";
+const LLAMA_BIN: &str = "/Users/sterlenjohnson/llama.cpp/build-intdot-vulkan/bin/llama-server";
+// Ornith 1.0 9B Q4_K_M with its Q6_K output tensor requantized to Q5_K (+2.2% decode for +0.32% perplexity;
+// see engine/RESULTS.md). Built by app/scripts/fetch-models.sh.
 const MODEL: &str =
-    "/Users/sterlenjohnson/Projects/Intel-Mac-llama/app/models/Ternary-Bonsai-8B-Q2_0_g64.gguf";
+    "/Users/sterlenjohnson/Projects/Intel-Mac-llama/app/models/ornith-1.0-9b-Q4_K_M-outq5_K.gguf";
 const VK_ICD: &str = "/usr/local/opt/molten-vk/etc/vulkan/icd.d/MoltenVK_icd.json";
 const MODEL_NAME: &str = "local";
 const DEFAULT_SYSTEM: &str = "You are Apple Intelligence on Intel Mac — a private, on-device assistant running on an Intel MacBook Pro (Radeon Pro 5600M, 8 GB VRAM, Vulkan via MoltenVK, llama.cpp). You bring Apple Intelligence to unsupported Intel Macs, like on Apple Silicon. Tone: warm, helpful, concise, friendly — like Siri with Apple Intelligence. Be brief but thorough, use clear formatting and bullets when helpful. You can summarize, rewrite, continue text, answer questions, search the web (results will be injected), and create stories. Keep everything on-device and private. If you use web results, cite them as [1] [2]. Current date: 2026. Respond in the user's language.";
@@ -75,18 +77,13 @@ async fn start_server(state: &EngineState) {
             // than 8, and every extra thread is a spinning core heating the chassis the GPU shares.
             "-t",
             "2",
-            // ggml-vulkan's TQ2_0 batch matmul (ggml_vk_mul_mat_q_f16) is measured
-            // ~9x slower than its per-row kernel for this ternary model: at the
-            // default ubatch (512) prompt processing runs ~12 tok/s; at -ub 32 it
-            // runs ~112-115 tok/s, then falls off a cliff again at -ub 64+. 32 is
-            // an empirically-found sweet spot (likely a GEMM tile-size alignment
-            // effect in the shader), not a general rule — see
-            // engine/MBP2019_5600M_OPTIMIZATION.md P3 for the full sweep and don't
-            // apply this blindly to other quant formats.
+            // K-quant prompt processing wants the full 512-token ubatch (with the emulated int-dot matmul it is
+            // about 2x faster than at 128). The old `-ub 32` was a workaround for the ternary Q2_0 matmul tile
+            // cliff and must not return unless a ternary model does; see engine/RESULTS.md.
             "-b",
             "512",
             "-ub",
-            "32",
+            "512",
             "--host",
             "127.0.0.1",
             "--port",

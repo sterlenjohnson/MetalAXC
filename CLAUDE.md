@@ -60,7 +60,7 @@ The engine expects the llama.cpp binary at
 
 ```bash
 cd app
-./scripts/fetch-models.sh      # downloads Ternary-Bonsai-8B-Q2_0 + nomic-embed-text v1.5
+./scripts/fetch-models.sh      # downloads Ornith 1.0 9B Q4_K_M, requantizes its output tensor to Q5_K, + nomic-embed-text v1.5
 cd swift
 ./scripts/create-dev-cert.sh   # one-time, run by the user: stable local codesign
                                 # identity so Accessibility grants survive rebuilds
@@ -73,9 +73,10 @@ For iteration without repackaging: `cd app/swift && swift build` (Swift UI) and
 chat as SSE on `:7878`). Standard Rust tooling applies for checks: `cargo check`,
 `cargo clippy`, `cargo test` from `app/rust-core/`.
 
-The `llama-server` binary path is currently hardcoded in `app/rust-core/src/main.rs`
-(`LLAMA_BIN`) rather than read from an env var — update it there if the binary isn't at
-the default path from `engine/README.md`.
+The `llama-server` binary and model paths are hardcoded in `app/rust-core/src/main.rs`
+(`LLAMA_BIN`, `MODEL`) rather than read from env vars. `LLAMA_BIN` points at
+`~/llama.cpp/build-intdot-vulkan/bin/llama-server` (the `bonsai2-vulkan-5600m` branch, which carries the
+MoltenVK/RDNA1 patches recorded in `engine/RESULTS.md`).
 
 ## Architecture
 

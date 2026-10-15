@@ -2,6 +2,10 @@ Type: research
 Status: resolved
 Blocked by: (none)
 
+## Override (2026-10-15)
+
+**Per user instruction, the app's default chat model is now Ornith 1.0 9B Q4_K_M with its output tensor requantized to Q5_K** (`app/models/ornith-1.0-9b-Q4_K_M-outq5_K.gguf`, built by `app/scripts/fetch-models.sh`), replacing Bonsai 8B as the MVP model. Reasons recorded in `engine/RESULTS.md`: the app's previous model file (`Ternary-Bonsai-8B-Q2_0_g64.gguf`) does not load in any available llama.cpp build, and this model measures about 31 tok/s decode, 55 tok/s prompt (512-token batches) and fits 8K context in 6.3 GiB of VRAM. Bonsai 8B remains a documented alternative.
+
 ## Resolution
 
 **Per user input (2026-08-26), Bonsai 8B (Prism ML) is the preferred MVP model.** It is newer (2026) than the 2024 8B candidates and lighter / far higher intelligence density: at `Q4_K_M` ~4.7 GiB it fits 8 GB VRAM with large context headroom, the 1-bit `Q1_0` is ~1.16 GiB, and it supports up to 65,536 context tokens (sources: `prism-ml/Bonsai-8B-gguf`, `docs.prismml.com/models/bonsai-8b`).
