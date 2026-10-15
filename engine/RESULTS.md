@@ -1178,3 +1178,29 @@ the best simple kernel in the probe (workgroup 256, one row per subgroup, `B_w25
 **What is left (~6 ms of 28.5, 21%):** CPU-side work per token. A 5 s `sample` of the decoding process puts the main thread's time at: recording Vulkan commands (`ggml_vk_build_graph`) 8%, submitting (`ggml_vk_submit` / `vkQueueSubmit`) 7%, waiting on fences 15%, with `llama_decode`'s `process_ubatch` 51% of the main thread overall.
 That is why decode collapses when the CPU is throttled. llama.cpp's graph reuse is working (`LLAMA_GRAPH_REUSE_DISABLE=1` drops decode from 35.1 to 22.3 tok/s), so the llama graph build is already avoided; the Vulkan backend still re-records and re-submits its command buffers every token (about 40 submits).
 Replaying recorded command buffers is the structural fix and a large backend change.
+
+## Correction: the Q8_0 vs Q4_K_M speed rows, and the "sampling slows OLMoE" claim (2026-10-15)
+
+The Q8_0/Q4_K_M speed table above was measured with `with_gpu_stats.sh` sampling the card once a second, and I attributed the low OLMoE decode there (88-90 tok/s, against ~121 earlier) to the sampler's CPU use. That attribution was wrong:
+OLMoE also measured 92.5 and 91.6 tok/s with no sampler (on AC while charging, then on battery at the charge cap), and the agent that evaluated command-buffer replay saw 88.8-92 on a separate build, while minutes later the same binary measured 124.6-124.9 and 122.3.
+The slow state is real, transient (~25% on this CPU-dispatch-bound model), and its cause is not identified. It was not the power source or charging (the same battery-only state gave both 91.6 and 124.7), an idle GPU before the run (first run after 60 s of idle: 124.9), a heat-soaked CPU (8 busy loops for 90 s to 66 C: 124.4),
+or the GPU thermal level. Lesson: interleave every A/B, repeat a reference run, and distrust absolute numbers that were not bracketed by a fast reference.
+
+Clean re-measurement, no sampler, order Q4, Q8, Q8, Q4 (and the same for Qwen3-4B), GPU cooled below 60 C, `-p 512 -n 128 -b 512 -ub 512 -r 3 -t 2`:
+
+| Model | Quant | prefill tok/s | decode tok/s | weight GB/s at decode |
+|---|---|---:|---:|---:|
+| OLMoE (MoE) | Q4_K_M | 245.6, 245.4 | 121.9, 122.7 | n/a (MoE) |
+| OLMoE (MoE) | Q8_0 | 166.6, 170.5 | 105.3, 108.5 | n/a |
+| Qwen3-4B (dense) | Q4_K_M | 97.2, 97.0 | 52.6, 49.2 | ~127 |
+| Qwen3-4B (dense) | Q8_0 | 87.8, 85.8 | 38.1, 36.1 | ~159 |
+
+So: OLMoE Q8_0 is 13% slower on decode and 31% slower on prefill than Q4_K_M (not 9% and 29%). Qwen3-4B Q8_0 is 27% slower on decode and 11% slower on prefill (not 23% and 8%); Q8_0 moves ~159 GB/s of weights vs ~127 GB/s for Q4_K_M, so the dequantization-cost argument stands.
+Perplexity is unchanged (Qwen3-4B 15.66 Q4_K_M vs 13.33 Q8_0; OLMoE 8.65 vs 8.52). The memory clock, power and temperature columns in the earlier table came from the sampled run and are still valid as indicators.
+
+## Command-buffer replay in the Vulkan backend: dropped (2026-10-15)
+
+An Opus agent in an isolated worktree (`~/llama-replay`, branch `vk-cmdbuf-replay`, diagnostic commit `86abb5937` adding `GGML_VK_REPLAY_PROF` and `GGML_VK_RECORD_DELAY_US`, off by default) estimated the upper bound before building anything.
+Per decode token: recording 2.5 ms (Qwen3-4B Q8_0), 3.3-3.6 ms (Ornith 9B), 1.6 ms (OLMoE); `vkQueueSubmit` 3.4 ms (19 submits, ~180 us each, MoltenVK encodes at submit so replay would keep it); graph_compute CPU time 6.6 ms; ~3.8 ms per token outside graph_compute (input upload, logits readback).
+Adding artificial recording delay (+2.1 ms Qwen, +2.4 ms Ornith, +0.55 ms OLMoE) did not change tok/s, so recording is hidden behind GPU work and removing it cannot gain more than ~1%. Not implemented. Two other leads from that analysis: the ~19-22 submits per token at ~180 us, and the ~3.8 ms outside graph_compute.
+The agent's own OLMoE baseline (89-92) fell inside the slow episodes described above.

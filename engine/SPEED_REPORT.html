@@ -170,17 +170,17 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
 
 <section style="display:flex;flex-direction:column;gap:14px">
   <h2>Q8_0 against Q4_K_M</h2>
-  <p>Only models small enough for Q8_0 to fit in 8 GiB. Perplexity is wikitext-2, 6 chunks, context 512; lower is better. GPU counters were sampled during these runs, which depresses dispatch-bound decode (OLMoE ran 121 tok/s without sampling), so compare rows with each other.</p>
+  <p>Only models small enough for Q8_0 to fit in 8 GiB. Speeds are a clean re-measurement without any sampling (mirrored order, GPU cooled before each run). Perplexity is wikitext-2, 6 chunks, context 512; lower is better. The memory clock, power and temperature columns come from an earlier run with GPU counters sampled.</p>
   <div class="tablewrap" tabindex="0"><table>
     <thead><tr><th>Model</th><th>Quant</th><th class="n">File GiB</th><th class="n">Prompt</th><th class="n">Decode</th><th class="n">Perplexity</th><th class="n">Memory clock MHz</th><th class="n">Power W</th><th class="n">Max temp C</th></tr></thead>
     <tbody>
-      <tr><td>Qwen3-4B</td><td>Q4_K_M</td><td class="n">2.32</td><td class="n">96.9</td><td class="n">45.1</td><td class="n">15.66</td><td class="n">1260-1295</td><td class="n">39-40</td><td class="n">82-88</td></tr>
-      <tr><td></td><td>Q8_0</td><td class="n">3.98</td><td class="n">88.9</td><td class="n">34.7</td><td class="n"><b>13.33</b></td><td class="n">1455</td><td class="n">47</td><td class="n">94-96</td></tr>
-      <tr><td>OLMoE-1B-7B</td><td>Q4_K_M</td><td class="n">3.92</td><td class="n">239.2</td><td class="n">89.0</td><td class="n">8.65</td><td class="n">1107-1121</td><td class="n">33-36</td><td class="n">80-81</td></tr>
-      <tr><td></td><td>Q8_0</td><td class="n">6.85</td><td class="n">170.1</td><td class="n">80.6</td><td class="n">8.52</td><td class="n">1446</td><td class="n">43-44</td><td class="n">84-87</td></tr>
+      <tr><td>Qwen3-4B</td><td>Q4_K_M</td><td class="n">2.32</td><td class="n">97.1</td><td class="n">50.9</td><td class="n">15.66</td><td class="n">1260-1295</td><td class="n">39-40</td><td class="n">82-88</td></tr>
+      <tr><td></td><td>Q8_0</td><td class="n">3.98</td><td class="n">86.8</td><td class="n">37.1</td><td class="n"><b>13.33</b></td><td class="n">1455</td><td class="n">47</td><td class="n">94-96</td></tr>
+      <tr><td>OLMoE-1B-7B</td><td>Q4_K_M</td><td class="n">3.92</td><td class="n">245.5</td><td class="n">122.3</td><td class="n">8.65</td><td class="n">1107-1121</td><td class="n">33-36</td><td class="n">80-81</td></tr>
+      <tr><td></td><td>Q8_0</td><td class="n">6.85</td><td class="n">168.5</td><td class="n">106.9</td><td class="n">8.52</td><td class="n">1446</td><td class="n">43-44</td><td class="n">84-87</td></tr>
     </tbody>
   </table></div>
-  <p class="muted" style="font-size:13px">On the dense 4B, Q8_0 moves 1.71x the bytes for 23% less decode, about 148 GB/s of weights against 112 for Q4_K_M. Bandwidth-bound alone, Q4 would be 1.7x faster, not 1.3x, so K-quant dequantization costs roughly a quarter of its potential speed. Q4_K_M perplexity is 17.5% worse than Q8_0 on that model, which is a real quality cost. On OLMoE Q8_0 gains only 1.5% perplexity for 9% less decode and 29% less prefill. Q8_0 also runs the card hotter, at its power limit. The 8 to 9B models do not fit as Q8_0.</p>
+  <p class="muted" style="font-size:13px">On the dense 4B, Q8_0 moves 1.71x the bytes for 27% less decode, about 159 GB/s of weights against 127 for Q4_K_M. Bandwidth-bound alone, Q4 would be 1.7x faster, not 1.4x, so K-quant dequantization costs roughly a fifth of its potential speed. Q4_K_M perplexity is 17.5% worse than Q8_0 on that model, which is a real quality cost. On OLMoE Q8_0 gains only 1.5% perplexity for 13% less decode and 31% less prefill. Q8_0 also runs the card hotter, at its power limit. The 8 to 9B models do not fit as Q8_0.</p>
 </section>
 
 <section style="display:flex;flex-direction:column;gap:14px">
@@ -229,6 +229,7 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
     <li>Prompt processing was the weak side of the MoE models until the expert-matmul tile fix: LFM2.5-24B now reads a 512-token prompt at 165 tok/s (it was 60). The default batch size is 512; an earlier 128 setting understated prompt speed by about half.</li>
     <li>Conditions vary by row. Rows marked <code>d4096</code> were measured with 4096 tokens already in context, which lowers decode. Rows marked shallow were measured near an empty context.</li>
     <li>Perplexity checks (3 to 6 wikitext chunks) accompany the speed claims where marked, and every patch was checked for matching output. They are short runs. The LFM2.5-8B-A1B Q6_K file scored worse (27.25) than Q4_K_M and Q5_K_M (25.5); none of the new settings causes it and the cause is unresolved.</li>
+    <li>Some runs on 15 October measured about 25% low on OLMoE (89 to 92 tok/s against 122 to 125) for a reason not identified: it was not the power source, charging, an idle GPU or a hot CPU. Those runs are excluded or re-measured, and every comparison here is interleaved. A reference run beside any result is worth the extra minute.</li>
     <li>Check <code>pmset -g therm</code> before benchmarking. When <code>CPU_Speed_Limit</code> drops to 20 to 30, decode falls by up to 10x on the same binary, because Vulkan dispatch runs on the CPU.</li>
   </ul>
 </section>
@@ -239,15 +240,15 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
 <script>
 var DATA = [
   // name, sub, type, gib, pp, tg, conditions
-  ["OLMoE-1B-7B","Q4_K_M · 1.7B active","moe",3.92,244.1,120.6,"p512 ub512, 14-15 Oct defaults"],
-  ["OLMoE-1B-7B","Q8_0 · 1.7B active","moe",6.85,170.1,80.6,"p512 ub512, GPU counters sampling (Q4_K_M under the same sampling: 239 / 89)"],
+  ["OLMoE-1B-7B","Q4_K_M · 1.7B active","moe",3.92,245.5,122.3,"p512 ub512, 14-15 Oct defaults"],
+  ["OLMoE-1B-7B","Q8_0 · 1.7B active","moe",6.85,168.5,106.9,"p512 ub512, clean re-measurement"],
   ["LFM2.5-8B-A1B","Q4_K_M · ~1B active","moe",4.79,193.4,96.7,"p512 ub512, 14-15 Oct defaults"],
   ["LFM2.5-8B-A1B","Q5_K_M · ~1B active","moe",5.61,182.8,97.0,"p512 ub512, 14-15 Oct defaults"],
   ["LFM2.5-8B-A1B","Q6_K · ~1B active","moe",6.47,179.7,84.5,"p512 ub512 (perplexity looks odd, see notes)"],
   ["LFM2.5-24B-A2B","UD-IQ2_XXS · ~2B active","moe",6.95,165.2,36.9,"p512 ub512 with the MoE tile fix"],
   ["Ternary Bonsai 1.7B","Q2_0","dense",0.43,33.8,47.1,"d4096, p128/n32"],
-  ["Qwen3-4B","Q4_K_M","dense",2.32,96.9,45.1,"p512 ub512, GPU counters sampling"],
-  ["Qwen3-4B","Q8_0","dense",3.98,88.9,34.7,"p512 ub512, GPU counters sampling"],
+  ["Qwen3-4B","Q4_K_M","dense",2.32,97.1,50.9,"p512 ub512, clean re-measurement"],
+  ["Qwen3-4B","Q8_0","dense",3.98,86.8,37.1,"p512 ub512, clean re-measurement"],
   ["Gemma 4 e4b QAT","UD-Q4_K_XL","dense",3.93,87.2,42.2,"p512 ub512, 14-15 Oct defaults"],
   ["Ternary Bonsai 4B","Q2_0","dense",1.00,24.6,32.7,"d4096, p128/n32 (prompt now 324 at ub512 on the Prism build)"],
   ["Ornith 1.0 9B","Q4_K_M","dense",5.24,54.9,29.9,"p512 ub512, 14-15 Oct defaults"],
