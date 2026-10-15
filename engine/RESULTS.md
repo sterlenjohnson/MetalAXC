@@ -1074,3 +1074,22 @@ Files: `models/ornith-1.0-9b-Q4_K_M-outq5_K.gguf`, `-outq4_K.gguf` (not in the r
 Order was orig, q5, q4, q4, q5, orig with the GPU cooled below 60 C before each run; frozen binary; `-ngl 99 -fa 0 -b 512 -ub 512 -r 3 -t 2`. Prefill is unchanged; decode gains match the
 expected saving (the tensor costs ~3.7 ms of a ~35 ms token). Q5_K is the better trade (+2.2% speed for +0.32% perplexity); Q4_K buys 0.4 points more speed for twice the quality cost. Caveats: one
 model, 6 wikitext chunks, and the new tensors were requantized from Q6_K, not from the original weights, so quantizing from the F16 source would likely lose less. Any model with a large vocabulary (Qwen 3.5 and Gemma 4 here) has this big output tensor.
+
+## LFM2.5-8B-A1B (Liquid AI, 8.47 B total / ~1 B active) — fully VRAM-resident MoE (2026-10-15)
+
+Official GGUFs from `LiquidAI/LFM2.5-8B-A1B-GGUF`. All fit on the GPU (only Q8_0, 8.39 GiB, would not). `llama-bench -ngl 99 -fa 0 -p 512 -n 128 -b 512 -ub 512 -r 3 -t 2`, frozen binary
+with every default from today, GPU cooled below 60 C before each run, order Q4_K_M, Q5_K_M, Q6_K, Q6_K, Q5_K_M, Q4_K_M. Perplexity: wikitext-2, ctx 512, 6 chunks.
+
+| Quant | file | prefill tok/s | decode tok/s | PPL |
+|---|---:|---:|---:|---:|
+| Q4_K_M | 4.79 GiB | 193.4, 193.4 | 97.1, 96.4 | 25.52 |
+| Q5_K_M | 5.61 GiB | 182.7, 182.9 | 97.0, 97.0 | 25.51 |
+| Q6_K | 6.47 GiB | 179.7, 179.7 | 84.9, 84.2 | 27.25 |
+
+Q5_K_M decodes as fast as Q4_K_M and scores the same perplexity, so it is the pick; Q6_K costs ~13% decode. Compared with the other candidates measured today (same flags): 3.2x the decode of Ornith 9B (~30 tok/s) and 2.6x that of
+LFM2.5-24B-A2B IQ2_XXS (~37 tok/s), with 3.3x the prefill of Ornith (55 tok/s) and about the same prefill as the 24B (165). Perplexity values are not comparable across different models; quality against Ornith 9B has not been measured.
+
+**Unresolved: Q6_K scores worse than Q4_K_M/Q5_K_M (27.25 vs 25.5) although it is the larger quant.** The six-chunk errors are about +/-2.3, but all variants run on the same text, so an inversion of this size is suspicious.
+It is not caused by today's patches: with int dot, subgroup arithmetic, `rm_kq=4` and the MoE tile selection each disabled in turn the value stays 27.25 (27.38 with int dot off, 27.38 with all four off). Either this
+Q6_K file is simply worse, or a Q6_K path in the stock backend misbehaves for this architecture; Ornith's Q6_K tensors give normal perplexity, which argues for the file. A second Q6_K file of the same model (for example `unsloth/LFM2.5-8B-A1B-GGUF`
+`UD-Q6_K`, 6.6 GiB) or a CPU reference run would settle it; the CPU run was skipped because a CPU model run once OOM-killed this machine. Recommendation stands: use Q5_K_M.
