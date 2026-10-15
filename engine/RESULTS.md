@@ -1030,3 +1030,17 @@ Prompt speed is unchanged in every case. The first uncooled dense runs showed ap
 to ~18.6 in the next round) and disappeared when the GPU was cooled between runs. Perplexity over 3 wikitext chunks at ctx 512: OLMoE 9.1635 both, Gemma e4b 21.8395 both,
 Ornith 7.5829 off vs 7.5853 on (+0.03%). Gains are small and consistent: +4-9% on the two MoE models, ~+2% on Gemma, none on Ornith. Not tested: flash attention, quantized
 KV cache, other quant families, and AMD Macs with other GPUs (the 1.4.2 gate keeps older MoltenVK on the old behavior but cannot tell GPUs apart).
+
+## Q4_K mat-vec superblock unroll: no gain, rejected (2026-10-15)
+
+Hypothesis (from an Opus research pass): the superblock loop in `mul_mat_vec_q4_k.comp` has a runtime trip count, so the compiler cannot unroll it, and a bandwidth-bound HBM2 card wants more loads in
+flight. Tried 2x and 4x manual unrolling (several `calc_superblock` calls per trip plus a tail loop; patch kept in `engine/q4k_unroll_rejected.patch`). Cooled ABBA decode against a frozen baseline binary:
+
+| Model | baseline | 2x | 4x |
+|---|---:|---:|---:|
+| Ornith 9B Q4_K_M | 27.89, 27.48 / 27.72, 27.59 | 27.68, 27.49 | 27.95, 27.69 (mean 27.82 vs 27.66, +0.6%) |
+| OLMoE Q4_K_M | 110.20, 110.66 | n/a | 109.97, 110.43 |
+
+The 12288x4096 Q4_K matvec measured 152.4 us baseline, 152.0 us at 2x and 145.1 us at 4x (single perf-logger samples), about -5% on that op but under 1% end to end, which is inside run-to-run
+noise, and OLMoE did not move. Perplexity was identical (Ornith 7.5853 both). The loads were evidently already overlapping (rows are unrolled inside `calc_superblock`), so load-issue serialization is not what limits these
+kernels. Remaining suspects are the power-limited core clock under load (it falls from ~1100 to 770-970 MHz at 42-50 W), ALU work per byte in the dequant, and fixed per-dispatch cost. The shader edit was reverted.

@@ -1,0 +1,33 @@
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp
+index 93fbacc62..76670c69b 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp
+@@ -113,7 +113,27 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+         }
+     }
+ 
+-    [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += it_size)
++    // The trip count is a runtime value, so the compiler cannot unroll this loop and each superblock's loads wait
++    // for the previous one to finish. Issuing Q4K_UNROLL superblocks per trip puts their independent loads in
++    // flight together, which a bandwidth-bound HBM2 card needs.
++#ifndef Q4K_UNROLL
++#define Q4K_UNROLL 4
++#endif
++    uint i = ix;
++#if Q4K_UNROLL >= 4
++    for (; i + 3*it_size < num_blocks_per_row; i += 4*it_size) {
++        calc_superblock(a_offset, b_offset, v_im, q_offset, y_offset, i,             num_blocks_per_row, first_row, num_rows);
++        calc_superblock(a_offset, b_offset, v_im, q_offset, y_offset, i + it_size,   num_blocks_per_row, first_row, num_rows);
++        calc_superblock(a_offset, b_offset, v_im, q_offset, y_offset, i + 2*it_size, num_blocks_per_row, first_row, num_rows);
++        calc_superblock(a_offset, b_offset, v_im, q_offset, y_offset, i + 3*it_size, num_blocks_per_row, first_row, num_rows);
++    }
++#elif Q4K_UNROLL >= 2
++    for (; i + it_size < num_blocks_per_row; i += 2*it_size) {
++        calc_superblock(a_offset, b_offset, v_im, q_offset, y_offset, i,           num_blocks_per_row, first_row, num_rows);
++        calc_superblock(a_offset, b_offset, v_im, q_offset, y_offset, i + it_size, num_blocks_per_row, first_row, num_rows);
++    }
++#endif
++    for (; i < num_blocks_per_row; i += it_size)
+         calc_superblock(a_offset, b_offset, v_im, q_offset, y_offset, i, num_blocks_per_row, first_row, num_rows);
+ 
+     reduce_result(temp, d_offset, first_row, num_rows, tid);
