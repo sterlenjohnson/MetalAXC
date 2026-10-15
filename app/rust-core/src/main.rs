@@ -70,8 +70,11 @@ async fn start_server(state: &EngineState) {
             "0",
             "-ot",
             "token_embd.weight=Vulkan0",
+            // The model is fully GPU-resident, so the CPU only dispatches work. Measured on this
+            // machine (engine/heat_threads, engine/RESULTS.md): 1-2 threads decode as fast or faster
+            // than 8, and every extra thread is a spinning core heating the chassis the GPU shares.
             "-t",
-            "8",
+            "2",
             // ggml-vulkan's TQ2_0 batch matmul (ggml_vk_mul_mat_q_f16) is measured
             // ~9x slower than its per-row kernel for this ternary model: at the
             // default ubatch (512) prompt processing runs ~12 tok/s; at -ub 32 it

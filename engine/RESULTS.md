@@ -960,3 +960,39 @@ workaround and might raise the 210 ceiling.
 **App model does not load.** `app/models/Ternary-Bonsai-8B-Q2_0_g64.gguf` fails in both Prism builds
 (`tensor 'output_norm.weight' has offset 174722688, expected 165015872`): a Q2_0 group-size-64 layout these builds do not
 read. The app's `LLAMA_BIN` also points at `Projects/llama.cpp/build/bin`, whose `libllama` symlinks are broken.
+
+## Heat, threads and the card's real clocks (2026-10-15)
+
+**Heat against thread count** (`engine/heat_vs_threads.sh`, data in `engine/heat_threads/`; ornith-1.0-9B Q4_K_M, `-ngl 99 -fa 0 -p 0 -n 384 -r 4`, frozen
+binary, order 1,8,2,4,4,2,8,1, cooldown to GPU 60 C between runs, PowerGovernor telemetry every 3 s, two runs per setting):
+
+| -t | tok/s | CPU W | GPU W | CPU C | GPU C | samples flagged throttled |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 24.98 | 4.4 | 36.7 | 62 | 74 | 63% |
+| 2 | 24.69 | 3.9 | 40.0 | 62 | 78 | 72% |
+| 4 | 24.41 | 4.3 | 41.5 | 62 | 78 | 79% |
+| 8 | 23.83 | 5.3 | 39.3 | 63 | 79 | 80% |
+
+Thread count changes little: ~1 W of CPU power, ~5 C of GPU temperature, <5% decode speed. The dGPU (~40 W) is the heat source. Sustained decode (~24-25 tok/s)
+sits ~15% below the cool-start 29-30 tok/s. `CPU_Speed_Limit` still fell to 35-41% in two runs with the CPU near 62 C: the platform cuts the CPU on the shared
+cooling budget, not on CPU temperature. n=2 per setting; the two 1-thread runs differed by 2 tok/s. An earlier single-run version of this experiment was
+confounded (the binary was rebuilt mid-run) and is kept in `heat_threads_v1_confounded/`. The app now launches `llama-server` with `-t 2`.
+
+**Memory and core clock under load** (`ioreg -r -c IOAccelerator`, `PerformanceStatistics`, sampled during a 9B decode): idle is Memory Clock 626 MHz /
+Core 0 / 5 W. Under decode the memory clock is 1380-1512 MHz (the figure is the HBM2 data rate: 1504 x 2048 bit / 8 = 385 GB/s, ~98% of the 394 GB/s spec),
+so the memory ceiling is real and the card is not stuck at its idle memory clock. The core clock falls from ~1100 MHz to 770-970 MHz as board power reaches
+42-50 W, so decode is power-limited at the card's ~50 W TGP. Cheaper dequant ALU work per byte should let the core clock stay higher.
+
+**Guessed SMC GPU-power keys removed from PowerGovernor.** `PowerGovernor --smc-keys` (new, read-only) lists all 1161 SMC keys on this MacBookPro16,4. No key is a documented GPU
+power limit. The former candidate list included `GPUC`, which exists here as a writable 4-byte key of unknown meaning, so the probe would have adopted it and written watt
+values into it (and the writer swapped bytes twice). `gpuPowerCandidates` is now empty and the writer's byte order is fixed. Web search found no macOS mechanism that caps a
+5600M's draw; GPU draw on this machine depends on display configuration and workload only.
+
+**Independent review (Opus agent) of the llama.cpp patches** found and led to fixes for: `rm_kq=4` also moving IQ/FP4 types (now excluded), unvalidated `GGML_VK_RM_*`
+values (now clamped 1-8), the Q2_0 tile force applying to every vendor (now AMD+MoltenVK only, env read once), and a banner that printed `int dot: 0` while the path was on. It also noted weak statistics: the
+`rm_kq` +6% is a single model (a second model, Gemma e4b, was neutral), the perplexity check was 4 chunks of one model, and Q6_K/IQ/flash-attention int-dot correctness is unchecked.
+
+**Engine ideas from the Opus research pass, not yet tested** (estimates, ranked by the agent): pass rows-per-expert, not token count, to the `mul_mat_id` tile selector (MoE prompt speed);
+re-enable `subgroup_arithmetic` on AMD/MoltenVK behind an env var (also gates topk_moe and add+rms_norm fusion); fewer queue submits per token; unroll the Q4_K superblock loop;
+re-quantize the Q6_K output tensor to Q5_K/Q4_K. The per-op "10-25 us" figure for tiny ops includes a barrier and timestamp that `GGML_VK_PERF_LOGGER` adds, so fusion gains need an
+end-to-end A/B (`GGML_VK_DISABLE_FUSION`) before being believed.

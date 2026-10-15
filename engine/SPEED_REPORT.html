@@ -1,0 +1,236 @@
+<title>5600M Decode Speeds</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@500;700&family=IBM+Plex+Sans:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: one measured column; headline finding, then a ranked bar chart, then the full table and caveats. */
+:root {
+  --bg: #f3f5f6;
+  --panel: #ffffff;
+  --fg: #14201f;
+  --muted: #566665;
+  --line: #d5dddc;
+  --dense: #3f6f9e;
+  --moe: #0f8f7a;
+  --spill: #b4532f;
+  --ceiling: #14201f;
+  --font-display: "Schibsted Grotesk", "Helvetica Neue", Arial, sans-serif;
+  --font-body: "IBM Plex Sans", "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0f1717; --panel: #172221; --fg: #e4eeec; --muted: #93a7a4; --line: #2a3a38;
+    --dense: #6fa3d6; --moe: #35c9ae; --spill: #e0825a; --ceiling: #e4eeec; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0f1717; --panel: #172221; --fg: #e4eeec; --muted: #93a7a4; --line: #2a3a38;
+  --dense: #6fa3d6; --moe: #35c9ae; --spill: #e0825a; --ceiling: #e4eeec; color-scheme: dark;
+}
+body { background: var(--bg); color: var(--fg); font: 15px/1.55 var(--font-body); margin: 0;
+  padding-block: 32px 56px; padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px)); }
+main { max-width: 880px; margin: 0 auto; display: flex; flex-direction: column; gap: 36px; }
+h1, h2 { font-family: var(--font-display); text-wrap: balance; margin: 0; letter-spacing: -0.01em; }
+h1 { font-size: clamp(28px, 5vw, 40px); line-height: 1.1; }
+h2 { font-size: 20px; }
+p { margin: 0; max-width: 65ch; }
+.eyebrow { font: 500 12px var(--font-mono); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+.lede { font-size: 17px; color: var(--fg); }
+.mono, td.n, th.n { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.muted { color: var(--muted); }
+header { display: flex; flex-direction: column; gap: 12px; }
+.facts { display: flex; flex-wrap: wrap; gap: 8px 22px; font: 400 13px var(--font-mono); color: var(--muted); }
+.facts b { color: var(--fg); font-weight: 500; }
+
+.finding { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; }
+.finding > div { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 14px 16px; min-width: 0; }
+.finding .big { font: 500 34px/1.1 var(--font-mono); font-variant-numeric: tabular-nums; }
+.finding .big small { font-size: 14px; color: var(--muted); }
+.finding .cap { color: var(--muted); font-size: 13px; margin-top: 4px; }
+.k-moe .big { color: var(--moe); } .k-dense .big { color: var(--dense); } .k-spill .big { color: var(--spill); }
+
+.legend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 13px; color: var(--muted); }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; }
+.chart { display: flex; flex-direction: column; gap: 7px; }
+.row { display: grid; grid-template-columns: minmax(120px, 230px) 1fr; gap: 12px; align-items: center; }
+.row .label { font-size: 13px; line-height: 1.25; min-width: 0; }
+.row .label span { display: block; color: var(--muted); font: 400 11px var(--font-mono); }
+.track { position: relative; height: 22px; }
+.bar { height: 100%; border-radius: 2px; min-width: 2px; display: flex; align-items: center; justify-content: flex-end; }
+.track b { font: 500 12px var(--font-mono); font-variant-numeric: tabular-nums; padding-left: 8px; color: var(--fg); position: absolute; top: 50%; transform: translateY(-50%); white-space: nowrap; }
+.dense { background: var(--dense); } .moe { background: var(--moe); } .spill { background: var(--spill); }
+.axis { display: grid; grid-template-columns: minmax(120px, 230px) 1fr; gap: 12px; font: 400 11px var(--font-mono); color: var(--muted); }
+.axis div:last-child { display: flex; justify-content: space-between; border-top: 1px solid var(--line); padding-top: 4px; }
+
+.tablewrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
+table { border-collapse: collapse; width: 100%; min-width: 640px; font-size: 13.5px; }
+th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--line); }
+th { font: 500 11px var(--font-mono); letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+tr:last-child td { border-bottom: 0; }
+th.n, td.n { text-align: right; }
+.tag { font: 500 11px var(--font-mono); padding: 2px 7px; border-radius: 3px; color: #fff; white-space: nowrap; }
+.tag.dense { background: var(--dense); } .tag.moe { background: var(--moe); } .tag.spill { background: var(--spill); }
+:root[data-theme="dark"] .tag, :root:not([data-theme="light"]) .tag { color: #0b1313; }
+@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .tag { color: #fff; } }
+:root[data-theme="light"] .tag { color: #fff; }
+.notes { display: flex; flex-direction: column; gap: 10px; padding-left: 18px; margin: 0; max-width: 70ch; }
+code { font: 13px var(--font-mono); background: var(--panel); border: 1px solid var(--line); padding: 1px 5px; border-radius: 3px; }
+.heat { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; }
+.heat .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 12px 14px; min-width: 0; }
+.heat h3 { margin: 0 0 10px; font: 500 11px var(--font-mono); letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+.heat .hrow { display: grid; grid-template-columns: 34px 1fr; gap: 8px; align-items: center; margin-bottom: 6px; }
+.heat .hrow span { font: 400 12px var(--font-mono); color: var(--muted); }
+.heat .hbar { position: relative; height: 18px; }
+.heat .hbar i { display: block; height: 100%; background: var(--dense); border-radius: 2px; min-width: 2px; }
+.heat .hbar b { position: absolute; top: 50%; transform: translateY(-50%); padding-left: 6px; font: 500 12px var(--font-mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.heat .p-heat .hbar i { background: var(--spill); }
+.heat .p-speed .hbar i { background: var(--moe); }
+footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--line); padding-top: 14px; }
+@media (max-width: 520px) { .row, .axis { grid-template-columns: 1fr; gap: 3px; } .axis div:first-child { display: none; } }
+</style>
+
+<main>
+<header>
+  <div class="eyebrow">Intel MacBook Pro 16" 2019 · Radeon Pro 5600M · Vulkan via MoltenVK</div>
+  <h1>Decode speed on 8 GB of VRAM</h1>
+  <p class="lede">A model that lives entirely in VRAM decodes at the speed of its active parameters. One that spills to system RAM drops to PCIe speed. The MoE models that fit outright are the fastest per unit of capability measured on this machine.</p>
+  <div class="facts">
+    <span><b>8 GB</b> HBM2 · <b>394 GB/s</b></span>
+    <span>host link <b>~16 GB/s</b> PCIe</span>
+    <span>16 GB system RAM</span>
+    <span>flags <b>-ngl 99 -fa 0</b></span>
+  </div>
+</header>
+
+<section class="finding" aria-label="Headline numbers">
+  <div class="k-moe"><div class="big">112.7 <small>tok/s</small></div><div class="cap">OLMoE-1B-7B Q4_K_M, 1.7B active, fits in 3.9 GiB</div></div>
+  <div class="k-moe"><div class="big">35.7 <small>tok/s</small></div><div class="cap">LFM2.5-24B-A2B IQ2_XXS, 24B total, fits in 7.0 GiB</div></div>
+  <div class="k-dense"><div class="big">6.3 <small>tok/s</small></div><div class="cap">Ternary Bonsai 27B dense, similar file size</div></div>
+  <div class="k-spill"><div class="big">3.4 <small>tok/s</small></div><div class="cap">Qwen3.6-35B-A3B Q4_K_M, experts spilled to RAM</div></div>
+</section>
+
+<section style="display:flex;flex-direction:column;gap:14px">
+  <h2>Generation speed, ranked</h2>
+  <div class="legend">
+    <span><i class="moe"></i>MoE, fully in VRAM</span>
+    <span><i class="dense"></i>Dense, fully in VRAM</span>
+    <span><i class="spill"></i>MoE with experts in RAM</span>
+  </div>
+  <div class="chart" id="chart" role="img" aria-label="Horizontal bar chart of generation tokens per second by model"></div>
+  <div class="axis"><div></div><div><span>0</span><span id="ax1"></span><span id="ax2"></span><span id="ax3"></span></div></div>
+  <p class="muted" style="font-size:13px">Bars use the generation (tg) figure from the table below. Runs differ in context depth, so close neighbours are not strictly comparable. See the notes.</p>
+</section>
+
+<section style="display:flex;flex-direction:column;gap:14px">
+  <h2>All measured runs</h2>
+  <div class="tablewrap" tabindex="0"><table>
+    <thead><tr><th>Model</th><th>Type</th><th class="n">File GiB</th><th class="n">Prompt tok/s</th><th class="n">Gen tok/s</th><th>Conditions</th></tr></thead>
+    <tbody id="rows"></tbody>
+  </table></div>
+</section>
+
+<section style="display:flex;flex-direction:column;gap:14px">
+  <h2>Prompt speed with integer dot product forced on</h2>
+  <p>MoltenVK reports the 8-bit dot product as not hardware-accelerated, so llama.cpp switches off its integer-dot matmul kernels. Setting <code>GGML_VK_FORCE_INT_DOT=1 GGML_VK_DISABLE_MMVQ=1</code> turns the matmul kernels back on, using MoltenVK's emulated dot, and leaves the decode kernel alone.</p>
+  <div class="tablewrap" tabindex="0"><table>
+    <thead><tr><th>Model</th><th>Setting</th><th class="n">Prompt tok/s</th><th class="n">Gen tok/s</th></tr></thead>
+    <tbody>
+      <tr><td>OLMoE-1B-7B Q4_K_M</td><td>default</td><td class="n">68.3</td><td class="n">110.9</td></tr>
+      <tr><td></td><td>int dot forced, MMVQ off</td><td class="n"><b>121.6</b> <span class="muted">(+78%)</span></td><td class="n">110.9</td></tr>
+      <tr><td></td><td>int dot forced, MMVQ on</td><td class="n">121.8</td><td class="n">92.7 <span class="muted">(-16%)</span></td></tr>
+      <tr><td>Ornith 1.0 9B Q4_K_M <span class="muted">(thermally throttled)</span></td><td>default</td><td class="n">13.8</td><td class="n">9.6</td></tr>
+      <tr><td></td><td>int dot forced, MMVQ off</td><td class="n"><b>21.6</b> <span class="muted">(+56%)</span></td><td class="n">9.7</td></tr>
+      <tr><td>LFM2.5-24B-A2B IQ2_XXS</td><td>default</td><td class="n">25.5</td><td class="n">35.6</td></tr>
+      <tr><td></td><td>int dot forced, MMVQ off</td><td class="n">26.5 <span class="muted">(+4%)</span></td><td class="n">35.7</td></tr>
+    </tbody>
+  </table></div>
+  <p class="muted" style="font-size:13px">Q4_K models gain the most. The 2-bit IQ2_XXS file gains little. Output stays coherent: OLMoE wikitext perplexity moved from 9.058 to 9.131 (+0.8%) over 4 chunks. The Ornith pair ran while the CPU was throttled, so compare its two rows with each other only.</p>
+</section>
+
+<section style="display:flex;flex-direction:column;gap:14px">
+  <h2>Heat against thread count</h2>
+  <p>Sustained decode of the 9B Q4_K_M model for about 70 seconds per run, fully on the GPU, at 1, 2, 4 and 8 llama.cpp threads. Each setting ran twice, in the order 1, 8, 2, 4, 4, 2, 8, 1, with a cooldown to 60 °C between runs. Telemetry came from PowerGovernor every 3 seconds.</p>
+  <div class="heat" id="heat" aria-label="Four small bar charts comparing thread counts"></div>
+  <p class="muted" style="font-size:13px">The thread count changes little. CPU power moves about 1 W and GPU temperature about 5 °C between 1 and 8 threads, and speed differs by under 5%. The GPU, at roughly 40 W, is the heat source and was flagged as throttled in most samples at every setting. CPU speed limit still fell to 35 to 41% in two of the runs while the CPU sat near 62 °C, which points to the shared cooling budget, not the CPU's own temperature. Two runs per setting is a small sample: the two 1-thread runs differed by 2 tok/s.</p>
+</section>
+
+<section style="display:flex;flex-direction:column;gap:12px">
+  <h2>How to read this</h2>
+  <ul class="notes">
+    <li>Decode on the dense models runs at about 90 to 130 GB/s of weight traffic, roughly 25 to 35 percent of the 394 GB/s ceiling. The remaining gap is kernel and dispatch overhead, since RDNA1 has no integer dot-product or cooperative-matrix path.</li>
+    <li>A MoE reads only its active experts per token. When every expert fits in VRAM, nothing crosses PCIe, which is why a 24B MoE outruns a 9B dense model.</li>
+    <li>Prompt processing is the weak side of the MoE models. LFM2.5 reads a prompt at 25 tok/s against 36 tok/s decode, so long prompts take noticeably longer to start.</li>
+    <li>Conditions vary by row. Rows marked <code>d4096</code> were measured with 4096 tokens already in context, which lowers decode. Rows marked shallow were measured near an empty context.</li>
+    <li>Quality of the 2-bit LFM2.5 file is a separate question from speed and has not been measured. Only a 2-chunk smoke run exists (perplexity 15.1), which is too short to compare quants.</li>
+    <li>Check <code>pmset -g therm</code> before benchmarking. When <code>CPU_Speed_Limit</code> drops to 20 to 30, decode falls by up to 10x on the same binary, because Vulkan dispatch runs on the CPU.</li>
+  </ul>
+</section>
+
+<footer>Source: <code>engine/RESULTS.md</code> and runs on 2026-10-14. Build: llama.cpp <code>bonsai2-vulkan-5600m</code> (657685ac6), Vulkan0 only. Raw logs are under <code>engine/results/</code>.</footer>
+</main>
+
+<script>
+var DATA = [
+  // name, sub, type, gib, pp, tg, conditions
+  ["OLMoE-1B-7B","Q4_K_M · 1.7B active","moe",3.92,68.8,112.7,"shallow, p128/n128"],
+  ["LFM2.5-24B-A2B","UD-IQ2_XXS · ~2B active","moe",6.95,25.2,35.7,"shallow, p128/n128"],
+  ["Ternary Bonsai 1.7B","Q2_0","dense",0.43,33.8,47.1,"d4096, p128/n32"],
+  ["Ornith 1.0 9B","Q4_K_M","dense",5.24,null,25,"shallow, range 23 to 27"],
+  ["Gemma 4 e4b QAT","UD-Q4_K_XL","dense",3.93,24.4,31.2,"d4096, p128/n32"],
+  ["Ternary Bonsai 4B","Q2_0","dense",1.00,24.6,32.7,"d4096, p128/n32"],
+  ["Ternary Bonsai 8B","Q2_0","dense",2.03,16.2,29.0,"d4096, p128/n32"],
+  ["Bonsai 8B","Q1_0","dense",1.08,11.8,26.1,"d4096, p128/n32"],
+  ["Llama-3-8B","Q4_K_M","dense",4.9,null,20.5,"shallow"],
+  ["Gemma 4 12B QAT","UD-Q4_K_XL","dense",6.26,9.7,18.5,"d4096, p128/n32"],
+  ["GPT-OSS 20B","Q4_K_M · --n-cpu-moe 12","spill",10.83,19.5,13.7,"d4096, p128/n32"],
+  ["Ternary Bonsai 27B","PTQ1_0 / Q2_0 · 27B dense","dense",5.5,2.7,6.3,"d4096; 6.4 to 7.9 shallow (PTQ1_0)"],
+  ["Qwen3.6-35B-A3B","Q4_K_M · --n-cpu-moe 20","spill",19.6,null,3.4,"shallow"],
+  ["Qwen3.6-28B REAP20-A3B","IQ3_XXS · host experts","spill",10.38,null,2.4,"shallow"]
+];
+var LAB = {moe:"MoE · VRAM", dense:"Dense · VRAM", spill:"MoE · spill"};
+var sorted = DATA.slice().sort(function(a,b){return b[5]-a[5];});
+var max = 150;
+var chart = document.getElementById("chart");
+sorted.forEach(function(d){
+  var row = document.createElement("div"); row.className = "row";
+  var pct = (d[5]/max*100).toFixed(2);
+  row.innerHTML = '<div class="label">'+d[0]+'<span>'+d[1]+'</span></div>'+
+    '<div class="track"><div class="bar '+d[2]+'" style="width:'+pct+'%"></div>'+
+    '<b style="left:calc('+pct+'% + 0px)">'+d[5].toFixed(1)+'</b></div>';
+  chart.appendChild(row);
+});
+document.getElementById("ax1").textContent = 50;
+document.getElementById("ax2").textContent = 100;
+document.getElementById("ax3").textContent = 150;
+var tb = document.getElementById("rows");
+sorted.forEach(function(d){
+  var tr = document.createElement("tr");
+  tr.innerHTML = '<td>'+d[0]+' <span class="muted">'+d[1]+'</span></td>'+
+    '<td><span class="tag '+d[2]+'">'+LAB[d[2]]+'</span></td>'+
+    '<td class="n">'+d[3].toFixed(1)+'</td>'+
+    '<td class="n">'+(d[4]==null?'n/a':d[4].toFixed(1))+'</td>'+
+    '<td class="n">'+d[5].toFixed(1)+'</td>'+
+    '<td class="muted">'+d[6]+'</td>';
+  tb.appendChild(tr);
+});
+var HEAT = [ // threads, tok/s, CPU W, GPU W, GPU C, throttled % of samples (engine/heat_threads/summary.csv)
+  [1,24.98,4.4,36.7,74,63],[2,24.69,3.9,40.0,78,72],[4,24.41,4.3,41.5,78,79],[8,23.83,5.3,39.3,79,80]
+];
+var PANELS = [
+  {title:"Decode tok/s", cls:"p-speed", i:1, max:30, fmt:function(v){return v.toFixed(1);}},
+  {title:"CPU package W", cls:"", i:2, max:8, fmt:function(v){return v.toFixed(1);}},
+  {title:"GPU temp C (mean)", cls:"p-heat", i:4, max:100, fmt:function(v){return v.toFixed(0);}},
+  {title:"Samples throttled %", cls:"p-heat", i:5, max:100, fmt:function(v){return v.toFixed(0);}}
+];
+var heatEl = document.getElementById("heat");
+PANELS.forEach(function(p){
+  var box = document.createElement("div"); box.className = "panel " + p.cls;
+  var html = "<h3>"+p.title+"</h3>";
+  HEAT.forEach(function(r){
+    var v = r[p.i], pct = (v/p.max*100).toFixed(1);
+    html += '<div class="hrow"><span>t='+r[0]+'</span><div class="hbar"><i style="width:'+pct+'%"></i><b style="left:'+pct+'%">'+p.fmt(v)+'</b></div></div>';
+  });
+  box.innerHTML = html; heatEl.appendChild(box);
+});
+</script>

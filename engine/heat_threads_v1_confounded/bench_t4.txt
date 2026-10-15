@@ -1,0 +1,3 @@
+dyld[81415]: Library not loaded: @rpath/libggml-vulkan.0.dylib
+  Referenced from: <0ED7AF97-DC5D-3F4E-8F5E-E9DA9BFFBEA0> /Users/sterlenjohnson/llama.cpp/build-intdot-vulkan/bin/llama-bench
+  Reason: tried: '/Users/sterlenjohnson/llama.cpp/build-intdot-vulkan/bin/libggml-vulkan.0.dylib' (no such file), '/System/Volumes/Preboot/Cryptexes/OS/Users/sterlenjohnson/llama.cpp/build-intdot-vulkan/bin/libggml-vulkan.0.dylib' (no such file), '/Users/sterlenjohnson/llama.cpp/build-intdot-vulkan/bin/libggml-vulkan.0.dylib' (no such file), '/System/Volumes/Preboot/Cryptexes/OS/Users/sterlenjohnson/llama.cpp/build-intdot-vulkan/bin/libggml-vulkan.0.dylib' (no such file)
