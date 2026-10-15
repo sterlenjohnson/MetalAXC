@@ -1010,3 +1010,23 @@ The MoE matmul (`ggml_vk_mul_mat_id_q_f16`) passed the whole batch's token count
 
 Decode is unchanged (LFM2.5 tg 35.3 vs 34.4; decode uses `mul_mat_vec_id`). Perplexity over 3 wikitext chunks at ctx 512 is identical to four decimals (14.2268 both ways).
 With no env vars the shipped build gives LFM2.5 pp512 165 tok/s / tg64 35.3, against 56 / 34 with the opt-out. Only two MoE models were tested; MoE models with a different expert count are unmeasured.
+
+## Subgroup arithmetic on AMD/MoltenVK is now the default (MoltenVK >= 1.4.2) (2026-10-15)
+
+ggml-vulkan forced `subgroup_arithmetic` off for every AMD GPU on Apple (upstream issue 15846). That one flag also gated the shuffle-based mat-vec reduction,
+the `topk_moe` router fusion and the add+RMS-norm fusion. It is now on by default for AMD under MoltenVK 1.4.2 or newer (this Mac: 1.4.2); older MoltenVK keeps the workaround;
+`GGML_VK_DISABLE_AMD_MOLTENVK_SUBGROUP_ARITH=1` forces it off (`bonsai2-vulkan-5600m`, commit f7c633019).
+
+Decode (`-p 0 -n 64/96 -t 2 -fa 0`), frozen binary, GPU cooled to <=60 C between runs where noted:
+
+| Model | off | on |
+|---|---:|---:|
+| OLMoE-1B-7B Q4_K_M (MoE) | 113.1, 113.1 | 123.9, 122.3 (first A/B); default vs opt-out later: 120.6 vs 115.1 |
+| LFM2.5-24B-A2B IQ2_XXS (MoE) | 34.9, 35.3 | 36.6, 36.7; default vs opt-out later: 36.9 vs 35.3 |
+| Gemma 4 e4b QAT (cooled ABBA) | 41.17, 41.33 | 42.21, 42.07 |
+| Ornith 1.0 9B Q4_K_M (cooled ABBA) | 29.15, 28.76 | 29.15, 29.64 (neutral) |
+
+Prompt speed is unchanged in every case. The first uncooled dense runs showed apparent losses (Ornith 26.6 -> 23.9, Gemma 41.3 -> 38.0); they were thermal drift (both modes fell
+to ~18.6 in the next round) and disappeared when the GPU was cooled between runs. Perplexity over 3 wikitext chunks at ctx 512: OLMoE 9.1635 both, Gemma e4b 21.8395 both,
+Ornith 7.5829 off vs 7.5853 on (+0.03%). Gains are small and consistent: +4-9% on the two MoE models, ~+2% on Gemma, none on Ornith. Not tested: flash attention, quantized
+KV cache, other quant families, and AMD Macs with other GPUs (the 1.4.2 gate keeps older MoltenVK on the old behavior but cannot tell GPUs apart).
