@@ -996,3 +996,17 @@ values (now clamped 1-8), the Q2_0 tile force applying to every vendor (now AMD+
 re-enable `subgroup_arithmetic` on AMD/MoltenVK behind an env var (also gates topk_moe and add+rms_norm fusion); fewer queue submits per token; unroll the Q4_K superblock loop;
 re-quantize the Q6_K output tensor to Q5_K/Q4_K. The per-op "10-25 us" figure for tiny ops includes a barrier and timestamp that `GGML_VK_PERF_LOGGER` adds, so fusion gains need an
 end-to-end A/B (`GGML_VK_DISABLE_FUSION`) before being believed.
+
+## MoE prompt speed: select mul_mat_id tiles by rows per expert (2026-10-15)
+
+The MoE matmul (`ggml_vk_mul_mat_id_q_f16`) passed the whole batch's token count as N to the tile selector, so with `-ub 512` it always chose the large
+128-wide tile although each expert sees only about `nei0*nei1/n_as` rows (OLMoE: ~64). Passing rows per expert instead (AMD+MoltenVK default; commit on
+`bonsai2-vulkan-5600m`; `GGML_VK_MOE_TILE_BY_BATCH=1` restores the old choice) was A/B tested on a frozen binary, interleaved, `-p 512 -b 512 -ub 512 -r 3`, CPU at full speed:
+
+| Model | old tile choice | rows-per-expert |
+|---|---:|---:|
+| OLMoE-1B-7B Q4_K_M (64 experts) | 244.1 / 246.4 | 246.0 / 244.1 (no change) |
+| LFM2.5-24B-A2B IQ2_XXS | 60.8 / 59.5 | 166.3 / 159.5 (2.7x) |
+
+Decode is unchanged (LFM2.5 tg 35.3 vs 34.4; decode uses `mul_mat_vec_id`). Perplexity over 3 wikitext chunks at ctx 512 is identical to four decimals (14.2268 both ways).
+With no env vars the shipped build gives LFM2.5 pp512 165 tok/s / tg64 35.3, against 56 / 34 with the opt-out. Only two MoE models were tested; MoE models with a different expert count are unmeasured.
