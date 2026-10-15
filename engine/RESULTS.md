@@ -1158,3 +1158,23 @@ Findings:
 2. **Q4_K is dequantization-bound at roughly 160-210 GB/s (50-62% of the ceiling).** No variant got past 211. llama.cpp's own Q4_K kernel already reaches 186-195 GB/s on the 12288x4096 tensor, within ~10% of the best variant here, which matches the unroll experiment (under 1% end to end). More memory-level tuning of the Q4_K matvec has little left; a cheaper dequant formulation is the only lever.
 3. **Q8_0 matvec reaches 270-333 GB/s, essentially the memory ceiling.** But whole-model Q8_0 decode on Qwen3-4B only moves ~148 GB/s of weights: weights 4.27 GB at ~300 GB/s would take ~14 ms per token, and a token takes ~29 ms (34.7 tok/s). About half of each token is spent outside the matvec kernels, in the small operations, attention and synchronization around them. That is the largest measured headroom left for dense decode, and it is not in the matrix kernels.
 4. Isolated dispatch costs 2.5 us in MoltenVK, but ~500 dependent dispatches per token would then cost only ~1.3 ms, so the in-graph cost per small operation (descriptor binding, push constants, full-pipeline barriers) must be several times the synthetic figure. This is unexplained and testable: compare per-token time against the sum of kernel times with `GGML_VK_PERF_LOGGER_CONCURRENT=1`.
+
+## In-graph small-op overhead, measured (Qwen3-4B Q8_0 decode, 2026-10-15)
+
+Question left by the matvec probes: a token takes ~28 ms but its matvecs should take ~14 ms at probe speeds; is the rest small-op overhead? Measured on a frozen binary, GPU cooled, `-ngl 99 -fa 0 -p 0 -t 2`.
+
+**Wall time per token:** 35.1 tok/s = 28.5 ms.
+
+**GPU time per token** (`GGML_VK_PERF_LOGGER=1 GGML_VK_PERF_LOGGER_CONCURRENT=1`, which timestamps only at the synchronization points the backend already has; the default per-op logger inserts a drain after every node and inflates small ops):
+total 22.3 ms, of which the Q8_0 matvecs are 19.2 ms (86%) and all other operations 3.1 ms (14%): f16 attention matvecs 1.3 ms, RMS norm and rope-with-set-rows 1.0 ms, GLU 0.35, CONT 0.28, softmax 0.14, the rest under 0.2.
+(An earlier estimate that tiny ops cost 10-25 us each came from the default logger's per-op drain and was wrong.)
+
+**Per-dispatch cost in the real graph:** fusion removes 324 of 941 dispatches per token (617 with fusion, 941 with `GGML_VK_DISABLE_FUSION=1`) and is worth 0.8 ms per token (35.05/35.22 vs 34.07/34.15 tok/s), so about 2.5 us per dispatch, matching the isolated test.
+At 617 dispatches that is ~1.5 ms per token (5%) at most. Small-op dispatch overhead is not where the speed goes.
+
+**Matvec kernels in the graph vs the standalone probes** (GB/s of weights): gate+up (m=9728, k=2560) 224; down (m=2560, k=9728) 195; qkv 187; o-proj 159, against standalone best 268-333 for Q8_0 at similar shapes. The in-graph Q8_0 matvec runs about 30% below
+the best simple kernel in the probe (workgroup 256, one row per subgroup, `B_w256`). Q4_K is within about 10% of its best. Applying the probe's structure to the Q8_0 matvec could save up to ~5 ms of 28.5 per token (+20% decode on Q8_0 models), but Q8_0 only fits in 8 GiB for models up to about 4B dense or the OLMoE class.
+
+**What is left (~6 ms of 28.5, 21%):** CPU-side work per token. A 5 s `sample` of the decoding process puts the main thread's time at: recording Vulkan commands (`ggml_vk_build_graph`) 8%, submitting (`ggml_vk_submit` / `vkQueueSubmit`) 7%, waiting on fences 15%, with `llama_decode`'s `process_ubatch` 51% of the main thread overall.
+That is why decode collapses when the CPU is throttled. llama.cpp's graph reuse is working (`LLAMA_GRAPH_REUSE_DISABLE=1` drops decode from 35.1 to 22.3 tok/s), so the llama graph build is already avoided; the Vulkan backend still re-records and re-submits its command buffers every token (about 40 submits).
+Replaying recorded command buffers is the structural fix and a large backend change.
