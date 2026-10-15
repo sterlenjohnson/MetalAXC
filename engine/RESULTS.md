@@ -1044,3 +1044,17 @@ flight. Tried 2x and 4x manual unrolling (several `calc_superblock` calls per tr
 The 12288x4096 Q4_K matvec measured 152.4 us baseline, 152.0 us at 2x and 145.1 us at 4x (single perf-logger samples), about -5% on that op but under 1% end to end, which is inside run-to-run
 noise, and OLMoE did not move. Perplexity was identical (Ornith 7.5853 both). The loads were evidently already overlapping (rows are unrolled inside `calc_superblock`), so load-issue serialization is not what limits these
 kernels. Remaining suspects are the power-limited core clock under load (it falls from ~1100 to 770-970 MHz at 42-50 W), ALU work per byte in the dequant, and fixed per-dispatch cost. The shader edit was reverted.
+
+## Queue-submit tweaks: nothing worth changing (2026-10-15)
+
+`ggml_vk_graph_compute` splits each graph into about 40 submissions by FLOPs. A temporary `GGML_VK_SUBMIT_DIVISOR` env var was swept on a frozen binary (cooled, order mirrored, `-p 0 -n 128 -r 3`, OLMoE decode tok/s):
+
+| divisor | 1 | 4 | 10 | 20 | 40 (default) | 80 | 160 | 320 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| OLMoE | 115.0, 117.5 | 115.4, 119.2 | 119.0, 119.4 | 121.7, 122.2 | 121.2, 123.9, 122.9, 123.7 | 124.2, 124.8 | 119.6, 120.0 | 113.3, 111.9 |
+
+Fewer, larger submissions are slower (-5% at 1); the default is near the optimum. 80 is +1.0% on OLMoE, +0.5% on LFM2.5 (36.86 vs 36.67) and -0.3% on Ornith 9B (29.72 vs 29.81): inside noise, so the default stays and the env var was reverted.
+
+MoltenVK settings on OLMoE (baseline 123.3-123.5): `MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS=0` 121.8 / 120.0 (slightly worse); `MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0` 124.6 / 124.4 (+0.9%, unverified on other models); 
+**`MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS=1` reads 500-503 tok/s, which is not real**: perplexity is 50304 (random output) against 9.1635, and 500 tok/s exceeds the card's bandwidth ceiling for this model. 
+It skips or corrupts the GPU work. A throughput number is only meaningful with a perplexity or output check beside it.
