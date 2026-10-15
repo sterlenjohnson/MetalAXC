@@ -933,3 +933,30 @@ expected cost of quantizing activations to 8 bit. The gain is on Q4_K-class type
 Decode here is bound by CPU-side Vulkan dispatch, so a throttled CPU cut OLMoE decode from 111 to 10–20 tok/s with
 the same binary. Check `pmset -g therm` before trusting any number. Running several GPU jobs at once also drove
 swap to 7.6 GB and caused a Vulkan `ErrorDeviceLost`.
+
+## Int dot is now the default on AMD/MoltenVK; ubatch sweeps (2026-10-14)
+
+`bonsai2-vulkan-5600m` (`e09f82256`) and a port on `prism-intdot-5600m` (worktree `~/llama-prism-intdot`) now
+keep the emulated integer dot on by default for AMD under MoltenVK and keep decode off MMVQ. Opt out with
+`GGML_VK_DISABLE_INT_DOT=1`; `GGML_VK_FORCE_INT_DOT=1` still forces it on for other drivers. No env vars needed:
+OLMoE p128 is 121.5 pp / 107.9 tg by default versus 69.2 / 107.1 with the opt-out.
+
+**The `-b 128 -ub 128` used in the benchmark recipes and cross-model sweeps understates prompt speed.** llama.cpp's
+default ubatch is 512. OLMoE Q4_K_M, `p512`, int dot on: ub 128 = 126, ub 256 = 184, **ub 512 = 244**, ub 2048 = 233
+(ub 1024 gave one outlier run, 104 ± 139). With the old path at ub 512 it was 120.5, so int dot is a 2.0x gain at
+the default batch. Use `-ub 512` for prompt measurements.
+
+**Ternary Q2_0 is the exception, and int dot does not help it.** Ternary Bonsai 4B Q2_0 (`p512`):
+
+| ub | 8 | 16 | 24 | 32 | 40 | 48 | 64 | 128 | 256 | 512 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| pp tok/s | 109 | 108 | 159 | **210** | 17 | 21 | 25 | 29 | 28 | 25 |
+
+Int dot on vs off is identical at every ub (210 vs 210 at ub 32): Q2_0 has no integer-dot matmul kernel. The cliff
+above 32 is real and is why the app passes `-ub 32`. Lead: the small-tile matmul pipeline is fast for Q2_0 and the
+medium/large tiles are ~8x slower, so forcing the small tile for Q2_0 (or fixing the larger pipelines) would remove the
+workaround and might raise the 210 ceiling.
+
+**App model does not load.** `app/models/Ternary-Bonsai-8B-Q2_0_g64.gguf` fails in both Prism builds
+(`tensor 'output_norm.weight' has offset 174722688, expected 165015872`): a Q2_0 group-size-64 layout these builds do not
+read. The app's `LLAMA_BIN` also points at `Projects/llama.cpp/build/bin`, whose `libllama` symlinks are broken.
