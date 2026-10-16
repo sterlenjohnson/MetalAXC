@@ -1,0 +1,7 @@
+model,test,t_s
+OLMoE,pp512,1715.44±0.00
+OLMoE,tg128,171.12±0.00
+LFM8B,pp512,1124.04±0.00
+LFM8B,tg128,126.85±0.00
+Ornith,pp512,370.14±0.00
+Ornith,tg128,34.54±0.00

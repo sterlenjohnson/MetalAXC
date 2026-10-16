@@ -91,8 +91,7 @@ CTX = {
 }
 
 # prefill tok/s at depth (llama-bench -p L -n 0)
-# The "linux" series here come from runs in ~/lin_work (ctx_sweep_linux.sh / ctx_curve_linux.sh), which are
-# not committed to this repo.
+# The "linux" series here come from data/ctx_curve_linux.csv (ctx_sweep_linux.sh / ctx_curve_linux.sh).
 CTX_PREFILL = {
     "OLMoE-1B-7B": {
         "depths":  [512, 2048, 4096, 8192, 16384],
@@ -107,7 +106,7 @@ CTX_PREFILL = {
 }
 
 # peak VRAM in GiB at depth
-# The "linux" series come from runs in ~/lin_work (not committed to this repo), as for CTX_PREFILL.
+# The "linux" series come from data/ctx_curve_linux.csv, as for CTX_PREFILL.
 CTX_VRAM = {
     "OLMoE-1B-7B": {
         "depths":  [512, 2048, 4096, 8192, 16384],

@@ -1,0 +1,7 @@
+model,order,depth,status,rate_tok_s,peak_gtt_mib
+"LFM2.5-8B-A1B","upstream",8192,ok,"111.94",397
+"LFM2.5-8B-A1B","heads-first",8192,ok,"110.90",397
+"LFM2.5-8B-A1B","upstream",4096,ok,"116.44",389
+"LFM2.5-8B-A1B","heads-first",4096,ok,"116.55",389
+"LFM2.5-8B-A1B","upstream",2048,ok,"81.35",385
+"LFM2.5-8B-A1B","heads-first",2048,ok,"111.37",385

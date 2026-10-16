@@ -1,0 +1,3 @@
+config,fa,kv,pp512,tg128,vram_peak_mib,gtt_peak_mib
+protocol-fa0,0,f16,110.52,17.77,8072,510
+tuned-fa1-q8,1,q8_0,117.42,10.59,8054,625

@@ -1426,7 +1426,9 @@ card and leaves ~477 MiB of scratch in GTT whatever the flags; `-ub 512` is bimo
 The first Linux context sweep reported every decode-at-depth row as `FIT-FAIL`, which was read as a
 VRAM wall at 16k. It was a parser bug: llama-bench labels a depth run `tg64 @ d512`, and the sweep's
 `tg[0-9]+ *|` pattern only matched `tg128`, so the rate was never extracted. Decode at 16k in fact
-works. Both `ctx_sweep_linux.sh` and the new `ctx_curve_linux.sh` now parse the t/s column instead. Neither script is in `engine/linux/`: both live in `~/lin_work` and are not committed.
+works. Both `ctx_sweep_linux.sh` and the new `ctx_curve_linux.sh` now parse the t/s column instead. Both
+are committed, along with their raw CSVs and the rest of the brought-back data, under
+[linux/data/](linux/data/) (see its README for what each file backs).
 
 ## Full circle: the Strata fork that actually solves the 35B (2026-10-16)
 

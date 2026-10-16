@@ -12,8 +12,6 @@
 <line x1="80.0" y1="70.0" x2="862.0" y2="70.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
 <text x="72.0" y="74.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">2000</text>
 <text x="72.0" y="60.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
-<rect x="742.0" y="48.0" width="0.0" height="0.0" fill="#3f6f9e" rx="0" opacity="1.0"/>
-<rect x="742.0" y="48.0" width="0.0" height="0.0" fill="#0f8f7a" rx="0" opacity="1.0"/>
 <rect x="744.8" y="40.0" width="12.0" height="12.0" fill="#3f6f9e" rx="2" opacity="1.0"/>
 <text x="762.8" y="50.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="start">macOS / MoltenVK</text>
 <rect x="644.4" y="40.0" width="12.0" height="12.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
@@ -55,8 +53,6 @@
 <line x1="80.0" y1="388.0" x2="862.0" y2="388.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
 <text x="72.0" y="392.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">200</text>
 <text x="72.0" y="378.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
-<rect x="742.0" y="366.0" width="0.0" height="0.0" fill="#3f6f9e" rx="0" opacity="1.0"/>
-<rect x="742.0" y="366.0" width="0.0" height="0.0" fill="#0f8f7a" rx="0" opacity="1.0"/>
 <rect x="744.8" y="358.0" width="12.0" height="12.0" fill="#3f6f9e" rx="2" opacity="1.0"/>
 <text x="762.8" y="368.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="start">macOS / MoltenVK</text>
 <rect x="644.4" y="358.0" width="12.0" height="12.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
@@ -98,8 +94,6 @@
 <line x1="80.0" y1="706.0" x2="862.0" y2="706.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
 <text x="72.0" y="710.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">400</text>
 <text x="72.0" y="696.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
-<rect x="742.0" y="684.0" width="0.0" height="0.0" fill="#3f6f9e" rx="0" opacity="1.0"/>
-<rect x="742.0" y="684.0" width="0.0" height="0.0" fill="#0f8f7a" rx="0" opacity="1.0"/>
 <rect x="744.8" y="676.0" width="12.0" height="12.0" fill="#3f6f9e" rx="2" opacity="1.0"/>
 <text x="762.8" y="686.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="start">macOS / MoltenVK</text>
 <rect x="644.4" y="676.0" width="12.0" height="12.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
@@ -135,8 +129,6 @@
 <line x1="80.0" y1="1024.0" x2="862.0" y2="1024.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
 <text x="72.0" y="1028.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">50.0</text>
 <text x="72.0" y="1014.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
-<rect x="742.0" y="1002.0" width="0.0" height="0.0" fill="#3f6f9e" rx="0" opacity="1.0"/>
-<rect x="742.0" y="1002.0" width="0.0" height="0.0" fill="#0f8f7a" rx="0" opacity="1.0"/>
 <rect x="744.8" y="994.0" width="12.0" height="12.0" fill="#3f6f9e" rx="2" opacity="1.0"/>
 <text x="762.8" y="1004.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="start">macOS / MoltenVK</text>
 <rect x="644.4" y="994.0" width="12.0" height="12.0" fill="#0f8f7a" rx="2" opacity="1.0"/>

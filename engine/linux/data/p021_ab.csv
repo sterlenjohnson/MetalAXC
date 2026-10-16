@@ -1,0 +1,11 @@
+order,depth,test,rate_tok_s
+"upstream",512,decode,"147.44"
+"upstream",2048,decode,"88.23"
+"upstream",4096,decode,"56.97"
+"upstream",8192,decode,"33.69"
+"upstream",16384,decode,"17.80"
+"heads-first",512,decode,"158.18"
+"heads-first",2048,decode,"143.23"
+"heads-first",4096,decode,"124.08"
+"heads-first",8192,decode,"91.20"
+"heads-first",16384,decode,"54.15"

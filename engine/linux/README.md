@@ -18,9 +18,11 @@ git -C ~/llama.cpp apply "$PWD/patches/p021-heads-first.patch"
 ./power_cap_sweep.sh       # decode speed against the amdgpu power cap (asks for sudo; restores the cap on exit)
 ```
 
-Bring back `results/*.csv` and `results/env_*.txt` (plus the setup script's printout). Run the benchmark on AC power with the lid open, nothing else running. Check `ppl_check.sh` first: a speed result with a perplexity mismatch is not a result.
+Bring back `results/*.csv` and `results/env_*.txt` (plus the setup script's printout). Run the benchmark on AC power with the lid open, nothing else running. Check `ppl_check.sh` first: a speed result with a perplexity mismatch is not a result. The runs quoted in the docs are brought back under [`data/`](data/), with a README mapping each file to the script that made it.
 
 Every script reads `LLAMA_BUILD` (default `~/llama.cpp/build-vulkan`; point it at another build directory to switch builds), and `gpu_sysfs.sh` finds the AMD card and its hwmon by vendor ID rather than by card number. Each run waits for the GPU edge temperature to reach `COOL_C` (default 65 °C; set `COOL_C` to change it). `bench_linux.sh`'s pp/tg columns are llama-bench means over its three `-r 3` repetitions.
+
+**Device selection comes from llama.cpp, not vulkaninfo.** The scripts export `GGML_VK_VISIBLE_DEVICES` from `gpu_sysfs.sh`'s `amd_vulkan_index`, which parses `llama-bench --list-devices`. ggml indexes the devices it enumerates *in its own process*, and that order is not vulkaninfo's: here vulkaninfo reports the Radeon as `GPU1` while ggml reports it as `Vulkan0`. Taking vulkaninfo's index therefore selects the **Intel iGPU** and every bench silently runs on it at ~0.5 tok/s with no dGPU VRAM in use. If a run looks CPU-slow, check the `ggml_vulkan: 0 = ...` banner line first.
 
 `power_cap_sweep.sh` restores the original `power1_cap` on exit. A SIGKILL or a power loss cannot run that restore; the cap then stays at the last value written until the next reboot, which resets it. To restore by hand, write the original value from `env_*.txt` back with `echo <uW> | sudo tee <amdgpu hwmon>/power1_cap`.
 
@@ -92,7 +94,7 @@ Judge the 24B against 411, not 60.
 
 ![Linux/RADV vs macOS/MoltenVK, same flags](linux-vs-macos-speed.svg)
 
-## The desktop's VRAM tax: 1.4 GB at first, ~0.35–0.5 GB after switching GPU modes
+## The desktop's VRAM tax: 1.4 GB at first, 0.09–0.5 GB after switching GPU modes
 
 In the initial runs the dGPU drove the internal panel (`card2-eDP-2`) in the default GPU mode, and
 **every Intel connector was disconnected**, so the compositor's buffers were charged against the same
@@ -103,13 +105,18 @@ In the initial runs the dGPU drove the internal panel (`card2-eDP-2`) in the def
 | total VRAM | 8176 | 8176 |
 | initial, default GPU mode (gnome-shell + Xwayland) | ~1400 | ~6780 |
 | initial, later reading | ~1050 | ~7130 |
-| after switching GPU modes | **347–485** | **~7690–7830** |
+| after switching GPU modes | 347–485 | ~7690–7830 |
+| later still, panel lit and idle (2026-10-16 17:20) | **91** | **~8085** |
 
 The panel connector still reports on the dGPU after the switch (`card2-eDP-1` connected, all `card1`
 Intel connectors disconnected on 2026-10-16), so what the mode change cut is the compositor's VRAM
-footprint, not the scan-out device. **Results measured before the switch were tuned against ~1.0–1.4 GB
-less VRAM than the card now has** — the long-context limits and the 35B's `--n-cpu-moe 20` are worth
-re-running.
+footprint, not the scan-out device. The last row is steady over repeated samples with the panel
+**lit** (`dpms: On`), so that is the compositor's buffers genuinely gone from the dGPU rather than
+blanked away — the card is left with the firmware/ring reservation and little else.
+
+**Results measured before the switch were tuned against ~1.0–1.4 GB less VRAM than the card now
+has.** At 91 MiB that is nearly a gigabyte, or ~3½ more resident expert layers for the 35B, which is
+why the long-context limits and `--n-cpu-moe 20` are being re-measured.
 
 Consequence: it sets where a model *loads* — 16k f16-KV for a 6.0 GB model (LFM8B) peaks near 7807 MiB
 against an 8176 MiB total — and it is why long context is tight here. **Correction:** an earlier pass
@@ -278,7 +285,7 @@ to `OTHER` — the banner confirms `uma: 1 | int dot: 0 | matrix cores: none` (n
   "wouldn't load" — the bytes were correct, the block layout was not.
 - **Result: 118.3 / 18.32 against macOS's 4.00 / 10.58 — ~30× prefill and 1.7× decode.** Its prefill ratio
   is tied with Gemma 4 for the largest here (29.6× vs 29.4×).
-- **`-ub` decides the fit.** The model is 7.06 GiB dense into ~7.5 GiB usable (8176 MiB minus the ~350–485 MiB desktop after the GPU-mode switch), so it fills the card
+- **`-ub` decides the fit.** The model is 7.06 GiB dense into ~7.7 GiB usable (8176 MiB minus the ~450 MiB desktop when these rows were taken; the card idles near 91 MiB now), so it fills the card
   and leaves ~477 MiB of scratch in GTT regardless of flags. At `-ub 512` it is bimodal
   (10.6 / 17.8 tok/s measured on identical runs); at `-ub 128`–`256` it is consistently **~18.3**.
   Use `-ub ≤ 256` for this model.
@@ -323,7 +330,7 @@ to `OTHER` — the banner confirms `uma: 1 | int dot: 0 | matrix cores: none` (n
 
 The 35B is the model Strata serves and the hard case here. Its weights decompose as **11.105 GiB of
 expert tensors** at **277 MiB per expert layer** (40 MoE layers + the MTP head) plus **1.998 GiB of
-everything else** — 13.10 GiB total for the `-MTP-` twin the Linux scripts load (llama-bench reports 13.09 GiB). With ~6.7 GiB usable VRAM (8176 MiB minus the initial ~1400 MiB desktop; ~7.5 GiB after the GPU-mode switch) only about half the expert layers can
+everything else** — 13.10 GiB total for the `-MTP-` twin the Linux scripts load (llama-bench reports 13.09 GiB). With ~6.7 GiB usable VRAM at the time of these rows (8176 MiB minus the initial ~1400 MiB desktop; ~7.7 GiB with the current ~91 MiB idle) only about half the expert layers can
 be resident; the rest are re-read from host RAM for every token. (`tools/expert_size.py` derives this
 from the GGUF tensor offsets, so it is exact, not an estimate.)
 
@@ -375,6 +382,9 @@ source ./gpu_sysfs.sh && find_amd_gpu && echo "$(( $(cat "$GPU_DEV/mem_info_vram
 ./threads_35b.sh       # interleaved -t 2/4/8 with cooldown, for anything within 10%
 ./bonsai27.sh          # Ternary Bonsai 27B (g64 pack) protocol + tuned rows
 ./bonsai27_fit.sh      # the -ub/-ngl fit sweep that found the GTT-spill cliff at -ub 512
+./ctx_curve_linux.sh   # prefill + decode + peak VRAM against depth (f16 and q8 KV); wrote data/ctx_curve_linux.csv
+./ctx_sweep_linux.sh   # the 16k/32k/64k fit sweep; wrote data/ctx_sweep_linux.csv
+./post_switch_queue.sh # A-H re-measurement queue for the post-switch, post-fan state (see its header)
 ```
 
 ## Things that can differ and why they matter
@@ -392,5 +402,5 @@ source ./gpu_sysfs.sh && find_amd_gpu && echo "$(( $(cat "$GPU_DEV/mem_info_vram
 - **Pin the commit.** `LLAMA_REF=<sha> ./setup_fedora.sh` checks out a fixed llama.cpp; record the one you used.
 - **Fans.** On T2 Macs the fans are driven through `APP0001:00/fan*_output`, not amdgpu (`fan1_input` under amdgpu reads 0). **`t2fanrd` does not see this GPU:** it reads the GPU temperature from `card0`, which here is a USB display device (the Radeon is `card2`), so the fans follow only the CPU and the GPU soaked at 95–98 °C. `fan/install.sh` (run with sudo) replaces it with `t2fan-gpu`, which drives both fans from max(CPU package, GPU edge, GPU junction − 10) on a 55–85 °C linear curve, rises at once and falls gradually. Set `MODE=full` in `/etc/t2fan-gpu.conf` for benchmarks; `install.sh --uninstall` restores t2fanrd. Installed 2026-10-16 15:19, so runs before that were made with CPU-only fan control.
 - **power1_cap behaviour.** Expect lowering the cap to work and raising it above the default to be refused unless `amdgpu.ppfeaturemask` enables overdrive. It does not survive a reboot.
-- **[VERIFIED, and bigger than expected.]** In the default GPU mode the compositor took **~1.4 GB of the 8 GB** on the dGPU-driven panel (all Intel connectors disconnected); switching GPU modes cut that to ~350–485 MiB. This is *the* long-context constraint and the `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM` fix makes an overflow a hard failure rather than a silent spill. See "The desktop's VRAM tax" above. There is still no usable mux switch to move scan-out to the iGPU.
+- **[VERIFIED, and bigger than expected.]** In the default GPU mode the compositor took **~1.4 GB of the 8 GB** on the dGPU-driven panel (all Intel connectors disconnected); switching GPU modes cut that to ~350–485 MiB, and a later reading with the panel lit and idle shows **91 MiB**. This is *the* long-context constraint and the `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM` fix makes an overflow a hard failure rather than a silent spill. See "The desktop's VRAM tax" above. There is still no usable mux switch to move scan-out to the iGPU.
 - **Unverified build details:** whether current `llama-perplexity` still accepts `-fa 0` (**verified: it does**); whether llama.cpp now wants `openssl-devel` rather than `libcurl-devel`. If the build complains, install what it names.

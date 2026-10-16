@@ -1,0 +1,5 @@
+model,ctx,test,rate_tok_s,peak_vram_mib,peak_gtt_mib,status
+"OLMoE-1B-7B",16384,prefill,887.45,7308,315,"ok"
+"OLMoE-1B-7B",16384,decode,,7389,315,"FIT-FAIL: "
+"LFM2.5-8B-A1B",16384,prefill,602.27,7763,411,"ok"
+"LFM2.5-8B-A1B",16384,decode,,7807,409,"FIT-FAIL: "
