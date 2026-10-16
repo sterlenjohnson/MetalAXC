@@ -465,6 +465,19 @@ does not cleanly fit alongside 2 GiB of non-expert tensors, the KV and the compu
 spread. **Moving the desktop off the dGPU is the real lever.** The desktop held ~1050 MiB in the initial runs; after switching GPU modes idle VRAM reads **91 MiB** — steady over repeated samples with the panel lit, so those buffers are genuinely gone — i.e. ~960–1300 MiB back, or ~3½–4¾ more resident expert layers. Not every `--n-cpu-moe` row above records which mode it ran in, so treat them as pre-switch until re-run. Re-tune `--n-cpu-moe` downward after any such change, and check
 `mem_info_vram_used` before trusting a run:
 
+**Post-switch re-measurement.** With the desktop at 91 MiB, a single ascending `--n-cpu-moe` pass on
+llama-bench puts the optimum at **18–20** (24 → 10.03, 22 → 10.55, 20 → **11.75**,
+18 → 12.38, 16 → 7.24, 14 → 11.99 tok/s) — where the pre-switch sweep also landed. The
+freed ~1 GB buys about one more resident layer, not four, because the compute buffers grow with the
+batch. Those are single passes and neighbouring values disagree, so read them as a range.
+
+The interleaved llama-cli A/B is steadier and says the same thing at the placement that matters:
+`ncm 20` reads **9.9 / 10.2 / 10.3** while `ncm 30` swings **4.8 / 5.8 / 8.4** *in the same interleaved
+pass*. 30 × 277 MiB ≈ 8.3 GiB of experts in 16 GB of host RAM is the difference — the further
+the experts are pushed to the CPU, the less reproducible those rows are. Beware the instrument change:
+the same `ncm 20` config reads ~10.1 through llama-cli and ~11.75 through llama-bench. Raw rows:
+`data/post_switch_results.csv` (test A) and `data/draft_35b.csv` (the `ab-*` rows).
+
 ```bash
 source ./gpu_sysfs.sh && find_amd_gpu && echo "$(( $(cat "$GPU_DEV/mem_info_vram_used")/1024/1024 )) MiB used"   # 91 now (post-switch, panel lit, idle); ~1050–1400 in the default mode
 ./moe_cliff_35b.sh     # sweeps --n-cpu-moe with -fa 1 -t 2 and samples VRAM/GTT during each run
