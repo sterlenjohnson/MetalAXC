@@ -1,0 +1,15 @@
+[Unit]
+Description=GPU-aware fan control for T2 Macs (CPU + Radeon temperatures)
+Conflicts=t2fanrd.service
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/t2fan-gpu
+Restart=always
+RestartSec=2
+ProtectHome=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
