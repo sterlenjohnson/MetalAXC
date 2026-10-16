@@ -55,11 +55,15 @@ gpu_cool_to() {
   echo "warning: GPU still above ${target}C after 400 s, continuing" >&2
 }
 
-# Index of the AMD device in vulkaninfo's numbering (the raw vkEnumeratePhysicalDevices order ggml also uses); empty if unknown.
-# Matches vendorID 0x1002, which excludes the Intel iGPU and llvmpipe.
+# Index to put in GGML_VK_VISIBLE_DEVICES to select the discrete AMD device; empty if unknown.
+#
+# Do NOT derive this from vulkaninfo. GGML_VK_VISIBLE_DEVICES indexes the order ggml gets from
+# vkEnumeratePhysicalDevices *inside the llama.cpp process*, and that is not vulkaninfo's order: on
+# this machine vulkaninfo lists the Radeon as GPU1 while ggml lists it as Vulkan0. Verified:
+# GGML_VK_VISIBLE_DEVICES=0 gives "0 = AMD Radeon Pro 5600M", =1 gives the Intel iGPU. Ask llama.cpp.
 amd_vulkan_index() {
-  command -v vulkaninfo >/dev/null 2>&1 || return 0
-  vulkaninfo --summary 2>/dev/null | awk '
-    /^GPU[0-9]+:/ { idx=$1; sub(/^GPU/,"",idx); sub(/:.*/,"",idx) }
-    /vendorID/ && tolower($0) ~ /0x1002/ { print idx; exit }'
+  local bin="${LLAMA_BIN:-$LLAMA_BUILD/bin/llama-bench}"
+  [ -x "$bin" ] || return 0
+  "$bin" --list-devices 2>/dev/null |
+    sed -n 's/^ *Vulkan\([0-9][0-9]*\): .*\(Radeon\|RADV\|AMD\).*/\1/p' | head -1
 }
