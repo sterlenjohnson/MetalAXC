@@ -38,6 +38,10 @@ gpu_mclk_mhz()   { local h; h=$(hw freq2_input); [ -n "$h" ] && awk -v h="$h" 'B
 gpu_fan_rpm()    { hw fan1_input; }
 gpu_busy_pct()   { cat "$GPU_DEV/gpu_busy_percent" 2>/dev/null; }
 
+# Used VRAM / GTT in MiB. Call find_amd_gpu first; empty if there is no AMD device.
+gpu_vram_mib()   { [ -n "${GPU_DEV:-}" ] && echo $(( $(cat "$GPU_DEV/mem_info_vram_used")/1024/1024 )); }
+gpu_gtt_mib()    { [ -n "${GPU_DEV:-}" ] && echo $(( $(cat "$GPU_DEV/mem_info_gtt_used")/1024/1024 )); }
+
 # One CSV line: epoch,watts,edgeC,junctionC,memC,sclkMHz,mclkMHz,fanRPM,busy%
 gpu_sample() {
   echo "$(date +%s),$(gpu_watts),$(gpu_edge_c),$(gpu_junction_c),$(gpu_mem_c),$(gpu_sclk_mhz),$(gpu_mclk_mhz),$(gpu_fan_rpm),$(gpu_busy_pct)"
@@ -66,4 +70,18 @@ amd_vulkan_index() {
   [ -x "$bin" ] || return 0
   "$bin" --list-devices 2>/dev/null |
     sed -n 's/^ *Vulkan\([0-9][0-9]*\): .*\(Radeon\|RADV\|AMD\).*/\1/p' | head -1
+}
+
+# Short commit the llama.cpp *binaries* were built from.
+#
+# Not the same thing as the source tree's HEAD, and not interchangeable: on 2026-10-16 the tree was
+# at 66ee501 while every binary in bin/ had been built from fb6acf0 (its parent). Recording
+# `git rev-parse HEAD` therefore misattributes every result. The built commit is embedded in the
+# version string, so ask the binary; fall back to the tree only if the binary cannot be run.
+llama_build_commit() {
+  local bin="${LLAMA_BIN:-$LLAMA_BUILD/bin/llama-cli}" v=""
+  [ -x "$bin" ] && v=$("$bin" --version 2>&1 |
+      sed -n 's/.*commit \([0-9a-f][0-9a-f]*\).*/\1/p' | head -1)
+  [ -n "$v" ] || v=$(git -C "$LLAMA_BUILD" rev-parse --short HEAD 2>/dev/null)
+  printf '%s' "$v"
 }

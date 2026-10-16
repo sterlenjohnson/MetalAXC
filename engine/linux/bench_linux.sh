@@ -38,7 +38,7 @@ export GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM="${GGML_VK_DISABLE_HOST_VISIBLE_VIDME
   vulkaninfo --summary 2>/dev/null | grep -E "deviceName|driverName|driverInfo|apiVersion"
   echo "perf level: $(cat "${GPU_DEV:-/dev/null}/power_dpm_force_performance_level" 2>/dev/null)"
   echo "power cap (uW): $(hw power1_cap) min $(hw power1_cap_min) max $(hw power1_cap_max)"
-  echo "llama.cpp: $(git -C "$(dirname "$BENCH")/../.." rev-parse --short HEAD 2>/dev/null)"
+  echo "llama.cpp: $(llama_build_commit) (commit the binaries were built from)"
 } > "$OUT/env_$STAMP.txt"
 
 CSV="$OUT/linux_bench_$STAMP.csv"

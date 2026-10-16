@@ -28,7 +28,7 @@ WORK="${WORK:-$HOME/lin_work/post_switch}"
 OUT="${OUT:-$WORK/results.csv}"
 mkdir -p "$WORK"
 [ -s "$OUT" ] || echo "test,label,env,pp,tg,ppl,vram_before_mib,vram_peak_mib,gtt_peak_mib,temp_peak_c,llama_sha" > "$OUT"
-SHA=$(git -C "$(dirname "$LLAMA_BUILD")" rev-parse --short HEAD 2>/dev/null || echo unknown)
+SHA=$(llama_build_commit || echo unknown)
 
 vram() { echo "$(( $(cat "$GPU_DEV/mem_info_vram_used")/1024/1024 ))"; }
 gtt()  { echo "$(( $(cat "$GPU_DEV/mem_info_gtt_used")/1024/1024 ))"; }
@@ -69,8 +69,11 @@ test_A() {  # 35B expert placement after the switch; -fa 1 q8 KV, -t 2 (the READ
 }
 
 test_B() {  # the one perplexity over the 1.5% gate: 14.4496 vs macOS 14.2268
+  # --chunks MUST match the reference. macOS 14.2268 is a 3-chunk number, and this model's PPL is
+  # very sensitive to how much text is averaged (3 chunks 14.4496, 20 chunks 17.6500), so a 20-chunk
+  # run here answers a different question and cannot pass or fail the gate.
   local M="$MD/LFM2.5-24B-A2B-UD-IQ2_XXS.gguf"
-  local p=(-m "$M" -f "$TEXT" -ngl 99 -fa 0 -c 512 -b 512 -ub 512 --chunks 20)
+  local p=(-m "$M" -f "$TEXT" -ngl 99 -fa 0 -c 512 -b 512 -ub 512 --chunks 3)
   run B default "" "" "" -- "$PPL" "${p[@]}"
   run B no-intdot "GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1" "" "" -- "$PPL" "${p[@]}"
   run B no-mmvq "GGML_VK_DISABLE_MMVQ=1" "" "" -- "$PPL" "${p[@]}"
