@@ -1232,3 +1232,35 @@ The agent's own table agrees (OLMoE at 8192: 29.0 -> 77.5; Qwen3-4B 8192: 27.0 -
 **Correction to the agent's report, found while verifying:** it said the two failing cases (q4_0, type_b=f32, m=40 k=32 n=9 and m=100 k=96 n=9, NaN) also fail on the baseline. They do, but only because its baseline already contained my emulated int-dot default. They pass with `GGML_VK_DISABLE_INT_DOT=1` (and with all four of today's defaults off), fail with the new attention kernels off, and fail with subgroup arithmetic off. **They are a bug in the int-dot path for q4_0 at small k, not in the attention kernels.** Real layers have k in the thousands: a Gemma 4 e4b (Q4_0-type) perplexity run forced to 9-token batches gave 16.5017 with int dot and 16.4877 without, no NaN. Fix it, or gate small k, before proposing the int-dot default upstream.
 
 **Limits:** one GPU/driver; thresholds and split sizes tuned here; batch size above 1, head dim above 256, multiple sequences on the KQV path, fused-bias branches and caches beyond ~8.5k positions untested; the flash-attention path is untouched. The old p021 kernel ignores `b_offset`/`d_offset` while the new ones honour them (a possible latent upstream issue, unconfirmed). An independent code review of the three commits is in progress.
+
+## Long context without spilling: LFM2.5-8B-A1B Q5_K_M (2026-10-15/16)
+
+**Method.** `fit_finder.sh` loads `llama-server` at a given context and cache setting, reads VRAM from PowerGovernor telemetry, and runs a short greedy generation: a context counts only if it loads, generates at >= 85% of that setting's small-context speed, and does not push VRAM to the limit (a near-full allocation collapses decode, a sign of spilling). `depth_check.sh` then sends one long wikitext prompt (about 80% of the context) with a 64-token generation and reads prefill, TTFT (prefill time plus one decode step) and decode speed at that depth from the server's own timings, plus peak VRAM. The patched attention kernels are in the server used for the depth rows.
+
+**What fits (short-depth generation speed, VRAM):**
+
+| Cache setting | 16K | 32K | 64K | 128K |
+|---|---|---|---|---|
+| `-fa off -ub 512` (the old default) | 91.6 tok/s, 7.31 GiB | **0.6 tok/s, 7.53 GiB (collapse)** | not tried | not tried |
+| `-fa off -ub 128` | 90.8, 6.46 | 91.8, 6.91 | 91.2, **7.81** | 0.4, 7.62 (collapse) |
+| `-fa on` f16 | 66.0, 6.25 | 64.9, 6.44 | 65.0, 6.82 | 65.6, 7.57 |
+| `-fa on` q8_0 cache | 64.1, 6.17 | 65.1, 6.27 | 64.8, 6.47 | 64.6, 6.86 |
+| `-fa on` q4_0 cache | 65.0, 6.12 | 64.8, 6.17 | 64.7, 6.28 | 65.3, 6.49 |
+
+The default batch of 512 collapses at 32K because without flash attention the attention scratch buffer grows with context times batch; dropping the batch to 128 fixes that and reaches 64K.
+
+**Real depth** (`-fa off -ub 128` unless noted; prompt tokens; prefill; TTFT; decode at that depth; peak VRAM):
+
+| Setting | Prompt | Prefill tok/s | TTFT | Decode tok/s | VRAM |
+|---|---:|---:|---:|---:|---:|
+| fa off, ub 128 (~8K context) | 5,859 | 137.2 | 42.7 s | 85.6 | 6.35 GiB |
+| fa off, ub 128 (32K), run 1 / run 2 | 24,838 | 112.8 / 113.1 | 220.2 / 219.7 s | 64.6 / 65.4 | 6.98 / 7.04 |
+| fa off, ub 128 (64K) | 48,910 | 89.8 | 544.9 s | 57.2 | **7.89** |
+| fa on, f16 cache (~8K) | 5,859 | 124.7 | 47.1 s | **13.0** | 6.27 |
+| fa on, q8_0 cache (~8K) | 5,859 | **35.0** | 167.4 s | **12.7** | 6.25 |
+| fa on, q8_0 cache (32K) | aborted | ~8 tok/s incremental at 14K tokens (trace in `depth_check/aborted_fa_q8_prefill_trace.txt`) | >1 h projected | | |
+
+Before the attention-kernel patch, the same 25K-token prompt decoded at 50.7 tok/s (prefill 111.0, TTFT 223.9 s) with identical VRAM: the patch is worth +27% decode there and nothing for prefill.
+
+**Conclusions.** Flash attention is unusable on this stack: it fits 128K in less VRAM but collapses decode at depth (12.7-13.0 tok/s) and, with a quantized cache, prefill (35 tok/s). Quantized cache therefore needs flash attention (a quantized V cache requires it) and is not available either. The working long-context mode is `-fa off -ub 128`: about 32K comfortably (7.0 GiB, 65 tok/s at depth, 3.7 min to first token) and 64K at the limit (7.89 of 7.98 GiB, 57 tok/s, 9.1 min to first token). Prefill from an empty context dominates the cost; cached follow-up turns avoid it.
+Notes: the first batch of depth runs used the unpatched server by mistake and was discarded; a macOS-bash `mapfile` bug in `depth_check.sh` briefly re-ran the default list, which produced the repeat 32K row (a useful reproducibility check: 112.8 vs 113.1 prefill, 64.6 vs 65.4 decode).
