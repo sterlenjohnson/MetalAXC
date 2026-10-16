@@ -200,6 +200,38 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
   </section>
 
   <section>
+    <h2>A separate draft model: same verdict, and now a number behind it</h2>
+    <p>macOS rejected external draft speculation for the 35B from a community CUDA benchmark
+    (139 &#8594; 65&#8211;85 tok/s), not from a measurement here. On RADV, where the memory path is
+    fixed and a 4B model fits entirely in VRAM, it was worth re-testing directly. A draft must share
+    the target's tokenizer, and that leaves exactly one candidate on this machine:
+    <b>Qwen3.5-4B</b> (248320 tokens, tokenizer md5 identical to the 35B's). The Ternary Bonsai 1.7B
+    and 4B are <code>qwen3</code> with a 151669-token vocab and cannot draft for it at all.</p>
+    <div class="tablewrap"><table>
+      <thead><tr><th>Draft</th><th class="n">n-max</th><th class="n">Decode tok/s</th><th class="n">Tokens per target pass</th><th class="n">Acceptance</th></tr></thead>
+      <tbody>
+        <tr><td>none (<code>ncm 20</code>)</td><td class="n">&#8212;</td><td class="n"><b>10.13</b></td><td class="n">1.00</td><td class="n">&#8212;</td></tr>
+        <tr><td>none (<code>ncm 30</code>)</td><td class="n">&#8212;</td><td class="n">6.33</td><td class="n">1.00</td><td class="n">&#8212;</td></tr>
+        <tr><td>Qwen3.5-4B on the dGPU</td><td class="n">2</td><td class="n">4.23</td><td class="n">2.45</td><td class="n">72.7%</td></tr>
+        <tr><td>Qwen3.5-4B on the dGPU</td><td class="n">4</td><td class="n">4.9</td><td class="n">3.16</td><td class="n">55.1%</td></tr>
+        <tr><td>Qwen3.5-4B on the iGPU</td><td class="n">2</td><td class="n bad">1.1</td><td class="n">&#8212;</td><td class="n">72.7%</td></tr>
+      </tbody>
+    </table></div>
+    <p>Interleaved 3&#215; at the same placement, the draft loses <b>every time</b> (&#8722;21%, &#8722;35%,
+    &#8722;41%). Best against best is worse: <b>10.13 tok/s without a draft versus 4.23 with one,
+    &#8722;58%</b>. Parking the draft on the UHD 630, which is <code>uma</code> and so costs no VRAM,
+    collapses to about 1 tok/s &#8212; the draft pass then dominates the step.</p>
+    <p class="muted" style="font-size:13px">Why: solving <code>time = passes &#215; V + drafts &#215; D</code>
+    gives a verify-pass cost of <b>&#8776;3.5&#215; a plain single-token pass</b> &#8212; and the same
+    multiple whether that pass verifies 2 positions or 5. Cost is flat in the number of positions, so
+    break-even needs more than &#8776;3.5 tokens per pass and the best <code>n-max</code> reaches 3.16.
+    A batched verify leaves the single-token kernels (MMVQ, the per-token expert gather) for the batched
+    matmul path. The union-of-experts argument is confirmed on hardware it was not derived on, and the
+    verdict matches macOS. Acceptance is identical across the two draft devices at a given
+    <code>n-max</code>, which is what <code>--temp 0</code> should give.</p>
+  </section>
+
+  <section>
     <h2>Correctness gate</h2>
     <p>A speed number counts only next to a matching perplexity: wikitext-2, context 512, Linux within 1.5% of macOS.</p>
     <div class="tablewrap"><table>
@@ -209,9 +241,10 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
         <tr><td>Ornith 1.0 9B Q4_K_M</td><td class="n">7.5857</td><td class="n">7.5853</td><td class="n">0.01%</td><td><span class="pill ok">pass</span></td></tr>
         <tr><td>LFM2.5-8B-A1B Q5_K_M</td><td class="n">25.6186</td><td class="n">25.5055</td><td class="n">0.44%</td><td><span class="pill ok">pass</span></td></tr>
         <tr><td>LFM2.5-24B-A2B IQ2_XXS</td><td class="n">14.4496</td><td class="n">14.2268</td><td class="n bad">1.57%</td><td><span class="pill fail">over</span></td></tr>
+        <tr><td>LFM2.5-24B-A2B IQ2_XXS, <code>GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1</code></td><td class="n">14.2121</td><td class="n">14.2268</td><td class="n win">0.10%</td><td><span class="pill ok">pass</span></td></tr>
       </tbody>
     </table></div>
-    <p class="muted" style="font-size:13px">The 24B's speed stays provisional until it is rechecked with integer dot and MMVQ turned off; that recheck is queued. Bonsai 27B has no macOS perplexity reference; it was checked for coherent greedy output instead.</p>
+    <p class="muted" style="font-size:13px">The 24B is resolved: the gap is RADV's hardware integer-dot path, and turning it off brings the model to 0.10% of macOS. MMVQ is not involved — <code>GGML_VK_DISABLE_MMVQ=1</code> is identical to the default. Perplexity is only comparable at the same <code>--chunks</code>: with model and flags fixed, OLMoE reads 9.1320 / 9.4726 / 11.3518 at 3 / 8 / 20 chunks, and at 20 chunks the int-dot difference dilutes from 1.6% to 0.3%, which is why a 20-chunk recheck first read as a dead end. Bonsai 27B has no macOS perplexity reference; it was checked for coherent greedy output instead.</p>
   </section>
 
   <section>

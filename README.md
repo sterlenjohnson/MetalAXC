@@ -125,7 +125,11 @@ Two more findings that invert the macOS results, both in the same write-up:
   Crossover at ~2k; at 8192 `-fa 1 -ctk q8_0 -ctv q8_0` is **+27%** over the patched non-FA path.
 - **MTP/NextN speculative decode pays when the model is VRAM-resident: +28% decode** (77.9 vs 61.0),
   where macOS saw a 9× loss on the 35B. The draft pass costs ~21% of prefill, so it is a decode win,
-  not a TTFT one.
+  not a TTFT one. **A separate draft model inverts nothing**: with the only tokenizer-compatible draft
+  on this machine (Qwen3.5-4B), the 35B loses **21–41%** in interleaved A/B at a 73% acceptance
+  rate, and a verify pass measures **~3.5× a plain single-token pass regardless of how many
+  positions it verifies** — which is why break-even is never reached. macOS's verdict holds;
+  only its *mechanism* is now measured instead of inferred.
 
 ## Why this matters: macOS is ending, and Linux is the faster path
 

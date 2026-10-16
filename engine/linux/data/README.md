@@ -2,9 +2,11 @@
 
 The brought-back CSVs behind the claims in [`../README.md`](../README.md), [`../../RESULTS.md`](../../RESULTS.md)
 and the three `../linux-*.svg` charts. The scripts write to `$HOME/lin_work`; these are copies of the
-runs quoted in the docs. Every one of them was taken **before** the two changes of 2026-10-16 evening:
+runs quoted in the docs. The two `post_switch*` / `draft_35b` files are the exception — they were
+taken **after**. Everything else predates the two changes of 2026-10-16 evening:
 
-- the **GPU-mode switch** that cut the desktop's VRAM from ~1.0–1.4 GB to ~350–485 MiB, and
+- the **GPU-mode switch** that cut the desktop's VRAM from ~1.0–1.4 GB first to ~350–485 MiB and
+  then to a steady **91 MiB** (panel lit, idle), and
 - the **`t2fan-gpu` fan fix** — until 15:19 the fans followed only the CPU and the GPU sat at 95–98 °C.
 
 So they are the pre-switch record. Fit-limited rows (the 35B's `--n-cpu-moe`, the long-context limits,
@@ -24,9 +26,29 @@ the 27B's `-ub`) are worth re-measuring; see `../post_switch_queue.sh`.
 | `mtp_test.csv` | `../mtp_test.sh` | The Qwen3.5-4B MTP result (+28%) in `../README.md` |
 | `mtp_35b.csv` | `../mtp_35b.sh` | The 35B MTP loss (−25% to −34%) |
 | `bonsai27.csv`, `bonsai27_fit.csv` | `../bonsai27.sh`, `../bonsai27_fit.sh` | The Ternary Bonsai 27B result and the `-ub`/`-ngl` fit sweep |
+| `post_switch_results.csv` | `../post_switch_queue.sh D A B` | The post-fan 27B `-ub` result, the post-switch 35B `--n-cpu-moe` sweep, and the LFM2.5-24B perplexity recheck |
+| `draft_35b.csv` | `../draft_35b.sh` | The external-draft-model result (matrix + interleaved A/B): the loss on the dGPU, the collapse on the iGPU, and the verify-pass cost the break-even argument rests on |
 
 ## Caveats that are easy to get wrong
 
+- **Perplexity rows are only comparable at the same `--chunks`.** With model and flags fixed,
+  OLMoE reads 9.1320 / 9.4726 / 11.3518 at 3 / 8 / 20 chunks — so a 20-chunk run cannot be
+  checked against the 3- and 6-chunk macOS references in `../ppl_check.sh`. It also dilutes real
+  effects: the 24B's integer-dot difference is 1.6% at 3 chunks and 0.3% at 20. All `B` rows in
+  `post_switch_results.csv` are 3 chunks, which is the comparable count.
+- **`post_switch_results.csv`'s `A` rows are one ascending pass each** (`p1`) plus a single `p2`
+  point, and at high `--n-cpu-moe` those rows are not reproducible: pushing 30 × 277 MiB
+  ≈ 8.3 GiB of experts into 16 GB of host RAM makes them swing ~1.75×. `draft_35b.csv`'s
+  interleaved `ab-*` rows are the reliable read of that range (steady 9.9–10.3 at `ncm 20`).
+- **LLM throughput from `llama-cli --perf` is not the same instrument as `llama-bench`.** The
+  same 35B config reads ~10.1 tok/s through llama-cli and ~11.75 through llama-bench at
+  `--n-cpu-moe 20`. Compare like with like; `draft_35b.csv` is all llama-cli, because
+  `llama-bench` has no speculative-decoding path.
+- **The build commit is the binary's, not the tree's.** `llama-cli --version` reports the commit the
+  binaries were built from; `git -C ~/llama.cpp rev-parse HEAD` reports the tree's, which can be
+  ahead of a stale build. On 2026-10-16 the tree was at `66ee501` while every binary in `bin/` had
+  been built from its parent `fb6acf0`, and the kit's provenance line recorded `66ee501`. All rows
+  in this directory are `fb6acf0`. `llama_build_commit` in `../gpu_sysfs.sh` now asks the binary.
 - **`ctx_curve_linux.csv`'s `f16` decode column is upstream dispatch order.** That run predates the
   p021 patch in the build, so it shows the crash (18.4 t/s at 16k) rather than the fix (54.2). The
   chart uses `p021_ab.csv` for that series. Its `f16` **prefill** and **peak VRAM** columns are

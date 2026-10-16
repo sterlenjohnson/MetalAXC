@@ -1309,8 +1309,18 @@ repeat runs read lower (OLMoE 1341 ± 231 / 134.8 ± 16.2) — cool between reps
 ![Linux/RADV vs macOS/MoltenVK, same flags](linux/linux-vs-macos-speed.svg)
 
 **Correctness gate:** OLMoE 9.1320 (macOS 9.1635, 0.34%), Ornith 7.5857 (7.5853, 0.01%),
-LFM2.5-8B 25.6186 (25.5055, 0.44%). **Open:** LFM2.5-24B IQ2_XXS 14.4496 vs 14.2268 (+1.57%, over the
-1.5% gate) — unresolved; recheck with int-dot off before trusting its speed.
+LFM2.5-8B 25.6186 (25.5055, 0.44%). **LFM2.5-24B IQ2_XXS 14.4496 vs 14.2268 (+1.57%) — closed, and
+it is the integer-dot path.** With `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1` the 24B reads **14.2121,
+0.10% from macOS and inside the gate**; `GGML_VK_DISABLE_MMVQ=1` is bit-identical to the default, so
+MMVQ is not involved, and both values are deterministic across repeats. RADV is the only one of the two
+stacks taking a hardware integer-dot path here, so it is that kernel on IQ2_XXS: the fast 411 tok/s
+24B prefill costs ~1.6% of perplexity on this one model, and no other gate moves.
+
+**Perplexity is only comparable at the same `--chunks`, and that is what hid the answer.** With model
+and flags fixed, OLMoE reads **9.1320 / 9.4726 / 11.3518** at **3 / 8 / 20** chunks. Every macOS
+reference here is a 3- or 6-chunk number, and at 20 chunks the int-dot difference dilutes from 1.6% to
+0.3% — so the first attempt at this recheck (20 chunks) read as a dead end while actually answering a
+different question.
 
 ### The context speed crash: reproduced on Linux, and fixed there too
 
@@ -1404,7 +1414,7 @@ system RAM. `-ts` needs **slash** separators. The expert cache reproduces macOS'
 |---|---:|---:|---:|---:|
 | Gemma 4 12B IT QAT (UD-Q4_K_XL) | **313.26** | **25.74** | 10.64 | 17.76 |
 | Bonsai 8B Q1_0 | **333.94** | **43.03** | 16.33 | 39.09 |
-| Ternary Bonsai 27B Q2_0 (**g64**) | **118.3** | **18.32** | 4.00 | 10.58 |
+| Ternary Bonsai 27B Q2_0 (**g64**) | **123.7** | **28.6** | 4.00 | 10.58 |
 
 All three beat macOS on decode as well as prefill. The Prism-era `--no-host -ot token_embd.weight=Vulkan0`
 trick is **not** a win here (`--no-host 1` halved Gemma prefill, 313 → 135); the placement fix already
@@ -1415,11 +1425,48 @@ keeps the embedding on the GPU.
 128 — a g128 group) and is readable only by the PrismML fork's `PQ2_0` kernels, while `Q2_g64` is
 **18 bytes** (scale per 64), exactly upstream's `block_q2_0` (`QK2_0 = 64`, `ggml-common.h:187`).
 Fetch `Ternary-Bonsai-27B-Q2_g64.gguf` (sha256 `59a45d1e…`, see [DOWNLOADS.md](DOWNLOADS.md)) and it
-loads and runs on stock upstream with all the Linux patches intact: **118.3 / 18.32 against macOS's
-4.00 / 10.58 — 29.6× prefill, 1.73× decode.** At 7.06 GiB dense into ~7.7 GiB usable it fills the
-card and leaves ~477 MiB of scratch in GTT whatever the flags; `-ub 512` is bimodal there
-(10.6 / 17.8 tok/s on identical runs) while `-ub 128`–`256` is a consistent ~18.3, and `-ngl 62`
-(two layers on the CPU to free VRAM) is far worse at 5.30. Details: [linux/README.md](linux/README.md).
+loads and runs on stock upstream with all the Linux patches intact: **123.7 / 28.6 against macOS's
+4.00 / 10.58 — 30.9× prefill, 2.70× decode.** At 7.06 GiB dense into ~7.7 GiB usable it fills the
+card and leaves ~450–477 MiB of scratch in GTT whatever the flags, and `-ngl 62` (two layers on the
+CPU to free VRAM) is far worse at 5.30. `-ub 512` looked bimodal (10.6 / 17.8 tok/s on identical runs)
+while `-ub 128`–`256` was a consistent ~18.3 — but that was the **broken fans**, not a fit cliff: with
+the fans fixed, `-ub 512` reads 123.3 / 28.9 and `-ub 256` 126.7 / 28.6, so decode is **18.3 → 28.6
+(+56%)** and the `-ub` choice stops mattering. Details: [linux/README.md](linux/README.md).
+
+### Speculative decoding, both flavours: measured losses, and a reason for the draft model
+
+macOS rejected draft-model speculation for this model (see ~731 above), but on a *community CUDA
+benchmark* rather than a measurement here, blaming the union of experts activated across the N
+verification positions. That deserved a direct re-test on RADV, where the memory path is now fixed
+and a 4B model is fully VRAM-resident. Instructions, sweep and raw CSV: `linux/draft_35b.sh`,
+`linux/data/draft_35b.csv`.
+
+A draft has to share the target's tokenizer, and the GGUF metadata leaves exactly one candidate here:
+
+| model | arch | vocab | `tokenizer.ggml.tokens` md5 |
+|---|---|---:|---|
+| `Qwen3.6-35B-A3B-MTP-UD-IQ3_XXS` (target) | `qwen35moe` | 248320 | `de29070d1778` |
+| `Qwen3.5-4B-MTP-Q4_K_M` (the draft) | `qwen35` | 248320 | `de29070d1778` |
+| `Ternary-Bonsai-27B-Q2_g64` | `qwen35` | 248320 | `de29070d1778` |
+| `Ternary-Bonsai-4B` / `-1.7B` | `qwen3` | 151669 | cannot draft |
+
+**It loses everywhere.** Same placement, interleaved 3× (`--spec-draft-n-max 2`): 8.4→5.5,
+4.8→3.8, 5.8→3.4 tok/s — **−21% to −41%, mean −33%** — at **72.7% acceptance** and 2.45
+tokens per target pass. Best-against-best is worse: **10.13 tok/s with no draft** (`--n-cpu-moe 20`)
+against 4.23 with one, **−58%**. Parking the draft on the iGPU (uma, so it costs no VRAM) collapses
+to 0.8–1.1 tok/s.
+
+**Why. ** Solving `time = passes × V + drafts × D` gives a verify-pass cost of **≈3.5× a plain
+single-token pass** (3.2–4.5× across the sweep) and — the important part — *the same multiple
+whether that pass verifies 2 positions or 5*. The best any `n-max` reaches is 3.16 tokens per pass, so
+the break-even condition `tokens-per-pass > ≈3.5` is never met. The union-of-experts effect is
+reproduced on hardware it was not derived on, and is stronger than predicted: the cost is flat in
+position count, not merely sublinear, because a batched verify leaves the single-token kernels (MMVQ
+on the GPU, the per-token expert gather on the CPU) for the batched matmul path. Same verdict as
+macOS (139 → 65–85 tok/s), same sign, similar magnitude.
+
+That also closes the MTP question from the same direction: MTP on the 35B loses here (−25% to
+−34%), while MTP on a fully resident 4B **wins +28%** — the split is residency, not mechanism.
 
 ### Tooling correction
 

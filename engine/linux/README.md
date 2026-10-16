@@ -80,17 +80,41 @@ r=1, fix on, nothing else running:
 | LFM2.5-24B-A2B IQ2_XXS | **411** | 165 | **38.5** | ~37 |
 | Ornith 1.0 9B Q4_K_M | **370–386** | 55 | **34.5–37.0** | ~30 |
 
-Linux is **2.5–7× on prefill and 1.04–1.4× on decode** (the 24B is 411/165 = 2.5×, 38.5/37 = 1.04×). The plot uses the top of the Ornith ranges (386 pp512, 37.0 tg128). Correctness gate: OLMoE 9.1320 (macOS 9.1635,
-0.34%), Ornith 7.5857 (7.5853, 0.01%), LFM8B 25.6186 (25.5055, 0.44%). **Open mismatch:** LFM2.5-24B
-IQ2_XXS 14.4496 vs 14.2268 (**1.57%**, over the 1.5% gate) — recheck with int-dot off before trusting
-its speed.
+Linux is **2.5–7× on prefill and 1.04–1.4× on decode** (the 24B is 411/165 = 2.5×, 38.5/37 = 1.04×). The plot uses the top of the Ornith ranges (386 pp512, 37.0 tg128).
+
+Correctness gate (`ppl_check.sh`: wikitext-2, ctx 512, `-fa 0`, within 1.5% of macOS): OLMoE 9.1320
+(macOS 9.1635, 0.34%), Ornith 7.5857 (7.5853, 0.01%), LFM8B 25.6186 (25.5055, 0.44%).
+
+**The one open row is now closed, and the answer was the integer-dot path.** LFM2.5-24B IQ2_XXS read
+14.4496 against macOS 14.2268 (+1.57%, over the 1.5% gate). With
+`GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1` it reads **14.2121 — 0.10% from macOS, inside the gate**;
+`GGML_VK_DISABLE_MMVQ=1` is bit-identical to the default (14.4496), so MMVQ is not involved. Both
+figures are deterministic across repeats, so this is a real numerical difference, and RADV is the only
+one of the two stacks taking a hardware integer-dot path here. Practical reading: the fast 411 tok/s
+24B prefill is bought with about 1.6% of perplexity on this one IQ2_XXS model. No other model's gate
+moves.
+
+**Perplexity here is only comparable at the same `--chunks`, and that is what hid the answer above.**
+Nothing about the model changes — only how much text gets averaged:
+
+| `--chunks` | OLMoE PPL | vs 3 chunks | LFM2.5-24B, int-dot on → off |
+|---:|---:|---:|---|
+| 3 | 9.1320 | — | 14.4496 → **14.2121** (1.6% apart) |
+| 8 | 9.4726 | +3.7% | |
+| 20 | 11.3518 | +24.3% | 17.6500 → 17.5927 (0.3% apart) |
+
+The macOS references are 3- and 6-chunk numbers, so a 20-chunk run cannot pass or fail the gate — it
+answers a different question, and at 20 chunks the int-dot difference is diluted almost to nothing. Read
+the 24B row at 3 chunks, where the whole 1.57% is accounted for.
 
 `-r 3` back-to-back is thermally unstable on this laptop (GPU 87–98 °C, sclk sags 1126 → ~920), so r=3
 means sit well below the r=1 table (e.g. OLMoE 1341 ± 231 / 134.8 ± 16.2). Cool between reps.
 
 **This contradicts the reviewer note below:** Linux gets the 24B to **411 tok/s** where macOS got 165,
-because RADV reports hardware int-dot (`int dot: 1`) and takes the MMVQ path with no MoltenVK patches.
-Judge the 24B against 411, not 60.
+because RADV reports hardware int-dot (`int dot: 1`) and so takes the integer-dot kernels — MMQ for
+batched prefill, MMVQ for single-token decode — with no MoltenVK patches. Judge the 24B against 411,
+not 60. The same hardware path is what shifts its perplexity by 1.6% (above); disabling MMVQ alone
+changes neither the speed nor the perplexity, so the difference lives in the batched matmul path.
 
 ![Linux/RADV vs macOS/MoltenVK, same flags](linux-vs-macos-speed.svg)
 
@@ -272,7 +296,7 @@ to `OTHER` — the banner confirms `uma: 1 | int dot: 0 | matrix cores: none` (n
 |---|---:|---:|---:|---:|
 | Gemma 4 12B IT QAT (UD-Q4_K_XL) | **313.26** | **25.74** | 10.64 | 17.76 |
 | Bonsai 8B Q1_0 | **333.94** | **43.03** | 16.33 | 39.09 |
-| Ternary Bonsai 27B Q2_0 (**g64** pack) | **118.3** | **18.32** | 4.00 | 10.58 |
+| Ternary Bonsai 27B Q2_0 (**g64** pack) | **123.7** | **28.6** | 4.00 | 10.58 |
 
 - The Prism-era trick `--no-host -ot token_embd.weight=Vulkan0` is **not** a win here: with the
   (required) `--no-host 1` form, Gemma prefill *halved* (313 → 135). The placement fix already puts
@@ -283,12 +307,17 @@ to `OTHER` — the banner confirms `uma: 1 | int dot: 0 | matrix cores: none` (n
   (scale per 64), which is exactly upstream's `block_q2_0` (`QK2_0 = 64`, `ggml-common.h:187`). We
   fetch `Ternary-Bonsai-27B-Q2_g64.gguf`; see `../DOWNLOADS.md`. This is why the earlier run
   "wouldn't load" — the bytes were correct, the block layout was not.
-- **Result: 118.3 / 18.32 against macOS's 4.00 / 10.58 — ~30× prefill and 1.7× decode.** Its prefill ratio
-  is tied with Gemma 4 for the largest here (29.6× vs 29.4×).
-- **`-ub` decides the fit.** The model is 7.06 GiB dense into ~7.7 GiB usable (8176 MiB minus the ~450 MiB desktop when these rows were taken; the card idles near 91 MiB now), so it fills the card
-  and leaves ~477 MiB of scratch in GTT regardless of flags. At `-ub 512` it is bimodal
-  (10.6 / 17.8 tok/s measured on identical runs); at `-ub 128`–`256` it is consistently **~18.3**.
-  Use `-ub ≤ 256` for this model.
+- **Result: 123.7 / 28.6 against macOS's 4.00 / 10.58 — 30.9× prefill and 2.70× decode.** That is the
+  largest prefill ratio here (Gemma 4 is 29.4×, Bonsai 8B 20.4×), and its decode ratio is the largest of
+  any model in the table.
+- **The `-ub` "fit cliff" was thermal, not a fit cliff.** The model is 7.06 GiB dense into ~7.7 GiB
+  usable, so it fills the card and leaves ~450–477 MiB of scratch in GTT whatever the flags — that
+  part still holds. But pre-fan, `-ub 512` read 10.6 / 17.8 on identical runs while `-ub 128`–`256`
+  was a consistent ~18.3, which was read as a fit cliff. With the fans fixed, `-ub 512` reads
+  **123.29 / 28.85** and **124.06 / 28.41** (VRAM 7702, GTT 452) and `-ub 256` reads **126.68 / 28.55**
+  and **125.61 / 28.26** (VRAM 7432, GTT 429) — same flags, peak edge 83–84 °C. Decode
+  **18.3 → 28.6 (+56%)**; the old 10.6–17.8 spread was the card sitting at 95–98 °C. **The
+  "use `-ub ≤ 256`" guidance no longer applies**, and the two `-ub` values are now equal inside the noise.
 - **Do not spill deliberately.** `-ngl 62` (two layers on the CPU, to free VRAM for the scratch) is
   far worse: 89.9 / **5.30**. All-on-GPU-even-with-spill is the right side of that tradeoff.
 - **FA is neutral here** (18.34 vs 18.28), unlike the longer-context models — the cache is only
@@ -323,6 +352,66 @@ to `OTHER` — the banner confirms `uma: 1 | int dot: 0 | matrix cores: none` (n
   `--n-cpu-moe 20` decode falls **8.0 → 6.0 / 5.9 / 5.3** tok/s at n-max 1/2/3 (**−25% to −34%**).
   Same sign as macOS's loss (0.51 vs ~4.5 tok/s), a far smaller one here (−25% to −34%): every draft pass re-pays the host-RAM expert
   fetch. `mtp_35b.sh`; full table in `../RESULTS.md`.
+
+### External draft model: same verdict, and now a measured reason
+
+The other flavour of speculation is a separate, smaller draft model
+(`-md`/`--spec-draft-model` with `--spec-type draft-simple`) rather than a self-speculative head.
+This is the variant the repo ruled out from a CUDA benchmark (`../RESULTS.md` ~731: 139 → 65–85
+tok/s on this exact model on dual 3090s), so it is worth a direct test now that RADV's memory path is
+fixed.
+
+**A draft must share the target's tokenizer, and that leaves exactly one candidate here.** Read
+straight from the GGUF KV block:
+
+| model | arch | vocab | `tokenizer.ggml.tokens` md5 |
+|---|---|---:|---|
+| `Qwen3.6-35B-A3B-MTP-UD-IQ3_XXS` (target) | `qwen35moe` | 248320 | `de29070d1778` |
+| **`Qwen3.5-4B-MTP-Q4_K_M`** | `qwen35` | 248320 | **`de29070d1778`** |
+| `Ternary-Bonsai-27B-Q2_g64` | `qwen35` | 248320 | `de29070d1778` |
+| `Ternary-Bonsai-4B` / `-1.7B` | `qwen3` | 151669 | (different vocab) |
+
+So the smaller siblings one would reach for — the Ternary Bonsai 1.7B and 4B — **cannot draft for
+this target at all**; they are `qwen3` with a 151669-token vocab. `Qwen3.5-4B` is the only draft.
+
+The draft is ~2.75 GiB, so it competes with the resident experts for the same 8 GB. Two ways to pay:
+evict ~10 expert layers to host RAM (`-devd Vulkan0`), or park the draft on the Intel iGPU, which is
+`uma: 1` and so costs no VRAM at all (`-devd Vulkan1`). `draft_35b.sh` (llama-cli, `--temp 0`, `-n 96`,
+`-c 512`, `-fa 1` + q8 KV, `-t 2`):
+
+| `--n-cpu-moe` | draft | `n-max` | decode tok/s | tokens per target pass | acceptance |
+|---:|---|---:|---:|---:|---:|
+| 30 | — | — | 6.33 *(4.8–8.4)* | 1.00 | — |
+| 30 | dGPU | 1 | 3.3 | 1.77 | 76.6% |
+| 30 | dGPU | 2 | **4.23** *(3.4–5.5)* | 2.45 | 72.7% |
+| 30 | dGPU | 3 | 5.2 | 2.93 | 65.1% |
+| 30 | dGPU | 4 | 4.9 | 3.16 | 55.1% |
+| 20 | iGPU | 2 / 3 / 4 | 1.1 / 1.0 / 0.8 | — | same as dGPU |
+| 20 | — | — | **10.13** *(9.9–10.3)* | 1.00 | — |
+
+- **It loses in every interleaved pair**: −21%, −35%, −41% (`n-max 2`, 3 pairs, 96 tokens
+  each, cooldown to 65 °C between runs). Best-against-best is worse still: **10.13** tok/s with no
+  draft at `--n-cpu-moe 20` versus 4.23 with one, **−58%**.
+- **The iGPU escape hatch is dead.** Parking the draft on the UHD 630 keeps the experts resident, but
+  the draft itself runs so slowly that decode collapses to **0.8–1.1 tok/s** — the draft pass
+  then dominates the step entirely (GTT rises to 1008 MiB: the draft, in system RAM).
+- Acceptance is **identical** between the two draft devices at a given `n-max`
+  (76.6 / 72.7 / 65.1 / 55.1%), which is what `--temp 0` should give: the only variable is where the
+  draft runs, not what it proposes.
+
+**Why it loses, measured.** Solving `time = passes × V + drafts × D` with a generous 25 ms per
+4B draft token gives a verify-pass cost of **≈3.5× a plain single-token pass** (3.2–4.5×
+across the sweep) — and *the same multiple whether the pass verifies 2 positions or 5*. The verify
+pass does not amortize at all. That is the union-of-experts effect the repo predicted, and it is
+starker than predicted: cost is flat in the number of positions, so break-even needs
+`tokens-per-pass > ~3.5`, and the best any `n-max` reaches is 3.16 (at 55% acceptance). The likely
+reason a batched pass costs ~3.5× rather than ~1× is that multi-token verification leaves the
+single-token kernels — MMVQ on the GPU, the per-token expert gather on the CPU — and takes the
+batched matmul path instead.
+- **Side effect on the placement table below:** the `--n-cpu-moe 30` rows swing 1.75× (4.8–8.4)
+  while `--n-cpu-moe 20` is steady (9.9–10.3) *in the same interleaved pass*. 30 × 277 MiB
+  ≈ 8.3 GiB of experts in 16 GB of host RAM is the difference: the further the experts are pushed to
+  the CPU, the less reproducible those rows are.
 
 ---
 
@@ -373,11 +462,11 @@ Single runs of the *same* 35B config varied over **pp512 36–128 tok/s and tg64
 
 Empirically `--n-cpu-moe 20` sits right at the wall: the experts want 20 × 277 MiB = 5.4 GiB, which
 does not cleanly fit alongside 2 GiB of non-expert tensors, the KV and the compute buffers. Hence the
-spread. **Moving the desktop off the dGPU is the real lever.** The desktop held ~1050 MiB in the initial runs; after switching GPU modes idle VRAM reads 347–485 MiB, i.e. ~600–700 MiB back, or ~2–2½ more resident expert layers. Not every `--n-cpu-moe` row above records which mode it ran in, so treat them as pre-switch until re-run. Re-tune `--n-cpu-moe` downward after any such change, and check
+spread. **Moving the desktop off the dGPU is the real lever.** The desktop held ~1050 MiB in the initial runs; after switching GPU modes idle VRAM reads **91 MiB** — steady over repeated samples with the panel lit, so those buffers are genuinely gone — i.e. ~960–1300 MiB back, or ~3½–4¾ more resident expert layers. Not every `--n-cpu-moe` row above records which mode it ran in, so treat them as pre-switch until re-run. Re-tune `--n-cpu-moe` downward after any such change, and check
 `mem_info_vram_used` before trusting a run:
 
 ```bash
-source ./gpu_sysfs.sh && find_amd_gpu && echo "$(( $(cat "$GPU_DEV/mem_info_vram_used")/1024/1024 )) MiB used"   # ~350–485 after the GPU-mode switch, ~1050–1400 in the default mode
+source ./gpu_sysfs.sh && find_amd_gpu && echo "$(( $(cat "$GPU_DEV/mem_info_vram_used")/1024/1024 )) MiB used"   # 91 now (post-switch, panel lit, idle); ~1050–1400 in the default mode
 ./moe_cliff_35b.sh     # sweeps --n-cpu-moe with -fa 1 -t 2 and samples VRAM/GTT during each run
 ./threads_35b.sh       # interleaved -t 2/4/8 with cooldown, for anything within 10%
 ./bonsai27.sh          # Ternary Bonsai 27B (g64 pack) protocol + tuned rows
@@ -402,5 +491,5 @@ source ./gpu_sysfs.sh && find_amd_gpu && echo "$(( $(cat "$GPU_DEV/mem_info_vram
 - **Pin the commit.** `LLAMA_REF=<sha> ./setup_fedora.sh` checks out a fixed llama.cpp; record the one you used.
 - **Fans.** On T2 Macs the fans are driven through `APP0001:00/fan*_output`, not amdgpu (`fan1_input` under amdgpu reads 0). **`t2fanrd` does not see this GPU:** it reads the GPU temperature from `card0`, which here is a USB display device (the Radeon is `card2`), so the fans follow only the CPU and the GPU soaked at 95–98 °C. `fan/install.sh` (run with sudo) replaces it with `t2fan-gpu`, which drives both fans from max(CPU package, GPU edge, GPU junction − 10) on a 55–85 °C linear curve, rises at once and falls gradually. Set `MODE=full` in `/etc/t2fan-gpu.conf` for benchmarks; `install.sh --uninstall` restores t2fanrd. Installed 2026-10-16 15:19, so runs before that were made with CPU-only fan control.
 - **power1_cap behaviour.** Expect lowering the cap to work and raising it above the default to be refused unless `amdgpu.ppfeaturemask` enables overdrive. It does not survive a reboot.
-- **[VERIFIED, and bigger than expected.]** In the default GPU mode the compositor took **~1.4 GB of the 8 GB** on the dGPU-driven panel (all Intel connectors disconnected); switching GPU modes cut that to ~350–485 MiB, and a later reading with the panel lit and idle shows **91 MiB**. This is *the* long-context constraint and the `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM` fix makes an overflow a hard failure rather than a silent spill. See "The desktop's VRAM tax" above. There is still no usable mux switch to move scan-out to the iGPU.
+- **[VERIFIED, and bigger than expected.]** In the default GPU mode the compositor took **~1.4 GB of the 8 GB** on the dGPU-driven panel (all Intel connectors disconnected); switching GPU modes cut that to ~350–485 MiB, and with the panel lit and idle it now reads a steady **91 MiB** (20 s of samples), so the buffers are genuinely gone. This is *the* long-context constraint and the `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM` fix makes an overflow a hard failure rather than a silent spill. See "The desktop's VRAM tax" above. There is still no usable mux switch to move scan-out to the iGPU.
 - **Unverified build details:** whether current `llama-perplexity` still accepts `-fa 0` (**verified: it does**); whether llama.cpp now wants `openssl-devel` rather than `libcurl-devel`. If the build complains, install what it names.
