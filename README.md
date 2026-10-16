@@ -87,11 +87,61 @@ cd engine/linux
 ./power_cap_sweep.sh       # decode vs amdgpu power cap (sudo; restores cap on exit)
 ```
 
-macOS baseline for comparison (`-ngl 99 -fa 0 -p 512 -n 128 -b 512 -ub 512 -r 3 -t 2`):
-OLMoE-1B-7B Q4_K_M 244/121, LFM2.5-8B-A1B Q5_K_M 183/97, LFM2.5-24B-A2B IQ2_XXS
-165/~37, Ornith 9B Q4_K_M 55/~30 (prefill/decode tok/s). Upstream llama.cpp on
-Linux lacks the macOS MoltenVK patches (int-dot default, MoE tile selection);
-judge 24B prefill against 60, not 165. See `engine/linux/README.md` for caveats.
+macOS baseline (`-ngl 99 -fa 0 -p 512 -n 128 -b 512 -ub 512 -r 3 -t 2`) against the measured
+Fedora/RADV run, same flags (prefill / decode tok/s):
+
+| Model | Linux / RADV | macOS / MoltenVK |
+|---|---:|---:|
+| OLMoE-1B-7B Q4_K_M | **1715 / 171** | 244 / ~121 |
+| LFM2.5-8B-A1B Q5_K_M | **1124 / 127** | 183 / 97 |
+| LFM2.5-24B-A2B IQ2_XXS | **411 / 38.5** | 165 / ~37 |
+| Ornith 1.0 9B Q4_K_M | **386 / 37** | 55 / ~30 |
+
+Linux is **~6-7x on prefill** and ~1.15-1.4x on decode. The 24B prefill is 411, not the 60 the
+earlier note guessed (RADV has hardware int-dot, so the MMVQ path is used with no patches).
+
+> **Required first step:** `export GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1`. Without it RADV resolves
+> the backend's preferred memory type to GTT (system RAM), streams every weight over PCIe, and decode
+> collapses (OLMoE 171 -> 8 tok/s). The kit's scripts set it for you.
+
+![Linux/RADV vs macOS/MoltenVK, same flags](engine/linux/linux-vs-macos-speed.svg)
+
+Long context was limited by two things: **decode collapsing as depth grows** (the "context speed crash"
+— the same non-FA attention defect the macOS branch fixed) and the **desktop holding ~1.4 GB of the 8 GB
+VRAM** (the panel is wired to the dGPU; there is no usable mux switch). The crash is **now fixed on
+Linux too**: the dispatch-order half of the macOS fix is ported as
+[`engine/linux/patches/p021-heads-first.patch`](engine/linux/patches/p021-heads-first.patch), taking
+OLMoE decode at 16k from **17.8 to 54.2 tok/s (3.0x)** with byte-identical output and identical
+perplexity. Both are quantified, with depth curves, the fix, and the iGPU / expert-placement results,
+in [`engine/linux/README.md`](engine/linux/README.md).
+
+Two more findings that invert the macOS results, both in the same write-up:
+
+- **Flash attention works on RADV, and wins at depth** — the opposite of macOS, where FA was "unusable".
+  Crossover at ~2k; at 8192 `-fa 1 -ctk q8_0 -ctv q8_0` is **+27%** over the patched non-FA path.
+- **MTP/NextN speculative decode pays when the model is VRAM-resident: +28% decode** (77.9 vs 61.0),
+  where macOS saw a 9× loss on the 35B. The draft pass costs ~21% of prefill, so it is a decode win,
+  not a TTFT one.
+
+## Why this matters: macOS is ending, and Linux is the faster path
+
+**macOS 26 "Tahoe" (Sept 2025) is the final major release for Intel Macs.** The 16-inch MacBook Pro
+(2019) is on that list; macOS 27 (2026) is Apple-silicon-only. After Tahoe the machine gets security
+patches and then nothing — and the macOS stack it *does* have (Metal-on-AMD, MoltenVK) is already the
+slow path and has stopped moving.
+
+So this is not "macOS vs Linux" as a preference. It is: does the hardware keep working — and keep being
+*supported* — after the last OS, or does it become e-waste? On this exact machine the answer is that
+Linux is not a fallback, it is **faster**:
+
+- **Prefill ~6–7× faster** (OLMoE 244 → 1715 tok/s; Ornith 9B 55 → 386).
+- **Decode ~1.15–1.4× faster** (OLMoE ~121 → 171).
+- **The long-context decode crash fixed** (16k: 17.8 → 54.2 tok/s) — ported in this repo.
+- **MTP draft heads actually pay** (+28% decode) when the model is VRAM-resident, where macOS lost 9×.
+- **The drivers keep moving**: Mesa/RADV and the kernel are actively developed for this GPU, so the
+  stack improves instead of freezing.
+
+The hardware is fine. The OS is the part going out of support.
 
 ## App: run (macOS only)
 

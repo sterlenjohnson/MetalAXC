@@ -27,10 +27,15 @@ MODELS=(
 [ -x "$BENCH" ] || { echo "llama-bench not found at $BENCH (set LLAMA_BENCH)"; exit 1; }
 if ! find_amd_gpu; then echo "warning: no discrete AMD GPU in sysfs; telemetry columns will be blank" >&2; fi
 IDX=$(amd_vulkan_index); [ -n "${IDX:-}" ] && export GGML_VK_VISIBLE_DEVICES="$IDX"
+# Memory placement (REQUIRED): without this, RADV resolves the backend's preferred
+# DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT type to GTT (system RAM) and streams every weight over
+# PCIe -> decode collapses (~171 -> 8 tok/s on OLMoE). Forces DEVICE_LOCAL = VRAM. See README.md.
+export GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM="${GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM:-1}"
 
 {
   echo "date: $(date -Is)"; echo "kernel: $(uname -r)"
   echo "GGML_VK_VISIBLE_DEVICES=${GGML_VK_VISIBLE_DEVICES:-unset}"
+  echo "GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=${GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM:-unset}"
   vulkaninfo --summary 2>/dev/null | grep -E "deviceName|driverName|driverInfo|apiVersion"
   echo "perf level: $(cat "${GPU_DEV:-/dev/null}/power_dpm_force_performance_level" 2>/dev/null)"
   echo "power cap (uW): $(hw power1_cap) min $(hw power1_cap_min) max $(hw power1_cap_max)"

@@ -1,0 +1,5 @@
+model,config,pp_tok_s,decode_tok_s,draft_n,accept_note
+"Qwen3.5-4B-MTP-Q4_K_M.gguf","baseline","190.8","61.0","128",""
+"Qwen3.5-4B-MTP-Q4_K_M.gguf","mtp-n1","155.7","75.1","128",""
+"Qwen3.5-4B-MTP-Q4_K_M.gguf","mtp-n2","149.9","77.9","128",""
+"Qwen3.5-4B-MTP-Q4_K_M.gguf","mtp-n3","146.9","72.7","128",""

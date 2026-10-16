@@ -1264,3 +1264,245 @@ Before the attention-kernel patch, the same 25K-token prompt decoded at 50.7 tok
 
 **Conclusions.** Flash attention is unusable on this stack: it fits 128K in less VRAM but collapses decode at depth (12.7-13.0 tok/s) and, with a quantized cache, prefill (35 tok/s). Quantized cache therefore needs flash attention (a quantized V cache requires it) and is not available either. The working long-context mode is `-fa off -ub 128`: about 32K comfortably (7.0 GiB, 65 tok/s at depth, 3.7 min to first token) and 64K at the limit (7.89 of 7.98 GiB, 57 tok/s, 9.1 min to first token). Prefill from an empty context dominates the cost; cached follow-up turns avoid it.
 Notes: the first batch of depth runs used the unpatched server by mistake and was discarded; a macOS-bash `mapfile` bug in `depth_check.sh` briefly re-ran the default list, which produced the repeat 32K row (a useful reproducibility check: 112.8 vs 113.1 prefill, 64.6 vs 65.4 decode).
+
+## Linux (Fedora 44 / RADV) vs macOS (MoltenVK): the first full comparison (2026-10-16)
+
+First run of `engine/linux/` on the T2 Fedora partition. Same machine, same flags
+(`-ngl 99 -fa 0 -p 512 -n 128 -b 512 -ub 512 -t 2`), upstream llama.cpp `2a667032dc78` with **no**
+MoltenVK/Prism patches, Mesa 26.2.3 RADV, kernel 7.2.8-310.t2.fc44. Full write-up and the runnable kit:
+`linux/README.md`.
+
+### The one thing that invalidates every other number unless it is fixed
+
+`ggml_vk_create_buffer_device()` asks RADV for `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` first
+("use rebar if available"). On this Mac's RADV that resolves to **GTT (system RAM)**, so the whole
+model streams over PCIe (~6 GB/s) instead of HBM2 (~394 GB/s):
+
+| OLMoE-1B-7B, `-ngl 99` | vram_used | gtt_used | tg128 |
+|---|---:|---:|---:|
+| default | 1511 MiB | 4087 MiB (≈ the model) | **8.03** |
+| `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1` | 5789 MiB | 245 MiB | **171** |
+
+Perplexity is identical both ways (OLMoE 9.1320), so this is pure placement, not a numerics change.
+**Export `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1` for every run**; the Linux kit's scripts now do.
+
+### Speed, same flags (r=1, fix on)
+
+| Model | Linux pp512 | macOS pp512 | Linux tg128 | macOS tg128 |
+|---|---:|---:|---:|---:|
+| OLMoE-1B-7B Q4_K_M | **1715** | 244 | **171** | ~121 |
+| LFM2.5-8B-A1B Q5_K_M | **1124** | 183 | **127** | 97 |
+| LFM2.5-24B-A2B IQ2_XXS | **411** | 165 | **38.5** | ~37 |
+| Ornith 1.0 9B Q4_K_M | **370–386** | 55 | **34.5–37.0** | ~30 |
+
+Prefill **6–7×**, decode **1.15–1.4×**. The 24B prefill corrects the earlier "judge it against 60"
+note: RADV reports hardware int-dot (`int dot: 1`) and gets the MMVQ path unpatched, so 411 is the
+real figure. `-r 3` back-to-back is thermally unstable here (GPU 87–98 °C, sclk 1126 → ~920), so
+repeat runs read lower (OLMoE 1341 ± 231 / 134.8 ± 16.2) — cool between reps.
+
+![Linux/RADV vs macOS/MoltenVK, same flags](linux/linux-vs-macos-speed.svg)
+
+**Correctness gate:** OLMoE 9.1320 (macOS 9.1635, 0.34%), Ornith 7.5857 (7.5853, 0.01%),
+LFM2.5-8B 25.6186 (25.5055, 0.44%). **Open:** LFM2.5-24B IQ2_XXS 14.4496 vs 14.2268 (+1.57%, over the
+1.5% gate) — unresolved; recheck with int-dot off before trusting its speed.
+
+### The context speed crash: reproduced on Linux, and fixed there too
+
+Decode collapses with depth on Linux exactly as it did here before the attention patch — same defect,
+same shape (the non-FA score product `MUL_MAT_VEC f16 m=2304 n=1 k=128` grows with depth). The fork
+that carried the fix (`patches/attn-decode/`, branch `vk-attn-decode`) is not reachable from this
+machine, but the diagnosis above names the dominant half of it: *"Changing only the old kernel's
+dispatch order (heads first) took 2304x128, 16 heads from 349 to 63 us."* That half is a pure
+re-indexing of `mul_mat_vec_p021.comp`, so it was ported to the Linux tree directly
+(`engine/linux/patches/p021-heads-first.patch`, runtime switch `GGML_VK_DISABLE_P021_MR`). Upstream
+launches a `{1, rows, channels}` workgroup grid, so consecutive workgroups differ in the **row**
+(key/position) index and each reads 256 B with a stride of `nchannels*ncols*2 ≈ 4 KB` — the cache is
+swept once per head. Swapping to `{1, channels, rows}` makes those reads contiguous.
+
+Decode tok/s at depth (`llama-bench -p 0 -n 64 -d DEPTH -r 1`, f16 KV, `-fa 0`):
+
+| depth | OLMoE Linux **+ fix** | OLMoE Linux upstream | OLMoE macOS patched | OLMoE macOS upstream |
+|---:|---:|---:|---:|---:|
+| 512 | 158.2 | 147.4 | 104.2 | 70.4 |
+| 2048 | **143.2** | 88.2 | 102.0 | 51.0 |
+| 4096 | **124.1** | 57.0 | 92.6 | 39.0 |
+| 8192 | **91.2** | 33.7 | | |
+| 16384 | **54.2** | 17.8 | | |
+
+Upstream falls **8.3×** from 512 to 16k; with the fix it falls only **2.9×** and holds a plateau through
+8k. At 16k the same binary runs **3.04×** faster, and the Linux fixed curve now sits *above* macOS's
+full patch for the depths both cover. The upstream column reproduces the earlier independent run
+(145.7 / 88.5 / 57.4 / 33.5 / 18.4), so the env toggle is a faithful A/B.
+
+**Correctness.** Byte-identical greedy output (`--temp 0`, md5 of the generated text matches between the
+two orders) and identical perplexity (9.1320 both). Expected — re-indexing changes which workgroup
+visits what first, never the arithmetic.
+
+**Scope.** This kernel is in the `-fa 0` path only (FA has its own attention kernels), and it only
+matters where it is selected. OLMoE gains 2.2–3.0×. LFM2.5-8B-A1B and Ornith 9B are flat inside the
+noise (r=3 interleaved: LFM2.5-8B up 124.5/125.1 vs new 122.6/126.1 at 2048, up 107.2/94.0 vs new
+106.9/102.9 at 8192; Ornith up 31.3/31.9 vs new 31.2/31.8 at 8192), because Linux does not crash on
+those models at the depths that fit — unlike macOS, which collapses to 32.2 at 16k and 0.54 at 32k on
+LFM2.5-8B; those depths do not fit here. The full three-commit macOS fix — shared memory, 16-byte
+loads, 32–64 positions per workgroup, and `mul_mat_vec_nc_mr` on the value side — goes further than
+this dispatch-order half.
+
+![The context speed crash: decode tok/s against depth](linux/linux-context-crash.svg)
+
+The crash also sets the fit wall: OLMoE (4.2 GB) needs **7.21 GiB of the 8.176 GiB total at 16k**, so
+16k loads at 18.4 t/s and 32k does not. LFM2.5-8B (6.0 GB) peaks near 7.6 GiB at 16k. The margin is
+eaten by the desktop: the panel is wired to the dGPU (`card2-eDP-2` enabled, all Intel connectors
+disconnected), so gnome-shell holds **~1.4 GB** of the 8 GB. Moving the compositor to the iGPU is not
+possible here (no `vgaswitcheroo`; `apple_gmux.force_igd` acts only at module load and needs an
+absent `apple-set-os` EFI variable).
+
+**What does work today: flash attention.** FA avoids the slow kernel and quantized V *requires* FA, so
+`-fa 1 -ctk q8_0 -ctv q8_0` both halves the cache and sidesteps the crash. Measured: OLMoE
+`tg64 @ d16384` = **91.87 t/s** (vs 18.4 for f16 non-FA at the same depth). This is the opposite of
+the macOS conclusion ("flash attention is unusable on this stack") — FA works correctly on RADV.
+`-fa 0` + q8 V is rejected (`failed to create context`), the same rule the Prism build enforced.
+
+### Device placement: dGPU ≫ CPU > iGPU, and expert offload
+
+Ornith 1.0 9B, same protocol:
+
+| Placement | pp512 | tg128 |
+|---|---:|---:|
+| dGPU 5600M | 386.13 | 37.00 |
+| CPU i9-9880H `-t 8` | 56.48 | 4.28 |
+| CPU `-t 16` (SMT) | 50.76 | 2.60 |
+| iGPU UHD 630 | 25.59 | 1.4–2.1 |
+
+**SMT hurts** (`-t 16` < `-t 8`). The iGPU is unoptimized by design: `get_device_architecture()`
+recognizes only Xe1/Xe2, so Gen9.5 falls to `OTHER`, and the banner confirms `uma: 1 | int dot: 0 |
+matrix cores: none` — no DP4A, no cooperative matrix.
+
+![Device placement and MoE expert placement](linux/linux-device-placement.svg)
+
+Qwen3.6-35B-A3B (12.30 GiB, `qwen35moe`), where macOS's best was `--n-cpu-moe 20` = 3.38 tok/s:
+
+| Config | pp512 | tg | note |
+|---|---:|---:|---|
+| `--n-cpu-moe 20` | 59.77 | **9.50** (n=128) | **2.8× macOS** |
+| `--n-cpu-moe 40` (all experts → CPU) | 93.85 | 8.35 (n=32) | |
+| experts → iGPU (`-ts 999/1`) | 9.43 | 2.71 (n=32) | macOS: 0.08 |
+
+**CPU beats the iGPU as the expert target** (~3× decode, ~10× prefill). The iGPU is still *viable*
+on Linux (~34–50× macOS) only because macOS capped it at 1527 MiB while Linux gives it ~8 GB of shared
+system RAM. `-ts` needs **slash** separators. The expert cache reproduces macOS's net loss:
+`--cpu-moe` 14.84 tok/s → `--cpu-moe --moe-cache-mib 3072` **10.06** (−32% decode, −61% prefill).
+
+### Gemma 4 and Bonsai
+
+| Model | Linux pp512 | Linux tg128 | macOS pp512 | macOS tg128 |
+|---|---:|---:|---:|---:|
+| Gemma 4 12B IT QAT (UD-Q4_K_XL) | **313.26** | **25.74** | 10.64 | 17.76 |
+| Bonsai 8B Q1_0 | **333.94** | **43.03** | 16.33 | 39.09 |
+
+Both beat macOS on decode as well as prefill. The Prism-era `--no-host -ot token_embd.weight=Vulkan0`
+trick is **not** a win here (`--no-host 1` halved Gemma prefill, 313 → 135); the placement fix already
+keeps the embedding on the GPU. Still unresolved: Ternary Bonsai 27B Q2_0 does not load upstream
+(mainline `QK2_0 = 64`/18-byte block vs the file's 17 bytes/block) — it needs the Prism build.
+
+### Tooling correction
+
+The first Linux context sweep reported every decode-at-depth row as `FIT-FAIL`, which was read as a
+VRAM wall at 16k. It was a parser bug: llama-bench labels a depth run `tg64 @ d512`, and the sweep's
+`tg[0-9]+ *|` pattern only matched `tg128`, so the rate was never extracted. Decode at 16k in fact
+works. Both `ctx_sweep_linux.sh` and the new `ctx_curve_linux.sh` now parse the t/s column instead.
+
+## Full circle: the Strata fork that actually solves the 35B (2026-10-16)
+
+The Linux work started from `Niko1221/Strata` (`engine/strata-moltenvk-poc/`, the ported `s2_gemv`
+kernel). That line has an end: [robertkarl/UnbiasedStrata](https://github.com/robertkarl/UnbiasedStrata)
+is a stripped-down Strata fork ("Strata minus the bullshit") that exists mainly to serve
+**Qwen3.6-35B-A3B on one NVIDIA card**, and it solves the exact problem this machine cannot.
+
+**What it does.** Splits the expert set between VRAM and pinned RAM, plans the split for the card it
+finds (`--vram-cap`, `--ram-cap`), and computes ~85% of the decode window on the GPU against
+llama.cpp's 39–45%. It ships its own pack format and MTP draft head. Against llama.cpp on the same
+card (RTX 4090, 262,144 context) it reports **1.5–1.9× decode at 24 GB and up to 7.3× at 8–16 GB** —
+the win *grows* as VRAM shrinks, i.e. exactly where our 8 GB 5600M lives. On a GTX 1080 Ti it is
+1.8–2.5× llama.cpp decode.
+
+**Why it cannot run here.** CUDA only — one NVIDIA card, `libcudart`/`libcublas`, Linux x86-64, Pascal
+(sm_61) or newer. The fork has no AMD/Intel/MoltenVK path (upstream Strata had an Intel port; this fork
+dropped it). This is a hard stop for the 5600M, not a tuning problem.
+
+**What transfers.**
+1. Its default 35B quant is **Q4_K_XL, not IQ3_XXS**, *because K-quants are the fast AVX2 path for the
+   experts the CPU computes*. Our `--n-cpu-moe` runs used IQ3_XXS, whose CPU-side expert path is
+   slower per byte — a plausible part of why our CPU-expert decode is only 8–9.5 tok/s. (Q4_K_XL is
+   22.4 GB; the disk here has ~14 GB free, so it needs a cleanup first.)
+2. The MTP draft head is worth about **a third of decode** on the 1080 Ti ("49 tok/s without drafts").
+   That is the opposite of the macOS MTP result here (a 9× loss), and it was attributed there to the
+   PCIe expert fetch happening twice — with experts resident, MTP should pay off.
+3. It confirms our file choice byte for byte: our `Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf` is the same
+   artifact it lists, `9c964e657212fea1f24905dd7b0a89b82fd807d19fab0b41da14251b07b88fbe`.
+4. **An architecture fact we had not recorded:** Qwen3.6-35B-A3B is 40 layers, **256 experts with 8
+   routed per token**, **30 Gated DeltaNet layers and only 10 full-attention layers**, at a 262,144-token
+   context. Only a quarter of the layers carry a KV cache — which is why the model reaches 256k at all,
+   and why its context behaviour is not OLMoE's.
+
+**Honest summary for this machine.** The expert-offload problem has a real, measured solution, but it
+is CUDA/NVIDIA and it wants more host RAM than this 16 GB Mac has (their 8 GB-card row asks 32 GB for
+Q4_K_XL, 16 GB for IQ3_XXS). On the 5600M the ceiling stays llama.cpp on RADV: **9.5 tok/s** decode at
+`--n-cpu-moe 20`, against macOS's 3.38 and 2.8× better than it.
+
+## MTP / speculative draft heads on Linux/RADV: +28% decode when the model is VRAM-resident (2026-10-16)
+
+macOS's MTP experiment was a **9× loss** (0.51 tok/s) and the cause was identified: the 35B MoE kept
+its experts on the CPU, and a draft pass pays the PCIe expert fetch twice. UnbiasedStrata reports the
+opposite when experts are resident ("the draft head is worth a third of the decode speed"). This is the
+direct test of that claim on RADV.
+
+Model: `Qwen3.5-4B-MTP-Q4_K_M.gguf` (2.64 GB, dense 4B, NextN head embedded at `blk.32.nextn.*`,
+`qwen35.nextn_predict_layers = 1`) — fully VRAM-resident. `llama-cli -fa 1 -t 2 -b 512 -ub 512 --temp 0
+-n 128 -st -c 2048`, greedy, GPU < 80 °C.
+
+| config | prefill tok/s | decode tok/s | vs baseline |
+|---|---:|---:|---:|
+| baseline | 190.8 | 61.0 | |
+| `--spec-type draft-mtp --spec-draft-n-max 1` | 155.7 | **75.1** | +23% |
+| `--spec-type draft-mtp --spec-draft-n-max 2` | 149.9 | **77.9** | **+28%** |
+| `--spec-type draft-mtp --spec-draft-n-max 3` | 146.9 | 72.7 | +19% |
+
+**MTP is a win on this hardware when there is no PCIe expert fetch** — exactly the condition
+UnbiasedStrata states. It raises decode 28% and costs ~21% of prefill; `--spec-draft-n-max 2` is the
+sweet spot (3 drafts lose to acceptance falloff plus the extra draft pass).
+
+Consequences: (1) the macOS 9× loss was a consequence of CPU-resident experts, not of MTP itself;
+(2) on this 8 GB/16 GB machine MTP should pay for any model that fits fully in VRAM and should still
+lose for the 35B under `--n-cpu-moe`; (3) the draft pass costs prefill, so this is a decode-latency
+optimisation, not a TTFT one. Note also that speculative decoding **changes the output stream** versus
+plain greedy (the earlier macOS note on greedy drift), so it is not a bit-exact substitute.
+
+Tooling note: `llama-cli --perf` prints `[ Prompt: P t/s | Generation: G t/s ]`, **not** "N tokens per
+second"; the first version of the A/B script grepped the latter and reported every run as FAIL.
+
+### The 35B: MTP loses here too — but 1.3× slower, not 9× (2026-10-16)
+
+Prediction (2) above held. The 35B has to keep half its experts in host RAM, and every draft pass
+re-pays the expert fetch, so this is the negative case — the same sign as macOS, at a seventh of the
+penalty. Model: `Qwen3.6-35B-A3B-MTP-UD-IQ3_XXS.gguf` (the plain `UD-IQ3_XXS` carries **no** NextN
+head; the `-MTP-` twin adds `blk.40.nextn.*` and three norm tensors, 753 vs 733 tensors, 14.07 vs
+13.21 GB). `llama-cli -ngl 99 -fa 1 -t 2 -b 512 -ub 512 --temp 0 --n-cpu-moe 20 -n 128 -st -c 2048`:
+
+| config | decode tok/s | vs baseline | macOS |
+|---|---:|---:|---:|
+| baseline | 8.0 | — | |
+| `--spec-type draft-mtp --spec-draft-n-max 1` | 6.0 | **−25%** | |
+| `--spec-type draft-mtp --spec-draft-n-max 2` | 5.9 | **−26%** | |
+| `--spec-type draft-mtp --spec-draft-n-max 3` | 5.3 | **−34%** | −89% (0.51 tok/s) |
+
+(The `pp` column from this run is noise — the prompt is ~25 tokens, so it is all fixed overhead; 4.2 /
+3.6 / 7.2 / 7.1 t/s say nothing.)
+
+- **The sign is the same as macOS, so the macOS diagnosis was right**: speculative decode is not free
+  when the batch you are verifying against lives off-device. The *magnitude* is 1.3× here versus 9×
+  there, because the Linux baseline is already 2.8× faster and better balanced.
+- Together the two halves give the rule: **MTP pays ~+28% only when the whole model is VRAM-resident**
+  (4B dense), and costs 25–34% as soon as experts are off-device (35B under `--n-cpu-moe`). Since the
+  35B cannot be resident in 8 GB, MTP is off the table for the model Strata actually targets — on this
+  hardware the expert fetch is the wall, and speculation multiplies it.
+

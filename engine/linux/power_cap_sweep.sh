@@ -33,6 +33,8 @@ sudo -v || exit 1                                   # ask for the password up fr
 ( while sudo -n -v 2>/dev/null; do sleep 60; done ) & KA=$!   # keep the sudo ticket alive for a long sweep
 
 IDX=$(amd_vulkan_index); [ -n "${IDX:-}" ] && export GGML_VK_VISIBLE_DEVICES="$IDX"
+# REQUIRED memory placement: without this the model lands in GTT (system RAM) over PCIe. See README.md.
+export GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM="${GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM:-1}"
 CSV="$OUT/power_cap_$STAMP.csv"
 echo "pass,cap_W,readback_W,tg256_tok_s,mean_W,tok_s_per_W,max_edge_C,max_junction_C,mean_sclk_MHz,mean_mclk_MHz" > "$CSV"
 

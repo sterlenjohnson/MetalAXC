@@ -10,6 +10,8 @@ TEXT="$MODELS_DIR/eval/wiki.test.raw"
 TOL_PCT="${TOL_PCT:-1.5}"
 find_amd_gpu >/dev/null 2>&1
 IDX=$(amd_vulkan_index); [ -n "${IDX:-}" ] && export GGML_VK_VISIBLE_DEVICES="$IDX"
+# REQUIRED memory placement: without this the model lands in GTT (system RAM) over PCIe. See README.md.
+export GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM="${GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM:-1}"
 
 # file|chunks|macOS reference (wikitext-2, ctx 512, -b 512 -ub 512 -fa 0)
 CHECKS=(
