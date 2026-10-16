@@ -215,6 +215,12 @@ Speculative decoding was **~44% slower** than just running the 8B model alone, d
 
 **Overall conclusion: speculative decoding is not a viable optimization on this hardware with the models currently in this repo.** One pairing is blocked by a target-model architecture bug; the other works correctly but is a net slowdown due to the GPU's lack of batch-verification acceleration. Do not pursue this further without first confirming batched-verify throughput scales sub-linearly on this device (it currently doesn't, per the batching-matrix numbers elsewhere in this file).
 
+## Autotuner and Strata comparison (2026-10-06)
+
+Strata (a Qwen3.8-Flash-Next engine) gets its speedup from MTP speculative drafting, int8 KV, frequency-ranked expert placement and a per-GPU preset. Only the last idea fits this Mac: speculative decoding and quantized KV are already rejected above, and the 5600M has no matrix cores. `autotune.sh` is the per-hardware version: interleaved ABAB runs, a GPU-thermal cooldown gate and a swap check. `patches/prism-vulkan-local.patch` is a snapshot of the uncommitted Vulkan edits in `~/llama.cpp`. It does not include the lost single-submit or FA-timing code.
+
+First sweep (Ternary Bonsai 4B, 2 rounds): **inconclusive**. Baseline decode drifted from ~45 tok/s on a cold GPU to ~21 tok/s at `gpu_thermal_level` 88-95, so the rows are not comparable. Threads 4/6/8 were identical at the throttled plateau. `MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0` showed +75% prompt but contradicted itself when combined with `ub96` (-10%), so it is not validated. Rerun with `COOL_TARGET=50`, the emulator closed and one config per cooled start.
+
 ## Next bounded experiments
 
 Run one-variable, cooled tests rather than changing several flags at once:

@@ -1,0 +1,359 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index fd22aba11..e50b17ecf 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1729,6 +1729,9 @@ struct vk_context_struct {
+ };
+ typedef std::shared_ptr<vk_context_struct> vk_context;
+ typedef std::weak_ptr<vk_context_struct> vk_context_ref;
++static void ggml_vk_gpu_timing_begin(ggml_backend_vk_context * ctx, vk_context& subctx, const std::string & label);
++static void ggml_vk_gpu_timing_end(ggml_backend_vk_context * ctx, vk_context& subctx);
++
+ 
+ struct ggml_vk_garbage_collector {
+     std::vector<vk_semaphore> tl_semaphores;
+@@ -1783,6 +1786,16 @@ std::mutex vk_memory_logger::log_mutex;
+ 
+ static bool vk_perf_logger_enabled = false;
+ static bool vk_perf_logger_concurrent = false;
++// GGML_VK_FA_TIMING=1: record a GPU timestamp pair around each flash attention
++// dispatch (the main kernel and, when split_k > 1, the split_k_reduce pass).
++// Uses its own query pool, so the GGML_VK_PERF_LOGGER query indices are
++// untouched and both can be enabled in the same run.
++static bool vk_fa_timing_enabled = false;
++// GGML_VK_MM_TIMING=1: same timestamp-pair mechanism, applied to the matmul
++// path so the strided operand copies can be separated from the matmul itself.
++static bool vk_mm_timing_enabled = false;
++static bool vk_mm_timing_whole_node = false;
++static bool vk_gpu_timing_enabled() { return vk_fa_timing_enabled || vk_mm_timing_enabled; }
+ static bool vk_enable_sync_logger = false;
+ // number of calls between perf logger prints
+ static uint32_t vk_perf_logger_frequency = 1;
+@@ -2020,6 +2033,12 @@ struct ggml_backend_vk_context {
+     std::vector<int> query_node_idx;
+     int32_t num_queries {};
+     int32_t query_idx {};
++
++    // for GGML_VK_FA_TIMING
++    vk::QueryPool fa_query_pool;
++    std::vector<std::string> fa_query_labels;
++    int32_t fa_num_queries {};
++    int32_t fa_query_idx {};
+ };
+ 
+ static void * const vk_ptr_base = (void *)(uintptr_t) 0x1000;  // NOLINT
+@@ -3145,6 +3164,23 @@ struct vk_fa_tuning_params {
+ static bool ggml_vk_flash_attn_scalar_shmem_support(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool f32acc, ggml_type k_type, ggml_type v_type);
+ static bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool f32acc, ggml_type k_type = GGML_TYPE_F16);
+ 
++// Local Intel-Mac-llama research patch (not upstream): the device-init blanket disable
++// forces subgroup_shuffle=false for all AMD/MoltenVK devices due to issue 15846. Scalar FA
++// still needs a narrowly-scoped way to opt back into subgroup shader variants for testing,
++// without touching the global device capability. GGML_VK_ALLOW_AMD_MOLTENVK_SUBGROUPS=1
++// is that explicit opt-in, used by the "Actual Vulkan Flash Attention dispatch
++// instrumentation" experiments in engine/RESULTS.md.
++static bool ggml_vk_fa_subgroup_shuffle_enabled(const vk_device & device) {
++    if (device->subgroup_shuffle) {
++        return true;
++    }
++
++    const char * allow_amd_moltenvk = std::getenv("GGML_VK_ALLOW_AMD_MOLTENVK_SUBGROUPS");
++    return device->vendor_id == VK_VENDOR_ID_AMD &&
++           device->driver_id == vk::DriverId::eMoltenvk &&
++           allow_amd_moltenvk != nullptr && std::string(allow_amd_moltenvk) == "1";
++}
++
+ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, uint32_t hsk, uint32_t hsv, uint32_t n_rows, uint32_t n_kv, ggml_type k_type, ggml_type v_type, bool f32acc) {
+ 
+     vk_fa_tuning_params result{};
+@@ -3160,6 +3196,16 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device,
+         result.subgroup_size = device->subgroup_size;
+     }
+ 
++    // Scalar FA must not select subgroup shader variants unless the device advertises
++    // shuffle support. On Apple AMD/MoltenVK, the narrowly scoped helper above is the
++    // explicit opt-in for this FA path.
++    if (!ggml_vk_fa_subgroup_shuffle_enabled(device) ||
++        (device->vendor_id == VK_VENDOR_ID_AMD &&
++         device->driver_id == vk::DriverId::eMoltenvk &&
++         std::getenv("GGML_VK_FA_DISABLE_SUBGROUPS") != nullptr)) {
++        result.disable_subgroups = true;
++    }
++
+     // Row split splits the workgroup so that synchronization only has to happen within subgroups, which avoids barriers
+     uint32_t row_split_max_hsk = 64;
+     if (device->vendor_id == VK_VENDOR_ID_AMD && device->architecture != AMD_GCN && !device->uma) {
+@@ -5659,6 +5705,8 @@ static vk_device ggml_vk_get_device(size_t idx) {
+         device->subgroup_shuffle = (vk11_props.subgroupSupportedStages & vk::ShaderStageFlagBits::eCompute) &&
+                                    (vk11_props.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eShuffle);
+ #ifdef __APPLE__
++        // Workaround for subgroup shuffle failing on MoltenVK with AMD GPUs.
++        // FA has a narrowly-scoped opt-in in ggml_vk_fa_subgroup_shuffle_enabled().
+         if (device->vendor_id == VK_VENDOR_ID_AMD) {
+             device->subgroup_shuffle = false;
+         }
+@@ -6525,6 +6573,15 @@ static void ggml_vk_instance_init() {
+ 
+     vk_perf_logger_enabled = getenv("GGML_VK_PERF_LOGGER") != nullptr;
+     vk_perf_logger_concurrent = getenv("GGML_VK_PERF_LOGGER_CONCURRENT") != nullptr;
++    vk_fa_timing_enabled = getenv("GGML_VK_FA_TIMING") != nullptr;
++    {
++        const char * mm_timing = getenv("GGML_VK_MM_TIMING");
++        vk_mm_timing_enabled = mm_timing != nullptr;
++        // GGML_VK_MM_TIMING=node brackets the whole matmul node instead of its
++        // individual dispatches, to tell "time inside the dispatches" apart from
++        // "time the node is charged for by the perf logger".
++        vk_mm_timing_whole_node = vk_mm_timing_enabled && std::string(mm_timing) == "node";
++    }
+     vk_enable_sync_logger = getenv("GGML_VK_SYNC_LOGGER") != nullptr;
+     vk_memory_logger_enabled = getenv("GGML_VK_MEMORY_LOGGER") != nullptr;
+     const char* GGML_VK_PIPELINE_STATS = getenv("GGML_VK_PIPELINE_STATS");
+@@ -8301,6 +8358,35 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+     GGML_ASSERT(!qx_needs_dequant || to_fp16_vk_0 != nullptr);  // NOLINT
+     GGML_ASSERT(!qy_needs_dequant || to_fp16_vk_1 != nullptr);  // NOLINT
+ 
++    // Temporary diagnostic (GGML_VK_MM_TRACE=1): which matmul pipeline and which
++    // conversion copies each shape actually gets. Used to chase the batched f16
++    // attention matmul cost documented in engine/OPTIMIZATION_RESEARCH.md.
++    // Only built when a diagnostic is actually on; this runs for every matmul.
++    static const bool mm_trace = getenv("GGML_VK_MM_TRACE") != nullptr;
++    const std::string mm_shape = !(vk_mm_timing_enabled || mm_trace) ? std::string() :
++                                 std::string("m=") + std::to_string(ne01) +
++                                 " n=" + std::to_string(ne11) +
++                                 " k=" + std::to_string(ne10) +
++                                 " batch=" + std::to_string(ne12 * ne13);
++    if (vk_mm_timing_whole_node) { ggml_vk_gpu_timing_begin(ctx, subctx, "Vulkan MM timing: node " + mm_shape); }
++    if (!vk_mm_timing_whole_node) { ggml_vk_gpu_timing_begin(ctx, subctx, "Vulkan MM timing: pre " + mm_shape); }
++    if (mm_trace) {
++        std::cerr << "MM " << ggml_type_name(src0->type)
++                  << " m=" << ne01 << " n=" << ne11 << " k=" << ne10
++                  << " batch=" << (ne12 * ne13)
++                  << " | pipeline=" << pipeline->name
++                  << " wg_denoms=" << pipeline->wg_denoms[0] << "x" << pipeline->wg_denoms[1]
++                  << " align=" << pipeline->align
++                  << " aligned=" << aligned
++                  << " split_k=" << split_k
++                  << " x_non_contig=" << x_non_contig
++                  << " y_non_contig=" << y_non_contig
++                  << " qx_deq=" << qx_needs_dequant
++                  << " qy_deq=" << qy_needs_dequant
++                  << " r2=" << r2 << " r3=" << r3
++                  << std::endl;
++    }
++
+     if (quantize_y) {
+         to_q8_1 = ggml_vk_get_quantize_pipeline(ctx, GGML_TYPE_Q8_1);
+     }
+@@ -8385,8 +8471,11 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+         }
+     }
+ 
++    if (!vk_mm_timing_whole_node) { ggml_vk_gpu_timing_end(ctx, subctx); }
+     if (x_non_contig) {
++        if (!vk_mm_timing_whole_node) { ggml_vk_gpu_timing_begin(ctx, subctx, "Vulkan MM timing: x_copy " + mm_shape); }
+         ggml_vk_cpy_to_contiguous(ctx, subctx, to_fp16_vk_0, src0, ggml_vk_subbuffer(ctx, d_Qx, qx_buf_offset), ggml_vk_subbuffer(ctx, d_X, 0));
++        if (!vk_mm_timing_whole_node) { ggml_vk_gpu_timing_end(ctx, subctx); }
+     } else if (qx_needs_dequant) {
+         const std::vector<uint32_t> pc = { (uint32_t)ne01, (uint32_t)ne10, (uint32_t)ne10, (uint32_t)ne10, (uint32_t)(ggml_nelements(src0)) };
+         ggml_vk_dispatch_pipeline(ctx, subctx, to_fp16_vk_0, { vk_subbuffer{ d_Qx, qx_buf_offset, qx_sz }, vk_subbuffer{ d_X, 0, x_sz } }, pc, { (uint32_t)(x_ne), 1, 1});
+@@ -8398,7 +8487,9 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+             if (ctx->prealloc_y_need_sync) {
+                 ggml_vk_sync_buffers(ctx, subctx);
+             }
++            if (!vk_mm_timing_whole_node) { ggml_vk_gpu_timing_begin(ctx, subctx, "Vulkan MM timing: y_copy " + mm_shape); }
+             ggml_vk_cpy_to_contiguous(ctx, subctx, to_fp16_vk_1, src1, ggml_vk_subbuffer(ctx, d_Qy, qy_buf_offset), ggml_vk_subbuffer(ctx, d_Y, 0));
++            if (!vk_mm_timing_whole_node) { ggml_vk_gpu_timing_end(ctx, subctx); }
+             ctx->prealloc_y_last_pipeline_used = to_fp16_vk_1.get();
+             ctx->prealloc_y_last_tensor_used = src1;
+         }
+@@ -8427,6 +8518,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+     }
+ 
+     // compute
++    if (!vk_mm_timing_whole_node) { ggml_vk_gpu_timing_begin(ctx, subctx, "Vulkan MM timing: matmul " + mm_shape); }
+     ggml_vk_matmul(
+         ctx, subctx, pipeline,
+         { d_X, x_buf_offset, x_sz }, { d_Y, y_buf_offset, y_sz },
+@@ -8435,6 +8527,8 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+         ne10, ne10, stride_d, stride_batch_x, stride_batch_y, stride_batch_d,
+         split_k, ne12*ne13, ne02, ne12, r2, r3, padded_n
+     );  // NOLINT
++    if (!vk_mm_timing_whole_node) { ggml_vk_gpu_timing_end(ctx, subctx); }
++    if (vk_mm_timing_whole_node) { ggml_vk_gpu_timing_end(ctx, subctx); }
+ 
+     if (x_non_contig || qx_needs_dequant) {
+         ctx->prealloc_x_need_sync = true;
+@@ -9718,6 +9812,37 @@ static bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, co
+     return supported;
+ }
+ 
++static std::string ggml_vk_fa_timing_label(const char * kernel, uint32_t split_k, uint32_t KV, uint32_t N) {
++    return std::string("Vulkan FA timing: flash_attn ") + kernel +
++           " split_k=" + std::to_string(split_k) +
++           " KV=" + std::to_string(KV) +
++           " N=" + std::to_string(N);
++}
++
++// Bracket a flash attention dispatch with a timestamp pair in the FA query
++// pool. Timestamps use eAllCommands, so like the perf logger they measure
++// "everything submitted so far has drained" rather than an isolated dispatch;
++// with concurrent dispatch the leading edge can absorb prior overlapping work.
++static void ggml_vk_gpu_timing_begin(ggml_backend_vk_context * ctx, vk_context& subctx, const std::string & label) {
++    if (!vk_gpu_timing_enabled() || !ctx->fa_query_pool) {
++        return;
++    }
++    if (ctx->fa_query_idx + 2 > ctx->fa_num_queries) {
++        return;
++    }
++    ctx->fa_query_labels[ctx->fa_query_idx / 2] = label;
++    subctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->fa_query_pool, ctx->fa_query_idx++);
++}
++
++static void ggml_vk_gpu_timing_end(ggml_backend_vk_context * ctx, vk_context& subctx) {
++    // Only close a pair that was actually opened; begin() drops out when the
++    // pool is full, and the odd index is what says a begin was recorded.
++    if (!vk_gpu_timing_enabled() || !ctx->fa_query_pool || (ctx->fa_query_idx % 2) != 1) {
++        return;
++    }
++    subctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->fa_query_pool, ctx->fa_query_idx++);
++}
++
+ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
+     VK_LOG_DEBUG("ggml_vk_flash_attn((" << q << ", name=" << q->name << ", type=" << q->type << ", ne0=" << q->ne[0] << ", ne1=" << q->ne[1] << ", ne2=" << q->ne[2] << ", ne3=" << q->ne[3] << ", nb0=" << q->nb[0] << ", nb1=" << q->nb[1] << ", nb2=" << q->nb[2] << ", nb3=" << q->nb[3];
+     std::cerr << "), (" << k << ", name=" << k->name << ", type=" << k->type << ", ne0=" << k->ne[0] << ", ne1=" << k->ne[1] << ", ne2=" << k->ne[2] << ", ne3=" << k->ne[3] << ", nb0=" << k->nb[0] << ", nb1=" << k->nb[1] << ", nb2=" << k->nb[2] << ", nb3=" << k->nb[3];
+@@ -9988,24 +10113,30 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
+         }
+ 
+         vk_subbuffer split_k_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_split_k, 0);
++        ggml_vk_gpu_timing_begin(ctx, subctx, ggml_vk_fa_timing_label("main", split_k, KV, N));
+         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                                     {q_buf, k_buf, v_buf, mask_buf, sinks_buf, split_k_buf, mask_opt_buf},
+                                     pc, { dispatch_x, workgroups_y, workgroups_z });
++        ggml_vk_gpu_timing_end(ctx, subctx);
+ 
+         ggml_vk_sync_buffers(ctx, subctx);
+         const vk_op_flash_attn_split_k_reduce_push_constants pc2 = { HSV, (uint32_t)ne1, (uint32_t)ne2, (uint32_t)ne3, split_k, (sinks != nullptr) };
++        ggml_vk_gpu_timing_begin(ctx, subctx, ggml_vk_fa_timing_label("split_k_reduce", split_k, KV, N));
+         ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_flash_attn_split_k_reduce,
+                                     {split_k_buf, sinks_buf, dst_buf},
+                                     pc2, { (uint32_t)ne1, HSV, (uint32_t)(ne2 * ne3) });
++        ggml_vk_gpu_timing_end(ctx, subctx);
+         ctx->prealloc_split_k_need_sync = true;
+     } else {
+         if (gqa_ratio > 1) {
+             // When using gqa, we want one actual workgroup per batch, so cancel out wg_denoms
+             workgroups_x *= pipeline->wg_denoms[0];
+         }
++        ggml_vk_gpu_timing_begin(ctx, subctx, ggml_vk_fa_timing_label("main", split_k, KV, N));
+         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                                     {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, mask_opt_buf},
+                                     pc, { workgroups_x, workgroups_y, workgroups_z });
++        ggml_vk_gpu_timing_end(ctx, subctx);
+     }
+ }
+ 
+@@ -15564,6 +15695,26 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         ggml_vk_sync_buffers(ctx, compute_ctx);
+     }
+ 
++    if (vk_gpu_timing_enabled()) {
++        // Worst case is three bracketed dispatches per node (two operand copies
++        // plus the matmul), so four pairs per node leaves headroom.
++        const int32_t needed = cgraph->n_nodes * 8 + 8;
++        if (ctx->fa_num_queries < needed) {
++            if (ctx->fa_query_pool) {
++                ctx->device->device.destroyQueryPool(ctx->fa_query_pool);
++            }
++            vk::QueryPoolCreateInfo fa_query_create_info;
++            fa_query_create_info.queryType = vk::QueryType::eTimestamp;
++            fa_query_create_info.queryCount = needed;
++            ctx->fa_query_pool = ctx->device->device.createQueryPool(fa_query_create_info);
++            ctx->fa_num_queries = needed;
++            ctx->fa_query_labels.resize(needed / 2);
++        }
++
++        ctx->device->device.resetQueryPool(ctx->fa_query_pool, 0, ctx->fa_num_queries);
++        ctx->fa_query_idx = 0;
++    }
++
+     ctx->prealloc_y_last_pipeline_used = nullptr;
+     ctx->prealloc_y_last_tensor_used = nullptr;
+ 
+@@ -15896,6 +16047,34 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         ctx->perf_logger->print_timings();
+     }
+ 
++    if (vk_gpu_timing_enabled() && ctx->fa_query_idx > 0) {
++        // Drop a trailing unterminated pair rather than reading a query that
++        // was never written.
++        const int32_t num_written = ctx->fa_query_idx & ~1;
++        if (num_written > 0) {
++            // The perf logger path already ended, submitted and waited; without
++            // it the last batch is submitted but not yet waited on.
++            if (!vk_perf_logger_enabled) {
++                ggml_vk_synchronize(ctx);
++            }
++
++            std::vector<uint64_t> fa_timestamps(num_written);
++            VK_CHECK(ctx->device->device.getQueryPoolResults(ctx->fa_query_pool, 0, num_written,
++                                                             num_written * sizeof(uint64_t), fa_timestamps.data(),
++                                                             sizeof(uint64_t),
++                                                             vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait),
++                     "get flash attention timestamp results");
++
++            for (int32_t i = 0; i + 1 < num_written; i += 2) {
++                const double us = (fa_timestamps[i + 1] - fa_timestamps[i]) *
++                                  ctx->device->properties.limits.timestampPeriod / 1000.0;
++                std::cerr << ctx->fa_query_labels[i / 2] << ": "
++                          << std::fixed << std::setprecision(2) << us << " us" << std::endl;
++            }
++        }
++        ctx->fa_query_idx = 0;
++    }
++
+     if (!ctx->device->support_async) {
+         ggml_vk_synchronize(ctx);
+     }
+@@ -16602,8 +16781,12 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+                 if ((op->src[1]->type == GGML_TYPE_BF16) != (op->src[2]->type == GGML_TYPE_BF16)) {
+                     return false;
+                 }
+-                if (!coopmat2 && !(device->subgroup_shuffle && device->subgroup_vote)) {
+-                    // scalar/coopmat1 FA uses subgroupShuffle/subgroupAll
++                if (!coopmat2 && !(ggml_vk_fa_subgroup_shuffle_enabled(device) && device->subgroup_vote)) {
++                    // scalar/coopmat1 FA uses subgroupShuffle/subgroupAll.
++                    // Local patch: honour the FA-scoped AMD/MoltenVK opt-in here too,
++                    // otherwise the blanket device-init disable makes FA unsupported
++                    // before any of the tuning-params opt-in can take effect, and
++                    // GGML_VK_FA_TIMING has nothing to measure.
+                     return false;
+                 }
+                 return true;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp b/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
+index 33c3202db..fdc08f238 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
+@@ -47,7 +47,9 @@ shared FLOAT_TYPE temp[SUBGROUP_SIZE];
+ 
+ // This does a reduction across groups of LANES_PER_COLUMN
+ FLOAT_TYPE reduce_add_shmem(FLOAT_TYPE partial) {
+-    const uint lane = gl_SubgroupInvocationID;
++    // The shared-memory path uses one subgroup-sized workgroup. Use the workgroup-local
++    // lane instead of subgroup built-ins, which MoltenVK can mis-translate on AMD.
++    const uint lane = gl_LocalInvocationID.x;
+     temp[lane] = partial;
+     barrier();
+     [[unroll]] for (uint s = LANES_PER_COLUMN / 2u; s > 0; s >>= 1u) {
+@@ -95,8 +97,10 @@ FLOAT_TYPE reduce_partial(FLOAT_TYPE partial) {
+ void main() {
+     const uint head_id = gl_WorkGroupID.x;
+     const uint seq_id = gl_WorkGroupID.y;
+-    const uint lane = gl_SubgroupInvocationID % LANES_PER_COLUMN;
+-    const uint col = gl_WorkGroupID.z * COLS_PER_WG + (gl_SubgroupInvocationID / LANES_PER_COLUMN);
++    // Keep lane/column addressing independent of MoltenVK subgroup-ID translation.
++    const uint local_id = gl_LocalInvocationID.x;
++    const uint lane = local_id % LANES_PER_COLUMN;
++    const uint col = gl_WorkGroupID.z * COLS_PER_WG + (local_id / LANES_PER_COLUMN);
+ 
+     const uint iq1 = head_id % neq1;
+     const uint iq3 = seq_id / rq3;
