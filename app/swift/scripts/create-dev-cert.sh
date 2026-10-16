@@ -49,7 +49,7 @@ echo "== generating self-signed code-signing certificate =="
 openssl req -x509 -newkey rsa:2048 -keyout "$TMP/key.pem" -out "$TMP/cert.pem" \
   -days 3650 -nodes -config "$TMP/codesign.conf" -extensions ext
 
-openssl pkcs12 -export -out "$TMP/cert.p12" \
+openssl pkcs12 -export -out "$TMP/cert.p12" -legacy \
   -inkey "$TMP/key.pem" -in "$TMP/cert.pem" -passout pass:temporary
 
 echo "== importing into your login keychain (may prompt for your login password) =="

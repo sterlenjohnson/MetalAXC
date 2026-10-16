@@ -13,7 +13,7 @@ Downloaded/verified from Hugging Face into `$HOME/llama.cpp/models`:
 
 The Gemma file was already present but was refreshed from Hugging Face because the remote file had a newer size/hash. The Hugging Face Xet transfer cache was removed after downloading; the model files were retained.
 
-The two Qwen3.5 0.8B quants were pulled as speculative-decoding draft-model candidates for the Ternary Bonsai 27B target (Qwen3.6-hybrid-backbone, per its model card), on the theory that Qwen3.5 is a closer generation to that base than the plain-Qwen3 smaller Bonsai sizes, whose vocab (151,669 tokens) is incompatible with the 27B's (248,320 tokens). Both quants passed the vocab check but hit an unrelated M-RoPE decode bug in `llama-speculative`; see the "Speculative decoding: rejected" section in [OPTIMIZATION_RESEARCH.md](OPTIMIZATION_RESEARCH.md) for the full result.
+The two Qwen3.5 0.8B quants were pulled as speculative-decoding draft-model candidates for the Ternary Bonsai 27B target (Qwen3.6-hybrid-backbone, per its model card), on the theory that Qwen3.5 is a closer generation to that base than the plain-Qwen3 smaller Bonsai sizes, whose vocab (151,669 tokens) is incompatible with the 27B's (248,320 tokens). Both quants passed the vocab check but hit an unrelated M-RoPE decode bug in `llama-speculative`; see the "Speculative decoding: rejected" section in [OPTIMIZATION_RESEARCH.md](OPTIMIZATION_RESEARCH.md) for the full result. Both files were removed 2026-09-12 (1.3 GB reclaimed) now that the rejection is final; hashes above allow exact re-fetch if ever needed.
 
 ## Prism ML branch
 
@@ -21,7 +21,7 @@ The two Qwen3.5 0.8B quants were pulled as speculative-decoding draft-model cand
 
 - Remote: `https://github.com/PrismML-Eng/llama.cpp`
 - Commit: `9ca265a57f85f2117942490f421f64a226dd9847`
-- Builds: the original compatibility build is Metal enabled with Vulkan disabled at `$HOME/llama.cpp/build`; the clean Vulkan recheck is Metal disabled, Vulkan enabled, and Accelerate/BLAS enabled at `$HOME/llama.cpp/build-prism-vulkan`.
+- Builds: the original compatibility build was Metal enabled with Vulkan disabled at `$HOME/llama.cpp/build` (removed 2026-09-12 to reclaim 1.3 GB; rebuildable with `-DGGML_METAL=ON -DGGML_VULKAN=OFF`); the clean Vulkan recheck is Metal disabled, Vulkan enabled, and Accelerate/BLAS enabled at `$HOME/llama.cpp/build-prism-vulkan`.
 - Test executables: `$HOME/llama.cpp/build/bin/llama-simple` and the Vulkan build's `llama-bench`, `llama-completion`, and `llama-parallel`.
 
 The Prism branch is required for the `Q1_0`/`Q2_0` Bonsai GGUF formats. Do not mix its GGML libraries with a stock llama.cpp build.

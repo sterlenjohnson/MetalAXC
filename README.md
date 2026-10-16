@@ -1,4 +1,4 @@
-# Apple Intel Assistant (monorepo)
+  # Apple Intel Assistant (monorepo)
 
 On-device "Apple Intelligence"-style assistant for an Intel Mac (2019 16" / Radeon
 Pro 5600M, 8 GB VRAM) using llama.cpp over **Vulkan/MoltenVK** (Metal is broken on

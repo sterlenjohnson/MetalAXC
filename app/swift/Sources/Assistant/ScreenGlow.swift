@@ -1,30 +1,22 @@
 import Cocoa
 
-/// Full-screen edge glow that mimics Apple Intelligence / Siri on iOS 18/macOS 15:
-/// an iridescent, softly-blurred rainbow ring that wraps the perimeter of the
-/// display while the assistant is listening / thinking. See research:
-/// "elegant glowing light that wraps around the edge of the screen when Siri
-/// is active" (apple.com/newsroom) — a shimmering edge-to-edge rainbow, not an orb.
+/// Full-screen edge glow, shown only while the local engine is generating.
+///
+/// It used to `flash()` for a couple of seconds every time a window opened,
+/// which meant a breathing ring around the whole display on every ⌥Space
+/// whether or not anything was running — so it stopped meaning "working" and
+/// became decoration. It now switches on and off with the readout's rate and
+/// the panel border, as one signal, and is dialled well down: this is a
+/// peripheral cue for when the window is behind something, not the main event.
+/// The readout strip is where this UI spends its boldness.
 final class ScreenGlow {
     static let shared = ScreenGlow()
     private var windows: [NSWindow] = []
-    private var hideWork: DispatchWorkItem?
 
     private init() {}
 
-    /// Show a soft rainbow border around every screen for `duration` seconds.
-    /// If already visible, the timer is extended.
-    func flash(duration: TimeInterval = 2.8) {
-        show()
-        hideWork?.cancel()
-        let w = DispatchWorkItem { [weak self] in self?.hide() }
-        hideWork = w
-        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: w)
-    }
-
     func show() {
         if !windows.isEmpty {
-            // already visible — just bump alpha
             for w in windows { w.alphaValue = 1 }
             return
         }
@@ -41,10 +33,9 @@ final class ScreenGlow {
     }
 
     func hide() {
-        hideWork?.cancel()
-        hideWork = nil
         let ws = windows
         windows = []
+        guard !ws.isEmpty else { return }
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.45
             for w in ws { w.animator().alphaValue = 0 }
@@ -73,31 +64,21 @@ final class ScreenGlow {
         content.wantsLayer = true
         content.layer?.backgroundColor = NSColor.clear.cgColor
 
-        // Rainbow edge ring — thick soft border around the screen perimeter.
-        let thickness: CGFloat = 10
-        let blur: CGFloat = 22
-
-        let container = NSView(frame: content.bounds)
-        container.wantsLayer = true
-        container.autoresizingMask = [.width, .height]
-        // inner clear, outer gradient
+        let thickness: CGFloat = 5
         let gradient = CAGradientLayer()
-        gradient.frame = container.bounds
+        gradient.frame = content.bounds
         gradient.colors = [
-            NSColor.systemBlue.cgColor,
-            NSColor.systemPurple.cgColor,
-            NSColor.systemPink.cgColor,
-            NSColor.systemOrange.cgColor,
-            NSColor.systemTeal.cgColor,
-            NSColor.systemBlue.cgColor,
+            NSColor.diodeGlow.withAlphaComponent(0.22).cgColor,
+            NSColor.diodeGlow.withAlphaComponent(0.6).cgColor,
+            NSColor.diodeGlow.withAlphaComponent(0.22).cgColor,
         ]
         gradient.startPoint = CGPoint(x: 0, y: 0.5)
         gradient.endPoint = CGPoint(x: 1, y: 0.5)
-        gradient.locations = [0, 0.2, 0.4, 0.6, 0.8, 1.0] as [NSNumber]
+        gradient.locations = [0, 0.5, 1.0]
 
-        // Mask to a hollow rectangle (just the edge)
-        let outer = NSBezierPath(rect: container.bounds)
-        let inner = NSBezierPath(rect: container.bounds.insetBy(dx: thickness, dy: thickness))
+        // Hollow rectangle — just the screen's perimeter.
+        let outer = NSBezierPath(rect: content.bounds)
+        let inner = NSBezierPath(rect: content.bounds.insetBy(dx: thickness, dy: thickness))
         let path = CGMutablePath()
         path.addPath(outer.cgPath)
         path.addPath(inner.cgPath)
@@ -105,28 +86,19 @@ final class ScreenGlow {
         mask.path = path
         mask.fillRule = .evenOdd
         gradient.mask = mask
-        // soft blur on the edge
         gradient.masksToBounds = false
 
-        // Wrap in a view so we can blur via CIFilter (fallback: just opacity)
-        container.layer?.addSublayer(gradient)
-        // faint outer glow via shadow
-        container.layer?.shadowColor = NSColor.systemPurple.cgColor
-        container.layer?.shadowRadius = blur
-        container.layer?.shadowOpacity = 0.55
-        container.layer?.shadowOffset = .zero
-        container.layer?.masksToBounds = false
+        content.layer?.shadowColor = NSColor.diodeGlow.cgColor
+        content.layer?.shadowRadius = 14
+        content.layer?.shadowOpacity = 0.3
+        content.layer?.shadowOffset = .zero
+        content.layer?.masksToBounds = false
+        content.layer?.addSublayer(gradient)
 
-        // Add a subtle animated shimmer by cycling hue
-        let shimmer = CABasicAnimation(keyPath: "opacity")
-        shimmer.fromValue = 0.75
-        shimmer.toValue = 1.0
-        shimmer.duration = 1.1
-        shimmer.autoreverses = true
-        shimmer.repeatCount = .infinity
-        gradient.add(shimmer, forKey: "shimmer")
+        // The same breathing pulse the panel border uses, so the screen edge and
+        // the window read as one signal. Holds steady under Reduce Motion.
+        Glow.addBreathingPulse(to: gradient)
 
-        content.addSubview(container)
         win.contentView = content
         return win
     }

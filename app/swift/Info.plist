@@ -8,6 +8,8 @@
     <string>Apple Intel Assistant</string>
     <key>CFBundleExecutable</key>
     <string>Assistant</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.sterlenjohnson.appleintelassistant</string>
     <key>CFBundleVersion</key>
