@@ -1204,3 +1204,31 @@ An Opus agent in an isolated worktree (`~/llama-replay`, branch `vk-cmdbuf-repla
 Per decode token: recording 2.5 ms (Qwen3-4B Q8_0), 3.3-3.6 ms (Ornith 9B), 1.6 ms (OLMoE); `vkQueueSubmit` 3.4 ms (19 submits, ~180 us each, MoltenVK encodes at submit so replay would keep it); graph_compute CPU time 6.6 ms; ~3.8 ms per token outside graph_compute (input upload, logits readback).
 Adding artificial recording delay (+2.1 ms Qwen, +2.4 ms Ornith, +0.55 ms OLMoE) did not change tok/s, so recording is hidden behind GPU work and removing it cannot gain more than ~1%. Not implemented. Two other leads from that analysis: the ~19-22 submits per token at ~180 us, and the ~3.8 ms outside graph_compute.
 The agent's own OLMoE baseline (89-92) fell inside the slow episodes described above.
+
+## Decode attention kernels: the context-depth slowdown, fixed (2026-10-15/16)
+
+**Symptom.** Decode fell steeply with context: OLMoE 123.8 / 109 / 98 / 84 / 64 tok/s at depth 0 / 256 / 512 / 1024 / 2048, about +3.7 ms per 1000 tokens against ~0.2 ms for the bandwidth to read the cache. (Single-run `-r 1` numbers had overstated the drop; warm `-r 3` numbers are the ones above.)
+**Profile.** `GGML_VK_PERF_LOGGER_CONCURRENT=1`: one op group grew, the non-flash-attention score product `MUL_MAT_VEC f16 m=2304 n=1 k=128 batch=16`: 0 -> 5.52 ms per token at depth 2048 (~27 GB/s); the value-side product stayed fast (~255 GB/s).
+**Cause (an Opus agent, confirmed by test).** Not only the tiny-workgroup count: with heads in dispatch z, consecutive workgroups read 256 B each a whole cache row apart and the cache was swept once per head. Changing only the old kernel's dispatch order (heads first) took 2304x128, 16 heads from 349 to 63 us and 8448 positions from 1440 to 227 us.
+
+**Fix** (branch `vk-attn-decode`, 3 commits; `patches/attn-decode/` in the fork repository): `mul_mat_vec_p021_mr.comp` (workgroup covers 32-64 positions of one K head, heads first, 16-byte loads, rows split over 2-4 invocations, q vectors of the GQA heads in shared memory), `mul_mat_vec_nc_mr.comp` (value side: shares V and probability loads across the GQA heads of one V head, subgroupAdd), and routing of the contiguous-V case to it. Old kernels remain for unsupported shapes. Switches: `GGML_VK_DISABLE_P021_MR`, `GGML_VK_DISABLE_NC_MR`, `GGML_VK_P021_SPLIT`.
+Isolated (`test-backend-ops perf`, agent): KQ 2304x128x16 heads 349 -> 42 us; 8448 positions GQA 4 386 -> 84-93 us; KQV 43.5 -> 27 us and 146 -> 80 us.
+
+**Independent verification (me), `llama-bench -ngl 99 -fa 0 -p 0 -n 64 -d DEPTH -r 3 -t 2`, GPU cooled <= 60 C, order baseline/new/new/baseline, baseline = the same tree without the three commits, reference runs at both ends stable at 122-124:**
+
+| Model | depth | baseline | new | gain |
+|---|---:|---:|---:|---:|
+| OLMoE Q4_K_M | 0 | 122.8 | 123.5 | none |
+| OLMoE Q4_K_M | 2048 | 64.2 | 105.5 | +64% |
+| OLMoE Q4_K_M | 4096 | 46.0 | 93.9 | 2.04x |
+| Qwen3-4B Q4_K_M | 2048 | 42.8 | 48.6 | +14% |
+| Qwen3-4B Q4_K_M | 8192 | 27.0 | 39.5 | +46% |
+| LFM2.5-8B-A1B Q5_K_M | 8192 | 80.6 | 87.8 | +9% |
+
+The agent's own table agrees (OLMoE at 8192: 29.0 -> 77.5; Qwen3-4B 8192: 27.0 -> 39.4, flagged by it as having few clean pairs, which my run supplies). Perf-logger op time per token (agent): KQ OLMoE depth 2048 6.32 -> 1.01 ms, Qwen3-4B depth 8192 13.54 -> 3.89 ms.
+
+**Correctness.** `test-backend-ops -o MUL_MAT -b Vulkan0`: 2921/2923 (agent: 2920/2923), plus ~290 added KQ/KQV decode shapes passing on new, old and forced-split paths. Greedy `llama-cli --temp 0 -n 64` after a ~3.5k-token prompt is byte-identical to baseline on OLMoE, Qwen3-4B and LFM2.5 (agent). Perplexity with `-ub 1` (which does use the decode kernels) differs by 1e-4 to 2e-4 relative, consistent with summation order (agent). `-ub 512` perplexity does not exercise these kernels.
+
+**Correction to the agent's report, found while verifying:** it said the two failing cases (q4_0, type_b=f32, m=40 k=32 n=9 and m=100 k=96 n=9, NaN) also fail on the baseline. They do, but only because its baseline already contained my emulated int-dot default. They pass with `GGML_VK_DISABLE_INT_DOT=1` (and with all four of today's defaults off), fail with the new attention kernels off, and fail with subgroup arithmetic off. **They are a bug in the int-dot path for q4_0 at small k, not in the attention kernels.** Real layers have k in the thousands: a Gemma 4 e4b (Q4_0-type) perplexity run forced to 9-token batches gave 16.5017 with int dot and 16.4877 without, no NaN. Fix it, or gate small k, before proposing the int-dot default upstream.
+
+**Limits:** one GPU/driver; thresholds and split sizes tuned here; batch size above 1, head dim above 256, multiple sequences on the KQV path, fused-bias branches and caches beyond ~8.5k positions untested; the flash-attention path is untouched. The old p021 kernel ignores `b_offset`/`d_offset` while the new ones honour them (a possible latent upstream issue, unconfirmed). An independent code review of the three commits is in progress.
