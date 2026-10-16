@@ -91,7 +91,7 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
   <header>
     <div class="eyebrow">Radeon Pro 5600M · 8 GB HBM2 · 2019 MacBook Pro 16"</div>
     <h1>Same laptop, two operating systems</h1>
-    <p class="lede">On the same hardware, Fedora's native RADV Vulkan driver runs llama.cpp 2.5 to 30 times faster on prefill and 1.04 to 1.7 times faster on decode than macOS's MoltenVK. One memory-placement setting has to be changed first; without it, Linux is 20 times slower.</p>
+    <p class="lede">On the same hardware, Fedora's native RADV Vulkan driver runs llama.cpp 2.5 to 31 times faster on prefill and 1.04 to 2.7 times faster on decode than macOS's MoltenVK. One memory-placement setting has to be changed first; without it, Linux is 20 times slower.</p>
     <div class="facts">
       <div><b>Linux</b>Fedora 44 · kernel 7.2.8 t2 · Mesa 26.2.3 RADV · upstream llama.cpp 2a667032 + p021 patch</div>
       <div><b>macOS</b>MoltenVK over Metal · patched llama.cpp branch (int-dot, MoE tiles, attention kernels)</div>
@@ -100,8 +100,8 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
   </header>
 
   <section class="finding" aria-label="Headline results">
-    <div><div class="big">2.5–30<small>×</small></div><div class="cap">prefill, Linux over macOS, across 7 models</div></div>
-    <div><div class="big">1.04–1.7<small>×</small></div><div class="cap">decode, Linux over macOS</div></div>
+    <div><div class="big">2.5–31<small>×</small></div><div class="cap">prefill, Linux over macOS, across 7 models</div></div>
+    <div><div class="big">1.04–2.7<small>×</small></div><div class="cap">decode, Linux over macOS</div></div>
     <div><div class="big">3.0<small>×</small></div><div class="cap">OLMoE decode at 16k context from the p021 dispatch-order fix (17.8 → 54.2 tok/s)</div></div>
     <div><div class="big">9.5<small> tok/s</small></div><div class="cap">Qwen3.6-35B-A3B decode with experts on the CPU; macOS best was 3.38</div></div>
   </section>
@@ -148,7 +148,7 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
     <ul class="notes">
       <li><strong>A q4_0 cache.</strong> Halves the bytes that grow with depth again; the estimated 16k floor rises from about 102 to 117 tok/s. Needs a perplexity check. Queued.</li>
       <li><strong>The flash-attention kernel at 16k.</strong> It reads the cache at about half the card's bandwidth there. A split_k change for quantized caches on RDNA1 is in progress; if it reaches the bandwidth floor, 16k decode would rise from about 60 toward 100 tok/s.</li>
-      <li><strong>Cooling.</strong> The GPU used to sit at 95–98 °C at 16k because <code>t2fanrd</code> read the wrong GPU (<code>card0</code> instead of <code>card2</code>), so the fans followed only the CPU. A GPU-aware controller, <code>t2fan-gpu</code>, has driven the fans since 16 Oct 15:19; the measurements on this page predate it.</li>
+      <li><strong>Cooling.</strong> The GPU used to sit at 95–98 °C at 16k because <code>t2fanrd</code> read the wrong GPU (<code>card0</code> instead of <code>card2</code>), so the fans followed only the CPU. A GPU-aware controller, <code>t2fan-gpu</code>, has driven them since 16 Oct 15:19, and it is worth about 1.6× on decode where HBM2 bandwidth is the limit: the ternary 27B went from 18.3 to 28.6 tok/s at a peak edge of 84 °C. The rest of the numbers on this page still predate it.</li>
       <li><strong>A model with grouped-query or hybrid attention.</strong> OLMoE is the worst case. LFM2.5-8B holds 102.7 tok/s at 8k, and Qwen3.6-35B has a cache on only 10 of its 40 layers.</li>
       <li><strong>Not worth it: porting the rest of the macOS non-FA attention fix.</strong> It speeds up a path that still reads a cache twice the size of the q8 one.</li>
     </ul>
@@ -184,7 +184,7 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
         <tr><td><code>-t 16</code> (SMT on)</td><td class="n bad">4.01</td><td class="n">–</td><td class="n">halves decode</td></tr>
       </tbody>
     </table></div>
-    <p class="muted" style="font-size:13px">35B runs on this laptop vary 1.7× between identical runs from heat alone, so only the large effects above are safe to quote. These were tuned while the desktop held about 1.0–1.4 GB of VRAM. After the GPU-mode switch it holds 350–485 MiB, so <code>--n-cpu-moe</code> should be re-swept.</p>
+    <p class="muted" style="font-size:13px">35B runs on this laptop vary 1.7× between identical runs from heat alone, so only the large effects above are safe to quote. These were tuned while the desktop held about 1.0–1.4 GB of VRAM. It now idles at <strong>91 MiB</strong>, so <code>--n-cpu-moe</code> should be re-swept.</p>
   </section>
 
   <section>
@@ -220,7 +220,7 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
       <li><strong>Heat dominates.</strong> The GPU runs at 87–98 °C under load and sclk sags from 1126 to about 920 MHz. <code>-r 3</code> back-to-back reads well below r=1, and llama-bench's ± hides between-process spread. Gains under about 10% need interleaved, cooled repeats.</li>
       <li><strong>Watts and memory clock are not like-for-like.</strong> macOS reports board power and the HBM2 data rate; Linux reports SMU socket power and the memory clock itself, about half the data rate.</li>
       <li><strong>The stacks differ.</strong> macOS carries MoltenVK patches (emulated int-dot, MoE tile selection, three attention kernels). Linux is upstream plus the one p021 dispatch-order patch, because RADV reports hardware int-dot itself.</li>
-      <li><strong>Desktop VRAM moved.</strong> Early Linux runs had 1.0–1.4 GB of the 8 GB taken by the compositor; after a GPU-mode switch it is 350–485 MiB. Fit-limited results (long context, 35B placement) predate that and are being re-run.</li>
+      <li><strong>Desktop VRAM moved.</strong> Early Linux runs had 1.0–1.4 GB of the 8 GB taken by the compositor; after a GPU-mode switch it fell to 350–485 MiB, and it now idles at <strong>91 MiB</strong> with the panel lit. Fit-limited results (long context, 35B placement) predate that and are being re-run.</li>
     </ul>
   </section>
 
@@ -238,7 +238,7 @@ const MODELS = [
   { name: "Ornith 1.0 9B", q: "Q4_K_M · dense", pp: [386, 55], tg: [37.0, 30] },
   { name: "Gemma 4 12B", q: "UD-Q4_K_XL · dense", pp: [313.26, 10.64], tg: [25.74, 17.76] },
   { name: "Bonsai 8B", q: "Q1_0 · dense", pp: [333.94, 16.33], tg: [43.03, 39.09] },
-  { name: "Ternary Bonsai 27B", q: "Q2_0 g64 · dense", pp: [118.3, 4.00], tg: [18.32, 10.58] },
+  { name: "Ternary Bonsai 27B", q: "Q2_0 g64 · dense", pp: [123.7, 4.00], tg: [28.6, 10.58] },
 ];
 const fmt = v => v >= 100 ? v.toFixed(0) : v.toFixed(v < 10 ? 2 : 1);
 

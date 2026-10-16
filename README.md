@@ -97,8 +97,10 @@ Fedora/RADV run, same flags (prefill / decode tok/s):
 | LFM2.5-24B-A2B IQ2_XXS | **411 / 38.5** | 165 / ~37 |
 | Ornith 1.0 9B Q4_K_M | **386 / 37** | 55 / ~30 |
 
-Linux is **~6-7x on prefill** and ~1.15-1.4x on decode. The 24B prefill is 411, not the 60 the
-earlier note guessed (RADV has hardware int-dot, so the MMVQ path is used with no patches).
+Linux is **2.5-7x on prefill** and **1.04-1.4x on decode**. The 24B is the low end of both (2.5x /
+1.04x, and its prefill is 411, not the 60 the earlier note guessed — RADV has hardware int-dot, so
+the MMVQ path is used with no patches); the 30x prefill and 2.7x decode of the ternary 27B are in
+[`engine/linux/README.md`](engine/linux/README.md).
 
 > **Required first step:** `export GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1`. Without it RADV resolves
 > the backend's preferred memory type to GTT (system RAM), streams every weight over PCIe, and decode
@@ -108,7 +110,9 @@ earlier note guessed (RADV has hardware int-dot, so the MMVQ path is used with n
 
 Long context was limited by two things: **decode collapsing as depth grows** (the "context speed crash"
 — the same non-FA attention defect the macOS branch fixed) and the **desktop holding ~1.4 GB of the 8 GB
-VRAM** (the panel is wired to the dGPU; there is no usable mux switch). The crash is **now fixed on
+VRAM** (the panel is wired to the dGPU; there is no usable mux switch). The desktop's share is now down
+to **91 MiB** after a GPU-mode switch and further releases, so those fit limits are being re-measured.
+The crash is **now fixed on
 Linux too**: the dispatch-order half of the macOS fix is ported as
 [`engine/linux/patches/p021-heads-first.patch`](engine/linux/patches/p021-heads-first.patch), taking
 OLMoE decode at 16k from **17.8 to 54.2 tok/s (3.0x)** with byte-identical output and identical
@@ -134,8 +138,12 @@ So this is not "macOS vs Linux" as a preference. It is: does the hardware keep w
 *supported* — after the last OS, or does it become e-waste? On this exact machine the answer is that
 Linux is not a fallback, it is **faster**:
 
-- **Prefill ~6–7× faster** (OLMoE 244 → 1715 tok/s; Ornith 9B 55 → 386).
-- **Decode ~1.15–1.4× faster** (OLMoE ~121 → 171).
+- **Prefill 2.5–7× faster** (OLMoE 244 → 1715 tok/s; Ornith 9B 55 → 386; the 24B is the 2.5× low end).
+- **Decode 1.04–1.4× faster** (OLMoE ~121 → 171; the 24B is 1.04×), and **up to 2.7×** on the
+  bandwidth-bound ternary 27B.
+- **Thermals were a Linux-side own goal, now fixed**: the distro's `t2fanrd` reads the GPU temperature
+  from the wrong card, so the fans followed the CPU alone and the Radeon soaked at 95–98 °C. A
+  GPU-aware replacement recovers about 1.6× on decode for models whose speed is HBM2-bandwidth-bound.
 - **The long-context decode crash fixed** (16k: 17.8 → 54.2 tok/s) — ported in this repo.
 - **MTP draft heads actually pay** (+28% decode) when the model is VRAM-resident, where macOS lost 9×.
 - **The drivers keep moving**: Mesa/RADV and the kernel are actively developed for this GPU, so the

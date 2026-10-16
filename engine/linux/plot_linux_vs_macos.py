@@ -43,7 +43,10 @@ EXTENDED = [
     ("Gemma 4 12B QAT", 313.26, 10.64, 25.74, 17.76),
     ("Bonsai 8B Q1_0", 333.94, 16.33, 43.03, 39.09),
     # 27B is the sharpest prefill ratio here; loaded via the upstream-compatible g64 pack.
-    ("Ternary Bonsai 27B", 118.3, 4.00, 18.32, 10.58),
+    # Re-measured 2026-10-16 after the t2fan-gpu fix: decode was throttled to 18.3 by the GPU
+    # sitting at 95-98 C. ub512 and ub256 now agree (123.7/28.6 and 126.2/28.4); the old
+    # ub512 "bimodality" was thermal, not a fit cliff.
+    ("Ternary Bonsai 27B", 123.7, 4.00, 28.6, 10.58),
 ]
 
 # Ornith 1.0 9B on the dGPU: (placement, pp512, tg128)
