@@ -86,7 +86,7 @@
 <text x="764.2" y="600.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">Ornith 1.0 9B</text>
 <text x="764.2" y="616.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">1.23x</text>
 <line x1="80.0" y1="582.0" x2="862.0" y2="582.0" stroke="#8a9997" stroke-width="1"/>
-<text x="24.0" y="676.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="700" fill="#14201f" text-anchor="start">Gemma 4 12B QAT / Bonsai 8B Q1_0  -  prefill pp512</text>
+<text x="24.0" y="676.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="700" fill="#14201f" text-anchor="start">Gemma 4 12B QAT / Bonsai 8B / 27B  -  prefill pp512</text>
 <line x1="80.0" y1="900.0" x2="862.0" y2="900.0" stroke="#d5dddc" stroke-width="1"/>
 <text x="72.0" y="904.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">0</text>
 <line x1="80.0" y1="851.5" x2="862.0" y2="851.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
@@ -104,20 +104,26 @@
 <text x="762.8" y="686.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="start">macOS / MoltenVK</text>
 <rect x="644.4" y="676.0" width="12.0" height="12.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
 <text x="662.4" y="686.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="start">Linux / RADV</text>
-<rect x="226.5" y="748.1" width="46.0" height="151.9" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="249.5" y="743.1" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">313</text>
-<rect x="278.5" y="894.8" width="46.0" height="5.2" fill="#3f6f9e" rx="2" opacity="1.0"/>
-<text x="301.5" y="889.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">10.6</text>
-<text x="275.5" y="918.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">Gemma 4 12B QAT</text>
-<text x="275.5" y="934.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">29.4x faster</text>
-<rect x="617.5" y="738.0" width="46.0" height="162.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="640.5" y="733.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">334</text>
-<rect x="669.5" y="892.1" width="46.0" height="7.9" fill="#3f6f9e" rx="2" opacity="1.0"/>
-<text x="692.5" y="887.1" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">16.3</text>
-<text x="666.5" y="918.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">Bonsai 8B Q1_0</text>
-<text x="666.5" y="934.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">20.4x faster</text>
+<rect x="161.3" y="748.1" width="46.0" height="151.9" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="184.3" y="743.1" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">313</text>
+<rect x="213.3" y="894.8" width="46.0" height="5.2" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="236.3" y="889.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">10.6</text>
+<text x="210.3" y="918.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">Gemma 4 12B QAT</text>
+<text x="210.3" y="934.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">29.4x faster</text>
+<rect x="422.0" y="738.0" width="46.0" height="162.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="445.0" y="733.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">334</text>
+<rect x="474.0" y="892.1" width="46.0" height="7.9" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="497.0" y="887.1" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">16.3</text>
+<text x="471.0" y="918.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">Bonsai 8B Q1_0</text>
+<text x="471.0" y="934.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">20.4x faster</text>
+<rect x="682.7" y="842.6" width="46.0" height="57.4" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="705.7" y="837.6" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">118</text>
+<rect x="734.7" y="898.1" width="46.0" height="1.9" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="757.7" y="893.1" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">4.00</text>
+<text x="731.7" y="918.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">Ternary Bonsai 27B</text>
+<text x="731.7" y="934.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">29.6x faster</text>
 <line x1="80.0" y1="900.0" x2="862.0" y2="900.0" stroke="#8a9997" stroke-width="1"/>
-<text x="24.0" y="994.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="700" fill="#14201f" text-anchor="start">Gemma 4 12B QAT / Bonsai 8B Q1_0  -  decode tg128</text>
+<text x="24.0" y="994.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="700" fill="#14201f" text-anchor="start">Gemma 4 12B QAT / Bonsai 8B / 27B  -  decode tg128</text>
 <line x1="80.0" y1="1218.0" x2="862.0" y2="1218.0" stroke="#d5dddc" stroke-width="1"/>
 <text x="72.0" y="1222.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">0</text>
 <line x1="80.0" y1="1169.5" x2="862.0" y2="1169.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
@@ -135,18 +141,24 @@
 <text x="762.8" y="1004.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="start">macOS / MoltenVK</text>
 <rect x="644.4" y="994.0" width="12.0" height="12.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
 <text x="662.4" y="1004.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="start">Linux / RADV</text>
-<rect x="226.5" y="1118.1" width="46.0" height="99.9" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="249.5" y="1113.1" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">25.7</text>
-<rect x="278.5" y="1149.1" width="46.0" height="68.9" fill="#3f6f9e" rx="2" opacity="1.0"/>
-<text x="301.5" y="1144.1" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">17.8</text>
-<text x="275.5" y="1236.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">Gemma 4 12B QAT</text>
-<text x="275.5" y="1252.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">1.45x faster</text>
-<rect x="617.5" y="1051.0" width="46.0" height="167.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="640.5" y="1046.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">43.0</text>
-<rect x="669.5" y="1066.3" width="46.0" height="151.7" fill="#3f6f9e" rx="2" opacity="1.0"/>
-<text x="692.5" y="1061.3" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">39.1</text>
-<text x="666.5" y="1236.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">Bonsai 8B Q1_0</text>
-<text x="666.5" y="1252.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">1.10x faster</text>
+<rect x="161.3" y="1118.1" width="46.0" height="99.9" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="184.3" y="1113.1" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">25.7</text>
+<rect x="213.3" y="1149.1" width="46.0" height="68.9" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="236.3" y="1144.1" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">17.8</text>
+<text x="210.3" y="1236.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">Gemma 4 12B QAT</text>
+<text x="210.3" y="1252.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">1.45x faster</text>
+<rect x="422.0" y="1051.0" width="46.0" height="167.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="445.0" y="1046.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">43.0</text>
+<rect x="474.0" y="1066.3" width="46.0" height="151.7" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="497.0" y="1061.3" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">39.1</text>
+<text x="471.0" y="1236.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">Bonsai 8B Q1_0</text>
+<text x="471.0" y="1252.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">1.10x faster</text>
+<rect x="682.7" y="1146.9" width="46.0" height="71.1" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="705.7" y="1141.9" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">18.3</text>
+<rect x="734.7" y="1176.9" width="46.0" height="41.1" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="757.7" y="1171.9" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">10.6</text>
+<text x="731.7" y="1236.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">Ternary Bonsai 27B</text>
+<text x="731.7" y="1252.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">1.73x faster</text>
 <line x1="80.0" y1="1218.0" x2="862.0" y2="1218.0" stroke="#8a9997" stroke-width="1"/>
 <text x="876.0" y="1332.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="end">Fedora 44 / RADV vs macOS 26 / MoltenVK - same flags</text>
 </svg>

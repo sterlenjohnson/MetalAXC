@@ -957,9 +957,15 @@ above 32 is real and is why the app passes `-ub 32`. Lead: the small-tile matmul
 medium/large tiles are ~8x slower, so forcing the small tile for Q2_0 (or fixing the larger pipelines) would remove the
 workaround and might raise the 210 ceiling.
 
-**App model does not load.** `app/models/Ternary-Bonsai-8B-Q2_0_g64.gguf` fails in both Prism builds
-(`tensor 'output_norm.weight' has offset 174722688, expected 165015872`): a Q2_0 group-size-64 layout these builds do not
-read. The app's `LLAMA_BIN` also points at `Projects/llama.cpp/build/bin`, whose `libllama` symlinks are broken.
+**App model does not load — in the Prism builds.** `app/models/Ternary-Bonsai-8B-Q2_0_g64.gguf` fails
+in both Prism builds (`tensor 'output_norm.weight' has offset 174722688, expected 165015872`): it is
+the Q2_0 **group-size-64** layout, and the Prism builds read the **g128** pack instead. That is the
+mirror image of the 27B result below, and it means this file should load on **upstream** llama.cpp:
+g64 (`QK2_0 = 64`, 18-byte block) is exactly mainline's `block_q2_0`, which is what
+`Ternary-Bonsai-27B-Q2_g64.gguf` now runs on (see [linux/README.md](linux/README.md)). The failure is
+a property of the Prism fork, not of the file, so the issue-tracker claim that it "does not load in
+any available llama.cpp build" is wrong for an upstream build. (The app's `LLAMA_BIN` separately
+points at `Projects/llama.cpp/build/bin`, whose `libllama` symlinks are broken.)
 
 ## Heat, threads and the card's real clocks (2026-10-15)
 
@@ -1398,11 +1404,22 @@ system RAM. `-ts` needs **slash** separators. The expert cache reproduces macOS'
 |---|---:|---:|---:|---:|
 | Gemma 4 12B IT QAT (UD-Q4_K_XL) | **313.26** | **25.74** | 10.64 | 17.76 |
 | Bonsai 8B Q1_0 | **333.94** | **43.03** | 16.33 | 39.09 |
+| Ternary Bonsai 27B Q2_0 (**g64**) | **118.3** | **18.32** | 4.00 | 10.58 |
 
-Both beat macOS on decode as well as prefill. The Prism-era `--no-host -ot token_embd.weight=Vulkan0`
+All three beat macOS on decode as well as prefill. The Prism-era `--no-host -ot token_embd.weight=Vulkan0`
 trick is **not** a win here (`--no-host 1` halved Gemma prefill, 313 → 135); the placement fix already
-keeps the embedding on the GPU. Still unresolved: Ternary Bonsai 27B Q2_0 does not load upstream
-(mainline `QK2_0 = 64`/18-byte block vs the file's 17 bytes/block) — it needs the Prism build.
+keeps the embedding on the GPU.
+
+**The 27B was never missing a kernel — it was the wrong pack.** Prism ships two ternary packs for the
+27B and they are not interchangeable: `Q2_0` averages **17 bytes** per 64 weights (one f16 scale per
+128 — a g128 group) and is readable only by the PrismML fork's `PQ2_0` kernels, while `Q2_g64` is
+**18 bytes** (scale per 64), exactly upstream's `block_q2_0` (`QK2_0 = 64`, `ggml-common.h:187`).
+Fetch `Ternary-Bonsai-27B-Q2_g64.gguf` (sha256 `59a45d1e…`, see [DOWNLOADS.md](DOWNLOADS.md)) and it
+loads and runs on stock upstream with all the Linux patches intact: **118.3 / 18.32 against macOS's
+4.00 / 10.58 — 29.6× prefill, 1.73× decode.** At 7.06 GiB dense into ~7.7 GiB usable it fills the
+card and leaves ~477 MiB of scratch in GTT whatever the flags; `-ub 512` is bimodal there
+(10.6 / 17.8 tok/s on identical runs) while `-ub 128`–`256` is a consistent ~18.3, and `-ngl 62`
+(two layers on the CPU to free VRAM) is far worse at 5.30. Details: [linux/README.md](linux/README.md).
 
 ### Tooling correction
 

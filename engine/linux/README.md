@@ -250,15 +250,32 @@ to `OTHER` — the banner confirms `uma: 1 | int dot: 0 | matrix cores: none` (n
 |---|---:|---:|---:|---:|
 | Gemma 4 12B IT QAT (UD-Q4_K_XL) | **313.26** | **25.74** | 10.64 | 17.76 |
 | Bonsai 8B Q1_0 | **333.94** | **43.03** | 16.33 | 39.09 |
-| Ternary Bonsai 27B Q2_0 | — won't load — | — | 4.00 | 10.58 |
+| Ternary Bonsai 27B Q2_0 (**g64** pack) | **118.3** | **18.32** | 4.00 | 10.58 |
 
 - The Prism-era trick `--no-host -ot token_embd.weight=Vulkan0` is **not** a win here: with the
   (required) `--no-host 1` form, Gemma prefill *halved* (313 → 135). The placement fix already puts
   the embedding on the GPU. Also note `--no-host` needs an explicit value.
-- The 27B fails to load because mainline's `Q2_0` does not match the file: `QK2_0 = 64` with an
-  18-byte block (`ggml-common.h:187-192`), while the Prism file is 17 bytes/block. The bytes are
-  correct (checksum matches `../DOWNLOADS.md` exactly) — it needs the Prism build. Bonsai 8B loads
-  because its `Q1_0` matches mainline (`QK1_0 = 128`).
+- **The 27B loads now, and it was never a missing kernel — it was the wrong pack.** Prism ships two
+  ternary packs for the 27B: `Q2_0` averages **17 bytes** per 64 weights (one f16 scale per 128, i.e.
+  a g128 group) and only the PrismML fork's `PQ2_0` kernels read it; `Q2_g64` is **18 bytes**
+  (scale per 64), which is exactly upstream's `block_q2_0` (`QK2_0 = 64`, `ggml-common.h:187`). We
+  fetch `Ternary-Bonsai-27B-Q2_g64.gguf`; see `../DOWNLOADS.md`. This is why the earlier run
+  "wouldn't load" — the bytes were correct, the block layout was not.
+- **Result: 118.3 / 18.32 against macOS's 4.00 / 10.58 — ~30× prefill and 1.7× decode.** The 27B is
+  the sharpest Linux-vs-macOS prefill ratio measured here.
+- **`-ub` decides the fit.** The model is 7.06 GiB dense into ~7.7 GiB usable, so it fills the card
+  and leaves ~477 MiB of scratch in GTT regardless of flags. At `-ub 512` it is bimodal
+  (10.6 / 17.8 tok/s measured on identical runs); at `-ub 128`–`256` it is consistently **~18.3**.
+  Use `-ub ≤ 256` for this model.
+- **Do not spill deliberately.** `-ngl 62` (two layers on the CPU, to free VRAM for the scratch) is
+  far worse: 89.9 / **5.30**. All-on-GPU-even-with-spill is the right side of that tradeoff.
+- **FA is neutral here** (18.34 vs 18.28), unlike the longer-context models — the cache is only
+  64 KiB/token because just 16 of 64 layers are full attention (`full_attention_interval = 4`, GQA
+  4 KV heads × 256 × 2 × 2 B).
+- **Coherence checked** before trusting any of it: a single-shot `llama-cli --temp 0 -n 40` run
+  answered the prompt in plain English and matched the bench at `Generation: 19.5 t/s`. Q2_0's RADV
+  decode uses no integer-dot kernel (the same caveat as macOS's Q2_0 tile), so a coherent result is
+  the check that matters.
 
 ## MTP / speculative decode: +28% when the model is VRAM-resident
 
@@ -344,6 +361,8 @@ D=/sys/class/drm/card2/device
 echo "$(( $(cat $D/mem_info_vram_used)/1024/1024 )) MiB used"   # want ~350, not ~1050
 ./moe_cliff_35b.sh     # sweeps --n-cpu-moe with -fa 1 -t 2 and samples VRAM/GTT during each run
 ./threads_35b.sh       # interleaved -t 2/4/8 with cooldown, for anything within 10%
+./bonsai27.sh          # Ternary Bonsai 27B (g64 pack) protocol + tuned rows
+./bonsai27_fit.sh      # the -ub/-ngl fit sweep that found the GTT-spill cliff at -ub 512
 ```
 
 ## Things that can differ and why they matter

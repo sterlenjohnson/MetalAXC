@@ -42,6 +42,8 @@ SUITE = [
 EXTENDED = [
     ("Gemma 4 12B QAT", 313.26, 10.64, 25.74, 17.76),
     ("Bonsai 8B Q1_0", 333.94, 16.33, 43.03, 39.09),
+    # 27B is the sharpest prefill ratio here; loaded via the upstream-compatible g64 pack.
+    ("Ternary Bonsai 27B", 118.3, 4.00, 18.32, 10.58),
 ]
 
 # Ornith 1.0 9B on the dGPU: (placement, pp512, tg128)
@@ -309,12 +311,12 @@ def build_speed():
          [("Linux / RADV", LINUX, [r[3] for r in SUITE]),
           ("macOS / MoltenVK", MACOS, [r[4] for r in SUITE])],
          [f"{r[3] / r[4]:.2f}x" for r in SUITE]),
-        ("Gemma 4 12B QAT / Bonsai 8B Q1_0  -  prefill pp512",
+        ("Gemma 4 12B QAT / Bonsai 8B / 27B  -  prefill pp512",
          [m for m, *_ in EXTENDED],
          [("Linux / RADV", LINUX, [r[1] for r in EXTENDED]),
           ("macOS / MoltenVK", MACOS, [r[2] for r in EXTENDED])],
          [speedup(r[1], r[2]) for r in EXTENDED]),
-        ("Gemma 4 12B QAT / Bonsai 8B Q1_0  -  decode tg128",
+        ("Gemma 4 12B QAT / Bonsai 8B / 27B  -  decode tg128",
          [m for m, *_ in EXTENDED],
          [("Linux / RADV", LINUX, [r[3] for r in EXTENDED]),
           ("macOS / MoltenVK", MACOS, [r[4] for r in EXTENDED])],
