@@ -1,0 +1,21 @@
+0.00.046.379 I srv  llama_server: initializing ...
+0.00.046.392 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.046.530 I srv  init_listene: The UI is disabled
+0.00.046.534 I srv  init_listene: Use --ui/--no-ui (or deprecated --webui/--no-webui) to enable/disable
+0.00.046.652 W srv  llama_server: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.048.251 I srv    load_model: loading model '/Users/sterlenjohnson/llama.cpp/models/LFM2.5-24B-A2B-UD-IQ2_XXS.gguf'
+0.00.688.987 W common_fit_params: failed to fit params to free device memory: n_gpu_layers already set by user to 99, abort
+0.05.746.295 W llama_kv_cache: the V embeddings have different sizes across layers and FA is not enabled - padding V cache to 512
+0.05.799.299 I cmn          init: llama threadpool init, n_threads = 2
+0.06.107.851 I srv    load_model: initializing, n_slots = 1, n_ctx_slot = 16384, kv_unified = 'false'
+0.06.116.431 W srv          init: chat template supports preserving reasoning, it is enabled by default (may use more tokens, disable via --no-reasoning-preserve)
+0.06.116.458 I srv  llama_server: model loaded
+0.06.116.462 I srv  llama_server: listening on http://127.0.0.1:8097
+0.08.704.929 I slot get_availabl: id  0 | task -1 | selected slot by LRU, t_last = -1
+0.08.704.962 I slot launch_slot_: id  0 | task 0 | processing task, is_child = 0
+0.19.651.003 I slot print_timing: id  0 | task 0 | prompt eval time =    7126.65 ms /    14 tokens (  509.05 ms per token,     1.96 tokens per second)
+0.19.651.011 I slot print_timing: id  0 | task 0 |        eval time =    3819.32 ms /    64 tokens (   60.62 ms per token,    16.50 tokens per second)
+0.19.651.012 I slot print_timing: id  0 | task 0 |       total time =   10945.97 ms /    78 tokens
+0.19.651.014 I slot print_timing: id  0 | task 0 |    graphs reused =         62
+0.19.653.505 I slot      release: id  0 | task 0 | stop processing: n_tokens = 77, truncated = 0
+0.20.591.046 I srv    operator(): operator(): cleaning up before exit...
