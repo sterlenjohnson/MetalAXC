@@ -1221,7 +1221,7 @@ Isolated (`test-backend-ops perf`, agent): KQ 2304x128x16 heads 349 -> 42 us; 84
 | OLMoE Q4_K_M | 0 | 122.8 | 123.5 | none |
 | OLMoE Q4_K_M | 2048 | 64.2 | 105.5 | +64% |
 | OLMoE Q4_K_M | 4096 | 46.0 | 93.9 | 2.04x |
-| Qwen3-4B Q4_K_M | 2048 | 42.8 | 48.6 | +14% |
+| Qwen3-4B Q4_K_M | 2048 | 42.8 | 48.6 | +13% |
 | Qwen3-4B Q4_K_M | 8192 | 27.0 | 39.5 | +46% |
 | LFM2.5-8B-A1B Q5_K_M | 8192 | 80.6 | 87.8 | +9% |
 
