@@ -1,0 +1,310 @@
+<title>5600M: Linux against macOS</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@500;700&family=IBM+Plex+Sans:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: one measured column, same system as SPEED_REPORT.html. Headline tiles, the required fix,
+   paired Linux/macOS bars, the context-depth curve, then MoE, correctness and caveats. */
+:root {
+  --bg: #f3f5f6;
+  --panel: #ffffff;
+  --fg: #14201f;
+  --muted: #566665;
+  --line: #d5dddc;
+  --linux: #0f8f7a;
+  --mac: #3f6f9e;
+  --warn: #b4532f;
+  --font-display: "Schibsted Grotesk", "Helvetica Neue", Arial, sans-serif;
+  --font-body: "IBM Plex Sans", "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0f1717; --panel: #172221; --fg: #e4eeec; --muted: #93a7a4; --line: #2a3a38;
+    --linux: #35c9ae; --mac: #6fa3d6; --warn: #e0825a; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0f1717; --panel: #172221; --fg: #e4eeec; --muted: #93a7a4; --line: #2a3a38;
+  --linux: #35c9ae; --mac: #6fa3d6; --warn: #e0825a; color-scheme: dark;
+}
+body { background: var(--bg); color: var(--fg); font: 15px/1.55 var(--font-body); margin: 0;
+  padding-block: 32px 56px; padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px)); }
+main { max-width: 880px; margin: 0 auto; display: flex; flex-direction: column; gap: 40px; }
+section { display: flex; flex-direction: column; gap: 14px; }
+h1, h2 { font-family: var(--font-display); text-wrap: balance; margin: 0; letter-spacing: -0.01em; }
+h1 { font-size: clamp(28px, 5vw, 40px); line-height: 1.1; }
+h2 { font-size: 20px; }
+p { margin: 0; max-width: 65ch; }
+.eyebrow { font: 500 12px var(--font-mono); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+.lede { font-size: 17px; }
+.mono, td.n, th.n { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.muted { color: var(--muted); }
+header { display: flex; flex-direction: column; gap: 12px; }
+.facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px 22px; font: 400 13px var(--font-mono); color: var(--muted); }
+.facts b { color: var(--fg); font-weight: 500; display: block; }
+
+.finding { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; }
+.finding > div { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 14px 16px; min-width: 0; }
+.finding .big { font: 500 32px/1.1 var(--font-mono); font-variant-numeric: tabular-nums; color: var(--linux); }
+.finding .big small { font-size: 14px; color: var(--muted); }
+.finding .cap { color: var(--muted); font-size: 13px; margin-top: 4px; }
+
+.callout { border: 1px solid var(--warn); border-radius: 6px; padding: 16px 18px; background: var(--panel); display: flex; flex-direction: column; gap: 10px; }
+.callout .eyebrow { color: var(--warn); }
+
+.legend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 13px; color: var(--muted); }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; }
+.chart { display: flex; flex-direction: column; gap: 12px; }
+.group { display: grid; grid-template-columns: minmax(120px, 210px) 1fr; gap: 12px; align-items: center; }
+.group .label { font-size: 13px; line-height: 1.25; min-width: 0; }
+.group .label span { display: block; color: var(--muted); font: 400 11px var(--font-mono); }
+.pair { display: flex; flex-direction: column; gap: 3px; }
+.track { position: relative; height: 16px; }
+.bar { height: 100%; border-radius: 2px; min-width: 2px; }
+.track b { font: 500 12px var(--font-mono); font-variant-numeric: tabular-nums; padding-left: 8px; color: var(--fg); position: absolute; top: 50%; transform: translateY(-50%); white-space: nowrap; }
+.track b em { font-style: normal; color: var(--muted); font-weight: 400; }
+.linux { background: var(--linux); } .mac { background: var(--mac); } .warnbg { background: var(--warn); }
+.cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 28px; }
+
+.figure { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 14px 10px 8px; overflow-x: auto; }
+.figure svg { display: block; width: 100%; min-width: 520px; height: auto; }
+.figure text { font-family: var(--font-mono); font-size: 11px; fill: var(--muted); }
+
+.tablewrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
+table { border-collapse: collapse; width: 100%; min-width: 600px; font-size: 13.5px; }
+th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--line); }
+th { font: 500 11px var(--font-mono); letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+tr:last-child td { border-bottom: 0; }
+th.n, td.n { text-align: right; }
+td.win { color: var(--linux); font-weight: 500; }
+td.bad { color: var(--warn); font-weight: 500; }
+.pill { font: 500 11px var(--font-mono); padding: 2px 7px; border-radius: 3px; border: 1px solid currentColor; white-space: nowrap; }
+.pill.ok { color: var(--linux); } .pill.fail { color: var(--warn); }
+.notes { display: flex; flex-direction: column; gap: 10px; padding-left: 18px; margin: 0; max-width: 70ch; }
+code { font: 13px var(--font-mono); background: var(--panel); border: 1px solid var(--line); padding: 1px 5px; border-radius: 3px; overflow-wrap: anywhere; }
+footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--line); padding-top: 14px; display: flex; flex-direction: column; gap: 6px; }
+@media (max-width: 520px) { .group { grid-template-columns: 1fr; gap: 4px; } .cols { grid-template-columns: 1fr; } }
+</style>
+
+<main>
+  <header>
+    <div class="eyebrow">Radeon Pro 5600M · 8 GB HBM2 · 2019 MacBook Pro 16"</div>
+    <h1>Same laptop, two operating systems</h1>
+    <p class="lede">On the same hardware, Fedora's native RADV Vulkan driver runs llama.cpp 2.5 to 30 times faster on prefill and 1.04 to 1.7 times faster on decode than macOS's MoltenVK. One memory-placement setting has to be changed first; without it, Linux is 20 times slower.</p>
+    <div class="facts">
+      <div><b>Linux</b>Fedora 44 · kernel 7.2.8 t2 · Mesa 26.2.3 RADV · upstream llama.cpp 2a667032 + p021 patch</div>
+      <div><b>macOS</b>MoltenVK over Metal · patched llama.cpp branch (int-dot, MoE tiles, attention kernels)</div>
+      <div><b>Protocol</b><code>-ngl 99 -fa 0 -p 512 -n 128 -b 512 -ub 512 -t 2</code>, measured 15–16 Oct 2026</div>
+    </div>
+  </header>
+
+  <section class="finding" aria-label="Headline results">
+    <div><div class="big">2.5–30<small>×</small></div><div class="cap">prefill, Linux over macOS, across 7 models</div></div>
+    <div><div class="big">1.04–1.7<small>×</small></div><div class="cap">decode, Linux over macOS</div></div>
+    <div><div class="big">3.0<small>×</small></div><div class="cap">OLMoE decode at 16k context from the p021 dispatch-order fix (17.8 → 54.2 tok/s)</div></div>
+    <div><div class="big">9.5<small> tok/s</small></div><div class="cap">Qwen3.6-35B-A3B decode with experts on the CPU; macOS best was 3.38</div></div>
+  </section>
+
+  <section class="callout">
+    <div class="eyebrow">Required before any number counts</div>
+    <h2>Set <code>GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1</code></h2>
+    <p>On RADV, llama.cpp's default buffer choice for a discrete GPU resolves to GTT, which is system RAM. The whole model then streams over PCIe at about 6 GB/s instead of being read from HBM2 at about 394 GB/s. Forcing <code>DEVICE_LOCAL</code> moves it into VRAM, and an overflow then fails loudly instead of spilling silently.</p>
+    <div class="tablewrap"><table>
+      <thead><tr><th>OLMoE-1B-7B, -ngl 99</th><th class="n">VRAM used</th><th class="n">GTT used</th><th class="n">decode tok/s</th></tr></thead>
+      <tbody>
+        <tr><td>default</td><td class="n">1511 MiB</td><td class="n">4087 MiB</td><td class="n bad">8.03</td></tr>
+        <tr><td>with the setting</td><td class="n">5789 MiB</td><td class="n">245 MiB</td><td class="n win">171</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+
+  <section>
+    <h2>Same flags, same models</h2>
+    <p class="muted">One run per row (r=1) with the fix on and the GPU cooled first. Each bar is scaled within its own chart. Ratios are Linux ÷ macOS.</p>
+    <div class="legend"><span><i class="linux"></i>Linux · RADV</span><span><i class="mac"></i>macOS · MoltenVK</span></div>
+    <div class="cols">
+      <div class="chart" id="chart-pp"><div class="eyebrow">Prefill, pp512 tok/s</div></div>
+      <div class="chart" id="chart-tg"><div class="eyebrow">Decode, tg128 tok/s</div></div>
+    </div>
+    <p class="muted" style="font-size:13px">Ornith 9B is the top of its measured range (prefill 370–386, decode 34.5–37.0). macOS decode for OLMoE, LFM2.5-24B and Ornith is approximate (~121, ~37, ~30). Bonsai 27B uses the g64 ternary pack, the one upstream's <code>block_q2_0</code> reads.</p>
+  </section>
+
+  <section>
+    <h2>Decode against context depth</h2>
+    <p>Decode slows as the cache grows. Some of that slowdown was a defect: on both systems the non-flash-attention score product walked the cache once per head. The p021 patch dispatches heads first, which takes OLMoE at 16k from 17.8 to 54.2 tok/s on the same binary with byte-identical output. On RADV, flash attention with a q8_0 cache is faster still from 2048 tokens on.</p>
+    <p>Up to 8k, the rest of the slowdown is the cost of reading the cache. OLMoE has no grouped-query attention, so every token reads 16 layers × 16 heads × 128 dims of K and V: 68 KiB per cached position at q8_0, or 1.06 GiB per token at 16k. The dotted line estimates the floor that sets: a fixed 6.5 ms per token (from 151.6 tok/s at 512) plus the cache bytes at an assumed 350 GB/s. Flash attention with q8 sits on that line through 8k.</p>
+    <p><strong>At 16k the flash-attention kernel itself is the bottleneck.</strong> A profiled run at 16,640 cached tokens (48.6 tok/s) spent 6.54 ms of its 13.6 ms per token in <code>FLASH_ATTN_EXT</code>: 409 µs per layer to read about 72 MB of cache, roughly 177 GB/s, half of what the card delivers. Heat makes it worse, but cooling alone will not close the gap. How the kernel splits the cache across workgroups (split_k) for a quantized cache on RDNA1 is being reworked now.</p>
+    <div class="legend">
+      <span><i class="linux"></i>Linux, FA + q8 KV</span>
+      <span><i class="linux" style="opacity:.5"></i>Linux, p021 fix</span>
+      <span><i class="warnbg"></i>Linux, upstream</span>
+      <span><i class="mac"></i>macOS, patched</span>
+      <span><i class="mac" style="opacity:.45"></i>macOS, upstream</span>
+      <span><i style="background:none;border-top:2px dotted var(--fg);height:0;width:14px;vertical-align:middle"></i>bandwidth floor, FA + q8 (estimate)</span>
+    </div>
+    <div class="figure"><svg id="depth" viewBox="0 0 760 330" role="img" aria-label="OLMoE decode tokens per second against context depth"></svg></div>
+    <h2 style="font-size:16px">What is left to try</h2>
+    <ul class="notes">
+      <li><strong>A q4_0 cache.</strong> Halves the bytes that grow with depth again; the estimated 16k floor rises from about 102 to 117 tok/s. Needs a perplexity check. Queued.</li>
+      <li><strong>The flash-attention kernel at 16k.</strong> It reads the cache at about half the card's bandwidth there. A split_k change for quantized caches on RDNA1 is in progress; if it reaches the bandwidth floor, 16k decode would rise from about 60 toward 100 tok/s.</li>
+      <li><strong>Cooling.</strong> The GPU used to sit at 95–98 °C at 16k because <code>t2fanrd</code> read the wrong GPU (<code>card0</code> instead of <code>card2</code>), so the fans followed only the CPU. A GPU-aware controller, <code>t2fan-gpu</code>, has driven the fans since 16 Oct 15:19; the measurements on this page predate it.</li>
+      <li><strong>A model with grouped-query or hybrid attention.</strong> OLMoE is the worst case. LFM2.5-8B holds 102.7 tok/s at 8k, and Qwen3.6-35B has a cache on only 10 of its 40 layers.</li>
+      <li><strong>Not worth it: porting the rest of the macOS non-FA attention fix.</strong> It speeds up a path that still reads a cache twice the size of the q8 one.</li>
+    </ul>
+    <p class="muted" style="font-size:13px">OLMoE-1B-7B Q4_K_M, <code>llama-bench -p 0 -n 64 -d DEPTH</code>. Horizontal axis is log₂ depth. The 16k points run at 95–98 °C and are bimodal (one cool run read 92.3 for FA + q8); the plotted values are after cooldown. macOS was not measured past 4096 on this model. On LFM2.5-8B, macOS upstream falls to 32.2 tok/s at 16k and 0.54 at 32k; Linux holds 102.7 at 8k.</p>
+  </section>
+
+  <section>
+    <h2>Flash attention flips</h2>
+    <p>On macOS the patched non-FA path beat flash attention at depth, and FA was called unusable. On RADV, FA is correct and becomes the faster decode path past the crossover between 512 and 2048 tokens. It is also the only way to quantize V.</p>
+    <div class="tablewrap"><table>
+      <thead><tr><th>OLMoE decode, depth</th><th class="n">-fa 0 f16</th><th class="n">-fa 1 f16</th><th class="n">-fa 1 q8 KV</th></tr></thead>
+      <tbody>
+        <tr><td>512</td><td class="n win">165.6</td><td class="n">159.6</td><td class="n">151.6</td></tr>
+        <tr><td>2048</td><td class="n">140.6</td><td class="n">147.9</td><td class="n win">149.7</td></tr>
+        <tr><td>4096</td><td class="n">119.7</td><td class="n">135.8</td><td class="n win">140.6</td></tr>
+        <tr><td>8192</td><td class="n">93.2</td><td class="n">104.2</td><td class="n win">118.7</td></tr>
+        <tr><td>16384</td><td class="n">58.9</td><td class="n win">63.2</td><td class="n">60.2</td></tr>
+      </tbody>
+    </table></div>
+    <p class="muted" style="font-size:13px">The cost: FA is 18–25% slower on prefill at depth 0 (pp4096 1175 → 963 f16, 879 q8). Use non-FA for a long first prompt and FA for cached follow-ups. On the dense Ornith 9B, FA is ahead even at depth 0 (268.9 / 32.1 against 226.1 / 28.8).</p>
+  </section>
+
+  <section>
+    <h2>The 35B that doesn't fit: Qwen3.6-35B-A3B</h2>
+    <p>13.1 GiB of weights, of which 11.1 GiB are experts, on an 8 GB card. About half the expert layers stay in VRAM and the rest are computed from host RAM each token. Linux gives the CPU side real bandwidth and gives the iGPU real memory.</p>
+    <div class="tablewrap"><table>
+      <thead><tr><th>Configuration</th><th class="n">Linux decode</th><th class="n">macOS decode</th><th class="n">Ratio</th></tr></thead>
+      <tbody>
+        <tr><td><code>--n-cpu-moe 20</code>, protocol flags</td><td class="n">9.50</td><td class="n">3.38</td><td class="n win">2.8×</td></tr>
+        <tr><td><code>--n-cpu-moe 20</code>, <code>-fa 1 -ctk q8_0 -ctv q8_0</code></td><td class="n win">11.18</td><td class="n">–</td><td class="n">+18% on Linux</td></tr>
+        <tr><td>Experts on the iGPU (UHD 630)</td><td class="n">2.71</td><td class="n">0.08</td><td class="n">34×</td></tr>
+        <tr><td><code>--moe-cache-mib 3072</code></td><td class="n bad">−32%</td><td class="n bad">−44%</td><td class="n">hurts on both</td></tr>
+        <tr><td><code>-t 16</code> (SMT on)</td><td class="n bad">4.01</td><td class="n">–</td><td class="n">halves decode</td></tr>
+      </tbody>
+    </table></div>
+    <p class="muted" style="font-size:13px">35B runs on this laptop vary 1.7× between identical runs from heat alone, so only the large effects above are safe to quote. These were tuned while the desktop held about 1.0–1.4 GB of VRAM. After the GPU-mode switch it holds 350–485 MiB, so <code>--n-cpu-moe</code> should be re-swept.</p>
+  </section>
+
+  <section>
+    <h2>MTP draft heads: it depends on PCIe</h2>
+    <div class="tablewrap"><table>
+      <thead><tr><th>Model</th><th class="n">Baseline</th><th class="n">Best MTP</th><th class="n">Change</th><th>macOS</th></tr></thead>
+      <tbody>
+        <tr><td>Qwen3.5-4B, fully in VRAM</td><td class="n">61.0</td><td class="n">77.9 (2 drafts)</td><td class="n win">+28%</td><td class="muted">not measured</td></tr>
+        <tr><td>Qwen3.6-35B, experts on CPU</td><td class="n">8.0</td><td class="n">6.0 (1 draft)</td><td class="n bad">−25% to −34%</td><td>0.51 vs ~4.5 tok/s, about 9× slower</td></tr>
+      </tbody>
+    </table></div>
+    <p class="muted" style="font-size:13px">Each draft pass re-pays the host-RAM expert fetch, so MTP pays only when the model is VRAM-resident. Speculative decoding changes the output stream, so it is not a bit-exact substitute for greedy.</p>
+  </section>
+
+  <section>
+    <h2>Correctness gate</h2>
+    <p>A speed number counts only next to a matching perplexity: wikitext-2, context 512, Linux within 1.5% of macOS.</p>
+    <div class="tablewrap"><table>
+      <thead><tr><th>Model</th><th class="n">Linux PPL</th><th class="n">macOS PPL</th><th class="n">Difference</th><th>Gate</th></tr></thead>
+      <tbody>
+        <tr><td>OLMoE-1B-7B Q4_K_M</td><td class="n">9.1320</td><td class="n">9.1635</td><td class="n">0.34%</td><td><span class="pill ok">pass</span></td></tr>
+        <tr><td>Ornith 1.0 9B Q4_K_M</td><td class="n">7.5857</td><td class="n">7.5853</td><td class="n">0.01%</td><td><span class="pill ok">pass</span></td></tr>
+        <tr><td>LFM2.5-8B-A1B Q5_K_M</td><td class="n">25.6186</td><td class="n">25.5055</td><td class="n">0.44%</td><td><span class="pill ok">pass</span></td></tr>
+        <tr><td>LFM2.5-24B-A2B IQ2_XXS</td><td class="n">14.4496</td><td class="n">14.2268</td><td class="n bad">1.57%</td><td><span class="pill fail">over</span></td></tr>
+      </tbody>
+    </table></div>
+    <p class="muted" style="font-size:13px">The 24B's speed stays provisional until it is rechecked with integer dot and MMVQ turned off; that recheck is queued. Bonsai 27B has no macOS perplexity reference; it was checked for coherent greedy output instead.</p>
+  </section>
+
+  <section>
+    <h2>How to read this</h2>
+    <ul class="notes">
+      <li><strong>Heat dominates.</strong> The GPU runs at 87–98 °C under load and sclk sags from 1126 to about 920 MHz. <code>-r 3</code> back-to-back reads well below r=1, and llama-bench's ± hides between-process spread. Gains under about 10% need interleaved, cooled repeats.</li>
+      <li><strong>Watts and memory clock are not like-for-like.</strong> macOS reports board power and the HBM2 data rate; Linux reports SMU socket power and the memory clock itself, about half the data rate.</li>
+      <li><strong>The stacks differ.</strong> macOS carries MoltenVK patches (emulated int-dot, MoE tile selection, three attention kernels). Linux is upstream plus the one p021 dispatch-order patch, because RADV reports hardware int-dot itself.</li>
+      <li><strong>Desktop VRAM moved.</strong> Early Linux runs had 1.0–1.4 GB of the 8 GB taken by the compositor; after a GPU-mode switch it is 350–485 MiB. Fit-limited results (long context, 35B placement) predate that and are being re-run.</li>
+    </ul>
+  </section>
+
+  <footer>
+    <div>Sources: <code>engine/linux/README.md</code>, <code>engine/RESULTS.md</code>, <code>engine/linux/fa_curve_linux.csv</code>, <code>mtp_test.csv</code>, <code>mtp_35b.csv</code>. Companion to <code>engine/SPEED_REPORT.html</code>.</div>
+    <div>RDNA1 kernel work on RADV (integer-dot Q1_0 decode, Q2_0 and Q4_K mat-vec) is in progress and not reflected here.</div>
+  </footer>
+</main>
+
+<script>
+const MODELS = [
+  { name: "OLMoE-1B-7B", q: "Q4_K_M · MoE", pp: [1715, 244], tg: [171, 121] },
+  { name: "LFM2.5-8B-A1B", q: "Q5_K_M · MoE", pp: [1124, 183], tg: [127, 97] },
+  { name: "LFM2.5-24B-A2B", q: "IQ2_XXS · MoE", pp: [411, 165], tg: [38.5, 37] },
+  { name: "Ornith 1.0 9B", q: "Q4_K_M · dense", pp: [386, 55], tg: [37.0, 30] },
+  { name: "Gemma 4 12B", q: "UD-Q4_K_XL · dense", pp: [313.26, 10.64], tg: [25.74, 17.76] },
+  { name: "Bonsai 8B", q: "Q1_0 · dense", pp: [333.94, 16.33], tg: [43.03, 39.09] },
+  { name: "Ternary Bonsai 27B", q: "Q2_0 g64 · dense", pp: [118.3, 4.00], tg: [18.32, 10.58] },
+];
+const fmt = v => v >= 100 ? v.toFixed(0) : v.toFixed(v < 10 ? 2 : 1);
+
+function barChart(id, key) {
+  const root = document.getElementById(id);
+  const max = Math.max(...MODELS.flatMap(m => m[key]));
+  for (const m of MODELS) {
+    const [lin, mac] = m[key];
+    const g = document.createElement("div");
+    g.className = "group";
+    g.innerHTML =
+      `<div class="label">${m.name}<span>${m.q}</span></div>
+       <div class="pair">
+         <div class="track"><div class="bar linux" style="width:${(lin / max * 78).toFixed(2)}%"></div>
+           <b style="left:${(lin / max * 78).toFixed(2)}%">${fmt(lin)} <em>${(lin / mac).toFixed(lin / mac >= 10 ? 0 : 2)}×</em></b></div>
+         <div class="track"><div class="bar mac" style="width:${(mac / max * 78).toFixed(2)}%"></div>
+           <b style="left:${(mac / max * 78).toFixed(2)}%">${fmt(mac)}</b></div>
+       </div>`;
+    root.appendChild(g);
+  }
+}
+barChart("chart-pp", "pp");
+barChart("chart-tg", "tg");
+
+// OLMoE decode against depth. null = not measured.
+const DEPTHS = [512, 2048, 4096, 8192, 16384];
+const SERIES = [
+  { label: "Linux FA+q8", color: "var(--linux)", op: 1, dash: "", v: [151.6, 149.7, 140.6, 118.7, 60.2] },
+  { label: "Linux p021", color: "var(--linux)", op: .5, dash: "", v: [158.2, 143.2, 124.1, 91.2, 54.2] },
+  { label: "Linux upstream", color: "var(--warn)", op: 1, dash: "5 4", v: [147.4, 88.2, 57.0, 33.7, 17.8] },
+  { label: "macOS patched", color: "var(--mac)", op: 1, dash: "", v: [104.2, 102.0, 92.6, null, null] },
+  { label: "macOS upstream", color: "var(--mac)", op: .45, dash: "5 4", v: [70.4, 51.0, 39.0, null, null] },
+];
+(function depthChart() {
+  const svg = document.getElementById("depth");
+  const NS = "http://www.w3.org/2000/svg";
+  const L = 52, R = 730, T = 16, B = 290, YMAX = 180;
+  const x = d => L + (Math.log2(d) - 9) / (14 - 9) * (R - L);
+  const y = v => B - v / YMAX * (B - T);
+  const el = (tag, attrs, text) => {
+    const e = document.createElementNS(NS, tag);
+    for (const k in attrs) e.setAttribute(k, attrs[k]);
+    if (text != null) e.textContent = text;
+    svg.appendChild(e); return e;
+  };
+  for (let v = 0; v <= YMAX; v += 30) {
+    el("line", { x1: L, x2: R, y1: y(v), y2: y(v), stroke: "var(--line)", "stroke-width": 1, fill: "none" });
+    el("text", { x: L - 8, y: y(v) + 4, "text-anchor": "end" }, v);
+  }
+  for (const d of DEPTHS) el("text", { x: x(d), y: B + 20, "text-anchor": "middle" }, d >= 1024 ? (d / 1024) + "k" : d);
+  el("text", { x: L - 40, y: T + 2, "text-anchor": "start" }, "tok/s");
+  // estimated floor: 6.5 ms fixed + 68 KiB/position q8 KV at 350 GB/s
+  const floorPts = [];
+  for (let d = 512; d <= 16384; d *= 1.25) floorPts.push([x(d), y(1000 / (6.5 + d * 69632 / 350e9 * 1000))]);
+  floorPts.push([x(16384), y(1000 / (6.5 + 16384 * 69632 / 350e9 * 1000))]);
+  el("polyline", { points: floorPts.map(p => p.join(",")).join(" "), fill: "none", stroke: "var(--fg)",
+    "stroke-width": 1.5, "stroke-dasharray": "2 4", "stroke-opacity": .8 });
+  el("text", { x: x(16384) - 8, y: y(102) - 8, "text-anchor": "end", style: "fill: var(--fg)" }, "floor ≈102");
+  for (const s of SERIES) {
+    const pts = DEPTHS.map((d, i) => s.v[i] == null ? null : [x(d), y(s.v[i])]).filter(Boolean);
+    el("polyline", { points: pts.map(p => p.join(",")).join(" "), fill: "none", stroke: s.color,
+      "stroke-opacity": s.op, "stroke-width": 2.5, "stroke-dasharray": s.dash, "stroke-linejoin": "round" });
+    for (const p of pts) el("circle", { cx: p[0], cy: p[1], r: 3.5, fill: s.color, "fill-opacity": s.op });
+  }
+  // label the two 16k endpoints that carry the story
+  el("text", { x: x(16384) - 8, y: y(54.2) + 18, "text-anchor": "end", style: "fill: var(--fg)" }, "54.2 fixed");
+  el("text", { x: x(16384) - 8, y: y(17.8) + 16, "text-anchor": "end", style: "fill: var(--warn)" }, "17.8 upstream");
+})();
+</script>
