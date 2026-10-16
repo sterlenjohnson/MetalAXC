@@ -7,7 +7,11 @@
 #   ./prof_linux.sh olmoe-d0 OLMoE-1B-7B-0924-Instruct-Q4_K_M.gguf 0
 #   ./prof_linux.sh olmoe-d8192 OLMoE-1B-7B-0924-Instruct-Q4_K_M.gguf 8192
 set -u
-B="${B:-$HOME/llama.cpp/build-vulkan/bin/llama-bench}"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+source "$HERE/gpu_sysfs.sh"
+find_amd_gpu || { echo "no discrete AMD GPU in sysfs" >&2; exit 1; }
+IDX=$(amd_vulkan_index); [ -n "${IDX:-}" ] && export GGML_VK_VISIBLE_DEVICES="$IDX"
+B="${B:-$LLAMA_BUILD/bin/llama-bench}"
 export GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1
 export GGML_VK_PERF_LOGGER=1
 export GGML_VK_PERF_LOGGER_FREQUENCY=1

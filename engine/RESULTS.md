@@ -1301,7 +1301,7 @@ Perplexity is identical both ways (OLMoE 9.1320), so this is pure placement, not
 | LFM2.5-24B-A2B IQ2_XXS | **411** | 165 | **38.5** | ~37 |
 | Ornith 1.0 9B Q4_K_M | **370–386** | 55 | **34.5–37.0** | ~30 |
 
-Prefill **6–7×**, decode **1.15–1.4×**. The 24B prefill corrects the earlier "judge it against 60"
+Prefill **2.5–7×**, decode **1.04–1.4×**. The 24B prefill corrects the earlier "judge it against 60"
 note: RADV reports hardware int-dot (`int dot: 1`) and gets the MMVQ path unpatched, so 411 is the
 real figure. `-r 3` back-to-back is thermally unstable here (GPU 87–98 °C, sclk 1126 → ~920), so
 repeat runs read lower (OLMoE 1341 ± 231 / 134.8 ± 16.2) — cool between reps.
@@ -1345,7 +1345,7 @@ two orders) and identical perplexity (9.1320 both). Expected — re-indexing cha
 visits what first, never the arithmetic.
 
 **Scope.** This kernel is in the `-fa 0` path only (FA has its own attention kernels), and it only
-matters where it is selected. OLMoE gains 2.2–3.0×. LFM2.5-8B-A1B and Ornith 9B are flat inside the
+matters where it is selected. OLMoE gains 2.2–3.0× at 4k–16k (1.07× at 512, 1.62× at 2048). LFM2.5-8B-A1B and Ornith 9B are flat inside the
 noise (r=3 interleaved: LFM2.5-8B up 124.5/125.1 vs new 122.6/126.1 at 2048, up 107.2/94.0 vs new
 106.9/102.9 at 8192; Ornith up 31.3/31.9 vs new 31.2/31.8 at 8192), because Linux does not crash on
 those models at the depths that fit — unlike macOS, which collapses to 32.2 at 16k and 0.54 at 32k on
@@ -1364,7 +1364,7 @@ absent `apple-set-os` EFI variable).
 
 **What does work today: flash attention.** FA avoids the slow kernel and quantized V *requires* FA, so
 `-fa 1 -ctk q8_0 -ctv q8_0` both halves the cache and sidesteps the crash. Measured: OLMoE
-`tg64 @ d16384` = **91.87 t/s** (vs 18.4 for f16 non-FA at the same depth). This is the opposite of
+`tg64 @ d16384` = **60.2 t/s** cooled (q8; 63.2 f16 FA; one cool-GPU pick read 92.3) (vs 18.4 for f16 non-FA at the same depth). This is the opposite of
 the macOS conclusion ("flash attention is unusable on this stack") — FA works correctly on RADV.
 `-fa 0` + q8 V is rejected (`failed to create context`), the same rule the Prism build enforced.
 
@@ -1394,7 +1394,7 @@ Qwen3.6-35B-A3B (12.30 GiB, `qwen35moe`), where macOS's best was `--n-cpu-moe 20
 | experts → iGPU (`-ts 999/1`) | 9.43 | 2.71 (n=32) | macOS: 0.08 |
 
 **CPU beats the iGPU as the expert target** (~3× decode, ~10× prefill). The iGPU is still *viable*
-on Linux (~34–50× macOS) only because macOS capped it at 1527 MiB while Linux gives it ~8 GB of shared
+on Linux (~34× macOS) only because macOS capped it at 1527 MiB while Linux gives it ~8 GB of shared
 system RAM. `-ts` needs **slash** separators. The expert cache reproduces macOS's net loss:
 `--cpu-moe` 14.84 tok/s → `--cpu-moe --moe-cache-mib 3072` **10.06** (−32% decode, −61% prefill).
 
@@ -1426,7 +1426,7 @@ card and leaves ~477 MiB of scratch in GTT whatever the flags; `-ub 512` is bimo
 The first Linux context sweep reported every decode-at-depth row as `FIT-FAIL`, which was read as a
 VRAM wall at 16k. It was a parser bug: llama-bench labels a depth run `tg64 @ d512`, and the sweep's
 `tg[0-9]+ *|` pattern only matched `tg128`, so the rate was never extracted. Decode at 16k in fact
-works. Both `ctx_sweep_linux.sh` and the new `ctx_curve_linux.sh` now parse the t/s column instead.
+works. Both `ctx_sweep_linux.sh` and the new `ctx_curve_linux.sh` now parse the t/s column instead. Neither script is in `engine/linux/`: both live in `~/lin_work` and are not committed.
 
 ## Full circle: the Strata fork that actually solves the 35B (2026-10-16)
 

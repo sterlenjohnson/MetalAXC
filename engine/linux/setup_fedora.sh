@@ -13,8 +13,9 @@ LLAMA_DIR="${LLAMA_DIR:-$HOME/llama.cpp}"
 [ -d "$LLAMA_DIR/.git" ] || git clone https://github.com/ggml-org/llama.cpp "$LLAMA_DIR"
 cd "$LLAMA_DIR"
 [ -n "${LLAMA_REF:-}" ] && git checkout "$LLAMA_REF"   # optional: pin a commit for repeatable results
-cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON
-cmake --build build --config Release -j"$(nproc)" --target llama-bench llama-perplexity llama-quantize llama-server
+# build-vulkan is the default LLAMA_BUILD the other scripts read; set LLAMA_BUILD too if LLAMA_DIR is elsewhere.
+cmake -B build-vulkan -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON
+cmake --build build-vulkan --config Release -j"$(nproc)" --target llama-bench llama-perplexity llama-quantize llama-server
 
 echo
 echo "== kernel / Mesa / devices (paste this back with your results) =="

@@ -1,20 +1,26 @@
 #!/usr/bin/env bash
 # Where does the long-context KV cache actually land, and what does the wall look like?
 #
-# OLMoE: 16 layers, 16 KV heads, head_dim 128, f16 cache -> 256 KiB/token.
-#   16k f16 = 4096 MiB KV + 4014 MiB model = 8110 MiB  vs ~7126 MiB usable (8176 - 1050 desktop)
-#   16k q8  = 2048 MiB KV + 4014 MiB model = 6062 MiB  -> fits
-# So the 16k f16 row should not fit, yet the earlier sweeps ran it. Sample VRAM and GTT during the
-# run to see whether it spills, and whether the run-to-run spread is thermal or allocation.
+# OLMoE: 16 layers x 16 KV heads x 128 x 2 (K,V) x 2 B = 128 KiB/token at f16.
+#   16k f16 = 2048 MiB KV + 4014 MiB model = 6062 MiB  -> fits in ~7126 MiB usable (8176 - 1050 desktop, default GPU mode; ~7.7 GiB after the mode switch)
+#   16k q8  = ~1088 MiB KV + 4014 MiB model = ~5100 MiB -> fits
+# Both 16k rows should fit. The bimodal 16k runs in earlier sweeps were thermal (GPU at 95-98 C), not a
+# fit failure. Sample VRAM and GTT during the run to see whether it spills, and whether the spread is thermal.
 set -u
+HERE="$(cd "$(dirname "$0")" && pwd)"
+source "$HERE/gpu_sysfs.sh"
+find_amd_gpu || { echo "no discrete AMD GPU in sysfs" >&2; exit 1; }
+IDX=$(amd_vulkan_index); [ -n "${IDX:-}" ] && export GGML_VK_VISIBLE_DEVICES="$IDX"
 export GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1
-B="$HOME/llama.cpp/build-vulkan/bin/llama-bench"
+B="${B:-$LLAMA_BUILD/bin/llama-bench}"
 M="${M:-$HOME/models/OLMoE-1B-7B-0924-Instruct-Q4_K_M.gguf}"
-D=/sys/class/drm/card2/device
+D="$GPU_DEV"
 vram() { echo "$(( $(cat $D/mem_info_vram_used)/1024/1024 ))"; }
 gtt()  { echo "$(( $(cat $D/mem_info_gtt_used)/1024/1024 ))"; }
-temp() { cat /sys/class/hwmon/hwmon3/temp1_input 2>/dev/null | awk '{print int($1/1000)}'; }
+temp() { hw temp1_input | awk '{print int($1/1000)}'; }
 
+rate() { awk -F'|' -v t="$2" '/±/ { n=$(NF-2); gsub(/^ +| +$/,"",n); if (n == t) { c=$(NF-1); gsub(/ /,"",c); sub(/±.*/,"",c); print c; exit } }' "$1"; }
+mkdir -p "$HOME/lin_work"
 sample() { # label depth fa kv...
   local label="$1" d="$2" fa="$3" kv="$4"; shift 4
   local extra=(); [ "$kv" = q8_0 ] && extra=(-ctk q8_0 -ctv q8_0)
@@ -31,7 +37,7 @@ sample() { # label depth fa kv...
     sleep 1
   done
   wait $pid
-  local r; r=$(grep '±' "$HOME/lin_work/.wall_$label.log" | tail -1 | awk -F'|' '{c=$(NF-1); gsub(/ /,"",c); sub(/±.*/,"",c); print c}')
+  local r; r=$(rate "$HOME/lin_work/.wall_$label.log" "tg64 @ d$d")
   echo "  peak:   vram=$peak_v MiB gtt=$peak_g MiB temp=${peak_t} C   decode=${r:-FAIL}"
   echo "  after:  vram=$(vram) MiB gtt=$(gtt) MiB temp=$(temp) C"
 }

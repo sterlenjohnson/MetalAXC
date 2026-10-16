@@ -4,7 +4,7 @@
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 source "$HERE/gpu_sysfs.sh"
-PPL="${LLAMA_PERPLEXITY:-$HOME/llama.cpp/build/bin/llama-perplexity}"
+PPL="${LLAMA_PERPLEXITY:-$LLAMA_BUILD/bin/llama-perplexity}"
 MODELS_DIR="${MODELS_DIR:-$HOME/models}"
 TEXT="$MODELS_DIR/eval/wiki.test.raw"
 TOL_PCT="${TOL_PCT:-1.5}"
@@ -24,7 +24,7 @@ rc=0
 for c in "${CHECKS[@]}"; do
   IFS='|' read -r file chunks ref <<<"$c"
   [ -f "$MODELS_DIR/$file" ] || { echo "skip $file (missing)"; continue; }
-  gpu_cool_to 60
+  gpu_cool_to "$COOL_C"
   got=$("$PPL" -m "$MODELS_DIR/$file" -f "$TEXT" -ngl 99 -fa 0 -c 512 -b 512 -ub 512 --chunks "$chunks" 2>&1 | sed -n 's/.*Final estimate: PPL = \([0-9.]*\).*/\1/p')
   if [ -z "$got" ]; then echo "FAIL $file: no perplexity printed"; rc=1; continue; fi
   verdict=$(awk -v g="$got" -v r="$ref" -v t="$TOL_PCT" 'BEGIN{d=(g-r)/r*100; if(d<0)d=-d; printf "%s (%.2f%% off)", (d<=t?"OK":"MISMATCH"), d}')

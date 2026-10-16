@@ -1,5 +1,5 @@
 model,n_cpu_moe,config,pp_tok_s,decode_tok_s,draft_n,note
-"Qwen3.6-35B-A3B-MTP-UD-IQ3_XXS.gguf","20","baseline","4.2","8.0","128",""
-"Qwen3.6-35B-A3B-MTP-UD-IQ3_XXS.gguf","20","mtp-n1","3.6","6.0","128",""
-"Qwen3.6-35B-A3B-MTP-UD-IQ3_XXS.gguf","20","mtp-n2","7.2","5.9","128",""
-"Qwen3.6-35B-A3B-MTP-UD-IQ3_XXS.gguf","20","mtp-n3","7.1","5.3","128",""
+"Qwen3.6-35B-A3B-MTP-UD-IQ3_XXS.gguf","20","baseline","4.2","8.0","0",""
+"Qwen3.6-35B-A3B-MTP-UD-IQ3_XXS.gguf","20","mtp-n1","3.6","6.0","1",""
+"Qwen3.6-35B-A3B-MTP-UD-IQ3_XXS.gguf","20","mtp-n2","7.2","5.9","2",""
+"Qwen3.6-35B-A3B-MTP-UD-IQ3_XXS.gguf","20","mtp-n3","7.1","5.3","3",""

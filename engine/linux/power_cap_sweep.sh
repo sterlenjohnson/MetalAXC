@@ -7,10 +7,9 @@ set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 source "$HERE/gpu_sysfs.sh"
 
-BENCH="${LLAMA_BENCH:-$HOME/llama.cpp/build/bin/llama-bench}"
+BENCH="${LLAMA_BENCH:-$LLAMA_BUILD/bin/llama-bench}"
 MODEL="${MODEL:-$HOME/models/ornith-1.0-9b-Q4_K_M.gguf}"
 CAPS="${CAPS:-50 45 40 35 30}"        # watts, tested in this order then reversed
-COOL_C="${COOL_C:-60}"
 OUT="${OUT:-$HERE/results}"; mkdir -p "$OUT"
 STAMP=$(date +%Y%m%dT%H%M%S)
 
@@ -27,16 +26,16 @@ restore() {
   [ -n "$KA" ] && kill $KA 2>/dev/null
   if echo "$ORIG" | sudo tee "$CAPF" >/dev/null; then echo "restored power1_cap=$ORIG"; else echo "RESTORE FAILED: run: echo $ORIG | sudo tee $CAPF" >&2; fi
 }
-trap restore EXIT
 trap 'exit 130' INT TERM HUP
 sudo -v || exit 1                                   # ask for the password up front
+trap restore EXIT                                # only once sudo works: nothing to restore before that
 ( while sudo -n -v 2>/dev/null; do sleep 60; done ) & KA=$!   # keep the sudo ticket alive for a long sweep
 
 IDX=$(amd_vulkan_index); [ -n "${IDX:-}" ] && export GGML_VK_VISIBLE_DEVICES="$IDX"
 # REQUIRED memory placement: without this the model lands in GTT (system RAM) over PCIe. See README.md.
 export GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM="${GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM:-1}"
 CSV="$OUT/power_cap_$STAMP.csv"
-echo "pass,cap_W,readback_W,tg256_tok_s,mean_W,tok_s_per_W,max_edge_C,max_junction_C,mean_sclk_MHz,mean_mclk_MHz" > "$CSV"
+echo "pass,cap_W,readback_W,tg256_mean_tok_s,mean_W,tok_s_per_W,max_edge_C,max_junction_C,mean_sclk_MHz,mean_mclk_MHz" > "$CSV"
 
 ORDER=($CAPS); for ((i=${#ORDER[@]}-1; i>=0; i--)); do ORDER+=("${ORDER[$i]}"); done
 pass=0

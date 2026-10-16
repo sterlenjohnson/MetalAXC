@@ -5,14 +5,19 @@
 # CPU is a large share, the lever is expert placement / threads; if it is small, the lever is the
 # Vulkan expert GEMV instead. Sample both sides for one 35B decode run.
 set -u
+HERE="$(cd "$(dirname "$0")" && pwd)"
+source "$HERE/gpu_sysfs.sh"
+find_amd_gpu || { echo "no discrete AMD GPU in sysfs" >&2; exit 1; }
+IDX=$(amd_vulkan_index); [ -n "${IDX:-}" ] && export GGML_VK_VISIBLE_DEVICES="$IDX"
 export GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1
-B="${B:-$HOME/llama.cpp/build-vulkan/bin/llama-bench}"
+B="${B:-$LLAMA_BUILD/bin/llama-bench}"
 M="${M:-$HOME/models/Qwen3.6-35B-A3B-MTP-UD-IQ3_XXS.gguf}"
 NCM="${NCM:-20}"; T="${T:-2}"; D="${D:-8}"
-D2=/sys/class/drm/card2/device
+D2="$GPU_DEV"
 
+mkdir -p "$HOME/lin_work"
 echo "=== 35B decode, --n-cpu-moe $NCM -t $T, sampling CPU time vs GPU busy ==="
-# depth 0 decode: -p 512 -n 256 so the decode phase is long enough to sample
+# decode at depth $D (default 8): -p 512 -n 256 so the decode phase is long enough to sample
 "$B" -m "$M" -ngl 99 -t "$T" -b 512 -ub 512 -r 1 --n-cpu-moe "$NCM" -fa 1 \
      -ctk q8_0 -ctv q8_0 -p 512 -n 256 -d "$D" > "$HOME/lin_work/.cpu_gpu.log" 2>&1 &
 pid=$!
@@ -35,7 +40,8 @@ while kill -0 $pid 2>/dev/null; do
   done
   t_now=$(date +%s%N)
   busy=$(cat $D2/gpu_busy_percent 2>/dev/null || echo 0)
-  sclk=$(grep -oE '[0-9]+' /sys/class/drm/card2/device/pp_dpm_sclk 2>/dev/null | head -1 || echo 0)
+  sclk=$(gpu_sclk_mhz)   # freq1_input from hwmon, Hz -> MHz
+  [ -n "$sclk" ] || sclk=$(awk '/[0-9] *[Mm][Hh][Zz] *\*/ { match($0, /[0-9]+ *[Mm][Hh][Zz]/); t=substr($0,RSTART,RLENGTH); gsub(/[^0-9]/,"",t); print t; exit }' "$D2/pp_dpm_sclk" 2>/dev/null)   # the line marked *
   if [ "$cpu_now" -gt 0 ]; then
     dt_ms=$(( (t_now - t_prev) / 1000000 )); dcpu=$(( cpu_now - cpu_prev ))
     # %CPU across all cores = cpu ticks (10ms) / wall ms

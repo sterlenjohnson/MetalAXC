@@ -10,10 +10,9 @@ trap 'exit 130' INT TERM HUP
 HERE="$(cd "$(dirname "$0")" && pwd)"
 source "$HERE/gpu_sysfs.sh"
 
-BENCH="${LLAMA_BENCH:-$HOME/llama.cpp/build/bin/llama-bench}"
+BENCH="${LLAMA_BENCH:-$LLAMA_BUILD/bin/llama-bench}"
 MODELS_DIR="${MODELS_DIR:-$HOME/models}"
 OUT="${OUT:-$HERE/results}"
-COOL_C="${COOL_C:-60}"
 mkdir -p "$OUT"
 STAMP=$(date +%Y%m%dT%H%M%S)
 
@@ -43,9 +42,10 @@ export GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM="${GGML_VK_DISABLE_HOST_VISIBLE_VIDME
 } > "$OUT/env_$STAMP.txt"
 
 CSV="$OUT/linux_bench_$STAMP.csv"
-echo "pass,label,model,pp512_tok_s,tg128_tok_s,mean_W,max_edge_C,max_junction_C,mean_sclk_MHz,mean_mclk_MHz,max_fan_rpm,mean_busy_pct" > "$CSV"
+echo "pass,label,model,pp512_mean_tok_s,tg128_mean_tok_s,mean_W,max_edge_C,max_junction_C,mean_sclk_MHz,mean_mclk_MHz,max_fan_rpm,mean_busy_pct" > "$CSV"
 
 summarize() { # bench_csv samples_csv -> "pp,tg,meanW,maxEdge,maxJunction,sclk,mclk,fan,busy"
+  # pp/tg are llama-bench avg_ts: already the mean over the -r 3 repetitions (stddev_ts is in the CSV too).
   python3 -I - "$1" "$2" <<'EOF'
 import csv, sys, statistics as s
 def num(x):

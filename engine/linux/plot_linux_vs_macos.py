@@ -91,6 +91,8 @@ CTX = {
 }
 
 # prefill tok/s at depth (llama-bench -p L -n 0)
+# The "linux" series here come from runs in ~/lin_work (ctx_sweep_linux.sh / ctx_curve_linux.sh), which are
+# not committed to this repo.
 CTX_PREFILL = {
     "OLMoE-1B-7B": {
         "depths":  [512, 2048, 4096, 8192, 16384],
@@ -105,6 +107,7 @@ CTX_PREFILL = {
 }
 
 # peak VRAM in GiB at depth
+# The "linux" series come from runs in ~/lin_work (not committed to this repo), as for CTX_PREFILL.
 CTX_VRAM = {
     "OLMoE-1B-7B": {
         "depths":  [512, 2048, 4096, 8192, 16384],
@@ -202,8 +205,6 @@ def panel(c, x0, y0, w, h, title, cats, series, *, sub=None, ymax=None,
     # legend
     if legend:
         lx = x0 + pad_l + pw
-        for k, (name, color, _) in enumerate(reversed(series)):
-            c.rect(lx - 120 - k * 0, py - 22, 0, 0, color)  # no-op keeps layout simple
         lx = px + pw
         for name, color, _ in reversed(series):
             tw = 12 + 6 + len(name) * 6.2

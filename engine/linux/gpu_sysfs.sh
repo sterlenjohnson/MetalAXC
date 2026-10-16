@@ -2,6 +2,10 @@
 # Sourced by the other scripts. Locates the discrete AMD GPU's sysfs/hwmon directories and reads its sensors.
 # Read-only: nothing here writes to sysfs.
 
+# Shared settings for every script in this kit (override from the environment).
+LLAMA_BUILD="${LLAMA_BUILD:-$HOME/llama.cpp/build-vulkan}"   # bin/ holds llama-bench, llama-cli, llama-perplexity, llama-server
+COOL_C="${COOL_C:-65}"                                       # GPU edge temperature every run waits for
+
 find_amd_gpu() {
   GPU_DEV=""; GPU_HWMON=""
   local c vram h
@@ -42,7 +46,7 @@ GPU_SAMPLE_HEADER="epoch,watts,edgeC,junctionC,memC,sclkMHz,mclkMHz,fanRPM,busyP
 
 # Waits until the edge temperature is at or below $1 degrees C (default 60), for at most ~400 s.
 gpu_cool_to() {
-  local target="${1:-60}" i t
+  local target="${1:-$COOL_C}" i t
   for i in $(seq 1 40); do
     t=$(gpu_edge_c); [ -n "$t" ] || return 0
     awk -v t="$t" -v g="$target" 'BEGIN{exit !(t<=g)}' && return 0
