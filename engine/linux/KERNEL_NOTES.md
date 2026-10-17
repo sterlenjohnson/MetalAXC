@@ -10,7 +10,7 @@ llama.cpp upstream `2a667032dc` + `p021-heads-first.patch`, branch `vk-rdna1-ker
 | `90dde58` | Q1_0 int-dot mat-vec, Q2_0/Q4_0 lane-per-block MMVQ, FA split_k for quantized KV | `patches/rdna1-decode-kernels.patch` |
 | `4652cdc` | test-backend-ops perf shapes (decode mat-vec, FA decode) | `patches/rdna1-test-backend-ops-perf-shapes.patch` |
 
-Apply on upstream in that order (checked with `git apply --check` on a clean `2a66703` worktree).
+Apply on upstream in that order. Verified: all three apply cleanly to a clean `2a66703` worktree and reproduce the branch tip (`4652cdc`) byte-for-byte.
 All runs: `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1`, `-ngl 99 -t 2`. Every end-to-end A/B table and
 perplexity below was measured **after 15:19** (GPU-aware fan control), with the same binary and the
 env switch as the only change. The per-op profiles, the rows-per-workgroup sweeps and the roofline
@@ -26,6 +26,21 @@ shares, not absolute speed.
 | `GGML_VK_DISABLE_Q4_0_MMVQ_T` | Q4_0 back to the upstream `mul_mat_vecq` Q4_0 path |
 | `GGML_VK_DISABLE_FA_QSPLIT` | FA split_k back to the upstream occupancy target |
 | `GGML_VK_FA_SPLIT_K_MULT=<n>` | (tuning aid) force the FA split_k multiplier |
+
+## Scope: the FA change is gated, the three mat-vec kernels are not
+
+The flash-attention change only fires where it was tuned: `vendor_id == AMD &&
+architecture == AMD_RDNA1 && quantized K && N <= 8`. **The three mat-vec kernels have no such gate.**
+`ggml_vk_get_dequantize_mul_mat_vec(_id)` returns `pipeline_mmvq_q2_0t_f32` / `pipeline_mmvq_q4_0t_f32`
+for any device that reaches the `b_type == Q8_1` branch with `a_type` Q2_0 / Q4_0, and
+`ggml_vk_should_use_mmvq` now returns true for Q1_0 for every vendor. So an NVIDIA, Intel or
+RDNA2/3/4 build that applies this patch silently replaces upstream's MMVQ (well tested on those
+targets) with the RDNA1-tuned lane-per-block variants.
+
+They should be correct there — the q8_1 order a kernel needs is selected from the same `src0->type`
+that selects the kernel, and the preallocated `y` reuse is keyed on the pipeline
+(`prealloc_y_last_pipeline_used`), which is why those lines change — but they are only *tuned* on
+RDNA1. Gate them on AMD (or `AMD_RDNA1`) before offering the patch outside this machine.
 
 ## 1. Roofline
 
