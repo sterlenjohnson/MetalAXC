@@ -91,7 +91,7 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
   <header>
     <div class="eyebrow">Radeon Pro 5600M · 8 GB HBM2 · 2019 MacBook Pro 16"</div>
     <h1>Same laptop, two operating systems</h1>
-    <p class="lede">On the same hardware, Fedora's native RADV Vulkan driver runs llama.cpp 2.5 to 31 times faster on prefill and 1.04 to 2.7 times faster on decode than macOS's MoltenVK. One memory-placement setting has to be changed first; without it, Linux is 20 times slower.</p>
+    <p class="lede">On the same hardware, Fedora's native RADV Vulkan driver runs llama.cpp 3.7 to 31 times faster on prefill and 1.2 to 2.7 times faster on decode than macOS's MoltenVK. One memory-placement setting has to be changed first; without it, Linux is 20 times slower.</p>
     <div class="facts">
       <div><b>Linux</b>Fedora 44 · kernel 7.2.8 t2 · Mesa 26.2.3 RADV · upstream llama.cpp 2a667032 + p021 patch</div>
       <div><b>macOS</b>MoltenVK over Metal · patched llama.cpp branch (int-dot, MoE tiles, attention kernels)</div>
@@ -100,8 +100,8 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
   </header>
 
   <section class="finding" aria-label="Headline results">
-    <div><div class="big">2.5–31<small>×</small></div><div class="cap">prefill, Linux over macOS, across 7 models</div></div>
-    <div><div class="big">1.04–2.7<small>×</small></div><div class="cap">decode, Linux over macOS</div></div>
+    <div><div class="big">3.7–31<small>×</small></div><div class="cap">prefill, Linux over macOS, across 7 models</div></div>
+    <div><div class="big">1.2–2.7<small>×</small></div><div class="cap">decode, Linux over macOS, with the new RDNA1 kernels</div></div>
     <div><div class="big">3.0<small>×</small></div><div class="cap">OLMoE decode at 16k context from the p021 dispatch-order fix (17.8 → 54.2 tok/s)</div></div>
     <div><div class="big">9.5<small> tok/s</small></div><div class="cap">Qwen3.6-35B-A3B decode with experts on the CPU; macOS best was 3.38</div></div>
   </section>
@@ -127,7 +127,22 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
       <div class="chart" id="chart-pp"><div class="eyebrow">Prefill, pp512 tok/s</div></div>
       <div class="chart" id="chart-tg"><div class="eyebrow">Decode, tg128 tok/s</div></div>
     </div>
-    <p class="muted" style="font-size:13px">Ornith 9B is the top of its measured range (prefill 370–386, decode 34.5–37.0). macOS decode for OLMoE, LFM2.5-24B and Ornith is approximate (~121, ~37, ~30). Bonsai 27B uses the g64 ternary pack, the one upstream's <code>block_q2_0</code> reads.</p>
+    <p class="muted" style="font-size:13px">Ornith 9B is the top of its measured range (prefill 370–386, decode 34.5–37.0). macOS decode for OLMoE, LFM2.5-24B and Ornith is approximate (~121, ~37, ~30). Bonsai 27B uses the g64 ternary pack, the one upstream's <code>block_q2_0</code> reads. The LFM2.5-24B row was re-measured cooled with the fans fixed: the first pass read 411 / 38.5, probably spilling while the desktop held about 1.4 GB of VRAM; none of the new kernels touch its IQ2_XXS weights. Gemma, Bonsai 8B and Bonsai 27B decode include the new kernels below; their prefill is unchanged by them.</p>
+  </section>
+
+  <section>
+    <h2>New decode kernels for RDNA1</h2>
+    <p>The card streams at 390–392 GB/s in a probe, but decode mat-vecs for the low-bit formats ran far below that: Q1_0 at 57 GB/s, Q2_0 at 202, Q4_0 at about 240. Three new integer-dot mat-vec kernels and a flash-attention change fix most of it. Each is on by default and has its own off switch, so one binary gives a clean A/B.</p>
+    <div class="tablewrap"><table>
+      <thead><tr><th>Change</th><th>Model</th><th class="n">Off</th><th class="n">On</th><th class="n">Gain</th><th>Perplexity, off → on</th></tr></thead>
+      <tbody>
+        <tr><td>Q1_0 integer-dot mat-vec (upstream had none)</td><td>Bonsai 8B</td><td class="n">44.8</td><td class="n win">106.4</td><td class="n win">2.37×</td><td class="mono">12.4121 → 12.3968 <span class="pill ok">pass</span></td></tr>
+        <tr><td>Q2_0 lane-per-block integer-dot mat-vec</td><td>Ternary Bonsai 27B</td><td class="n">21.0</td><td class="n win">28.8</td><td class="n win">+37%</td><td class="mono">10.1590 → 10.1552 <span class="pill ok">pass</span></td></tr>
+        <tr><td>Q4_0 lane-per-block integer-dot mat-vec</td><td>Gemma 4 12B QAT</td><td class="n">25.7</td><td class="n win">34.75</td><td class="n win">+35%</td><td class="mono">284.83 float, 287.14 upstream, 280.90 new <span class="pill fail">gate</span></td></tr>
+        <tr><td>Flash-attention split for a quantized cache</td><td>OLMoE, q8 KV, 16k</td><td class="n">86.5</td><td class="n">95.6</td><td class="n">+4–13%</td><td class="mono">+0.047% <span class="pill ok">pass</span></td></tr>
+      </tbody>
+    </table></div>
+    <p class="muted" style="font-size:13px">Decode tok/s, tg128 (FA row: tg64 at depth 16384). Bonsai rows re-checked independently on one binary, cooled to 65 °C, order off/on/on/off; perplexity at <code>-c 512 -ub 1 --chunks 4</code> so the decode kernels actually run. All kernel unit tests pass (<code>MUL_MAT</code>, <code>MUL_MAT_ID</code> 3214/3214; <code>FLASH_ATTN_EXT</code> 5332/5332). Gemma IT sits near perplexity 285 on wikitext and moves about 1% between any two code paths; the new kernel is closer to the float reference than upstream's integer-dot path (mean KL 0.101 against 0.156), but neither meets the 0.1% gate. The 27B's earlier “18.3 → 28.6 from the fans” was two effects: the fans gave about 18.3 → 21, the Q2_0 kernel 21 → 28.8. Patch: <code>engine/linux/patches/rdna1-decode-kernels.patch</code>; details in <code>KERNEL_NOTES.md</code>.</p>
   </section>
 
   <section>
@@ -147,7 +162,7 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
     <h2 style="font-size:16px">What is left to try</h2>
     <ul class="notes">
       <li><strong>A q4_0 cache.</strong> Halves the bytes that grow with depth again; the estimated 16k floor rises from about 102 to 117 tok/s. Needs a perplexity check. Queued.</li>
-      <li><strong>The flash-attention kernel at 16k.</strong> It reads the cache at about half the card's bandwidth there. A split_k change for quantized caches on RDNA1 is in progress; if it reaches the bandwidth floor, 16k decode would rise from about 60 toward 100 tok/s.</li>
+      <li><strong>The flash-attention kernel at 16k.</strong> It still reads the q8 cache at about 177 GB/s there: 6.5 ms of about 13.6 ms per token, against a 2.97 ms floor at 390 GB/s. A split_k change cut the isolated op by 27% but adds only 4–13% end to end, so most of that gap remains.</li>
       <li><strong>Cooling.</strong> The GPU used to sit at 95–98 °C at 16k because <code>t2fanrd</code> read the wrong GPU (<code>card0</code> instead of <code>card2</code>), so the fans followed only the CPU. A GPU-aware controller, <code>t2fan-gpu</code>, has driven them since 16 Oct 15:19, and it is worth about 1.6× on decode where HBM2 bandwidth is the limit: the ternary 27B went from 18.3 to 28.6 tok/s at a peak edge of 84 °C. The rest of the numbers on this page still predate it.</li>
       <li><strong>A model with grouped-query or hybrid attention.</strong> OLMoE is the worst case. LFM2.5-8B holds 102.7 tok/s at 8k, and Qwen3.6-35B has a cache on only 10 of its 40 layers.</li>
       <li><strong>Not worth it: porting the rest of the macOS non-FA attention fix.</strong> It speeds up a path that still reads a cache twice the size of the q8 one.</li>
@@ -259,7 +274,7 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
 
   <footer>
     <div>Sources: <code>engine/linux/README.md</code>, <code>engine/RESULTS.md</code>, <code>engine/linux/fa_curve_linux.csv</code>, <code>mtp_test.csv</code>, <code>mtp_35b.csv</code>. Companion to <code>engine/SPEED_REPORT.html</code>.</div>
-    <div>RDNA1 kernel work on RADV (integer-dot Q1_0 decode, Q2_0 and Q4_K mat-vec) is in progress and not reflected here.</div>
+    <div>Kernels: <code>engine/linux/patches/rdna1-decode-kernels.patch</code> on llama.cpp branch <code>vk-rdna1-kernels</code>. Not yet tuned: IQ2_XXS / IQ3_XXS mat-vec (89 GB/s), which is the next lever for LFM2.5-24B and the 35B.</div>
   </footer>
 </main>
 
@@ -267,11 +282,11 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
 const MODELS = [
   { name: "OLMoE-1B-7B", q: "Q4_K_M · MoE", pp: [1715, 244], tg: [171, 121] },
   { name: "LFM2.5-8B-A1B", q: "Q5_K_M · MoE", pp: [1124, 183], tg: [127, 97] },
-  { name: "LFM2.5-24B-A2B", q: "IQ2_XXS · MoE", pp: [411, 165], tg: [38.5, 37] },
+  { name: "LFM2.5-24B-A2B", q: "IQ2_XXS · MoE", pp: [609.32, 165], tg: [100.63, 37] },
   { name: "Ornith 1.0 9B", q: "Q4_K_M · dense", pp: [386, 55], tg: [37.0, 30] },
-  { name: "Gemma 4 12B", q: "UD-Q4_K_XL · dense", pp: [313.26, 10.64], tg: [25.74, 17.76] },
-  { name: "Bonsai 8B", q: "Q1_0 · dense", pp: [333.94, 16.33], tg: [43.03, 39.09] },
-  { name: "Ternary Bonsai 27B", q: "Q2_0 g64 · dense", pp: [123.7, 4.00], tg: [28.6, 10.58] },
+  { name: "Gemma 4 12B", q: "UD-Q4_K_XL · dense · new Q4_0 kernel", pp: [313.26, 10.64], tg: [34.75, 17.76] },
+  { name: "Bonsai 8B", q: "Q1_0 · dense · new Q1_0 kernel", pp: [333.94, 16.33], tg: [106.4, 39.09] },
+  { name: "Ternary Bonsai 27B", q: "Q2_0 g64 · dense · new Q2_0 kernel", pp: [123.7, 4.00], tg: [28.8, 10.58] },
 ];
 const fmt = v => v >= 100 ? v.toFixed(0) : v.toFixed(v < 10 ? 2 : 1);
 

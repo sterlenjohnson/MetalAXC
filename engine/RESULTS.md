@@ -1298,10 +1298,10 @@ Perplexity is identical both ways (OLMoE 9.1320), so this is pure placement, not
 |---|---:|---:|---:|---:|
 | OLMoE-1B-7B Q4_K_M | **1715** | 244 | **171** | ~121 |
 | LFM2.5-8B-A1B Q5_K_M | **1124** | 183 | **127** | 97 |
-| LFM2.5-24B-A2B IQ2_XXS | **411** | 165 | **38.5** | ~37 |
+| LFM2.5-24B-A2B IQ2_XXS | **609** *(first pass 411)* | 165 | **100.6** *(first pass 38.5)* | ~37 |
 | Ornith 1.0 9B Q4_K_M | **370–386** | 55 | **34.5–37.0** | ~30 |
 
-Prefill **2.5–7×**, decode **1.04–1.4×**. The 24B prefill corrects the earlier "judge it against 60"
+Prefill **3.7–7×**, decode **1.2–2.7×** (the 24B's first-pass 411 / 38.5 re-reads 609 / 100.6 cooled with the fans fixed). The 24B prefill corrects the earlier "judge it against 60"
 note: RADV reports hardware int-dot (`int dot: 1`) and gets the MMVQ path unpatched, so 411 is the
 real figure. `-r 3` back-to-back is thermally unstable here (GPU 87–98 °C, sclk 1126 → ~920), so
 repeat runs read lower (OLMoE 1341 ± 231 / 134.8 ± 16.2) — cool between reps.
@@ -1430,8 +1430,9 @@ loads and runs on stock upstream with all the Linux patches intact: **123.7 / 28
 card and leaves ~450–477 MiB of scratch in GTT whatever the flags, and `-ngl 62` (two layers on the
 CPU to free VRAM) is far worse at 5.30. `-ub 512` looked bimodal (10.6 / 17.8 tok/s on identical runs)
 while `-ub 128`–`256` was a consistent ~18.3 — but that was the **broken fans**, not a fit cliff: with
-the fans fixed, `-ub 512` reads 123.3 / 28.9 and `-ub 256` 126.7 / 28.6, so decode is **18.3 → 28.6
-(+56%)** and the `-ub` choice stops mattering. Details: [linux/README.md](linux/README.md).
+the fans fixed, `-ub 512` reads 123.3 / 28.9 and `-ub 256` 126.7 / 28.6, and the `-ub` choice stops mattering. **Correction:** those runs were on a build that already had the new
+Q2_0 decode kernel; on one binary the kernel alone is 21.0 → 28.8, so the fans gave ~18.3 → 21 and the
+kernel the rest (see "RDNA1 decode kernels" in [linux/README.md](linux/README.md)). Details: [linux/README.md](linux/README.md).
 
 ### Speculative decoding, both flavours: measured losses, and a reason for the draft model
 

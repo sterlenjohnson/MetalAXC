@@ -34,19 +34,18 @@ FONT = "'IBM Plex Sans','Helvetica Neue',Arial,sans-serif"
 SUITE = [
     ("OLMoE-1B-7B", 1715.0, 244.0, 171.0, 121.0),
     ("LFM2.5-8B-A1B", 1124.0, 183.0, 127.0, 97.0),
-    ("LFM2.5-24B-A2B", 411.0, 165.0, 38.5, 37.0),
+    ("LFM2.5-24B-A2B", 609.3, 165.0, 100.6, 37.0),   # re-measured cooled, fans fixed; first pass 411/38.5 likely spilled
     ("Ornith 1.0 9B", 386.0, 55.0, 37.0, 30.0),
 ]
 
 # (model, linux_pp, macos_pp, linux_tg, macos_tg)
 EXTENDED = [
-    ("Gemma 4 12B QAT", 313.26, 10.64, 25.74, 17.76),
-    ("Bonsai 8B Q1_0", 333.94, 16.33, 43.03, 39.09),
+    ("Gemma 4 12B QAT", 313.26, 10.64, 34.75, 17.76),   # decode with the RDNA1 Q4_0 kernel (25.7 without)
+    ("Bonsai 8B Q1_0", 333.94, 16.33, 106.4, 39.09),    # decode with the RDNA1 Q1_0 kernel (44.8 without)
     # 27B is the sharpest prefill ratio here; loaded via the upstream-compatible g64 pack.
-    # Re-measured 2026-10-16 after the t2fan-gpu fix: decode was throttled to 18.3 by the GPU
-    # sitting at 95-98 C. ub512 and ub256 now agree (123.7/28.6 and 126.2/28.4); the old
-    # ub512 "bimodality" was thermal, not a fit cliff.
-    ("Ternary Bonsai 27B", 123.7, 4.00, 28.6, 10.58),
+    # Decode 28.8 is with the RDNA1 Q2_0 kernel; fans alone took it 18.3 -> ~21. The old ub512
+    # "bimodality" was thermal, not a fit cliff.
+    ("Ternary Bonsai 27B", 123.7, 4.00, 28.8, 10.58),
 ]
 
 # Ornith 1.0 9B on the dGPU: (placement, pp512, tg128)

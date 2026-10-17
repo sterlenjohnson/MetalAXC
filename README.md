@@ -94,12 +94,12 @@ Fedora/RADV run, same flags (prefill / decode tok/s):
 |---|---:|---:|
 | OLMoE-1B-7B Q4_K_M | **1715 / 171** | 244 / ~121 |
 | LFM2.5-8B-A1B Q5_K_M | **1124 / 127** | 183 / 97 |
-| LFM2.5-24B-A2B IQ2_XXS | **411 / 38.5** | 165 / ~37 |
+| LFM2.5-24B-A2B IQ2_XXS | **609 / 100.6** | 165 / ~37 |
 | Ornith 1.0 9B Q4_K_M | **386 / 37** | 55 / ~30 |
 
-Linux is **2.5-7x on prefill** and **1.04-1.4x on decode**. The 24B is the low end of both (2.5x /
-1.04x, and its prefill is 411, not the 60 the earlier note guessed — RADV has hardware int-dot, so
-the MMVQ path is used with no patches); the 30x prefill and 2.7x decode of the ternary 27B are in
+Linux is **3.7-7x on prefill** and **1.2-2.7x on decode** at these flags. The 24B first read 411 / 38.5;
+cooled with the fans fixed it reads 609 / 100.6 (the first pass probably spilled while the desktop held
+~1.4 GB of VRAM). The 30x prefill of the ternary 27B, and the new RDNA1 decode kernels, are in
 [`engine/linux/README.md`](engine/linux/README.md).
 
 > **Required first step:** `export GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1`. Without it RADV resolves
@@ -142,12 +142,12 @@ So this is not "macOS vs Linux" as a preference. It is: does the hardware keep w
 *supported* — after the last OS, or does it become e-waste? On this exact machine the answer is that
 Linux is not a fallback, it is **faster**:
 
-- **Prefill 2.5–7× faster** (OLMoE 244 → 1715 tok/s; Ornith 9B 55 → 386; the 24B is the 2.5× low end).
-- **Decode 1.04–1.4× faster** (OLMoE ~121 → 171; the 24B is 1.04×), and **up to 2.7×** on the
-  bandwidth-bound ternary 27B.
+- **Prefill 3.7–31× faster** (OLMoE 244 → 1715 tok/s; Ornith 9B 55 → 386; the 24B 165 → 609; the ternary 27B 4.0 → 124).
+- **Decode 1.2–2.7× faster** (OLMoE ~121 → 171; the 24B ~37 → 100.6; the ternary 27B 10.6 → 28.8 and
+  Bonsai 8B 39 → 106 with the new RDNA1 Q2_0 / Q1_0 decode kernels).
 - **Thermals were a Linux-side own goal, now fixed**: the distro's `t2fanrd` reads the GPU temperature
   from the wrong card, so the fans followed the CPU alone and the Radeon soaked at 95–98 °C. A
-  GPU-aware replacement recovers about 1.6× on decode for models whose speed is HBM2-bandwidth-bound.
+  GPU-aware replacement takes the 27B from 18.3 to ~21 tok/s (+15%) and lifts 16k OLMoE decode from ~60 to 84–94; the rest of the 27B's gain is the new Q2_0 kernel.
 - **The long-context decode crash fixed** (16k: 17.8 → 54.2 tok/s) — ported in this repo.
 - **MTP draft heads actually pay** (+28% decode) when the model is VRAM-resident, where macOS lost 9×.
 - **The drivers keep moving**: Mesa/RADV and the kernel are actively developed for this GPU, so the

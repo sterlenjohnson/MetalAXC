@@ -77,10 +77,10 @@ r=1, fix on, nothing else running:
 |---|---:|---:|---:|---:|
 | OLMoE-1B-7B Q4_K_M | **1715** | 244 | **171** | ~121 |
 | LFM2.5-8B-A1B Q5_K_M | **1124** | 183 | **127** | 97 |
-| LFM2.5-24B-A2B IQ2_XXS | **411** | 165 | **38.5** | ~37 |
+| LFM2.5-24B-A2B IQ2_XXS | **609** *(first pass 411)* | 165 | **100.6** *(first pass 38.5)* | ~37 |
 | Ornith 1.0 9B Q4_K_M | **370–386** | 55 | **34.5–37.0** | ~30 |
 
-Linux is **2.5–7× on prefill and 1.04–1.4× on decode** (the 24B is 411/165 = 2.5×, 38.5/37 = 1.04×). The plot uses the top of the Ornith ranges (386 pp512, 37.0 tg128).
+Linux is **3.7–7× on prefill and 1.2–2.7× on decode** at these flags. The 24B was the low end in the first pass (411 / 38.5, 2.5× / 1.04×), but cooled with the fans fixed it reads **609 / 100.6** (3.7× / 2.7×); the first pass probably spilled while the desktop held ~1.4 GB of VRAM. None of the new kernels below touch IQ2_XXS, so that change is not from them. The plot uses the top of the Ornith ranges (386 pp512, 37.0 tg128).
 
 Correctness gate (`ppl_check.sh`: wikitext-2, ctx 512, `-fa 0`, within 1.5% of macOS): OLMoE 9.1320
 (macOS 9.1635, 0.34%), Ornith 7.5857 (7.5853, 0.01%), LFM8B 25.6186 (25.5055, 0.44%).
@@ -316,8 +316,12 @@ to `OTHER` — the banner confirms `uma: 1 | int dot: 0 | matrix cores: none` (n
   was a consistent ~18.3, which was read as a fit cliff. With the fans fixed, `-ub 512` reads
   **123.29 / 28.85** and **124.06 / 28.41** (VRAM 7702, GTT 452) and `-ub 256` reads **126.68 / 28.55**
   and **125.61 / 28.26** (VRAM 7432, GTT 429) — same flags, peak edge 83–84 °C. Decode
-  **18.3 → 28.6 (+56%)**; the old 10.6–17.8 spread was the card sitting at 95–98 °C. **The
+  **18.3 → 28.6**; the old 10.6–17.8 spread was the card sitting at 95–98 °C. **The
   "use `-ub ≤ 256`" guidance no longer applies**, and the two `-ub` values are now equal inside the noise.
+  **Correction: those 28.x runs were on build `66ee501`, which already carried the new Q2_0 decode
+  kernel** (see "RDNA1 decode kernels" below). The 18.3 → 28.6 is two effects, not the fans alone. On one
+  binary, cooled, `-ub 256`: kernel off **21.1 / 20.9**, kernel on **28.8 / 28.7**. So the fans bought
+  about 18.3 → 21 (+15%) and the kernel 21 → 28.8 (+37%).
 - **Do not spill deliberately.** `-ngl 62` (two layers on the CPU, to free VRAM for the scratch) is
   far worse: 89.9 / **5.30**. All-on-GPU-even-with-spill is the right side of that tradeoff.
 - **FA is neutral here** (18.34 vs 18.28), unlike the longer-context models — the cache is only
@@ -327,6 +331,44 @@ to `OTHER` — the banner confirms `uma: 1 | int dot: 0 | matrix cores: none` (n
   answered the prompt in plain English and matched the bench at `Generation: 19.5 t/s`. Q2_0's RADV
   decode uses no integer-dot kernel (the same caveat as macOS's Q2_0 tile), so a coherent result is
   the check that matters.
+
+## RDNA1 decode kernels (2026-10-16)
+
+Four kernel changes on branch `vk-rdna1-kernels` in `~/llama.cpp`, exported as
+[`patches/rdna1-decode-kernels.patch`](patches/rdna1-decode-kernels.patch) (applies after
+`p021-heads-first.patch`; test shapes in `patches/rdna1-test-backend-ops-perf-shapes.patch`). Each is on
+by default and has its own off switch. Full numbers, every repetition and the rejected variants:
+[`KERNEL_NOTES.md`](KERNEL_NOTES.md).
+
+The probe ceiling on this card is **390–392 GB/s**. Before these changes, in-graph mat-vec bandwidth was
+Q1_0 **57**, IQ2_XXS 89, Q2_0 202, Q4_0 ~240, Q4_K 258–276, Q6_K ~286 GB/s, so the 1- and 2-bit formats
+were the furthest from it.
+
+| Change | Off switch | Model, decode tok/s | Before | After | Correctness |
+|---|---|---|---:|---:|---|
+| Q1_0 integer-dot mat-vec (upstream had none) | `GGML_VK_DISABLE_Q1_0_MMVQ` | Bonsai 8B Q1_0 | 44.8 | **106.4** (2.37×) | test-backend-ops 140/140; PPL 12.4121 → 12.3968 (−0.12%) |
+| Q2_0 lane-per-block integer-dot mat-vec | `GGML_VK_DISABLE_Q2_0_MMVQ_T` | Ternary Bonsai 27B | 21.0 | **28.8** (+37%) | 140/140; PPL 10.1590 → 10.1552 (−0.04%) |
+| Q4_0 lane-per-block integer-dot mat-vec | `GGML_VK_DISABLE_Q4_0_MMVQ_T` | Gemma 4 12B QAT | 25.7 | **34.75** (+35%) | 176/176; **perplexity gate not met**, see below |
+| FA split_k ×4 for a quantized KV cache | `GGML_VK_DISABLE_FA_QSPLIT` | OLMoE, q8 KV, d16384 | 86.5 | 95.6 (+4–13%) | FLASH_ATTN_EXT 5332/5332; PPL +0.047% |
+
+Bonsai 8B and 27B rows are my own re-check on one binary, cooled to 65 °C, order off/on/on/off, `-r 2`,
+perplexity at `-c 512 -ub 1 --chunks 4` (`-ub 1` so the decode kernels run). Gemma and the FA row are
+the agent's (`-r 3`, interleaved). `MUL_MAT,MUL_MAT_ID` passes 3214/3214 overall. None of the four
+touches IQ2_XXS or the standard activation quantizer.
+
+- **Gemma's gate.** Gemma 4 IT sits at PPL ~285 on wikitext and moves a lot between code paths: float
+  path 284.83, upstream integer-dot 287.14 (+0.81%), new kernel 280.90 (−1.38%). Against the
+  float-path logits the new kernel is *closer* than upstream (mean KL 0.101 vs 0.156, same top token
+  90.9% vs 89.5%), but the 0.1% gate as written is not met by either integer-dot path.
+- **The FA change is an op win, not an end-to-end one.** Isolated, the OLMoE-shaped q8 case at kv 16384
+  drops 382 → 278 µs (−27%). End to end, cooled with the new fans, 16k decode is already 84–94 tok/s
+  rather than the old 60, and the change adds only 4–13% there and nothing at 8k. FA still reads the
+  q8 cache at ~177 GB/s at 16k (6.5 ms of ~13.6 ms per token against a 2.97 ms floor at 390 GB/s), so
+  that kernel is the remaining 16k lever.
+- **Not started:** IQ2_XXS / IQ3_XXS mat-vec (89 GB/s, ~55% of GPU time on the 24B), a Q4_K rewrite
+  (≤20% headroom), the non-FA `p021_mr` port.
+- **Correction to earlier text:** Q2_0 is *not* without an integer-dot kernel on RADV; upstream already
+  uses one for k ≥ 2048 on AMD, at ~200 GB/s. The new one reaches 333–373 GB/s.
 
 ## MTP / speculative decode: +28% when the model is VRAM-resident
 
