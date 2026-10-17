@@ -66,7 +66,8 @@ mat-vec / mat-vec-id ops per token; logger inserts a drain per op so small ops a
 
 So Q4_K/Q5_K/Q6_K are already at 65-75% of the ceiling in-graph (the macOS "Q4_K is
 dequant-bound at ~190" does not hold on RADV: 12288x4096 Q4_K runs at 276 GB/s in-graph), and the
-big gaps were Q1_0 (15%), IQ2_XXS (23%), Q2_0 (52%) and Q4_0 (60%).
+big gaps were Q1_0 (15%), IQ2_XXS (23%), Q2_0 (52%) and Q4_0 (60%). Of those only IQ2_XXS is still
+open; section 8.1 re-measures it (and the rest of its family) per op.
 
 Note: test-backend-ops `perf` numbers run 15-30% *below* the same shape in-graph on this card, and
 some shapes are pathologically slow there on random runs (e.g. q2_0/q1_0 m=1024 k=5120 at 330-400 us
@@ -80,8 +81,9 @@ not move during those runs. Use perf mode for relative A/B only and confirm in-g
 3. **Q4_0 mat-vec** (Gemma QAT): ~240 GB/s, 81% of GPU time. Potential ~+25%. Done.
 4. **FA decode with q8_0 KV at depth**: OLMoE 16k, FLASH_ATTN_EXT 409 us/layer for 72.4 MB =
    177 GB/s, 48% of GPU time. Done (isolated win, end-to-end marginal).
-5. IQ2_XXS/IQ3_XXS (LFM2.5-24B): 89-122 GB/s, ~55% of GPU time; no MMVQ for these types. Not
-   started (time).
+5. IQ2/IQ3 family (LFM2.5-24B, Qwen3.6-35B): 71-124 GB/s, **60.7% of the 24B's GPU time**, no
+   int8 path for these types. Not started (time). Re-measured as section 8.1, which also corrects
+   the type list - the 35B runs mostly on IQ2_S and IQ3_S, not IQ3_XXS.
 6. Q4_K/Q5_K/Q6_K: 230-290 GB/s; <=20% left on the kernels. Not worth it now.
 7. Non-FA p021_mr/nc_mr port: deprioritised; FA + q8 KV is the depth path on RADV and the
    heads-first half already removed the collapse.
@@ -256,3 +258,110 @@ Every claim reproduces inside this machine's noise. The 27B's *off* arm reading 
 also confirms the fan/kernel split in section 3.2: with the fans fixed and the kernel disabled the 27B
 is already at ~20, so the fans are worth ~18.3 -> ~20 and the kernel the rest. The `+-` figures are
 llama-bench's within-process values and do not cover run-to-run drift.
+
+## 8. What is left, measured (2026-10-16, later still)
+
+A fresh hunt for kernel headroom after sections 3-4, on the same `66ee501` build. Two per-op
+profiles with `GGML_VK_PERF_LOGGER=1`, reduced per token by [`../profile_ops.py`](../profile_ops.py)
+into `data/profile_ops_24b.csv` and `data/profile_ops_35b.csv`:
+
+```
+GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1 GGML_VK_PERF_LOGGER=1 \
+  llama-bench -m <model> -ngl 99 -fa 0 -p 0 -n 128 -b 512 -ub 512 -t 2 -r 1 [--ncmoe 20]
+```
+
+The logger drains the queue after every op to read its timestamps, so a logged run is far slower
+than an unlogged one (24B 81.0 vs 101.0 tok/s; 35B 4.31 vs ~10.1, because the drain destroys the
+CPU/GPU overlap) and the GB/s below are floors, not throughput. Use them to rank ops, not to quote.
+
+### 8.1 The IQ2/IQ3 family is the last type family with no int8 mat-vec - and the 35B is full of it
+
+Section 2's item 5 named IQ2_XXS and IQ3_XXS. Read out of the GGUFs, the gap is the whole IQ2/IQ3
+family, and the 35B - the model that matters most here - is dominated by two members it did not name:
+
+| model | biggest types (share of file) | gets the int8 mat-vec path? |
+|---|---|---|
+| Qwen3.6-35B-A3B UD-IQ3_XXS | IQ2_S 47.7%, IQ3_S 32.0%, Q6_K 14.1%, IQ4_XS 3.0% | IQ2_S/IQ3_S **no**; Q6_K/IQ4_XS yes |
+| LFM2.5-24B-A2B UD-IQ2_XXS | IQ2_XXS 51.8%, IQ3_XXS 37.2%, IQ2_S 3.5%, IQ4_XS 2.9% | IQ2_XXS/IQ3_XXS/IQ2_S **no** |
+| every other model here | Q4_K/Q5_K/Q6_K, Q4_0, Q2_0, Q1_0, MXFP4, f16 | yes |
+
+The `b_type == Q8_1` switch in `ggml_vk_get_dequantize_mul_mat_vec` admits exactly Q2_0, Q4_0,
+Q4_1, Q5_0, Q5_1, Q8_0, MXFP4, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M and IQ4_XS; every other
+type falls through to `return nullptr` and runs the *float* `mul_mat_vec_<type>` shader instead.
+The five IQ2/IQ3 types are the only ones holding a float mat-vec shader that are absent from that
+list, and `mul_mat_vecq_funcs.glsl` has no `mmvq_dot_product` for them (IQ1_S/IQ1_M/IQ4_XS do have
+one). Nothing vendor-gated about it - the omission is the same everywhere.
+
+Those ops are **60.7% of the 24B's GPU time**, at a third to a half of what the int8 types reach:
+
+| op (24B, per token) | us | share | GB/s |
+|---|---:|---:|---:|
+| MUL_MAT_ID_VEC iq2_xxs m=1536 n=4 k=2048 n_expert=64 | 2503 | 26.2% | 93.3 |
+| MUL_MAT_ID_VEC iq3_xxs m=2048 n=4 k=1536 n_expert=64 | 1422 | 14.9% | 122.0 |
+| MUL_MAT_VEC iq2_xxs m=6144 n=1 k=2048 | 1052 | 11.0% | 92.5 |
+| MUL_MAT_VEC iq2_xxs m=2048 n=1 k=2048 | 454 | 4.7% | 71.5 |
+| MUL_MAT_ID_VEC iq2_s m=1536 n=4 k=2048 n_expert=64 | 158 | 1.7% | 101.9 |
+| *same run, same file, int8 path:* | | | |
+| MUL_MAT_VEC q4_K m=128000 n=1 k=2048 (lm_head) | 489 | 5.1% | **301.8** |
+| MUL_MAT_VEC q5_K m=11776 n=1 k=2048 | 318 | 3.3% | **208.4** |
+| MUL_MAT_VEC q5_K m=2048 n=1 k=2048 | 175 | 1.8% | **164.4** |
+| MUL_MAT_ADD MUL_MAT_VEC q6_K m=2048 n=1 k=11776 | 154 | 1.6% | **257.6** |
+| MUL_MAT_ID_VEC iq4_xs m=2048 n=4 k=1536 (has a kernel, but k<2048 gates it off) | 88 | 0.9% | 152.2 |
+
+At the one shape where a float IQ type and an int8 type can be compared directly (m=2048 n=1
+k=2048) the float path runs at **71.5 GB/s** and the int8 path at **164.4 GB/s**. IQ2_XXS reads
+0.258 B/weight against Q5_K's 0.688, so pulling IQ2/IQ3 up to the int8 rate would take the 24B's
+5.59 ms of IQ2/IQ3 down to ~2.4 ms - about **+45% decode** (101 -> ~145 tok/s).
+
+Caveat, stated because the estimate rests on it: these ops run at 640-735 GFLOPS, ~10% of this
+card's fp32 peak (2560 SP at ~1.3 GHz), so neither FMA throughput nor float issue is the wall -
+the cost is the dequant itself (2 KiB codebook gather plus sign/parity/sub-scale unpacking). An
+int8 formulation drops the float math and lets `dotPacked4x8EXT` fold 4 MACs into one instruction,
+but it still performs the same gather, so if the gather is the wall the win is under 2.3x. One
+prototype type settles it; the 24B is the model to settle it on.
+
+Effort: high but mechanical, and both idioms are already in-tree - IQ1_S shows how to feed a
+GPU-side codebook into `dotPacked4x8EXT` (`repack8` + `iq1s_grid_gpu` + a delta that cancels the
+grid's bias), IQ4_XS the signed-int8 path (`iq4nl_to_i8x8`), and ggml-cuda's `vec_dot_iq2_xxs_q8_1`
+and friends are the reference for the sign/parity and sub-scale bit layouts. Five types x ~4 shader
+sites each.
+
+For the 35B this is *not* the prize. At the protocol's `-t 2` the whole GPU holds 36.2 ms of a
+~232 ms logged step, the rest being the CPU's offloaded experts; the IQ2_S/IQ3_S ops are 5.65 ms of
+that 36.2 ms, so even doubled they are worth ~3% of the step, and nothing at all while the CPU stays
+the critical path. Raising the thread count changes that balance and would want its own measurement.
+
+### 8.2 Elementwise/norm glue: 18.8% (24B) and 29.9% (35B) of GPU time, at the barrier floor
+
+Not a mat-vec problem and not one kernel's fault. On the 24B, 1727 us of 9206 us is ADD/MUL/GLU/
+CONCAT/CONT/CPY/GET_ROWS/RMS_NORM/SET_ROWS/SOFT_MAX/SSM_CONV/TOPK_MOE across ~490 dispatches of
+3-5 us - i.e. at the 3.2 us dispatch+barrier floor of section 1. The 35B is worse (10831 us of
+36177 us) with GET_ROWS 1782 us (7.9%), GATED_DELTA_NET 1392, CPY 1142 and
+TOPK_MOE_EARLY_SOFTMAX_NORM 1039 the big four. Reaching it needs more operator fusion (the backend
+already fuses MULTI_ADD / MUL_MAT_ADD / RMS_NORM_MUL_ROPE / RMS_NORM_MUL_ROPE_VIEW_SET_ROWS /
+TOPK_MOE_*), not a faster kernel for one op. Recorded so it is not mistaken for kernel headroom.
+
+### 8.3 The rest is tuned
+
+Q4_K/Q5_K/Q6_K read 164-302 GB/s at the shapes the 24B uses and 268-303 in-graph on Ornith; Q4_0,
+Q2_0, Q1_0, MXFP4 and f16 have the kernels from sections 3.1-3.3. What is left there is per-shape and
+worth a few percent end to end. The one outlier is the 35B's f32 `MUL_MAT_VEC`s (m=1/32/256, k=2048:
+530/785/868 us at 0.6-97 GB/s) - those are latency-bound, not bandwidth-bound (m=1 k=2048 is 8 KiB of
+weights per call), so no kernel reaches them.
+
+### 8.4 Checked and empty
+
+- All 43 `GGML_VK_*` knobs in this build were listed and compared against section 4 plus group E of
+  `../post_switch_queue.sh`. Nothing untested with a plausible win: `DISABLE_MULTI_ADD`,
+  `DISABLE_DESCRIPTOR_REUSE`, `DISABLE_ASYNC`, `SERIALIZE_SUBMISSIONS`, `MAX_NODES_PER_SUBMIT`,
+  `ASYNC_USE_TRANSFER_QUEUE`, `ALLOW_GRAPHICS_QUEUE`, `SUBALLOCATION_BLOCK_SIZE`,
+  `PREFER_HOST_MEMORY`, `DISABLE_DOT2`, `FORCE_MAX_ALLOCATION_SIZE` are allocation or queueing
+  knobs, and group E already took the two that paid (`ENABLE_MEMORY_PRIORITY`, `FORCE_MMVQ`).
+- The backend never sets `robustBufferAccess`, so there is no bounds-check work in the shaders to
+  remove.
+- coopmat/coopmat2 are unreachable here: RDNA1 reports `matrix cores: none`, so the `KHR_coopmat`
+  paths are not the explanation for any remaining gap.
+- `test-backend-ops -o MUL_MAT,MUL_MAT_ID -b Vulkan0` on `66ee501` reports **3214/3214 tests
+  passed** (0 failures, 596 "not supported" type/op combinations skipped), which re-checks the four
+  new kernels against the CPU reference rather than against their own output.
+

@@ -14,6 +14,7 @@ the 27B's `-ub`) are worth re-measuring; see `../post_switch_queue.sh`.
 
 | File | Produced by | Backs |
 |---|---|---|
+| `profile_ops_24b.csv`, `profile_ops_35b.csv` | `GGML_VK_PERF_LOGGER=1 llama-bench ... -p 0 -n 128`, reduced by `../profile_ops.py` | The per-token op tables of `../KERNEL_NOTES.md` section 8: which types have no int8 mat-vec, and how much of each model's GPU time the elementwise glue holds. Columns are per token, averaged over the log's 129 steps. |
 | `suite_r1.csv` | the suite protocol (`-ngl 99 -fa 0 -p 512 -n 128 -b 512 -ub 512 -t 2`), r=1 | The OLMoE / LFM2.5-8B / Ornith rows of the Linux side of the speed chart |
 | `suite_r3.csv` | same, `-r 3` | The thermal-instability note: OLMoE reads 1341 ± 230 because `-r 3` back-to-back soaks the card |
 | `p021_ab.csv` | `GGML_VK_DISABLE_P021_MR` A/B, OLMoE decode at depth | The `linux` (upstream) and `linux_fix` (heads-first) series of `linux-context-crash.svg`; the 2.2–3.0× gain |
@@ -70,6 +71,14 @@ the 27B's `-ub`) are worth re-measuring; see `../post_switch_queue.sh`.
   Q1_0 / Q2_0 / Q4_0 A/Bs and the LFM2.5-24B protocol row (numbers, command and per-arm values) is
   section 7 of [`../KERNEL_NOTES.md`](../KERNEL_NOTES.md); it was run by hand rather than by a script
   in this directory, and did not sample VRAM or temperature, so it has no CSV of its own.
+- **The `profile_ops_*.csv` GB/s columns are floors, not throughput.** `GGML_VK_PERF_LOGGER=1` drains
+  the queue after every op to read its timestamps, so the same 24B row reads 81.0 tok/s logged and
+  101.0 unlogged, and the 35B 4.31 against ~10.1 (there the drain also destroys the CPU/GPU overlap
+  that hides most of the GPU work). The per-op *shares* and the ranking of one type against another
+  inside one run survive that; the absolute milliseconds and GB/s do not. The 35B's log is also ~21
+  graph submits per decode step rather than one, because the scheduler splits the graph at each
+  CPU-offloaded MoE layer - `../profile_ops.py` divides by the number of steps (blocks holding an
+  lm_head-sized op), not by the number of blocks, so both shapes read out per token.
 - **`± 0.00` inside one run is not an error bar.** Across processes the same 35B config has read
   pp512 36–128 and tg64 6.2–11.2. Re-run anything ≥10% interleaved, and check the live
   `mem_info_vram_used` before trusting a placement result.
