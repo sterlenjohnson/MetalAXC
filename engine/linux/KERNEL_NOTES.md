@@ -238,3 +238,21 @@ export GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1
 GGML_VK_DISABLE_Q2_0_MMVQ_T=1 ./build-vulkan/bin/test-backend-ops perf ...   # baseline
 llama-bench -m ~/models/Ternary-Bonsai-27B-Q2_g64.gguf -ngl 99 -fa 0 -t 2 -p 512 -n 128 -ub 256 -r 3
 ```
+
+## 7. Independent re-check (2026-10-16, later the same evening)
+
+A second pass on the same RDNA1 build (`66ee501`), protocol flags
+`-ngl 99 -fa 0 -p 512 -n 128 -b 512 -ub 512 -t 2 -r 3 -dev Vulkan0`, cooled to <= 60 C before each
+run, one run per arm, `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1`:
+
+| arm | kernel off | kernel on | this document |
+|---|---:|---:|---|
+| Bonsai 8B Q1_0 (`GGML_VK_DISABLE_Q1_0_MMVQ`) | 44.99 +- 0.23 | 105.19 +- 1.08 | 42.2 -> 103.9 (2.46x) |
+| Ternary Bonsai 27B Q2_0 (`GGML_VK_DISABLE_Q2_0_MMVQ_T`) | 20.05 +- 0.57 | 27.75 +- 0.54 | 19.25 -> 26.1 (+36%) |
+| Gemma 4 12B QAT (`GGML_VK_DISABLE_Q4_0_MMVQ_T`) | 26.50 +- 0.50 | 36.15 +- 0.31 | 25.7 -> 34.75 (+35%) |
+| LFM2.5-24B IQ2_XXS (no kernel here touches it) | - | 619.5 / 101.0 | 613.1 604.4 604.5 / 100.6 100.9 101.0 |
+
+Every claim reproduces inside this machine's noise. The 27B's *off* arm reading ~20 rather than 18.3
+also confirms the fan/kernel split in section 3.2: with the fans fixed and the kernel disabled the 27B
+is already at ~20, so the fans are worth ~18.3 -> ~20 and the kernel the rest. The `+-` figures are
+llama-bench's within-process values and do not cover run-to-run drift.

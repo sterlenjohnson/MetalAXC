@@ -66,6 +66,10 @@ the 27B's `-ub`) are worth re-measuring; see `../post_switch_queue.sh`.
 - **`llama-bench` resets the cache between phases**, so `-p 512 -n 128` is depth-0 decode. Only
   `-d DEPTH` measures depth, and it is labelled `tg64 @ d512` — a `tg[0-9]+` pattern misses it, which
   is what produced the original bogus `FIT-FAIL` column.
+- **The 2026-10-16 kernel re-check is in prose, not here.** The independent second pass over the
+  Q1_0 / Q2_0 / Q4_0 A/Bs and the LFM2.5-24B protocol row (numbers, command and per-arm values) is
+  section 7 of [`../KERNEL_NOTES.md`](../KERNEL_NOTES.md); it was run by hand rather than by a script
+  in this directory, and did not sample VRAM or temperature, so it has no CSV of its own.
 - **`± 0.00` inside one run is not an error bar.** Across processes the same 35B config has read
   pp512 36–128 and tg64 6.2–11.2. Re-run anything ≥10% interleaved, and check the live
   `mem_info_vram_used` before trusting a placement result.
