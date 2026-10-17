@@ -90,7 +90,7 @@ Correctness gate (`ppl_check.sh`: wikitext-2, ctx 512, `-fa 0`, within 1.5% of m
 `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1` it reads **14.2121 — 0.10% from macOS, inside the gate**;
 `GGML_VK_DISABLE_MMVQ=1` is bit-identical to the default (14.4496), so MMVQ is not involved. Both
 figures are deterministic across repeats, so this is a real numerical difference, and RADV is the only
-one of the two stacks taking a hardware integer-dot path here. Practical reading: the fast 411 tok/s
+one of the two stacks taking a hardware integer-dot path here. Practical reading: the fast 609 tok/s
 24B prefill is bought with about 1.6% of perplexity on this one IQ2_XXS model. No other model's gate
 moves.
 
@@ -110,9 +110,9 @@ the 24B row at 3 chunks, where the whole 1.57% is accounted for.
 `-r 3` back-to-back is thermally unstable on this laptop (GPU 87–98 °C, sclk sags 1126 → ~920), so r=3
 means sit well below the r=1 table (e.g. OLMoE 1341 ± 231 / 134.8 ± 16.2). Cool between reps.
 
-**This contradicts the reviewer note below:** Linux gets the 24B to **411 tok/s** where macOS got 165,
+**This contradicts the reviewer note below:** Linux gets the 24B to **609 tok/s** where macOS got 165,
 because RADV reports hardware int-dot (`int dot: 1`) and so takes the integer-dot kernels — MMQ for
-batched prefill, MMVQ for single-token decode — with no MoltenVK patches. Judge the 24B against 411,
+batched prefill, MMVQ for single-token decode — with no MoltenVK patches. Judge the 24B against 609,
 not 60. The same hardware path is what shifts its perplexity by 1.6% (above); disabling MMVQ alone
 changes neither the speed nor the perplexity, so the difference lives in the batched matmul path.
 
@@ -294,9 +294,12 @@ to `OTHER` — the banner confirms `uma: 1 | int dot: 0 | matrix cores: none` (n
 
 | Model | Linux pp512 | Linux tg128 | macOS pp512 | macOS tg128 |
 |---|---:|---:|---:|---:|
-| Gemma 4 12B IT QAT (UD-Q4_K_XL) | **313.26** | **25.74** | 10.64 | 17.76 |
-| Bonsai 8B Q1_0 | **333.94** | **43.03** | 16.33 | 39.09 |
-| Ternary Bonsai 27B Q2_0 (**g64** pack) | **123.7** | **28.6** | 4.00 | 10.58 |
+| Gemma 4 12B IT QAT (UD-Q4_K_XL) | **313.26** | **34.75** *(25.74 before the Q4_0 kernel)* | 10.64 | 17.76 |
+| Bonsai 8B Q1_0 | **333.94** | **106.4** *(43.03 before the Q1_0 kernel)* | 16.33 | 39.09 |
+| Ternary Bonsai 27B Q2_0 (**g64** pack) | **123.7** | **28.6** *(~21 before the Q2_0 kernel)* | 4.00 | 10.58 |
+
+All three beat macOS on decode as well as prefill. The decode values are the post-kernel ones (see
+"RDNA1 decode kernels" below); the bracketed ones are the same models before those kernels.
 
 - The Prism-era trick `--no-host -ot token_embd.weight=Vulkan0` is **not** a win here: with the
   (required) `--no-host 1` form, Gemma prefill *halved* (313 → 135). The placement fix already puts
@@ -329,8 +332,9 @@ to `OTHER` — the banner confirms `uma: 1 | int dot: 0 | matrix cores: none` (n
   4 KV heads × 256 × 2 × 2 B).
 - **Coherence checked** before trusting any of it: a single-shot `llama-cli --temp 0 -n 40` run
   answered the prompt in plain English and matched the bench at `Generation: 19.5 t/s`. Q2_0's RADV
-  decode uses no integer-dot kernel (the same caveat as macOS's Q2_0 tile), so a coherent result is
-  the check that matters.
+  decode was assumed to use no integer-dot kernel (the same caveat as macOS's Q2_0 tile); that
+  assumption turned out to be wrong (see "RDNA1 decode kernels" below), so a coherent result is the
+  check that matters.
 
 ## RDNA1 decode kernels (2026-10-16)
 
@@ -588,7 +592,7 @@ source ./gpu_sysfs.sh && find_amd_gpu && echo "$(( $(cat "$GPU_DEV/mem_info_vram
 ## Reviewer notes (an independent read of these scripts, untested on hardware)
 
 - **Memory clock and watts are not like-for-like.** macOS `Memory Clock(MHz)` is the HBM2 data rate (1380-1512 under load); Linux `freq2_input` most likely reports the memory clock itself, about half that. macOS board watts come from the driver's `PerformanceStatistics`; Linux `power1_average` is the SMU's socket power. Compare trends, not absolute watts.
-- **[CORRECTED — this prediction was wrong.]** The 24B prefill *did not* regress on Linux. It measured **411 tok/s** (macOS 165), because RADV reports hardware int-dot (`int dot: 1`) and takes the MMVQ path without needing the MoltenVK patches. Judge LFM2.5-24B prefill against **411**, not 60 or 165. (Its perplexity is the one number still over the gate — 1.57%.)
+- **[CORRECTED — this prediction was wrong.]** The 24B prefill *did not* regress on Linux. It measured **609 tok/s** cooled (macOS 165, first pass 411), because RADV reports hardware int-dot (`int dot: 1`) and takes the MMVQ and MMQ paths without needing the MoltenVK patches. Judge LFM2.5-24B prefill against **609**, not 60 or 165. (Its perplexity was the one number over the gate — 1.57% as first measured; read at the reference 3 chunks with the integer-dot path off it is 14.2121, 0.10% from macOS and inside the gate.)
 - **Pin the commit.** `LLAMA_REF=<sha> ./setup_fedora.sh` checks out a fixed llama.cpp; record the one you used.
 - **Fans.** On T2 Macs the fans are driven through `APP0001:00/fan*_output`, not amdgpu (`fan1_input` under amdgpu reads 0). **`t2fanrd` does not see this GPU:** it reads the GPU temperature from `card0`, which here is a USB display device (the Radeon is `card2`), so the fans follow only the CPU and the GPU soaked at 95–98 °C. `fan/install.sh` (run with sudo) replaces it with `t2fan-gpu`, which drives both fans from max(CPU package, GPU edge, GPU junction − 10) on a 55–85 °C linear curve, rises at once and falls gradually. Set `MODE=full` in `/etc/t2fan-gpu.conf` for benchmarks; `install.sh --uninstall` restores t2fanrd. Installed 2026-10-16 15:19, so runs before that were made with CPU-only fan control.
 - **power1_cap behaviour.** Expect lowering the cap to work and raising it above the default to be refused unless `amdgpu.ppfeaturemask` enables overdrive. It does not survive a reboot.

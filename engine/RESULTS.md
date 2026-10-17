@@ -1302,7 +1302,7 @@ Perplexity is identical both ways (OLMoE 9.1320), so this is pure placement, not
 | Ornith 1.0 9B Q4_K_M | **370–386** | 55 | **34.5–37.0** | ~30 |
 
 Prefill **3.7–7×**, decode **1.2–2.7×** (the 24B's first-pass 411 / 38.5 re-reads 609 / 100.6 cooled with the fans fixed). The 24B prefill corrects the earlier "judge it against 60"
-note: RADV reports hardware int-dot (`int dot: 1`) and gets the MMVQ path unpatched, so 411 is the
+note: RADV reports hardware int-dot (`int dot: 1`) and gets the MMVQ path unpatched, so 609 is the
 real figure. `-r 3` back-to-back is thermally unstable here (GPU 87–98 °C, sclk 1126 → ~920), so
 repeat runs read lower (OLMoE 1341 ± 231 / 134.8 ± 16.2) — cool between reps.
 
@@ -1313,7 +1313,7 @@ LFM2.5-8B 25.6186 (25.5055, 0.44%). **LFM2.5-24B IQ2_XXS 14.4496 vs 14.2268 (+1.
 it is the integer-dot path.** With `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1` the 24B reads **14.2121,
 0.10% from macOS and inside the gate**; `GGML_VK_DISABLE_MMVQ=1` is bit-identical to the default, so
 MMVQ is not involved, and both values are deterministic across repeats. RADV is the only one of the two
-stacks taking a hardware integer-dot path here, so it is that kernel on IQ2_XXS: the fast 411 tok/s
+stacks taking a hardware integer-dot path here, so it is that kernel on IQ2_XXS: the fast 609 tok/s
 24B prefill costs ~1.6% of perplexity on this one model, and no other gate moves.
 
 **Perplexity is only comparable at the same `--chunks`, and that is what hid the answer.** With model
@@ -1408,17 +1408,25 @@ on Linux (~34× macOS) only because macOS capped it at 1527 MiB while Linux give
 system RAM. `-ts` needs **slash** separators. The expert cache reproduces macOS's net loss:
 `--cpu-moe` 14.84 tok/s → `--cpu-moe --moe-cache-mib 3072` **10.06** (−32% decode, −61% prefill).
 
+**Post-switch re-sweep:** once the desktop was moved off the dGPU (idle VRAM 91 MiB rather than
+~1.4 GB) the sweep was re-run: the optimum is still `--n-cpu-moe` **18–20**, and at 20 the same config
+reads **11.75** tok/s through `llama-bench` (**~10.1** through `llama-cli`) against the 9.50 above. The
+freed ~1 GB buys about one more resident layer, not four — the compute buffers grow with the batch.
+Raw rows: `linux/data/post_switch_results.csv` (test A).
+
 ### Gemma 4 and Bonsai
 
 | Model | Linux pp512 | Linux tg128 | macOS pp512 | macOS tg128 |
 |---|---:|---:|---:|---:|
-| Gemma 4 12B IT QAT (UD-Q4_K_XL) | **313.26** | **25.74** | 10.64 | 17.76 |
-| Bonsai 8B Q1_0 | **333.94** | **43.03** | 16.33 | 39.09 |
-| Ternary Bonsai 27B Q2_0 (**g64**) | **123.7** | **28.6** | 4.00 | 10.58 |
+| Gemma 4 12B IT QAT (UD-Q4_K_XL) | **313.26** | **34.75** *(25.74 before the Q4_0 kernel)* | 10.64 | 17.76 |
+| Bonsai 8B Q1_0 | **333.94** | **106.4** *(43.03 before the Q1_0 kernel)* | 16.33 | 39.09 |
+| Ternary Bonsai 27B Q2_0 (**g64**) | **123.7** | **28.6** *(~21 before the Q2_0 kernel)* | 4.00 | 10.58 |
 
-All three beat macOS on decode as well as prefill. The Prism-era `--no-host -ot token_embd.weight=Vulkan0`
-trick is **not** a win here (`--no-host 1` halved Gemma prefill, 313 → 135); the placement fix already
-keeps the embedding on the GPU.
+All three beat macOS on decode as well as prefill. The decode figures are the post-kernel ones (see
+"RDNA1 decode kernels" in [linux/README.md](linux/README.md)); the bracketed ones are the same models
+before those kernels. The Prism-era `--no-host -ot token_embd.weight=Vulkan0` trick is **not** a win
+here (`--no-host 1` halved Gemma prefill, 313 → 135); the placement fix already keeps the embedding on
+the GPU.
 
 **The 27B was never missing a kernel — it was the wrong pack.** Prism ships two ternary packs for the
 27B and they are not interchangeable: `Q2_0` averages **17 bytes** per 64 weights (one f16 scale per

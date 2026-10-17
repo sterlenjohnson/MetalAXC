@@ -184,7 +184,7 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
     <ul class="notes">
       <li><strong>Contexts past 32k.</strong> 64k and 128k fit tests across models and cache formats are running now.</li>
       <li><strong>The flash-attention kernel at 16k.</strong> It still reads the q8 cache at about 177 GB/s there: 6.5 ms of about 13.6 ms per token, against a 2.97 ms floor at 390 GB/s. A split_k change cut the isolated op by 27% but adds only 4–13% end to end, so most of that gap remains.</li>
-      <li><strong>Cooling.</strong> The GPU used to sit at 95–98 °C at 16k because <code>t2fanrd</code> read the wrong GPU (<code>card0</code> instead of <code>card2</code>), so the fans followed only the CPU. A GPU-aware controller, <code>t2fan-gpu</code>, has driven them since 16 Oct 15:19, and it is worth about 1.6× on decode where HBM2 bandwidth is the limit: the ternary 27B went from 18.3 to 28.6 tok/s at a peak edge of 84 °C. The rest of the numbers on this page still predate it.</li>
+      <li><strong>Cooling.</strong> The GPU used to sit at 95–98 °C at 16k because <code>t2fanrd</code> read the wrong GPU (<code>card0</code> instead of <code>card2</code>), so the fans followed only the CPU. A GPU-aware controller, <code>t2fan-gpu</code>, has driven them since 16 Oct 15:19, and it is worth about 15% on decode where HBM2 bandwidth is the limit: the ternary 27B went from 18.3 to ~21 tok/s at a peak edge of 84 °C (the rest of its climb to 28.8 is the new Q2_0 kernel, below). The rest of the numbers on this page still predate it.</li>
       <li><strong>A model with grouped-query or hybrid attention.</strong> OLMoE is the worst case. LFM2.5-8B holds 102.7 tok/s at 8k, and Qwen3.6-35B has a cache on only 10 of its 40 layers.</li>
       <li><strong>Not worth it: porting the rest of the macOS non-FA attention fix.</strong> It speeds up a path that still reads a cache twice the size of the q8 one.</li>
     </ul>
@@ -220,7 +220,7 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
         <tr><td><code>-t 16</code> (SMT on)</td><td class="n bad">4.01</td><td class="n">–</td><td class="n">halves decode</td></tr>
       </tbody>
     </table></div>
-    <p class="muted" style="font-size:13px">35B runs on this laptop vary 1.7× between identical runs from heat alone, so only the large effects above are safe to quote. These were tuned while the desktop held about 1.0–1.4 GB of VRAM. It now idles at <strong>91 MiB</strong>, so <code>--n-cpu-moe</code> should be re-swept.</p>
+    <p class="muted" style="font-size:13px">35B runs on this laptop vary 1.7× between identical runs from heat alone, so only the large effects above are safe to quote. These rows were tuned while the desktop held about 1.0–1.4 GB of VRAM. It now idles at <strong>91 MiB</strong> and the sweep has been re-run: the optimum is still <code>--n-cpu-moe</code> 18–20, and at 20 the same config reads <strong>11.75</strong> tok/s through <code>llama-bench</code> (<strong>~10.1</strong> through <code>llama-cli</code>) — the freed ~1 GB buys about one more resident layer, not four, because the compute buffers grow with the batch.</p>
   </section>
 
   <section>

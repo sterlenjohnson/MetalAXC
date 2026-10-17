@@ -44,11 +44,17 @@ the 27B's `-ub`) are worth re-measuring; see `../post_switch_queue.sh`.
   same 35B config reads ~10.1 tok/s through llama-cli and ~11.75 through llama-bench at
   `--n-cpu-moe 20`. Compare like with like; `draft_35b.csv` is all llama-cli, because
   `llama-bench` has no speculative-decoding path.
-- **The build commit is the binary's, not the tree's.** `llama-cli --version` reports the commit the
-  binaries were built from; `git -C ~/llama.cpp rev-parse HEAD` reports the tree's, which can be
-  ahead of a stale build. On 2026-10-16 the tree was at `66ee501` while every binary in `bin/` had
-  been built from its parent `fb6acf0`, and the kit's provenance line recorded `66ee501`. All rows
-  in this directory are `fb6acf0`. `llama_build_commit` in `../gpu_sysfs.sh` now asks the binary.
+- **The `llama_sha` column is the binary's own commit, and two of the shapes in it are local WIP
+  commits.** `common/build-info.cpp` is regenerated at every build, so `llama-cli --version` names the
+  tree the running binary was compiled from (that is what the kit records) — and it can name a commit
+  that was later rewritten or reset away. The kernel work sat on `vk-rdna1-kernels` as two such WIP
+  commits, `fb6acf0` (Q1_0 kernel only) and then `66ee501`; at 19:36 they were **reset away** and
+  re-committed as `90dde58` + `4652cdc`, which is what `patches/rdna1-decode-kernels.patch` exports.
+  `66ee501`'s content equals `90dde58` except for four removed tuning-aid env hooks
+  (`GGML_VK_{Q1_0_MMVQ,Q2_0T,Q4_0T}_ROWS`, `GGML_VK_EXP_DMMV_WG`), whose defaults are unchanged, so a
+  default-flag row measured on it is valid for the exported patch. Rows marked `66ee501` are that
+  RDNA1 build; only the three `B` (24B perplexity) rows are `fb6acf0`, and no kernel in the set
+  touches IQ2_XXS, so their values stand. `llama_build_commit` in `../gpu_sysfs.sh` asks the binary.
 - **`ctx_curve_linux.csv`'s `f16` decode column is upstream dispatch order.** That run predates the
   p021 patch in the build, so it shows the crash (18.4 t/s at 16k) rather than the fix (54.2). The
   chart uses `p021_ab.csv` for that series. Its `f16` **prefill** and **peak VRAM** columns are
