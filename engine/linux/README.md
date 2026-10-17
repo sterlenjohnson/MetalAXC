@@ -271,9 +271,27 @@ OLMoE decode at depth, `-p 0 -n 64 -d DEPTH -r 1`, one binary (p021 fix on), f16
   it at 1527 MiB while Linux gives it ~8 GB (shared system RAM).
 - Quirks: `-ts` takes **slash** separators (`999/1`); a comma is parsed by llama-bench as a *sweep*.
   `--cpu-moe` exists in llama-cli/llama-completion but **not** llama-bench (use `--n-cpu-moe <n_layer>`).
-- **Expert cache is net-negative here too.** `--moe-cache-mib` is present (upstream #29887) but is a
-  llama-cli/llama-completion flag only. `--cpu-moe` 14.84 tok/s → `--cpu-moe --moe-cache-mib 3072`
-  **10.06** (−32% decode, −61% prefill). macOS saw −44% on the same model. Skip it on this hardware.
+- **Expert cache is net-negative here too, and at 3072 MiB it kills the device.** `--moe-cache-mib` is
+  present (upstream #29887) but is a llama-cli/llama-completion flag only. `--cpu-moe` 14.84 tok/s →
+  `--cpu-moe --moe-cache-mib 3072` **10.06** (−32% decode, −61% prefill). macOS saw −44% on the same
+  model. Re-measured 2026-10-17 at `-t 8` (`moe_cache_35b.sh`, `data/moe_cache_35b.csv`): `--cpu-moe`
+  **10.1** → `+3072 MiB` **8.3** tok/s (−18% decode, −22% prefill on one rep), and then the next run
+  died `vk::Queue::submit: ErrorDeviceLost` while the kernel logged `amdgpu … Not enough memory for
+  command submission!` + `amdgpu_vm_validate() failed` — a 3 GiB arena exhausts amdgpu's VM on a
+  16 GB box. So the flag is not merely unprofitable at that size; retest at 512–1024 MiB if it is ever
+  revisited.
+- **But the expert path is not closed, and "skip it" was too strong.** All of the losses above are with
+  *default experts*, i.e. an mmap'd pageable source, which forces ggml-vulkan's `sync_staging`
+  fallback: a memcpy into a shared staging buffer plus a `ggml_vk_synchronize` **per upload call**, so
+  the CPU waits on the GPU every miss. `MOE_CACHE_REVIEW.md` (in flight) measures the other side of
+  that: with `--load-mode none` (host experts in a pinned `Vulkan_Host` buffer) uploads become true
+  async copies on the transfer queue, and the cache then **roughly doubles decode** over the best
+  static `--n-cpu-moe` (12.7 → 26–28 tok/s on the 35B). Pinned host experts are additionally capped by
+  the GTT limit (7.75 GiB), which is what the device-lost above is: `--cpu-moe` wants 11.5 GiB.
+  Treat this row as **open** until that review's upstream-binary check lands — and note its table was
+  taken at `-t 2`, which the thread curve below says is 64% off the CPU-side optimum, so the
+  cache-vs-no-cache comparison has not yet been made at the thread count that flatters the path the
+  cache replaces.
 
 ## Dense device placement, Gemma 4 and Bonsai
 
@@ -527,18 +545,32 @@ The protocol rows above use `-fa 0` with f16 KV for comparability with macOS. Fo
 
 FA plus a quantized cache also shrinks the KV, which is the same budget the expert layers come out of.
 
-### Threads: never SMT, and 2 is fine
+### Threads: 8 is the top of the curve, and the old table had it upside down
 
-`-t` matters less than expected because the offloaded expert matmuls are bandwidth-bound, not
-compute-bound — macOS measured the same thing (<5%). The one large effect is SMT:
+The table below was taken as one ascending pass — `-t 2` first, `-t 16` last, no cooldown — so every
+run started hotter than the last, which on a GPU that sags hard at 95 °C means the ordering is not
+evidence. Re-run interleaved with cooldown to ≤65 °C, 3 reps per setting (`threads_35b.sh`,
+`--n-cpu-moe 20 -fa 1`, q8 KV; all 9 runs inside a 3 °C start band):
 
-| `-t` | 2 | 4 | 6 | 8 | 12 | 16 |
-|---|---:|---:|---:|---:|---:|---:|
-| tg64 | **11.18** | 9.16 | 10.60 | 8.76 | 9.85 | **4.01** |
+| `-t` | 2 | 4 | 8 | 7 | 14 |
+|---|---:|---:|---:|---:|---:|
+| tg64, interleaved ×3 | 11.43 | 14.51 | **18.70** | 18.02 | 18.89 |
 
-`-t 16` (8 physical cores + SMT) **halves** decode — same failure mode as the dense 9B and as macOS.
-The t=2..12 spread is inside this machine's run-to-run noise (see below); treat any of 2–8 as
-equivalent except that 16 is not.
+The old ascending pass read 11.18 / 9.16 / 10.60 / 8.76 / 9.85 / **4.01** for 2 / 4 / 6 / 8 / 12 / 16:
+it had the curve inverted, and it flattered `-t 16`, which ran last and hottest.
+
+The curve is monotonic from 2 to 8 and its top is **8, not 2** — **+64%** over the protocol's `-t 2`,
+and the fast runs sat at the *hottest* starts, so that is a floor rather than a thermal artefact.
+
+Two probes above 8 buy nothing. `-t 7` (leave one physical core for the submission thread, the driver
+and the desktop) and `-t 14` (leave two SMT threads) both land inside the ±6% within-setting spread,
+and `-t 14`'s best single reading (20.15) is matched by `-t 8`'s (20.03). Leaving headroom free does
+not pay here: **8 stands.**
+
+The old reading — "`-t` matters less than expected because the offloaded expert matmuls are
+bandwidth-bound, not compute-bound" — does not hold in this config. At `--n-cpu-moe 20` those matmuls
+*are* the CPU backend's own work, so `-t` is on the critical path, and the machine's noise does not
+excuse a 64% monotone gap.
 
 ### Measurement quality on this laptop is poor, and that is itself the finding
 

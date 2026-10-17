@@ -19,6 +19,7 @@ PROMPT="${PROMPT:-Write a detailed, step-by-step explanation of how a modern CPU
 CTX="${CTX:-2048}"
 N="${N:-128}"
 NCM="${NCM:-20}"
+T="${T:-2}"
 OUT="${OUT:-$HOME/lin_work/mtp_35b.csv}"
 mkdir -p "$(dirname "$OUT")"
 [ -s "$OUT" ] || echo "model,n_cpu_moe,config,pp_tok_s,decode_tok_s,draft_n,note" > "$OUT"
@@ -29,7 +30,7 @@ run() { # label extra-args...
   local label="$1"; shift
   cool
   local raw="$HOME/lin_work/.mtp35_$label.raw"
-  timeout 3600 "$BIN" -m "$M" -ngl 99 -fa 1 -t 2 -b 512 -ub 512 --temp 0 \
+  timeout 3600 "$BIN" -m "$M" -ngl 99 -fa 1 -t "$T" -b 512 -ub 512 --temp 0 \
         --n-cpu-moe "$NCM" --perf -n "$N" -st -c "$CTX" -p "$PROMPT" "$@" > "$raw" 2>&1 </dev/null
   local pp tg note
   pp=$(grep -oE 'Prompt:[[:space:]]*[0-9.]+ t/s' "$raw" | tail -1 | grep -oE '[0-9.]+')

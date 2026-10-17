@@ -14,6 +14,10 @@ the 27B's `-ub`) are worth re-measuring; see `../post_switch_queue.sh`.
 
 | File | Produced by | Backs |
 |---|---|---|
+| `threads35_248.csv` | `../threads_35b.sh`, default `THREADS="2 4 8"` | The 35B thread curve, interleaved ×3 with cooldown: **11.43 / 14.51 / 18.70** tg64 at `-t 2 / 4 / 8`. Replaces the one-ascending-pass numbers behind the old "2 is fine" claim — see the caveat below. |
+| `threads35_7_8_14.csv` | `../threads_35b.sh` with `THREADS="8 7 14"` | The probes above `-t 8`: **18.70 / 18.02 / 18.89** — leaving a physical core (7) or two SMT threads (14) free buys nothing inside the ±6% within-setting spread. |
+| `moe_cache_35b.csv` | `../moe_cache_35b.sh` | The 2026-10-17 `--cpu-moe` vs `--cpu-moe --moe-cache-mib 3072` A/B at `-t 8`. Only the two `-t 8` rows are valid: the `-t 2` baseline died `vk::DeviceLostError`, kernel-side `amdgpu … Not enough memory for command submission!` + `amdgpu_vm_validate() failed`. |
+| `iq2xxs_ab.csv` | `../iq2xxs_ab.sh`, with `../patches/iq2xxs_mmvq_rejected.patch` applied | The IQ2_XXS int8 MMVQ dense-path A/B, 12 interleaved cooled runs: `-t 8` 97.82 ON vs 101.04 OFF, `-t 2` 98.73 vs 102.25 — a ~3% **loss** both ways. The prototype's MoE/`MUL_MAT_ID` half is still unmeasured. |
 | `profile_ops_24b.csv`, `profile_ops_35b.csv` | `GGML_VK_PERF_LOGGER=1 llama-bench ... -p 0 -n 128`, reduced by `../profile_ops.py` | The per-token op tables of `../KERNEL_NOTES.md` section 8: which types have no int8 mat-vec, and how much of each model's GPU time the elementwise glue holds. Columns are per token, averaged over the log's 129 steps. |
 | `suite_r1.csv` | the suite protocol (`-ngl 99 -fa 0 -p 512 -n 128 -b 512 -ub 512 -t 2`), r=1 | The OLMoE / LFM2.5-8B / Ornith rows of the Linux side of the speed chart |
 | `suite_r3.csv` | same, `-r 3` | The thermal-instability note: OLMoE reads 1341 ± 230 because `-r 3` back-to-back soaks the card |
@@ -23,7 +27,7 @@ the 27B's `-ub`) are worth re-measuring; see `../post_switch_queue.sh`.
 | `ctx_curve_linux.csv` | `../ctx_curve_linux.sh` | `CTX_PREFILL` and `CTX_VRAM` in `../plot_linux_vs_macos.py` — the prefill-vs-depth panel and the 16k fit analysis |
 | `ctx_sweep_linux.sh` output (`ctx_sweep_linux.csv`) | `../ctx_sweep_linux.sh` | The 16k/32k `FIT-FAIL` rows and the parser-bug story |
 | `fa_curve_linux.csv` | `../fa_curve.sh` | The FA-at-depth table in `../README.md` and the FA series of the context chart |
-| `moe35_sweep.csv` | `../threads_35b.sh`, `../moe_place_35b.sh` | The 35B thread row (SMT halves decode) and the expert-placement rows |
+| `moe35_sweep.csv` | `../moe_place_35b.sh`, and `../threads_35b.sh` as it stood then | The expert-placement rows, plus the 35B thread row from the one-ascending-pass attempt. That thread row is **superseded** by `threads35_248.csv` and `threads35_7_8_14.csv` — the pass had the curve inverted. |
 | `mtp_test.csv` | `../mtp_test.sh` | The Qwen3.5-4B MTP result (+28%) in `../README.md` |
 | `mtp_35b.csv` | `../mtp_35b.sh` | The 35B MTP loss (−25% to −34%) |
 | `bonsai27.csv`, `bonsai27_fit.csv` | `../bonsai27.sh`, `../bonsai27_fit.sh` | The Ternary Bonsai 27B result and the `-ub`/`-ngl` fit sweep |
@@ -32,6 +36,16 @@ the 27B's `-ub`) are worth re-measuring; see `../post_switch_queue.sh`.
 
 ## Caveats that are easy to get wrong
 
+- **The 35B thread curve was inverted by thermal ordering until 2026-10-17.** Read as a sequence,
+  the old pass had `-t 2` fastest and SMT catastrophic; interleaved with cooldown the curve is
+  monotonic *up* to `-t 8` (+64% over `-t 2`) and `-t 7` / `-t 14` are indistinguishable from it.
+  `-t 16` is the one row that ordering *flattered* (it ran last, hottest), so its 4.01 is plausibly
+  optimistic — and it is still the only un-re-run row of the set.
+- **GPU access on this box is arbitrated by an `flock`.** A second session (a context-length study
+  in `llama.cpp-ctx/`) benchmarks the same GPU and holds
+  `/tmp/claude-1000/-home-sterl-Projects-intel-mac-llama/65e22639-…/scratchpad/gpu.lock` for the
+  length of its queue. The first `moe_cache_35b.csv` attempt overlapped it for one row, which is why
+  that file has only two valid rows. Run benchmarks under `flock <gpu.lock> -c '…'`.
 - **Perplexity rows are only comparable at the same `--chunks`.** With model and flags fixed,
   OLMoE reads 9.1320 / 9.4726 / 11.3518 at 3 / 8 / 20 chunks — so a 20-chunk run cannot be
   checked against the 3- and 6-chunk macOS references in `../ppl_check.sh`. It also dilutes real

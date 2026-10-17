@@ -4,6 +4,11 @@
 # The first pass ran t=2 then t=4 then t=6 then t=8 back-to-back and looked monotonic (11.18, 9.16,
 # 10.60, 8.76). But each run is hotter than the last and this GPU sags hard at 95 C, so that ordering
 # is not evidence. This interleaves the configurations across repetitions and waits for cooldown.
+#
+# Outcome (REPS=3, cooled): t=2 11.43, t=4 14.51, t=8 18.70 tg64 t/s -- monotonic with a +64% top, and
+# the fast runs sat at the *hottest* starts, so the first pass above has the sign inverted. The default
+# list is kept at 2/4/8 so the original rows stay reproducible; pass THREADS="8 7 14" to probe above it
+# (7 leaves one physical core, and 14 two SMT threads, for the submission thread and the desktop).
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 source "$HERE/gpu_sysfs.sh"
@@ -14,6 +19,7 @@ export GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1
 M="${M:-$HOME/models/Qwen3.6-35B-A3B-MTP-UD-IQ3_XXS.gguf}"
 OUT="${OUT:-$HOME/lin_work/threads35.csv}"
 REPS="${REPS:-3}"
+THREADS="${THREADS:-2 4 8}"
 D="$GPU_DEV"
 mkdir -p "$(dirname "$OUT")"
 [ -s "$OUT" ] || echo "rep,threads,pp512,tg64,temp_c,vram_before_mib,gtt_before_mib" > "$OUT"
@@ -26,7 +32,7 @@ rate() { awk -F'|' -v t="$2" '/±/ { n=$(NF-2); gsub(/^ +| +$/,"",n); if (n == t
 
 echo "=== 35B threads, interleaved x$REPS (n-cpu-moe 20, -fa 1 q8 KV) ==="
 for rep in $(seq 1 "$REPS"); do
-  for t in 2 4 8; do
+  for t in $THREADS; do
     cool
     local_before=$(temp); vram_before=$(vram); gtt_before=$(gtt)
     log="$HOME/lin_work/.th35.$rep.$t.log"

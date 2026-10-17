@@ -1,0 +1,4 @@
+model,threads,moe_cache_mib,rep,pp_tok_s,decode_tok_s,note
+"Qwen3.6-35B-A3B-MTP-UD-IQ3_XXS.gguf","8","0","1","7.3","10.1",""
+"Qwen3.6-35B-A3B-MTP-UD-IQ3_XXS.gguf","8","3072","1","5.7","8.3",""
+"Qwen3.6-35B-A3B-MTP-UD-IQ3_XXS.gguf","2","0","1","","",""
