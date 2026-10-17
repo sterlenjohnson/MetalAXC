@@ -26,7 +26,7 @@ the 27B's `-ub`) are worth re-measuring; see `../post_switch_queue.sh`.
 | `mtp_test.csv` | `../mtp_test.sh` | The Qwen3.5-4B MTP result (+28%) in `../README.md` |
 | `mtp_35b.csv` | `../mtp_35b.sh` | The 35B MTP loss (−25% to −34%) |
 | `bonsai27.csv`, `bonsai27_fit.csv` | `../bonsai27.sh`, `../bonsai27_fit.sh` | The Ternary Bonsai 27B result and the `-ub`/`-ngl` fit sweep |
-| `post_switch_results.csv` | `../post_switch_queue.sh D A B` | The post-fan 27B `-ub` result, the post-switch 35B `--n-cpu-moe` sweep, and the LFM2.5-24B perplexity recheck |
+| `post_switch_results.csv` | `../post_switch_queue.sh D A B`, then `C E F G H` | The post-fan 27B `-ub` result, the post-switch 35B `--n-cpu-moe` sweep, the LFM2.5-24B perplexity recheck; then 32k fit (C), env switches (E), Bonsai 1.7B/4B vs macOS (F), GPT-OSS 20B vs macOS (G), q4_0 vs q8_0 KV at depth (H). Rows carry the built llama.cpp sha. |
 | `draft_35b.csv` | `../draft_35b.sh` | The external-draft-model result (matrix + interleaved A/B): the loss on the dGPU, the collapse on the iGPU, and the verify-pass cost the break-even argument rests on |
 
 ## Caveats that are easy to get wrong

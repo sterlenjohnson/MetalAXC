@@ -370,6 +370,52 @@ touches IQ2_XXS or the standard activation quantizer.
 - **Correction to earlier text:** Q2_0 is *not* without an integer-dot kernel on RADV; upstream already
   uses one for k ≥ 2048 on AMD, at ~200 GB/s. The new one reaches 333–373 GB/s.
 
+## Bonsai 1.7B / 4B and GPT-OSS 20B against macOS (2026-10-16)
+
+Same flags as the macOS rows they are compared with, build `90dde58` (RDNA1 kernels on, so the
+ternary models use the new Q2_0 decode kernel), fans fixed, cooled to 65 °C, `post_switch_queue.sh F G`.
+The Bonsai files are the **g64** packs (`*-Q2_0_g64.gguf`); macOS ran Prism's g128 `Q2_0` pack, the
+only one its build reads. Raw rows: `data/post_switch_results.csv`.
+
+| Model, flags | Linux pp / tg | macOS pp / tg | Ratio |
+|---|---:|---:|---:|
+| Ternary Bonsai 1.7B, sweep flags (`-p 128 -n 32 -d 4096 -t 8 -b/-ub 128`) | **987 / 115.5** | 33.8 / 47.1 | 29× / 2.5× |
+| Ternary Bonsai 4B, sweep flags | **455 / 73.8** | 24.6 / 32.7 | 18.5× / 2.3× |
+| GPT-OSS 20B Q4_K_M, sweep flags, `--n-cpu-moe 12` | **94.1 / 17.0** | 19.5 / 13.7 | 4.8× / 1.25× |
+| GPT-OSS 20B, batching flags (`-p 512 -n 16 -t 8 -b/-ub 512`), f16 KV | **247 / 17.1** | 35.0 / 13.8 | 7.1× / 1.24× |
+| GPT-OSS 20B, batching flags, `-fa 1` q8_0 KV | **200 / 19.1** | 19.3 / 5.2 | 10× / 3.7× |
+
+At this kit's own protocol (`-fa 0 -p 512 -n 128 -b/-ub 512 -t 2`): Bonsai 1.7B **1891 / 207.8**,
+Bonsai 4B **753 / 121.1** (no macOS row at these flags).
+
+- **The 4B `-ub` cliff is a MoltenVK thing.** macOS read pp512 210 at `-ub 32` and 25 at `-ub 512`
+  (an 8× cliff from the medium/large matmul tiles), which is why the app passes `-ub 32`. On RADV it
+  is the other way round: `-ub 32` **276**, `-ub 128` **626**, `-ub 512` **734**. On Linux, drop the
+  `-ub 32` workaround; it costs 2.7× prefill.
+- **FA at depth flips again on the 1.7B.** Linux, `-n 16 -b/-ub 128 -t 8`: FA off / on =
+  109.9 / **127.6** at 4k, 91.3 / **110.3** at 8k, 57.2 / **83.1** at 16k. macOS was FA off 50.3 /
+  49.3 / 45.7, FA on 44.4 / 34.0 / 22.3. Linux FA at 16k is 1.8× macOS's best path and 3.7× its FA.
+- **GPT-OSS fits more experts now.** With the desktop at 91 MiB, `--n-cpu-moe` 12 → 9 keeps improving
+  decode at `-t 2`: 14.1 / 14.6 / 15.9 / **16.6** tok/s (VRAM peak 6397 → 7613 MiB). macOS could not go
+  below 12 (8 stalled at 0.22). 8 should be tried next; 9 is ~560 MiB from the wall.
+- **FA + q8 KV is a win on GPT-OSS here** (19.1 vs 17.1 decode), where macOS lost 62% with it.
+
+## Long context and the KV-cache format (2026-10-16)
+
+`post_switch_queue.sh C H`, fans fixed, build `90dde58`.
+
+- **32k fits and is usable.** OLMoE (`-fa 1`, q8 KV): d16384 **92.8**, d32768 **60.0** tok/s,
+  VRAM peak 6676 MiB. LFM2.5-8B: d16384 **118.8**, d32768 **104.8**, VRAM peak 6432 MiB. The hybrid
+  model barely notices 32k; the MHA model loses a third.
+- **q4_0 KV is +4–7% decode for +0.6% perplexity.** OLMoE decode, q8 / q4 / q8 interleaved:
+  d4096 141.3 / **146.9** / 147.3, d8192 120.7 / **129.0** / 121.2, d16384 93.1 / **98.3** / 93.1.
+  Perplexity at `-c 4096 --chunks 8`: f16 **9.4141**, q8_0 9.4288 (+0.16%), q4_0 9.4872 (+0.78%).
+  q8_0 is the safe default; q4_0 buys capacity more than speed.
+- **The 16k number is now 93, not 60.** The old cooled 60.2 was the broken fans; with them fixed
+  (and the FA split change in this build) OLMoE q8 at 16k reads 93.1 twice.
+- `GGML_VK_ENABLE_MEMORY_PRIORITY` and `GGML_VK_FORCE_MMVQ` do nothing measurable on Ornith 9B
+  (tg128 38.2–38.6 vs 38.4–39.1, inside the noise).
+
 ## MTP / speculative decode: +28% when the model is VRAM-resident
 
 `llama-cli -st --spec-type draft-mtp` uses the NextN head embedded in the GGUF. Model:

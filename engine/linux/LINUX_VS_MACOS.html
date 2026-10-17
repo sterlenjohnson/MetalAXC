@@ -146,6 +146,26 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
   </section>
 
   <section>
+    <h2>Smaller Bonsai and GPT-OSS at the macOS flags</h2>
+    <p>Each row repeats the exact flags of a macOS run. The ternary Bonsai models use the g64 pack, the one upstream reads; macOS ran Prism's g128 pack.</p>
+    <div class="tablewrap"><table>
+      <thead><tr><th>Model, flags</th><th class="n">Linux pp / tg</th><th class="n">macOS pp / tg</th><th class="n">Ratio</th></tr></thead>
+      <tbody>
+        <tr><td>Ternary Bonsai 1.7B, sweep flags (<code>-p 128 -n 32 -d 4096</code>)</td><td class="n win">987 / 115.5</td><td class="n">33.8 / 47.1</td><td class="n">29× / 2.5×</td></tr>
+        <tr><td>Ternary Bonsai 4B, sweep flags</td><td class="n win">455 / 73.8</td><td class="n">24.6 / 32.7</td><td class="n">18.5× / 2.3×</td></tr>
+        <tr><td>GPT-OSS 20B, sweep flags, <code>--n-cpu-moe 12</code></td><td class="n win">94.1 / 17.0</td><td class="n">19.5 / 13.7</td><td class="n">4.8× / 1.25×</td></tr>
+        <tr><td>GPT-OSS 20B, batching flags, f16 KV</td><td class="n win">247 / 17.1</td><td class="n">35.0 / 13.8</td><td class="n">7.1× / 1.24×</td></tr>
+        <tr><td>GPT-OSS 20B, batching flags, FA + q8 KV</td><td class="n win">200 / 19.1</td><td class="n">19.3 / 5.2</td><td class="n">10× / 3.7×</td></tr>
+      </tbody>
+    </table></div>
+    <ul class="notes">
+      <li><strong>The 4B's <code>-ub</code> cliff was MoltenVK's.</strong> macOS read prefill 210 at <code>-ub 32</code> and 25 at <code>-ub 512</code>, which is why the app passes <code>-ub 32</code>. On RADV: 276 at 32, 626 at 128, 734 at 512. On Linux the workaround costs 2.7× prefill.</li>
+      <li><strong>Flash attention wins at depth on the 1.7B too.</strong> FA off / on: 109.9 / 127.6 at 4k, 91.3 / 110.3 at 8k, 57.2 / 83.1 at 16k. macOS's best at 16k was 45.7 with FA off.</li>
+      <li><strong>GPT-OSS keeps more experts on the GPU.</strong> <code>--n-cpu-moe</code> 12 → 9 takes decode 14.1 → 16.6 tok/s at <code>-t 2</code>; macOS stalled below 12.</li>
+    </ul>
+  </section>
+
+  <section>
     <h2>Decode against context depth</h2>
     <p>Decode slows as the cache grows. Some of that slowdown was a defect: on both systems the non-flash-attention score product walked the cache once per head. The p021 patch dispatches heads first, which takes OLMoE at 16k from 17.8 to 54.2 tok/s on the same binary with byte-identical output. On RADV, flash attention with a q8_0 cache is faster still from 2048 tokens on.</p>
     <p>Up to 8k, the rest of the slowdown is the cost of reading the cache. OLMoE has no grouped-query attention, so every token reads 16 layers × 16 heads × 128 dims of K and V: 68 KiB per cached position at q8_0, or 1.06 GiB per token at 16k. The dotted line estimates the floor that sets: a fixed 6.5 ms per token (from 151.6 tok/s at 512) plus the cache bytes at an assumed 350 GB/s. Flash attention with q8 sits on that line through 8k.</p>
@@ -159,9 +179,10 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
       <span><i style="background:none;border-top:2px dotted var(--fg);height:0;width:14px;vertical-align:middle"></i>bandwidth floor, FA + q8 (estimate)</span>
     </div>
     <div class="figure"><svg id="depth" viewBox="0 0 760 330" role="img" aria-label="OLMoE decode tokens per second against context depth"></svg></div>
+    <p><strong>Re-measured with the fans fixed:</strong> OLMoE with FA and a q8 cache reads 93.1 tok/s at 16k (the chart's 60.2 was the overheated card) and <strong>60.0 at 32k</strong>, in 6.7 GB. LFM2.5-8B, a hybrid model, holds <strong>104.8 at 32k</strong>. A q4_0 cache adds 4–7% decode for +0.78% perplexity at 4k context (q8_0 costs +0.16%), so q8_0 stays the default and q4_0 is for capacity.</p>
     <h2 style="font-size:16px">What is left to try</h2>
     <ul class="notes">
-      <li><strong>A q4_0 cache.</strong> Halves the bytes that grow with depth again; the estimated 16k floor rises from about 102 to 117 tok/s. Needs a perplexity check. Queued.</li>
+      <li><strong>Contexts past 32k.</strong> 64k and 128k fit tests across models and cache formats are running now.</li>
       <li><strong>The flash-attention kernel at 16k.</strong> It still reads the q8 cache at about 177 GB/s there: 6.5 ms of about 13.6 ms per token, against a 2.97 ms floor at 390 GB/s. A split_k change cut the isolated op by 27% but adds only 4–13% end to end, so most of that gap remains.</li>
       <li><strong>Cooling.</strong> The GPU used to sit at 95–98 °C at 16k because <code>t2fanrd</code> read the wrong GPU (<code>card0</code> instead of <code>card2</code>), so the fans followed only the CPU. A GPU-aware controller, <code>t2fan-gpu</code>, has driven them since 16 Oct 15:19, and it is worth about 1.6× on decode where HBM2 bandwidth is the limit: the ternary 27B went from 18.3 to 28.6 tok/s at a peak edge of 84 °C. The rest of the numbers on this page still predate it.</li>
       <li><strong>A model with grouped-query or hybrid attention.</strong> OLMoE is the worst case. LFM2.5-8B holds 102.7 tok/s at 8k, and Qwen3.6-35B has a cache on only 10 of its 40 layers.</li>
