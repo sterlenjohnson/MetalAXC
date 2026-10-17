@@ -81,6 +81,29 @@ dispatches overlap, which reports per-node concurrent times rather than drained 
 logger's absolute numbers are pessimistic floors when the GPU pipelines work; shares and rankings
 survive).
 
+## Operational hazard the instrumentation exposed (fixed 2026-10-17)
+
+The sampler is forked **after** the shared GPU lock is taken, so it inherits the lock's file descriptor.
+A background child that outlives its parent therefore keeps `gpu.lock` open, and `flock` on an open file
+description locks out every session. That is not hypothetical: a killed chain left its sampler subshell
+alive, and the lock stayed held for **~53 minutes** with the GPU idle at 0% (all twelve waiters parked in
+`locks_lock_inode_wait`) while a row that had *completed* at 08:44 never got its result written.
+
+Two lines make it structurally impossible, and both runners now carry them:
+
+```sh
+( exec 3<&- 4<&- 5<&- 6<&- 7<&- 8<&- 9<&- 2>/dev/null   # drop the inherited lock fds
+  while :; do
+    kill -0 $PPID 2>/dev/null || exit 0                  # and do not outlive the shell that owns the run
+    ... sampler body ...
+    sleep 1
+  done ) > "$smp" & sp=$!
+```
+
+Detection, if it happens again: every waiter is in `locks_lock_inode_wait` and no `llama-*` is running —
+then look for the process holding the lock fd (`readlink /proc/*/fd/* | grep gpu.lock`) and check whether
+it is a *sampler* (its parent is already gone) rather than a live row.
+
 ## Other engine hooks found on this tree (not yet wired in)
 
 `GGML_VK_PIPELINE_STATS=<filter>` (per-shader pipeline statistics), `GGML_VK_MAX_NODES_PER_SUBMIT`,
