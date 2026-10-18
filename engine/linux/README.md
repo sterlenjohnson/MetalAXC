@@ -48,6 +48,10 @@ cd engine/linux
 git clone https://github.com/ggml-org/llama.cpp ~/llama.cpp     # skip if it exists
 git -C ~/llama.cpp checkout 2a667032dc788c3a071d538e0b572e45a3f12731   # LLAMA_REF
 git -C ~/llama.cpp apply "$PWD/patches/p021-heads-first.patch"
+# optional, the measured ladder: kernels -> test shapes -> FA wide loads -> GQA tile staging
+for p in rdna1-decode-kernels rdna1-test-backend-ops-perf-shapes rdna1-fa-wide-loads fa-gqa-decode; do
+  git -C ~/llama.cpp apply "$PWD/patches/$p.patch"
+done
 ./setup_fedora.sh          # deps, builds into ~/llama.cpp/build-vulkan (Vulkan), prints kernel/Mesa/devices and the amdgpu sysfs files it can see
 ./fetch_models_linux.sh    # ~24 GB into ~/models (same models as the macOS runs) + wikitext
 ./ppl_check.sh             # correctness gate: perplexity must match macOS within 1.5%
@@ -58,9 +62,12 @@ git -C ~/llama.cpp apply "$PWD/patches/p021-heads-first.patch"
 - **Patches.** `p021-heads-first.patch` is the context-crash fix (runtime off switch
   `GGML_VK_DISABLE_P021_MR=1`; skip it to reproduce upstream). The RDNA1 kernels are
   [`patches/rdna1-decode-kernels.patch`](patches/rdna1-decode-kernels.patch), applied after it (test
-  shapes: `patches/rdna1-test-backend-ops-perf-shapes.patch`). On top of those,
-  [`patches/fa-gqa-decode.patch`](patches/fa-gqa-decode.patch) is the GQA decode FA work (each K/V tile
-  staged once per workgroup, lazy O rescale; `GGML_VK_DISABLE_FA_GQA=1` reverts it) — measured in
+  shapes: `patches/rdna1-test-backend-ops-perf-shapes.patch`). On top of those come the two RDNA1 FA
+  rungs, in order: [`patches/rdna1-fa-wide-loads.patch`](patches/rdna1-fa-wide-loads.patch) (wide
+  quantized K/V loads, `row_split 1` for GQA-4, `D_split 4`; off switches
+  `GGML_VK_DISABLE_FA_WIDE`/`_RS1`/`_DS4`) and
+  [`patches/fa-gqa-decode.patch`](patches/fa-gqa-decode.patch) (each K/V tile staged once per workgroup,
+  lazy O rescale; `GGML_VK_DISABLE_FA_GQA=1` reverts it) — both measured in
   [`LONG_CONTEXT.md`](LONG_CONTEXT.md) §5. `LLAMA_REF=<sha> ./setup_fedora.sh` pins a commit; record the
   one you used. [`patches/host-overhead.patch`](patches/host-overhead.patch) is instrumentation only and
   off by default: `GGML_HOST_PROF` (per-slot host wall time), `GGML_VK_PLAN_CACHE` (reuse a split's

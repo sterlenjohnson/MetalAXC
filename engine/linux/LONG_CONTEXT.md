@@ -128,6 +128,9 @@ lanes per row leave each lane 8 elements, so scale loads dominate.
 
 ### Changes (all on by default on RDNA1, each with an off switch)
 
+`patches/rdna1-fa-wide-loads.patch` is the wide/RS1/DS4 group below;
+`patches/fa-gqa-decode.patch` adds the GQA tile staging.
+
 | change | switch | scope |
 |---|---|---|
 | **Wide quant loads**: q8_0/q4_0 K (MMQ path) and V loaded as aligned 32-bit words with a 16-bit realign; V given a contiguous per-lane slice (one scale load per block) | `GGML_VK_DISABLE_FA_WIDE` | scalar FA, no shmem staging, head size % 64 == 0 |
