@@ -48,105 +48,147 @@ def fig(svg, caption=None):
         out += '<p class="muted" style="font-size:12.5px">' + caption + '</p>'
     return out
 
+def hbars(c, x0, y0, w, h, title, cats, series, *, unit="tok/s", sub=None, xmax=None):
+    """Horizontal grouped bars; long category labels live on the y axis so nothing overlaps."""
+    pad_l, pad_r, pad_t, pad_b = 230, 30, 44, 34
+    px, py = x0 + pad_l, y0 + pad_t
+    pw, ph = w - pad_l - pad_r, h - pad_t - pad_b
+    c.text(x0, y0 + 22, title, size=13, anchor="start", weight="700")
+    allvals = [v for _, _, vs in series for v in vs]
+    top = xmax or nice_max(max(allvals) * 1.12)
+    n = len(cats); nser = len(series)
+    row_h = ph / n
+    bar_h = min(row_h * 0.34, 15)
+    gap = min(bar_h * 0.35, 4)
+    steps = 4
+    for i in range(steps + 1):
+        v = top * i / steps
+        x = px + pw * (i / steps)
+        c.line(x, py, x, py + ph, GRID, 1, dash=None if i == 0 else "3 3")
+        c.text(x, py + ph + 16, fmt(v), size=10, anchor="middle", fill=MUTED)
+    c.text(px + pw, py - 8, unit, size=10, anchor="end", fill=MUTED)
+    lx = x0 + pad_l
+    ly = y0 + 10
+    for name, color, _ in series:
+        c.rect(lx, ly, 10, 10, color, rx=2)
+        c.text(lx + 14, ly + 9, name, size=10, anchor="start", fill=MUTED)
+        lx += 14 + len(name) * 6 + 14
+    for i, cat in enumerate(cats):
+        ry = py + row_h * i + row_h / 2
+        c.text(px - 8, ry + 4, cat, size=10.5, anchor="end", fill=FG)
+        if sub and sub[i]:
+            c.text(px - 8, ry + 18, sub[i], size=9, anchor="end", fill=MUTED)
+        total_h = nser * bar_h + (nser - 1) * gap
+        by0 = ry - total_h / 2
+        for j, (name, color, vals) in enumerate(series):
+            v = vals[i]
+            bw = pw * (v / top)
+            by = by0 + j * (bar_h + gap)
+            c.rect(px, by, bw, bar_h, color, rx=2)
+            c.text(px + bw + 6, by + bar_h - 2, fmt(v), size=10, weight="600",
+                   fill=FG, anchor="start")
+    c.line(px, py, px, py + ph, "#8a9997", 1)
+
 def build_memplace():
-    c = Canvas(720, 300)
-    panel(c, 24, 18, 672, 260, "Memory placement — OLMoE, -ngl 99, decode tg128",
-          MEM_PLACE[0], [("tok/s", LINUX, MEM_PLACE[1])], legend=False,
+    c = Canvas(820, 200)
+    hbars(c, 24, 18, 772, 160, "Memory placement - OLMoE, -ngl 99, decode tg128",
+          MEM_PLACE[0], [("tok/s", LINUX, MEM_PLACE[1])],
           sub=["1511 MiB VRAM / 4087 MiB GTT", "5789 MiB VRAM / 245 MiB GTT"])
     return c.svg()
 
 def build_kernels():
-    c = Canvas(820, 320)
-    panel(c, 24, 18, 772, 280, "RDNA1 decode kernels — off vs on (tok/s, cooled, one binary)",
-          KERNELS[0], [("off", MACOS, KERNELS[1]), ("on", LINUX, KERNELS[2])],
+    c = Canvas(900, 260)
+    hbars(c, 24, 18, 852, 220, "RDNA1 decode kernels - off vs on (tok/s, cooled, one binary)",
+          ["Q1_0 (Bonsai 8B)", "Q2_0 (Bonsai 27B)", "Q4_0 (Gemma 4 12B)", "FA split_k (OLMoE 16k)"],
+          [("off", MACOS, KERNELS[1]), ("on", LINUX, KERNELS[2])],
           sub=["2.37x", "+37%", "+35%", "+8% E2E"])
     return c.svg()
 
 def build_arena():
-    c = Canvas(760, 320)
-    panel(c, 24, 18, 712, 280, "Expert arena at 128k — Qwen3.6-35B, q4_0 KV, ncm 26, decode tok/s",
-          ARENA128[0], [("decode tok/s", LINUX, ARENA128[1])], legend=False,
+    c = Canvas(820, 260)
+    hbars(c, 24, 18, 772, 220, "Expert arena at 128k - Qwen3.6-35B, q4_0 KV, ncm 26, decode tok/s",
+          ARENA128[0], [("decode tok/s", LINUX, ARENA128[1])],
           sub=["no cache 17.2", "", "", "", "+58% over 0"])
     return c.svg()
 
 def build_hit():
-    c = Canvas(760, 320)
-    panel(c, 24, 18, 712, 280, "Hit rate vs arena size — n27, 8k context",
-          HIT_ARENA[0], [("hit %", LINUX_FA, HIT_ARENA[1])], legend=False, unit="%")
+    c = Canvas(820, 230)
+    hbars(c, 24, 18, 772, 190, "Hit rate vs arena size - n27, 8k context",
+          HIT_ARENA[0], [("hit %", LINUX_FA, HIT_ARENA[1])], unit="%")
     return c.svg()
 
 def build_dec_arena():
-    c = Canvas(760, 320)
-    panel(c, 24, 18, 712, 280, "Decode vs arena size — n27, 8k context (tok/s)",
-          DEC_ARENA[0], [("decode tok/s", LINUX, DEC_ARENA[1])], legend=False)
+    c = Canvas(820, 230)
+    hbars(c, 24, 18, 772, 190, "Decode vs arena size - n27, 8k context (tok/s)",
+          DEC_ARENA[0], [("decode tok/s", LINUX, DEC_ARENA[1])])
     return c.svg()
 
 def build_vramwall():
-    c = Canvas(720, 300)
-    panel(c, 24, 18, 672, 260, "VRAM wall — filling the last ~100 MiB costs 8-12% decode",
-          VRAMWALL[0], [("decode tok/s", LINUX, VRAMWALL[1])], legend=False,
-          sub=["rows peaking <= 8104 MiB", "rows peaking at 8167 MiB"])
+    c = Canvas(820, 170)
+    hbars(c, 24, 18, 772, 130, "VRAM wall - filling the last ~100 MiB costs 8-12% decode",
+          VRAMWALL[0], [("decode tok/s", LINUX, VRAMWALL[1])],
+          sub=["peak <= 8104 MiB", "peak = 8167 MiB"])
     return c.svg()
 
 def build_threads():
-    c = Canvas(820, 320)
-    line_panel(c, 24, 18, 772, 280, "Threads — 35B, tg64, -t on x (solid = re-run, dashed = superseded pass)",
+    c = Canvas(860, 320)
+    line_panel(c, 24, 18, 812, 280, "Threads - 35B, tg64, -t on x (solid = re-run, dashed = superseded pass)",
               [2, 4, 7, 8, 14],
               [("re-run (monotonic)", LINUX, THREADS_NEW[1]),
                ("superseded ascending pass", MACOS, THREADS_OLD[1])],
               unit="tok/s")
     return c.svg()
 
-def build_ub():
-    s = ''
-    c = Canvas(760, 320)
-    panel(c, 24, 18, 712, 280, "Prefill vs -ub at fixed arena 1280, 16k (tok/s)",
-          UB_PP[0], [("pp tok/s", LINUX, UB_PP[1])], legend=False)
-    s += c.svg()
-    c2 = Canvas(760, 320)
-    panel(c2, 24, 18, 712, 280, "Decode vs -ub at fixed arena 1280, 16k (tok/s)",
-          UB_DEC[0], [("decode tok/s", LINUX, UB_DEC[1])], legend=False)
-    s += c2.svg()
-    return s
+def build_ub_pp():
+    c = Canvas(820, 200)
+    hbars(c, 24, 18, 772, 160, "Prefill vs -ub at fixed arena 1280, 16k (tok/s)",
+          UB_PP[0], [("pp tok/s", LINUX, UB_PP[1])])
+    return c.svg()
+
+def build_ub_dec():
+    c = Canvas(820, 200)
+    hbars(c, 24, 18, 772, 160, "Decode vs -ub at fixed arena 1280, 16k (tok/s)",
+          UB_DEC[0], [("decode tok/s", LINUX, UB_DEC[1])])
+    return c.svg()
 
 def build_dyn():
-    c = Canvas(760, 320)
-    panel(c, 24, 18, 712, 280, "Dynamic-MoE trigger — same binary, ctx 16384, arena 1280",
+    c = Canvas(860, 200)
+    hbars(c, 24, 18, 812, 160, "Dynamic-MoE trigger - same binary, ctx 16384, arena 1280",
           DYN[0], [("static", LINUX, DYN[1]), ("LLAMA_DYN_MOE=1", MACOS, DYN[2])],
           sub=["innocent in both arms", "11.5 tok/s only when ub differs"])
     return c.svg()
 
-def build_mtp():
-    s = ''
-    c = Canvas(760, 320)
-    panel(c, 24, 18, 712, 280, "MTP speculative decoding — decode tok/s",
-          MTP1[0], [("decode tok/s", LINUX, MTP1[1])], legend=False)
-    s += c.svg()
-    c2 = Canvas(760, 320)
-    panel(c2, 24, 18, 712, 280, "External draft model — decode tok/s",
-          DRAFT[0], [("decode tok/s", LINUX, DRAFT[1])], legend=False)
-    s += c2.svg()
-    return s
+def build_mtp_35():
+    c = Canvas(820, 200)
+    hbars(c, 24, 18, 772, 160, "MTP speculative decoding - 35B and 4B (decode tok/s)",
+          MTP1[0], [("decode tok/s", LINUX, MTP1[1])])
+    return c.svg()
+
+def build_mtp_draft():
+    c = Canvas(820, 230)
+    hbars(c, 24, 18, 772, 190, "External draft model - decode tok/s",
+          DRAFT[0], [("decode tok/s", LINUX, DRAFT[1])])
+    return c.svg()
 
 def build_bw():
     c = Canvas(900, 360)
-    panel(c, 24, 18, 852, 320, "Bandwidth ladder — why the cache wins or loses (GB/s)",
-          BW[0], [("GB/s", LINUX, BW[1])], legend=False, unit="GB/s")
+    hbars(c, 24, 18, 852, 320, "Bandwidth ladder - why the cache wins or loses (GB/s)",
+          BW[0], [("GB/s", LINUX, BW[1])], unit="GB/s")
     return c.svg()
 
-def build_rpc():
-    s = ''
-    c = Canvas(720, 300)
-    panel(c, 24, 18, 672, 260, "RPC replay prefill — 13,213-token prompt (tok/s)",
+def build_rpc_prefill():
+    c = Canvas(820, 170)
+    hbars(c, 24, 18, 772, 130, "RPC replay prefill - 13,213-token prompt (tok/s)",
           RPC[0], [("Linux / RADV", LINUX, RPC[1]), ("macOS / MoltenVK", MACOS, RPC[2])],
           sub=["15.6x", ""])
-    s += c.svg()
-    c2 = Canvas(720, 300)
-    panel(c2, 24, 18, 672, 260, "RPC replay decode (tok/s)",
+    return c.svg()
+
+def build_rpc_decode():
+    c = Canvas(820, 170)
+    hbars(c, 24, 18, 772, 130, "RPC replay decode (tok/s)",
           RPC[0], [("Linux / RADV", LINUX, RPC[1]), ("macOS / MoltenVK", MACOS, RPC[2])],
           sub=["1.4x", ""])
-    s += c2.svg()
-    return s
+    return c.svg()
 
 # ---------- HTML skeleton ----------
 CSS = None
@@ -207,6 +249,7 @@ parts.append('<meta name="claude:viewport-fit-sides" content="cover">')
 parts.append('<title>Order of events — the 5600M Vulkan record</title>')
 parts.append('<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@500;700&family=IBM+Plex+Sans:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap">')
 parts.append("<style>" + CSS + "</style>")
+parts.append("<style>.figure{margin-bottom:22px}.figure svg{margin-bottom:14px;display:block}</style>")
 parts.append("</head><body><main>")
 
 parts.append("""<header>
@@ -307,7 +350,8 @@ parts.append(ev(14, "-ub 512 for prompts: +51% prefill, about -1% decode",
   "At fixed arena 1280 and 16k context, raising -ub from 256 to 512 takes prefill 163.8 to 246.8 tok/s and TTFT 22.4 to 19.1 s, with decode 26.4 to 26.9 (flat). At -ub 1024 prefill is 339.8 but decode is 26.0 to 26.5 and the compute buffer grows to 1002 MiB.",
   "Won for prompts — three launch-time decisions together (16k context, -ub 1024, arena one step below the wall) are worth about 20% over the 128k default with no runtime machinery.",
   "-ub 512  (or -ub 1024 with the wall margin)"))
-parts.append(fig(build_ub(), "Prefill doubles with -ub; decode stays flat 26.0 to 27.1."))
+parts.append(fig(build_ub_pp(), "Prefill doubles with -ub; decode stays flat 26.0 to 27.1."))
+parts.append(fig(build_ub_dec(), "Decode is essentially unchanged across -ub."))
 
 parts.append(ev(15, "Speculative decoding: it depends on PCIe",
   "MTP gains 28% only when the model is VRAM-resident (Qwen3.5-4B: 61.0 to 77.9). On the 35B, where experts live in host RAM, MTP loses 25 to 34% and an external draft loses 21 to 58% (best against best 10.13 to 4.23). Each draft pass re-pays the host-RAM expert fetch; break-even needs more than about 3.5 tokens per pass and the best n-max reaches 3.16.",
@@ -329,7 +373,8 @@ parts.append(ev(18, "IPv6 RPC worker: the transport was IPv4-only",
   "The node/hub split over RPC needed IPv6 (wired ULA, 0.30 ms, versus 2.4 ms on Wi-Fi). The transport used getaddrinfo(AF_INET) and inet_addr, so an IPv6 literal was split at its first group. A dual-stack patch (AF_UNSPEC, IPV6_V6ONLY cleared, bracket-tolerant hosts, bracket-aware parse_endpoint) was written, applied to both ends, and verified: the node worker binds the ULA in both spellings and a bracketed v6 client completes the handshake. The node worker reports Vulkan0: AMD Radeon Pro 5600M (RADV NAVI12), 8192 MiB.",
   "Won — IPv6 transport confirmed end to end. Replay: Linux node 15.03 vs macOS 11.26 decode (1.4x), prefill 182.69 vs 11.7 (15.6x), node-bound on both (87% vs 12% busy).",
   "patches/rpc-ipv6-dualstack.patch ; rpc_server_v6.sh"))
-parts.append(fig(build_rpc(), "RPC split replay, 13,213-token prompt. Prefill is 15.6x; decode is 1.4x."))
+parts.append(fig(build_rpc_prefill(), "RPC split replay, 13,213-token prompt. Prefill is 15.6x."))
+parts.append(fig(build_rpc_decode(), "RPC split replay decode. Decode is 1.4x."))
 
 parts.append(ev(19, "IQ2_XXS bytes lever: scoped, not started",
   "Requantizing the 35B experts to IQ2_XXS is the real bytes lever, but it is 1.39x fewer bytes, not 3x (0.773 MiB per expert, not 0.35). The int8 MMVQ kernel for IQ2_XXS is a separate thing, lives uncommitted, and measured about 3% slower on the dense path. The 35B's GPU mat-vec is about 3% of its step, so the kernel is not the prize there.",
@@ -347,7 +392,8 @@ parts.append('<p class="muted">Every chart is inline SVG generated by order_of_e
 parts.append(fig(build_speed(), "Linux vs macOS at identical flags. Prefill 3.7 to 31x, decode 1.2 to 2.7x."))
 parts.append(fig(build_placement(), "Device placement. The iGPU is 34x slower than the dGPU on decode."))
 parts.append(fig(build_bw(), "Bandwidth ladder. Pinned experts at 6.9 GB/s versus pageable at 1.75 GB/s is the whole cache story."))
-parts.append(fig(build_mtp(), "Speculation: MTP +28% only when VRAM-resident; external draft loses every interleaved pair."))
+parts.append(fig(build_mtp_35(), "MTP +28% only when VRAM-resident."))
+parts.append(fig(build_mtp_draft(), "Speculation: MTP +28% only when VRAM-resident; external draft loses every interleaved pair."))
 parts.append('</section>')
 
 # ---- 4. data tables ----

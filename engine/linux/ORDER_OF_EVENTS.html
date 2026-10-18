@@ -90,6 +90,7 @@ code { font: 13px var(--font-mono); background: var(--panel); border: 1px solid 
 footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--line); padding-top: 14px; display: flex; flex-direction: column; gap: 6px; }
 @media (max-width: 520px) { .group { grid-template-columns: 1fr; gap: 4px; } .cols { grid-template-columns: 1fr; } }
 </style>
+<style>.figure{margin-bottom:22px}.figure svg{margin-bottom:14px;display:block}</style>
 </head><body><main>
 <header>
 <div class="eyebrow">Radeon Pro 5600M · 8 GB HBM2 · Fedora 44 / RADV · the full record</div>
@@ -112,29 +113,31 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
 
 <section><h2>Order of events</h2>
 <div style="border-left:3px solid var(--line);padding:10px 14px;margin:10px 0;background:var(--panel);border-radius:4px"><div class="eyebrow">Event 1</div><h3 style="margin:4px 0 6px;font-family:var(--font-display);font-size:16px">Memory placement: the original "Linux is slow" cause</h3><p style="margin:0 0 6px">llama.cpp's default buffer choice on RADV resolves to GTT, system RAM streamed over PCIe at about 6 GB/s instead of HBM2 at about 390 GB/s. Forcing DEVICE_LOCAL moves the model into VRAM; overflow then fails loudly instead of spilling silently.</p><p class="muted" style="font-size:13px;margin:4px 0"><b>Data:</b> OLMoE tg128: 8.03 default vs 171 with the fix; VRAM 1511 to 5789 MiB, GTT 4087 to 245 MiB.</p><p style="margin:4px 0"><b>Verdict:</b> Won — 21x on OLMoE decode (8.03 to 171 tok/s); perplexity unchanged (9.1320 both ways).</p><p class="muted" style="font-size:12.5px;margin:4px 0"><code>GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1  (always export)</code></p></div>
-<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="720" height="300" viewBox="0 0 720 300" role="img">
-<rect width="720" height="300" fill="#ffffff"/>
-<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="700" fill="#14201f" text-anchor="start">Memory placement — OLMoE, -ngl 99, decode tg128</text>
-<line x1="80.0" y1="224.0" x2="682.0" y2="224.0" stroke="#d5dddc" stroke-width="1"/>
-<text x="72.0" y="228.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">0</text>
-<line x1="80.0" y1="185.5" x2="682.0" y2="185.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="189.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">50.0</text>
-<line x1="80.0" y1="147.0" x2="682.0" y2="147.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="151.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">100</text>
-<line x1="80.0" y1="108.5" x2="682.0" y2="108.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="112.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">150</text>
-<line x1="80.0" y1="70.0" x2="682.0" y2="70.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="74.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">200</text>
-<text x="72.0" y="60.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
-<rect x="207.5" y="217.8" width="46.0" height="6.2" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="230.5" y="212.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">8.03</text>
-<text x="230.5" y="242.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">default (GTT)</text>
-<text x="230.5" y="258.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">1511 MiB VRAM / 4087 MiB GTT</text>
-<rect x="508.5" y="92.3" width="46.0" height="131.7" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="531.5" y="87.3" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">171</text>
-<text x="531.5" y="242.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">VRAM (fix)</text>
-<text x="531.5" y="258.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">5789 MiB VRAM / 245 MiB GTT</text>
-<line x1="80.0" y1="224.0" x2="682.0" y2="224.0" stroke="#8a9997" stroke-width="1"/>
+<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="820" height="200" viewBox="0 0 820 200" role="img">
+<rect width="820" height="200" fill="#ffffff"/>
+<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="13" font-weight="700" fill="#14201f" text-anchor="start">Memory placement - OLMoE, -ngl 99, decode tg128</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="144.0" stroke="#d5dddc" stroke-width="1"/>
+<text x="254.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">0.00</text>
+<line x1="382.0" y1="62.0" x2="382.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="382.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">50.0</text>
+<line x1="510.0" y1="62.0" x2="510.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="510.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">100</text>
+<line x1="638.0" y1="62.0" x2="638.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="638.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">150</text>
+<line x1="766.0" y1="62.0" x2="766.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="766.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">200</text>
+<text x="766.0" y="54.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
+<rect x="254.0" y="28.0" width="10.0" height="10.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="268.0" y="37.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">tok/s</text>
+<text x="246.0" y="86.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">default (GTT)</text>
+<text x="246.0" y="100.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="9" font-weight="400" fill="#566665" text-anchor="end">1511 MiB VRAM / 4087 MiB GTT</text>
+<rect x="254.0" y="75.5" width="20.6" height="13.9" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="280.6" y="87.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">8.03</text>
+<text x="246.0" y="127.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">VRAM (fix)</text>
+<text x="246.0" y="141.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="9" font-weight="400" fill="#566665" text-anchor="end">5789 MiB VRAM / 245 MiB GTT</text>
+<rect x="254.0" y="116.5" width="437.8" height="13.9" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="697.8" y="128.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">171</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="144.0" stroke="#8a9997" stroke-width="1"/>
 </svg>
 </div><p class="muted" style="font-size:12.5px">OLMoE, -ngl 99, decode tg128. The single biggest win in the whole record.</p>
 <div style="border-left:3px solid var(--line);padding:10px 14px;margin:10px 0;background:var(--panel);border-radius:4px"><div class="eyebrow">Event 2</div><h3 style="margin:4px 0 6px;font-family:var(--font-display);font-size:16px">Device selection: the iGPU silently benched at 0.5 tok/s</h3><p style="margin:0 0 6px">vulkaninfo numbers devices differently from llama.cpp. Without pinning, the benchmark can land on the UHD 630, which gets the generic Vulkan path (int dot 0, no coopmat) and about 1.4 to 2.1 tok/s decode.</p><p style="margin:4px 0"><b>Verdict:</b> Fixed — gpu_sysfs.sh sets GGML_VK_VISIBLE_DEVICES from llama-bench --list-devices (ggml Vulkan0 = vulkaninfo GPU1).</p><p class="muted" style="font-size:12.5px;margin:4px 0"><code>GGML_VK_VISIBLE_DEVICES (set by gpu_sysfs.sh)</code></p></div>
@@ -457,378 +460,392 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
 <div style="border-left:3px solid var(--line);padding:10px 14px;margin:10px 0;background:var(--panel);border-radius:4px"><div class="eyebrow">Event 6</div><h3 style="margin:4px 0 6px;font-family:var(--font-display);font-size:16px">Flash attention works on RADV and wins at depth</h3><p style="margin:0 0 6px">On macOS flash attention was called unusable at depth. On RADV it is correct and the faster decode path from 2048 tokens up; with a q8 cache it is fastest at every depth from 2048 up, 16k included. It is also the only way to quantize V.</p><p style="margin:4px 0"><b>Verdict:</b> Won — q8 KV +27% over -fa 0 at 8k; +8% end to end from the split_k change. Cost: 18-25% slower prefill at depth 0.</p><p class="muted" style="font-size:12.5px;margin:4px 0"><code>GGML_VK_DISABLE_FA_WIDE / _RS1 / _DS4 / _FA_GQA / _FA_QSPLIT</code></p></div>
 <div style="border-left:3px solid var(--line);padding:10px 14px;margin:10px 0;background:var(--panel);border-radius:4px"><div class="eyebrow">Event 7</div><h3 style="margin:4px 0 6px;font-family:var(--font-display);font-size:16px">KV format study: q4_0 buys capacity, not speed</h3><p style="margin:0 0 6px">q4_0 KV adds 4 to 7% decode over q8_0 at 8k to 16k (98.3 vs 93.1 at 16k) for +0.78% perplexity at 4k context (q8_0 costs +0.16%). q8_0 stays the default; q4_0 is for capacity. CPU attention (-nkvo 1) is 10 to 25 times slower, so KV stays on the GPU.</p><p style="margin:4px 0"><b>Verdict:</b> Neutral — q8_0 default, q4_0 for capacity; q4_0 KV reaches the full 262144 context.</p><p class="muted" style="font-size:12.5px;margin:4px 0"><code>-ctk/-ctv q4_0  (q4_0 KV +0.14% PPL at 16k, measured on Ornith)</code></p></div>
 <div style="border-left:3px solid var(--line);padding:10px 14px;margin:10px 0;background:var(--panel);border-radius:4px"><div class="eyebrow">Event 8</div><h3 style="margin:4px 0 6px;font-family:var(--font-display);font-size:16px">RDNA1 decode kernels: three new mat-vec kernels and FA split_k</h3><p style="margin:0 0 6px">The card streams at 390 to 392 GB/s in a probe, but decode mat-vecs for the low-bit formats ran far below that. Three integer-dot mat-vec kernels and a flash-attention change fix most of it. Each is on by default with its own off switch, so one binary gives a clean A/B.</p><p style="margin:4px 0"><b>Verdict:</b> Won — Q1_0 2.37x, Q2_0 +37%, Q4_0 +35%, FA split_k +8% isolated / +8% end to end. Perplexity neutral or better, except Gemma 4 Q4_0, which does not meet the 0.1% gate.</p><p class="muted" style="font-size:12.5px;margin:4px 0"><code>patches/rdna1-decode-kernels.patch  (GGML_VK_DISABLE_Q1_0_MMVQ / _Q2_0_MMVQ_T / _Q4_0_MMVQ_T / _FA_QSPLIT)</code></p></div>
-<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="820" height="320" viewBox="0 0 820 320" role="img">
-<rect width="820" height="320" fill="#ffffff"/>
-<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="700" fill="#14201f" text-anchor="start">RDNA1 decode kernels — off vs on (tok/s, cooled, one binary)</text>
-<line x1="80.0" y1="244.0" x2="782.0" y2="244.0" stroke="#d5dddc" stroke-width="1"/>
-<text x="72.0" y="248.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">0</text>
-<line x1="80.0" y1="200.5" x2="782.0" y2="200.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="204.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">30.0</text>
-<line x1="80.0" y1="157.0" x2="782.0" y2="157.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="161.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">60.0</text>
-<line x1="80.0" y1="113.5" x2="782.0" y2="113.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="117.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">90.0</text>
-<line x1="80.0" y1="70.0" x2="782.0" y2="70.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="74.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">120</text>
-<text x="72.0" y="60.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
-<rect x="751.6" y="40.0" width="12.0" height="12.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="769.6" y="50.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="start">on</text>
-<rect x="707.0" y="40.0" width="12.0" height="12.0" fill="#3f6f9e" rx="2" opacity="1.0"/>
-<text x="725.0" y="50.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="start">off</text>
-<rect x="118.8" y="179.0" width="46.0" height="65.0" fill="#3f6f9e" rx="2" opacity="1.0"/>
-<text x="141.8" y="174.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">44.8</text>
-<rect x="170.8" y="89.7" width="46.0" height="154.3" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="193.8" y="84.7" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">106</text>
-<text x="167.8" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">Q1_0 (Bonsai 8B)</text>
-<text x="167.8" y="278.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">2.37x</text>
-<rect x="294.2" y="213.6" width="46.0" height="30.4" fill="#3f6f9e" rx="2" opacity="1.0"/>
-<text x="317.2" y="208.6" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">21.0</text>
-<rect x="346.2" y="202.2" width="46.0" height="41.8" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="369.2" y="197.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">28.8</text>
-<text x="343.2" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">Q2_0 (Bonsai 27B)</text>
-<text x="343.2" y="278.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">+37%</text>
-<rect x="469.8" y="206.7" width="46.0" height="37.3" fill="#3f6f9e" rx="2" opacity="1.0"/>
-<text x="492.8" y="201.7" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">25.7</text>
-<rect x="521.8" y="193.6" width="46.0" height="50.4" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="544.8" y="188.6" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">34.8</text>
-<text x="518.8" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">Q4_0 (Gemma 4 12B)</text>
-<text x="518.8" y="278.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">+35%</text>
-<rect x="645.2" y="116.1" width="46.0" height="127.9" fill="#3f6f9e" rx="2" opacity="1.0"/>
-<text x="668.2" y="111.1" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">88.2</text>
-<rect x="697.2" y="105.4" width="46.0" height="138.6" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="720.2" y="100.4" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">95.6</text>
-<text x="694.2" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">FA split_k (OLMoE 16k)</text>
-<text x="694.2" y="278.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">+8% E2E</text>
-<line x1="80.0" y1="244.0" x2="782.0" y2="244.0" stroke="#8a9997" stroke-width="1"/>
+<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="900" height="260" viewBox="0 0 900 260" role="img">
+<rect width="900" height="260" fill="#ffffff"/>
+<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="13" font-weight="700" fill="#14201f" text-anchor="start">RDNA1 decode kernels - off vs on (tok/s, cooled, one binary)</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="204.0" stroke="#d5dddc" stroke-width="1"/>
+<text x="254.0" y="220.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">0.00</text>
+<line x1="402.0" y1="62.0" x2="402.0" y2="204.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="402.0" y="220.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">30.0</text>
+<line x1="550.0" y1="62.0" x2="550.0" y2="204.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="550.0" y="220.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">60.0</text>
+<line x1="698.0" y1="62.0" x2="698.0" y2="204.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="698.0" y="220.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">90.0</text>
+<line x1="846.0" y1="62.0" x2="846.0" y2="204.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="846.0" y="220.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">120</text>
+<text x="846.0" y="54.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
+<rect x="254.0" y="28.0" width="10.0" height="10.0" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="268.0" y="37.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">off</text>
+<rect x="300.0" y="28.0" width="10.0" height="10.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="314.0" y="37.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">on</text>
+<text x="246.0" y="83.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">Q1_0 (Bonsai 8B)</text>
+<text x="246.0" y="97.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="9" font-weight="400" fill="#566665" text-anchor="end">2.37x</text>
+<rect x="254.0" y="65.7" width="221.0" height="12.1" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="481.0" y="75.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">44.8</text>
+<rect x="254.0" y="81.8" width="524.9" height="12.1" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="784.9" y="91.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">106</text>
+<text x="246.0" y="119.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">Q2_0 (Bonsai 27B)</text>
+<text x="246.0" y="133.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="9" font-weight="400" fill="#566665" text-anchor="end">+37%</text>
+<rect x="254.0" y="101.2" width="103.6" height="12.1" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="363.6" y="111.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">21.0</text>
+<rect x="254.0" y="117.2" width="142.1" height="12.1" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="402.1" y="127.3" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">28.8</text>
+<text x="246.0" y="154.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">Q4_0 (Gemma 4 12B)</text>
+<text x="246.0" y="168.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="9" font-weight="400" fill="#566665" text-anchor="end">+35%</text>
+<rect x="254.0" y="136.7" width="126.8" height="12.1" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="386.8" y="146.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">25.7</text>
+<rect x="254.0" y="152.8" width="171.4" height="12.1" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="431.4" y="162.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">34.8</text>
+<text x="246.0" y="190.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">FA split_k (OLMoE 16k)</text>
+<text x="246.0" y="204.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="9" font-weight="400" fill="#566665" text-anchor="end">+8% E2E</text>
+<rect x="254.0" y="172.2" width="435.1" height="12.1" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="695.1" y="182.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">88.2</text>
+<rect x="254.0" y="188.2" width="471.6" height="12.1" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="731.6" y="198.3" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">95.6</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="204.0" stroke="#8a9997" stroke-width="1"/>
 </svg>
 </div><p class="muted" style="font-size:12.5px">Decode tok/s, cooled, one binary, env switch only. Q1_0 44.8 to 106.4; Q2_0 21.0 to 28.8; Q4_0 25.7 to 34.75; FA split_k 88.2 to 95.6.</p>
 <div style="border-left:3px solid var(--line);padding:10px 14px;margin:10px 0;background:var(--panel);border-radius:4px"><div class="eyebrow">Event 9</div><h3 style="margin:4px 0 6px;font-family:var(--font-display);font-size:16px">FA wide loads and GQA decode tile staging</h3><p style="margin:0 0 6px">Wide quantized K/V loads (32-bit aligned plus 16-bit realign), row_split 1 for GQA-4, D_split 4, and staging each K/V tile once per workgroup with lazy O rescale. Net op-level 2.37x / 1.73x / 1.26x at 128k; about +11% end to end at 8k and 32k.</p><p style="margin:4px 0"><b>Verdict:</b> Won — +11% end to end; rejected variants (larger workgroup, rows per workgroup 8, lane-per-64 where k is uneven) are listed under rejected.</p><p class="muted" style="font-size:12.5px;margin:4px 0"><code>GGML_VK_DISABLE_FA_WIDE / _RS1 / _DS4 / _FA_GQA</code></p></div>
 <div style="border-left:3px solid var(--line);padding:10px 14px;margin:10px 0;background:var(--panel);border-radius:4px"><div class="eyebrow">Event 10</div><h3 style="margin:4px 0 6px;font-family:var(--font-display);font-size:16px">Roofline and per-op profiling</h3><p style="margin:0 0 6px">Streaming read ceiling 390 to 392 GB/s measured; host over PCIe 3.0 x8 6.79 GB/s. Per-op logger attributes GPU time; glue (norms, elementwise, scheduling) is 18.8% of GPU time on the 24B and 29.9% on the 35B. IQ2/IQ3 families have no int8 mat-vec and sit at one third to one half of int8 rate.</p><p style="margin:4px 0"><b>Verdict:</b> Instrumentation — GGML_HOST_PROF, GGML_VK_PLAN_CACHE, GGML_VK_SUBMIT_DIV, LLAMA_GREEDY_FAST (off by default).</p><p class="muted" style="font-size:12.5px;margin:4px 0"><code>GGML_VK_PERF_LOGGER=1</code></p></div>
 <div style="border-left:3px solid var(--line);padding:10px 14px;margin:10px 0;background:var(--panel);border-radius:4px"><div class="eyebrow">Event 11</div><h3 style="margin:4px 0 6px;font-family:var(--font-display);font-size:16px">The decode cliff: 27 or 11 tok/s, nothing between</h3><p style="margin:0 0 6px">Cached decode is bimodal at about 27 or about 11 tok/s. The discriminator is samp_ms: about 0.5 ms per token fast, about 2.1 ms slow. During slow runs every core averages exactly 800 MHz while one thread is 100% busy, the package is only 59 to 65 C, the thermal throttle counter does not move, and the dGPU drops 1145 to 500 MHz at the same moment. A 3-second single-core busy loop also stayed at 800 MHz. Hot versus cold CPU A/B: 26.6 vs 27.2 tok/s. Ruled out: context length, cache size, heat, attention at depth.</p><p style="margin:4px 0"><b>Verdict:</b> Diagnosed, cause unconfirmed — consistent with SMC asserting BD PROCHOT (adapter power budget suspected). Needs root, turbostat, rdmsr. Needs an adapter of 96 W or more.</p><p class="muted" style="font-size:12.5px;margin:4px 0"><code>samp_ms_per_tok in every log; v4 harness flags CPU_THROTTLED</code></p></div>
-<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="820" height="320" viewBox="0 0 820 320" role="img">
-<rect width="820" height="320" fill="#ffffff"/>
-<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="700" fill="#14201f" text-anchor="start">Threads — 35B, tg64, -t on x (solid = re-run, dashed = superseded pass)</text>
-<line x1="86.0" y1="244.0" x2="628.0" y2="244.0" stroke="#d5dddc" stroke-width="1"/>
+<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="860" height="320" viewBox="0 0 860 320" role="img">
+<rect width="860" height="320" fill="#ffffff"/>
+<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="700" fill="#14201f" text-anchor="start">Threads - 35B, tg64, -t on x (solid = re-run, dashed = superseded pass)</text>
+<line x1="86.0" y1="244.0" x2="668.0" y2="244.0" stroke="#d5dddc" stroke-width="1"/>
 <text x="78.0" y="248.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">0</text>
-<line x1="86.0" y1="200.5" x2="628.0" y2="200.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<line x1="86.0" y1="200.5" x2="668.0" y2="200.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
 <text x="78.0" y="204.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">6.25</text>
-<line x1="86.0" y1="157.0" x2="628.0" y2="157.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<line x1="86.0" y1="157.0" x2="668.0" y2="157.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
 <text x="78.0" y="161.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">12.5</text>
-<line x1="86.0" y1="113.5" x2="628.0" y2="113.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<line x1="86.0" y1="113.5" x2="668.0" y2="113.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
 <text x="78.0" y="117.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">18.8</text>
-<line x1="86.0" y1="70.0" x2="628.0" y2="70.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<line x1="86.0" y1="70.0" x2="668.0" y2="70.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
 <text x="78.0" y="74.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">25.0</text>
 <text x="78.0" y="60.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
 <line x1="86.0" y1="244.0" x2="86.0" y2="248.0" stroke="#8a9997" stroke-width="1"/>
 <text x="86.0" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">2</text>
-<line x1="279.1" y1="244.0" x2="279.1" y2="248.0" stroke="#8a9997" stroke-width="1"/>
-<text x="279.1" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">4</text>
-<line x1="434.9" y1="244.0" x2="434.9" y2="248.0" stroke="#8a9997" stroke-width="1"/>
-<text x="434.9" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">7</text>
-<line x1="472.1" y1="244.0" x2="472.1" y2="248.0" stroke="#8a9997" stroke-width="1"/>
-<text x="472.1" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">8</text>
-<line x1="628.0" y1="244.0" x2="628.0" y2="248.0" stroke="#8a9997" stroke-width="1"/>
-<text x="628.0" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">14</text>
-<line x1="86.0" y1="164.4" x2="279.1" y2="143.0" stroke="#0f8f7a" stroke-width="2.5"/>
-<line x1="279.1" y1="143.0" x2="434.9" y2="118.6" stroke="#0f8f7a" stroke-width="2.5"/>
-<line x1="434.9" y1="118.6" x2="472.1" y2="113.8" stroke="#0f8f7a" stroke-width="2.5"/>
-<line x1="472.1" y1="113.8" x2="628.0" y2="112.5" stroke="#0f8f7a" stroke-width="2.5"/>
+<line x1="293.3" y1="244.0" x2="293.3" y2="248.0" stroke="#8a9997" stroke-width="1"/>
+<text x="293.3" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">4</text>
+<line x1="460.7" y1="244.0" x2="460.7" y2="248.0" stroke="#8a9997" stroke-width="1"/>
+<text x="460.7" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">7</text>
+<line x1="500.6" y1="244.0" x2="500.6" y2="248.0" stroke="#8a9997" stroke-width="1"/>
+<text x="500.6" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">8</text>
+<line x1="668.0" y1="244.0" x2="668.0" y2="248.0" stroke="#8a9997" stroke-width="1"/>
+<text x="668.0" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">14</text>
+<line x1="86.0" y1="164.4" x2="293.3" y2="143.0" stroke="#0f8f7a" stroke-width="2.5"/>
+<line x1="293.3" y1="143.0" x2="460.7" y2="118.6" stroke="#0f8f7a" stroke-width="2.5"/>
+<line x1="460.7" y1="118.6" x2="500.6" y2="113.8" stroke="#0f8f7a" stroke-width="2.5"/>
+<line x1="500.6" y1="113.8" x2="668.0" y2="112.5" stroke="#0f8f7a" stroke-width="2.5"/>
 <rect x="82.5" y="160.9" width="7.0" height="7.0" fill="#0f8f7a" rx="3.5" opacity="1.0"/>
 <text x="86.0" y="154.4" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#0f8f7a" text-anchor="middle">11.4</text>
-<rect x="275.6" y="139.5" width="7.0" height="7.0" fill="#0f8f7a" rx="3.5" opacity="1.0"/>
-<text x="279.1" y="133.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#0f8f7a" text-anchor="middle">14.5</text>
-<rect x="431.4" y="115.1" width="7.0" height="7.0" fill="#0f8f7a" rx="3.5" opacity="1.0"/>
-<text x="434.9" y="108.6" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#0f8f7a" text-anchor="middle">18.0</text>
-<rect x="468.6" y="110.3" width="7.0" height="7.0" fill="#0f8f7a" rx="3.5" opacity="1.0"/>
-<text x="472.1" y="103.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#0f8f7a" text-anchor="middle">18.7</text>
-<rect x="624.5" y="109.0" width="7.0" height="7.0" fill="#0f8f7a" rx="3.5" opacity="1.0"/>
-<text x="628.0" y="102.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#0f8f7a" text-anchor="middle">18.9</text>
-<line x1="86.0" y1="166.2" x2="279.1" y2="180.2" stroke="#3f6f9e" stroke-width="2.5"/>
-<line x1="279.1" y1="180.2" x2="472.1" y2="183.0" stroke="#3f6f9e" stroke-width="2.5"/>
+<rect x="289.8" y="139.5" width="7.0" height="7.0" fill="#0f8f7a" rx="3.5" opacity="1.0"/>
+<text x="293.3" y="133.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#0f8f7a" text-anchor="middle">14.5</text>
+<rect x="457.2" y="115.1" width="7.0" height="7.0" fill="#0f8f7a" rx="3.5" opacity="1.0"/>
+<text x="460.7" y="108.6" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#0f8f7a" text-anchor="middle">18.0</text>
+<rect x="497.1" y="110.3" width="7.0" height="7.0" fill="#0f8f7a" rx="3.5" opacity="1.0"/>
+<text x="500.6" y="103.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#0f8f7a" text-anchor="middle">18.7</text>
+<rect x="664.5" y="109.0" width="7.0" height="7.0" fill="#0f8f7a" rx="3.5" opacity="1.0"/>
+<text x="668.0" y="102.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#0f8f7a" text-anchor="middle">18.9</text>
+<line x1="86.0" y1="166.2" x2="293.3" y2="180.2" stroke="#3f6f9e" stroke-width="2.5"/>
+<line x1="293.3" y1="180.2" x2="500.6" y2="183.0" stroke="#3f6f9e" stroke-width="2.5"/>
 <rect x="82.5" y="162.7" width="7.0" height="7.0" fill="#3f6f9e" rx="3.5" opacity="1.0"/>
 <text x="86.0" y="156.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#3f6f9e" text-anchor="middle">11.2</text>
-<rect x="275.6" y="176.7" width="7.0" height="7.0" fill="#3f6f9e" rx="3.5" opacity="1.0"/>
-<text x="279.1" y="170.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#3f6f9e" text-anchor="middle">9.16</text>
-<rect x="468.6" y="179.5" width="7.0" height="7.0" fill="#3f6f9e" rx="3.5" opacity="1.0"/>
-<text x="472.1" y="173.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#3f6f9e" text-anchor="middle">8.76</text>
-<rect x="644.0" y="76.0" width="10.0" height="10.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="660.0" y="85.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#566665" text-anchor="start">re-run (monotonic)</text>
-<rect x="644.0" y="94.0" width="10.0" height="10.0" fill="#3f6f9e" rx="2" opacity="1.0"/>
-<text x="660.0" y="103.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#566665" text-anchor="start">superseded ascending pass</text>
-<line x1="86.0" y1="244.0" x2="628.0" y2="244.0" stroke="#8a9997" stroke-width="1"/>
+<rect x="289.8" y="176.7" width="7.0" height="7.0" fill="#3f6f9e" rx="3.5" opacity="1.0"/>
+<text x="293.3" y="170.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#3f6f9e" text-anchor="middle">9.16</text>
+<rect x="497.1" y="179.5" width="7.0" height="7.0" fill="#3f6f9e" rx="3.5" opacity="1.0"/>
+<text x="500.6" y="173.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#3f6f9e" text-anchor="middle">8.76</text>
+<rect x="684.0" y="76.0" width="10.0" height="10.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="700.0" y="85.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#566665" text-anchor="start">re-run (monotonic)</text>
+<rect x="684.0" y="94.0" width="10.0" height="10.0" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="700.0" y="103.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#566665" text-anchor="start">superseded ascending pass</text>
+<line x1="86.0" y1="244.0" x2="668.0" y2="244.0" stroke="#8a9997" stroke-width="1"/>
 </svg>
 </div><p class="muted" style="font-size:12.5px">Solid: re-run thread curve (monotonic to -t 8). Dashed: the superseded ascending pass that showed an inverted curve.</p>
 <div style="border-left:3px solid var(--line);padding:10px 14px;margin:10px 0;background:var(--panel);border-radius:4px"><div class="eyebrow">Event 12</div><h3 style="margin:4px 0 6px;font-family:var(--font-display);font-size:16px">35B MoE expert cache: pinned host experts</h3><p style="margin:0 0 6px">The cache lost on this bus until the host experts were pinned (--load-mode none), which turns fenced staging copies into async transfer-queue DMA: 2.4x. With pinned experts the cache wins monotonically at 128k: +58% (17.21 to 27.22 tok/s). At 2k to 8k the cache costs about 10% prefill.</p><p style="margin:4px 0"><b>Verdict:</b> Won — pinned experts + arena. Pageable (mmap, the default) still loses; GPT-OSS 20B loses even pinned (CPU expert path 21.6 GB/s, hit rate 41 to 49%).</p><p class="muted" style="font-size:12.5px;margin:4px 0"><code>patches/moe-cache-one-sync.patch (kept, wash) ; --load-mode none --n-cpu-moe 26 --moe-cache-mib 1280</code></p></div>
-<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="760" height="320" viewBox="0 0 760 320" role="img">
-<rect width="760" height="320" fill="#ffffff"/>
-<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="700" fill="#14201f" text-anchor="start">Expert arena at 128k — Qwen3.6-35B, q4_0 KV, ncm 26, decode tok/s</text>
-<line x1="80.0" y1="244.0" x2="722.0" y2="244.0" stroke="#d5dddc" stroke-width="1"/>
-<text x="72.0" y="248.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">0</text>
-<line x1="80.0" y1="200.5" x2="722.0" y2="200.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="204.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">10.0</text>
-<line x1="80.0" y1="157.0" x2="722.0" y2="157.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="161.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">20.0</text>
-<line x1="80.0" y1="113.5" x2="722.0" y2="113.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="117.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">30.0</text>
-<line x1="80.0" y1="70.0" x2="722.0" y2="70.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="74.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">40.0</text>
-<text x="72.0" y="60.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
-<rect x="124.9" y="169.1" width="38.5" height="74.9" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="144.2" y="164.1" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">17.2</text>
-<text x="144.2" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">0</text>
-<text x="144.2" y="278.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">no cache 17.2</text>
-<rect x="253.3" y="144.4" width="38.5" height="99.6" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="272.6" y="139.4" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">22.9</text>
-<text x="272.6" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">512</text>
-<rect x="381.7" y="130.7" width="38.5" height="113.3" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="401.0" y="125.7" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">26.1</text>
-<text x="401.0" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">1024</text>
-<rect x="510.1" y="125.7" width="38.5" height="118.3" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="529.4" y="120.7" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">27.2</text>
-<text x="529.4" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">1152</text>
-<rect x="638.5" y="125.6" width="38.5" height="118.4" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="657.8" y="120.6" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">27.2</text>
-<text x="657.8" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">1280</text>
-<text x="657.8" y="278.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">+58% over 0</text>
-<line x1="80.0" y1="244.0" x2="722.0" y2="244.0" stroke="#8a9997" stroke-width="1"/>
+<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="820" height="260" viewBox="0 0 820 260" role="img">
+<rect width="820" height="260" fill="#ffffff"/>
+<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="13" font-weight="700" fill="#14201f" text-anchor="start">Expert arena at 128k - Qwen3.6-35B, q4_0 KV, ncm 26, decode tok/s</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="204.0" stroke="#d5dddc" stroke-width="1"/>
+<text x="254.0" y="220.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">0.00</text>
+<line x1="382.0" y1="62.0" x2="382.0" y2="204.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="382.0" y="220.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">10.0</text>
+<line x1="510.0" y1="62.0" x2="510.0" y2="204.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="510.0" y="220.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">20.0</text>
+<line x1="638.0" y1="62.0" x2="638.0" y2="204.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="638.0" y="220.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">30.0</text>
+<line x1="766.0" y1="62.0" x2="766.0" y2="204.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="766.0" y="220.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">40.0</text>
+<text x="766.0" y="54.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
+<rect x="254.0" y="28.0" width="10.0" height="10.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="268.0" y="37.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">decode tok/s</text>
+<text x="246.0" y="80.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">0</text>
+<text x="246.0" y="94.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="9" font-weight="400" fill="#566665" text-anchor="end">no cache 17.2</text>
+<rect x="254.0" y="71.4" width="220.3" height="9.7" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="480.3" y="79.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">17.2</text>
+<text x="246.0" y="108.6" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">512</text>
+<rect x="254.0" y="99.8" width="293.1" height="9.7" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="553.1" y="107.4" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">22.9</text>
+<text x="246.0" y="137.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">1024</text>
+<rect x="254.0" y="128.2" width="333.4" height="9.7" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="593.4" y="135.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">26.1</text>
+<text x="246.0" y="165.4" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">1152</text>
+<rect x="254.0" y="156.6" width="348.2" height="9.7" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="608.2" y="164.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">27.2</text>
+<text x="246.0" y="193.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">1280</text>
+<text x="246.0" y="207.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="9" font-weight="400" fill="#566665" text-anchor="end">+58% over 0</text>
+<rect x="254.0" y="185.0" width="348.4" height="9.7" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="608.4" y="192.6" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">27.2</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="204.0" stroke="#8a9997" stroke-width="1"/>
 </svg>
 </div><p class="muted" style="font-size:12.5px">Expert arena at 128k, q4_0 KV, ncm 26. +58% from 0 to 1280 MiB.</p>
-<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="760" height="320" viewBox="0 0 760 320" role="img">
-<rect width="760" height="320" fill="#ffffff"/>
-<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="700" fill="#14201f" text-anchor="start">Hit rate vs arena size — n27, 8k context</text>
-<line x1="80.0" y1="244.0" x2="722.0" y2="244.0" stroke="#d5dddc" stroke-width="1"/>
-<text x="72.0" y="248.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">0</text>
-<line x1="80.0" y1="200.5" x2="722.0" y2="200.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="204.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">25.0</text>
-<line x1="80.0" y1="157.0" x2="722.0" y2="157.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="161.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">50.0</text>
-<line x1="80.0" y1="113.5" x2="722.0" y2="113.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="117.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">75.0</text>
-<line x1="80.0" y1="70.0" x2="722.0" y2="70.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="74.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">100</text>
-<text x="72.0" y="60.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">%</text>
-<rect x="137.2" y="150.9" width="46.0" height="93.1" fill="#7b61c4" rx="2" opacity="1.0"/>
-<text x="160.2" y="145.9" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">53.5</text>
-<text x="160.2" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">512</text>
-<rect x="297.8" y="125.9" width="46.0" height="118.1" fill="#7b61c4" rx="2" opacity="1.0"/>
-<text x="320.8" y="120.9" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">67.9</text>
-<text x="320.8" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">1024</text>
-<rect x="458.2" y="110.7" width="46.0" height="133.3" fill="#7b61c4" rx="2" opacity="1.0"/>
-<text x="481.2" y="105.7" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">76.6</text>
-<text x="481.2" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">1536</text>
-<rect x="618.8" y="106.0" width="46.0" height="138.0" fill="#7b61c4" rx="2" opacity="1.0"/>
-<text x="641.8" y="101.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">79.3</text>
-<text x="641.8" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">2048</text>
-<line x1="80.0" y1="244.0" x2="722.0" y2="244.0" stroke="#8a9997" stroke-width="1"/>
+<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="820" height="230" viewBox="0 0 820 230" role="img">
+<rect width="820" height="230" fill="#ffffff"/>
+<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="13" font-weight="700" fill="#14201f" text-anchor="start">Hit rate vs arena size - n27, 8k context</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="174.0" stroke="#d5dddc" stroke-width="1"/>
+<text x="254.0" y="190.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">0.00</text>
+<line x1="382.0" y1="62.0" x2="382.0" y2="174.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="382.0" y="190.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">25.0</text>
+<line x1="510.0" y1="62.0" x2="510.0" y2="174.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="510.0" y="190.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">50.0</text>
+<line x1="638.0" y1="62.0" x2="638.0" y2="174.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="638.0" y="190.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">75.0</text>
+<line x1="766.0" y1="62.0" x2="766.0" y2="174.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="766.0" y="190.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">100</text>
+<text x="766.0" y="54.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="end">%</text>
+<rect x="254.0" y="28.0" width="10.0" height="10.0" fill="#7b61c4" rx="2" opacity="1.0"/>
+<text x="268.0" y="37.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">hit %</text>
+<text x="246.0" y="80.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">512</text>
+<rect x="254.0" y="71.2" width="273.9" height="9.5" fill="#7b61c4" rx="2" opacity="1.0"/>
+<text x="533.9" y="78.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">53.5</text>
+<text x="246.0" y="108.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">1024</text>
+<rect x="254.0" y="99.2" width="347.6" height="9.5" fill="#7b61c4" rx="2" opacity="1.0"/>
+<text x="607.6" y="106.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">67.9</text>
+<text x="246.0" y="136.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">1536</text>
+<rect x="254.0" y="127.2" width="392.2" height="9.5" fill="#7b61c4" rx="2" opacity="1.0"/>
+<text x="652.2" y="134.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">76.6</text>
+<text x="246.0" y="164.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">2048</text>
+<rect x="254.0" y="155.2" width="406.0" height="9.5" fill="#7b61c4" rx="2" opacity="1.0"/>
+<text x="666.0" y="162.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">79.3</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="174.0" stroke="#8a9997" stroke-width="1"/>
 </svg>
 </div><p class="muted" style="font-size:12.5px">Hit rate rises with arena size.</p>
-<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="760" height="320" viewBox="0 0 760 320" role="img">
-<rect width="760" height="320" fill="#ffffff"/>
-<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="700" fill="#14201f" text-anchor="start">Decode vs arena size — n27, 8k context (tok/s)</text>
-<line x1="80.0" y1="244.0" x2="722.0" y2="244.0" stroke="#d5dddc" stroke-width="1"/>
-<text x="72.0" y="248.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">0</text>
-<line x1="80.0" y1="200.5" x2="722.0" y2="200.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="204.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">10.0</text>
-<line x1="80.0" y1="157.0" x2="722.0" y2="157.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="161.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">20.0</text>
-<line x1="80.0" y1="113.5" x2="722.0" y2="113.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="117.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">30.0</text>
-<line x1="80.0" y1="70.0" x2="722.0" y2="70.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="74.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">40.0</text>
-<text x="72.0" y="60.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
-<rect x="137.2" y="149.2" width="46.0" height="94.8" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="160.2" y="144.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">21.8</text>
-<text x="160.2" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">512</text>
-<rect x="297.8" y="135.2" width="46.0" height="108.8" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="320.8" y="130.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">25.0</text>
-<text x="320.8" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">1024</text>
-<rect x="458.2" y="115.2" width="46.0" height="128.8" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="481.2" y="110.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">29.6</text>
-<text x="481.2" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">1536</text>
-<rect x="618.8" y="116.5" width="46.0" height="127.5" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="641.8" y="111.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">29.3</text>
-<text x="641.8" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">2048</text>
-<line x1="80.0" y1="244.0" x2="722.0" y2="244.0" stroke="#8a9997" stroke-width="1"/>
+<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="820" height="230" viewBox="0 0 820 230" role="img">
+<rect width="820" height="230" fill="#ffffff"/>
+<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="13" font-weight="700" fill="#14201f" text-anchor="start">Decode vs arena size - n27, 8k context (tok/s)</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="174.0" stroke="#d5dddc" stroke-width="1"/>
+<text x="254.0" y="190.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">0.00</text>
+<line x1="382.0" y1="62.0" x2="382.0" y2="174.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="382.0" y="190.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">10.0</text>
+<line x1="510.0" y1="62.0" x2="510.0" y2="174.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="510.0" y="190.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">20.0</text>
+<line x1="638.0" y1="62.0" x2="638.0" y2="174.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="638.0" y="190.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">30.0</text>
+<line x1="766.0" y1="62.0" x2="766.0" y2="174.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="766.0" y="190.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">40.0</text>
+<text x="766.0" y="54.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
+<rect x="254.0" y="28.0" width="10.0" height="10.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="268.0" y="37.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">decode tok/s</text>
+<text x="246.0" y="80.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">512</text>
+<rect x="254.0" y="71.2" width="279.0" height="9.5" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="539.0" y="78.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">21.8</text>
+<text x="246.0" y="108.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">1024</text>
+<rect x="254.0" y="99.2" width="320.0" height="9.5" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="580.0" y="106.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">25.0</text>
+<text x="246.0" y="136.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">1536</text>
+<rect x="254.0" y="127.2" width="378.9" height="9.5" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="638.9" y="134.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">29.6</text>
+<text x="246.0" y="164.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">2048</text>
+<rect x="254.0" y="155.2" width="375.0" height="9.5" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="635.0" y="162.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">29.3</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="174.0" stroke="#8a9997" stroke-width="1"/>
 </svg>
 </div><p class="muted" style="font-size:12.5px">Decode rises with hit rate, then flattens past about 1.5 GiB.</p>
-<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="720" height="300" viewBox="0 0 720 300" role="img">
-<rect width="720" height="300" fill="#ffffff"/>
-<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="700" fill="#14201f" text-anchor="start">VRAM wall — filling the last ~100 MiB costs 8-12% decode</text>
-<line x1="80.0" y1="224.0" x2="682.0" y2="224.0" stroke="#d5dddc" stroke-width="1"/>
-<text x="72.0" y="228.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">0</text>
-<line x1="80.0" y1="185.5" x2="682.0" y2="185.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="189.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">7.50</text>
-<line x1="80.0" y1="147.0" x2="682.0" y2="147.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="151.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">15.0</text>
-<line x1="80.0" y1="108.5" x2="682.0" y2="108.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="112.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">22.5</text>
-<line x1="80.0" y1="70.0" x2="682.0" y2="70.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="74.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">30.0</text>
-<text x="72.0" y="60.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
-<rect x="207.5" y="88.5" width="46.0" height="135.5" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="230.5" y="83.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">26.4</text>
-<text x="230.5" y="242.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">peak &lt;= 8104 MiB</text>
-<text x="230.5" y="258.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">rows peaking &lt;= 8104 MiB</text>
-<rect x="508.5" y="101.3" width="46.0" height="122.7" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="531.5" y="96.3" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">23.9</text>
-<text x="531.5" y="242.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">peak = 8167 MiB (wall)</text>
-<text x="531.5" y="258.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">rows peaking at 8167 MiB</text>
-<line x1="80.0" y1="224.0" x2="682.0" y2="224.0" stroke="#8a9997" stroke-width="1"/>
+<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="820" height="170" viewBox="0 0 820 170" role="img">
+<rect width="820" height="170" fill="#ffffff"/>
+<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="13" font-weight="700" fill="#14201f" text-anchor="start">VRAM wall - filling the last ~100 MiB costs 8-12% decode</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="114.0" stroke="#d5dddc" stroke-width="1"/>
+<text x="254.0" y="130.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">0.00</text>
+<line x1="382.0" y1="62.0" x2="382.0" y2="114.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="382.0" y="130.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">7.50</text>
+<line x1="510.0" y1="62.0" x2="510.0" y2="114.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="510.0" y="130.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">15.0</text>
+<line x1="638.0" y1="62.0" x2="638.0" y2="114.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="638.0" y="130.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">22.5</text>
+<line x1="766.0" y1="62.0" x2="766.0" y2="114.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="766.0" y="130.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">30.0</text>
+<text x="766.0" y="54.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
+<rect x="254.0" y="28.0" width="10.0" height="10.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="268.0" y="37.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">decode tok/s</text>
+<text x="246.0" y="79.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">peak &lt;= 8104 MiB</text>
+<text x="246.0" y="93.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="9" font-weight="400" fill="#566665" text-anchor="end">peak &lt;= 8104 MiB</text>
+<rect x="254.0" y="70.6" width="450.6" height="8.8" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="710.6" y="77.4" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">26.4</text>
+<text x="246.0" y="105.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">peak = 8167 MiB (wall)</text>
+<text x="246.0" y="119.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="9" font-weight="400" fill="#566665" text-anchor="end">peak = 8167 MiB</text>
+<rect x="254.0" y="96.6" width="407.9" height="8.8" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="667.9" y="103.4" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">23.9</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="114.0" stroke="#8a9997" stroke-width="1"/>
 </svg>
 </div><p class="muted" style="font-size:12.5px">Filling to the wall (8167 MiB) is 8 to 12% slower than leaving about 100 MiB.</p>
 <div style="border-left:3px solid var(--line);padding:10px 14px;margin:10px 0;background:var(--panel);border-radius:4px"><div class="eyebrow">Event 13</div><h3 style="margin:4px 0 6px;font-family:var(--font-display);font-size:16px">Threads: the curve was inverted by a bad measurement</h3><p style="margin:0 0 6px">An earlier single ascending pass showed -t 2 at 11.18, -t 4 at 9.16, -t 8 at 8.76. Re-run interleaved with cooldown: 11.43, 14.51, 18.02, 18.70, 18.89. Monotonic to -t 8; -t 7 and -t 14 are inside the +/-6% spread. With the cache, -t 2 is about equal to -t 8 (26.71 vs 27.20).</p><p style="margin:4px 0"><b>Verdict:</b> Corrected — -t 8 is the honest optimum; -t 16 was another un-cooled ascending pass and is not trusted.</p><p class="muted" style="font-size:12.5px;margin:4px 0"><code>threads_35b.sh  (THREADS="2 4 8")</code></p></div>
 <div style="border-left:3px solid var(--line);padding:10px 14px;margin:10px 0;background:var(--panel);border-radius:4px"><div class="eyebrow">Event 14</div><h3 style="margin:4px 0 6px;font-family:var(--font-display);font-size:16px">-ub 512 for prompts: +51% prefill, about -1% decode</h3><p style="margin:0 0 6px">At fixed arena 1280 and 16k context, raising -ub from 256 to 512 takes prefill 163.8 to 246.8 tok/s and TTFT 22.4 to 19.1 s, with decode 26.4 to 26.9 (flat). At -ub 1024 prefill is 339.8 but decode is 26.0 to 26.5 and the compute buffer grows to 1002 MiB.</p><p style="margin:4px 0"><b>Verdict:</b> Won for prompts — three launch-time decisions together (16k context, -ub 1024, arena one step below the wall) are worth about 20% over the 128k default with no runtime machinery.</p><p class="muted" style="font-size:12.5px;margin:4px 0"><code>-ub 512  (or -ub 1024 with the wall margin)</code></p></div>
-<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="760" height="320" viewBox="0 0 760 320" role="img">
-<rect width="760" height="320" fill="#ffffff"/>
-<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="700" fill="#14201f" text-anchor="start">Prefill vs -ub at fixed arena 1280, 16k (tok/s)</text>
-<line x1="80.0" y1="244.0" x2="722.0" y2="244.0" stroke="#d5dddc" stroke-width="1"/>
-<text x="72.0" y="248.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">0</text>
-<line x1="80.0" y1="200.5" x2="722.0" y2="200.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="204.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">100</text>
-<line x1="80.0" y1="157.0" x2="722.0" y2="157.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="161.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">200</text>
-<line x1="80.0" y1="113.5" x2="722.0" y2="113.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="117.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">300</text>
-<line x1="80.0" y1="70.0" x2="722.0" y2="70.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="74.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">400</text>
-<text x="72.0" y="60.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
-<rect x="164.0" y="172.7" width="46.0" height="71.3" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="187.0" y="167.7" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">164</text>
-<text x="187.0" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">ub 256</text>
-<rect x="378.0" y="136.6" width="46.0" height="107.4" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="401.0" y="131.6" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">247</text>
-<text x="401.0" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">ub 512</text>
-<rect x="592.0" y="96.2" width="46.0" height="147.8" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="615.0" y="91.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">340</text>
-<text x="615.0" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">ub 1024</text>
-<line x1="80.0" y1="244.0" x2="722.0" y2="244.0" stroke="#8a9997" stroke-width="1"/>
-</svg>
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="320" viewBox="0 0 760 320" role="img">
-<rect width="760" height="320" fill="#ffffff"/>
-<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="700" fill="#14201f" text-anchor="start">Decode vs -ub at fixed arena 1280, 16k (tok/s)</text>
-<line x1="80.0" y1="244.0" x2="722.0" y2="244.0" stroke="#d5dddc" stroke-width="1"/>
-<text x="72.0" y="248.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">0</text>
-<line x1="80.0" y1="200.5" x2="722.0" y2="200.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="204.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">10.0</text>
-<line x1="80.0" y1="157.0" x2="722.0" y2="157.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="161.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">20.0</text>
-<line x1="80.0" y1="113.5" x2="722.0" y2="113.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="117.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">30.0</text>
-<line x1="80.0" y1="70.0" x2="722.0" y2="70.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="74.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">40.0</text>
-<text x="72.0" y="60.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
-<rect x="164.0" y="129.2" width="46.0" height="114.8" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="187.0" y="124.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">26.4</text>
-<text x="187.0" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">ub 256</text>
-<rect x="378.0" y="127.0" width="46.0" height="117.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="401.0" y="122.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">26.9</text>
-<text x="401.0" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">ub 512</text>
-<rect x="592.0" y="130.0" width="46.0" height="114.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="615.0" y="125.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">26.2</text>
-<text x="615.0" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">ub 1024</text>
-<line x1="80.0" y1="244.0" x2="722.0" y2="244.0" stroke="#8a9997" stroke-width="1"/>
+<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="820" height="200" viewBox="0 0 820 200" role="img">
+<rect width="820" height="200" fill="#ffffff"/>
+<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="13" font-weight="700" fill="#14201f" text-anchor="start">Prefill vs -ub at fixed arena 1280, 16k (tok/s)</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="144.0" stroke="#d5dddc" stroke-width="1"/>
+<text x="254.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">0.00</text>
+<line x1="382.0" y1="62.0" x2="382.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="382.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">100</text>
+<line x1="510.0" y1="62.0" x2="510.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="510.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">200</text>
+<line x1="638.0" y1="62.0" x2="638.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="638.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">300</text>
+<line x1="766.0" y1="62.0" x2="766.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="766.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">400</text>
+<text x="766.0" y="54.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
+<rect x="254.0" y="28.0" width="10.0" height="10.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="268.0" y="37.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">pp tok/s</text>
+<text x="246.0" y="79.7" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">ub 256</text>
+<rect x="254.0" y="71.0" width="209.7" height="9.3" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="469.7" y="78.3" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">164</text>
+<text x="246.0" y="107.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">ub 512</text>
+<rect x="254.0" y="98.4" width="315.9" height="9.3" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="575.9" y="105.6" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">247</text>
+<text x="246.0" y="134.3" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">ub 1024</text>
+<rect x="254.0" y="125.7" width="434.9" height="9.3" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="694.9" y="133.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">340</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="144.0" stroke="#8a9997" stroke-width="1"/>
 </svg>
 </div><p class="muted" style="font-size:12.5px">Prefill doubles with -ub; decode stays flat 26.0 to 27.1.</p>
+<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="820" height="200" viewBox="0 0 820 200" role="img">
+<rect width="820" height="200" fill="#ffffff"/>
+<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="13" font-weight="700" fill="#14201f" text-anchor="start">Decode vs -ub at fixed arena 1280, 16k (tok/s)</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="144.0" stroke="#d5dddc" stroke-width="1"/>
+<text x="254.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">0.00</text>
+<line x1="382.0" y1="62.0" x2="382.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="382.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">10.0</text>
+<line x1="510.0" y1="62.0" x2="510.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="510.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">20.0</text>
+<line x1="638.0" y1="62.0" x2="638.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="638.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">30.0</text>
+<line x1="766.0" y1="62.0" x2="766.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="766.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">40.0</text>
+<text x="766.0" y="54.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
+<rect x="254.0" y="28.0" width="10.0" height="10.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="268.0" y="37.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">decode tok/s</text>
+<text x="246.0" y="79.7" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">ub 256</text>
+<rect x="254.0" y="71.0" width="337.9" height="9.3" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="597.9" y="78.3" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">26.4</text>
+<text x="246.0" y="107.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">ub 512</text>
+<rect x="254.0" y="98.4" width="344.3" height="9.3" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="604.3" y="105.6" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">26.9</text>
+<text x="246.0" y="134.3" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">ub 1024</text>
+<rect x="254.0" y="125.7" width="335.4" height="9.3" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="595.4" y="133.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">26.2</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="144.0" stroke="#8a9997" stroke-width="1"/>
+</svg>
+</div><p class="muted" style="font-size:12.5px">Decode is essentially unchanged across -ub.</p>
 <div style="border-left:3px solid var(--line);padding:10px 14px;margin:10px 0;background:var(--panel);border-radius:4px"><div class="eyebrow">Event 15</div><h3 style="margin:4px 0 6px;font-family:var(--font-display);font-size:16px">Speculative decoding: it depends on PCIe</h3><p style="margin:0 0 6px">MTP gains 28% only when the model is VRAM-resident (Qwen3.5-4B: 61.0 to 77.9). On the 35B, where experts live in host RAM, MTP loses 25 to 34% and an external draft loses 21 to 58% (best against best 10.13 to 4.23). Each draft pass re-pays the host-RAM expert fetch; break-even needs more than about 3.5 tokens per pass and the best n-max reaches 3.16.</p><p style="margin:4px 0"><b>Verdict:</b> Lost for the 35B — matches macOS. Speculation is not a bit-exact substitute for greedy.</p><p class="muted" style="font-size:12.5px;margin:4px 0"><code>--spec-type draft-mtp --spec-draft-n-max 2  (only on VRAM-resident models)</code></p></div>
 <div style="border-left:3px solid var(--line);padding:10px 14px;margin:10px 0;background:var(--panel);border-radius:4px"><div class="eyebrow">Event 16</div><h3 style="margin:4px 0 6px;font-family:var(--font-display);font-size:16px">Dynamic-memory arena: measured, then not built</h3><p style="margin:0 0 6px">A runtime-adaptive, phase-switched arena (KV versus expert cache, re-traded as context grows) measured about +2 to 3% over the correct static comparator, while carrying a reproducible pathological state at 11.5 tok/s. Three launch-time decisions (-c 16384, -ub 1024, arena one 128 MiB step below the wall) are worth about 20% with no runtime machinery.</p><p style="margin:4px 0"><b>Verdict:</b> Rejected as runtime machinery — build the three launch-time decisions instead.</p><p class="muted" style="font-size:12.5px;margin:4px 0"><code>arena=auto / --max-arena  (ceiling minus 128 MiB)</code></p></div>
 <div style="border-left:3px solid var(--line);padding:10px 14px;margin:10px 0;background:var(--panel);border-radius:4px"><div class="eyebrow">Event 17</div><h3 style="margin:4px 0 6px;font-family:var(--font-display);font-size:16px">The 11.5 tok/s defect re-attributed</h3><p style="margin:0 0 6px">The audit's earlier claim that the dynamic path differed from a byte-identical static control only by LLAMA_DYN_MOE=1 was confounded: the two static rows ran at different -b. A 2x2 interleaved test on one binary settles it: static at -b 1024 gives 27.18 / 26.80, dynamic at -b 1024 gives 11.45 / 11.51, dynamic at -b 256 gives 25.85 / 26.86, reference static at -b 256 gives 26.39 / 26.90. -b 1024 alone is innocent; the dynamic machinery alone is innocent; the trigger is the interaction LLAMA_DYN_MOE=1 times (prefill ubatch not equal to decode ubatch). Prefill stays healthy in the broken arm. The footprint shift (VRAM -247 MiB, GTT +251 MiB) tracks the slow rows exactly while every logged component size and the decode graph shape are identical. A later memory-logger probe did not confirm a differential host-landing allocation, so the placement hypothesis stays unconfirmed.</p><p style="margin:4px 0"><b>Verdict:</b> Corrected attribution — the dynamic path also breaks Law 2 (prefill ubatch equals decode ubatch).</p><p class="muted" style="font-size:12.5px;margin:4px 0"><code>LLAMA_DYN_MOE=1  (with -b 1024 -ub 256 triggers it)</code></p></div>
-<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="760" height="320" viewBox="0 0 760 320" role="img">
-<rect width="760" height="320" fill="#ffffff"/>
-<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="700" fill="#14201f" text-anchor="start">Dynamic-MoE trigger — same binary, ctx 16384, arena 1280</text>
-<line x1="80.0" y1="244.0" x2="722.0" y2="244.0" stroke="#d5dddc" stroke-width="1"/>
-<text x="72.0" y="248.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">0</text>
-<line x1="80.0" y1="200.5" x2="722.0" y2="200.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="204.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">10.0</text>
-<line x1="80.0" y1="157.0" x2="722.0" y2="157.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="161.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">20.0</text>
-<line x1="80.0" y1="113.5" x2="722.0" y2="113.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="117.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">30.0</text>
-<line x1="80.0" y1="70.0" x2="722.0" y2="70.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="74.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">40.0</text>
-<text x="72.0" y="60.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
-<rect x="611.0" y="40.0" width="12.0" height="12.0" fill="#3f6f9e" rx="2" opacity="1.0"/>
-<text x="629.0" y="50.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="start">LLAMA_DYN_MOE=1</text>
-<rect x="547.8" y="40.0" width="12.0" height="12.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="565.8" y="50.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="start">static</text>
-<rect x="191.5" y="129.2" width="46.0" height="114.8" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="214.5" y="124.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">26.4</text>
-<rect x="243.5" y="131.3" width="46.0" height="112.7" fill="#3f6f9e" rx="2" opacity="1.0"/>
-<text x="266.5" y="126.3" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">25.9</text>
-<text x="240.5" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">b256 (prefill=decode)</text>
-<text x="240.5" y="278.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">innocent in both arms</text>
-<rect x="512.5" y="127.4" width="46.0" height="116.6" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="535.5" y="122.4" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">26.8</text>
-<rect x="564.5" y="194.0" width="46.0" height="50.0" fill="#3f6f9e" rx="2" opacity="1.0"/>
-<text x="587.5" y="189.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">11.5</text>
-<text x="561.5" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">b1024 (prefill!=decode)</text>
-<text x="561.5" y="278.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">11.5 tok/s only when ub differs</text>
-<line x1="80.0" y1="244.0" x2="722.0" y2="244.0" stroke="#8a9997" stroke-width="1"/>
+<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="860" height="200" viewBox="0 0 860 200" role="img">
+<rect width="860" height="200" fill="#ffffff"/>
+<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="13" font-weight="700" fill="#14201f" text-anchor="start">Dynamic-MoE trigger - same binary, ctx 16384, arena 1280</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="144.0" stroke="#d5dddc" stroke-width="1"/>
+<text x="254.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">0.00</text>
+<line x1="392.0" y1="62.0" x2="392.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="392.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">10.0</text>
+<line x1="530.0" y1="62.0" x2="530.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="530.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">20.0</text>
+<line x1="668.0" y1="62.0" x2="668.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="668.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">30.0</text>
+<line x1="806.0" y1="62.0" x2="806.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="806.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">40.0</text>
+<text x="806.0" y="54.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
+<rect x="254.0" y="28.0" width="10.0" height="10.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="268.0" y="37.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">static</text>
+<rect x="318.0" y="28.0" width="10.0" height="10.0" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="332.0" y="37.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">LLAMA_DYN_MOE=1</text>
+<text x="246.0" y="86.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">b256 (prefill=decode)</text>
+<text x="246.0" y="100.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="9" font-weight="400" fill="#566665" text-anchor="end">innocent in both arms</text>
+<rect x="254.0" y="66.6" width="364.3" height="13.9" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="624.3" y="78.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">26.4</text>
+<rect x="254.0" y="84.5" width="357.4" height="13.9" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="617.4" y="96.4" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">25.9</text>
+<text x="246.0" y="127.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">b1024 (prefill!=decode)</text>
+<text x="246.0" y="141.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="9" font-weight="400" fill="#566665" text-anchor="end">11.5 tok/s only when ub differs</text>
+<rect x="254.0" y="107.6" width="369.8" height="13.9" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="629.8" y="119.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">26.8</text>
+<rect x="254.0" y="125.5" width="158.7" height="13.9" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="418.7" y="137.4" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">11.5</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="144.0" stroke="#8a9997" stroke-width="1"/>
 </svg>
 </div><p class="muted" style="font-size:12.5px">Static is flat; dynamic collapses only when prefill and decode ubatch differ.</p>
 <div style="border-left:3px solid var(--line);padding:10px 14px;margin:10px 0;background:var(--panel);border-radius:4px"><div class="eyebrow">Event 18</div><h3 style="margin:4px 0 6px;font-family:var(--font-display);font-size:16px">IPv6 RPC worker: the transport was IPv4-only</h3><p style="margin:0 0 6px">The node/hub split over RPC needed IPv6 (wired ULA, 0.30 ms, versus 2.4 ms on Wi-Fi). The transport used getaddrinfo(AF_INET) and inet_addr, so an IPv6 literal was split at its first group. A dual-stack patch (AF_UNSPEC, IPV6_V6ONLY cleared, bracket-tolerant hosts, bracket-aware parse_endpoint) was written, applied to both ends, and verified: the node worker binds the ULA in both spellings and a bracketed v6 client completes the handshake. The node worker reports Vulkan0: AMD Radeon Pro 5600M (RADV NAVI12), 8192 MiB.</p><p style="margin:4px 0"><b>Verdict:</b> Won — IPv6 transport confirmed end to end. Replay: Linux node 15.03 vs macOS 11.26 decode (1.4x), prefill 182.69 vs 11.7 (15.6x), node-bound on both (87% vs 12% busy).</p><p class="muted" style="font-size:12.5px;margin:4px 0"><code>patches/rpc-ipv6-dualstack.patch ; rpc_server_v6.sh</code></p></div>
-<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="720" height="300" viewBox="0 0 720 300" role="img">
-<rect width="720" height="300" fill="#ffffff"/>
-<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="700" fill="#14201f" text-anchor="start">RPC replay prefill — 13,213-token prompt (tok/s)</text>
-<line x1="80.0" y1="224.0" x2="682.0" y2="224.0" stroke="#d5dddc" stroke-width="1"/>
-<text x="72.0" y="228.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">0</text>
-<line x1="80.0" y1="185.5" x2="682.0" y2="185.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="189.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">62.5</text>
-<line x1="80.0" y1="147.0" x2="682.0" y2="147.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="151.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">125</text>
-<line x1="80.0" y1="108.5" x2="682.0" y2="108.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="112.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">188</text>
-<line x1="80.0" y1="70.0" x2="682.0" y2="70.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="74.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">250</text>
-<text x="72.0" y="60.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
-<rect x="564.8" y="40.0" width="12.0" height="12.0" fill="#3f6f9e" rx="2" opacity="1.0"/>
-<text x="582.8" y="50.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="start">macOS / MoltenVK</text>
-<rect x="464.4" y="40.0" width="12.0" height="12.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="482.4" y="50.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="start">Linux / RADV</text>
-<rect x="181.5" y="111.5" width="46.0" height="112.5" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="204.5" y="106.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">183</text>
-<rect x="233.5" y="216.8" width="46.0" height="7.2" fill="#3f6f9e" rx="2" opacity="1.0"/>
-<text x="256.5" y="211.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">11.7</text>
-<text x="230.5" y="242.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">prefill</text>
-<text x="230.5" y="258.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">15.6x</text>
-<rect x="482.5" y="214.7" width="46.0" height="9.3" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="505.5" y="209.7" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">15.0</text>
-<rect x="534.5" y="217.1" width="46.0" height="6.9" fill="#3f6f9e" rx="2" opacity="1.0"/>
-<text x="557.5" y="212.1" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">11.3</text>
-<text x="531.5" y="242.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">decode</text>
-<line x1="80.0" y1="224.0" x2="682.0" y2="224.0" stroke="#8a9997" stroke-width="1"/>
+<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="820" height="170" viewBox="0 0 820 170" role="img">
+<rect width="820" height="170" fill="#ffffff"/>
+<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="13" font-weight="700" fill="#14201f" text-anchor="start">RPC replay prefill - 13,213-token prompt (tok/s)</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="114.0" stroke="#d5dddc" stroke-width="1"/>
+<text x="254.0" y="130.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">0.00</text>
+<line x1="382.0" y1="62.0" x2="382.0" y2="114.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="382.0" y="130.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">62.5</text>
+<line x1="510.0" y1="62.0" x2="510.0" y2="114.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="510.0" y="130.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">125</text>
+<line x1="638.0" y1="62.0" x2="638.0" y2="114.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="638.0" y="130.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">188</text>
+<line x1="766.0" y1="62.0" x2="766.0" y2="114.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="766.0" y="130.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">250</text>
+<text x="766.0" y="54.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
+<rect x="254.0" y="28.0" width="10.0" height="10.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="268.0" y="37.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">Linux / RADV</text>
+<rect x="354.0" y="28.0" width="10.0" height="10.0" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="368.0" y="37.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">macOS / MoltenVK</text>
+<text x="246.0" y="79.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">prefill</text>
+<text x="246.0" y="93.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="9" font-weight="400" fill="#566665" text-anchor="end">15.6x</text>
+<rect x="254.0" y="64.6" width="374.1" height="8.8" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="634.1" y="71.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">183</text>
+<rect x="254.0" y="76.5" width="24.0" height="8.8" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="284.0" y="83.4" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">11.7</text>
+<text x="246.0" y="105.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">decode</text>
+<rect x="254.0" y="90.6" width="30.8" height="8.8" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="290.8" y="97.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">15.0</text>
+<rect x="254.0" y="102.5" width="23.1" height="8.8" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="283.1" y="109.4" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">11.3</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="114.0" stroke="#8a9997" stroke-width="1"/>
 </svg>
-<svg xmlns="http://www.w3.org/2000/svg" width="720" height="300" viewBox="0 0 720 300" role="img">
-<rect width="720" height="300" fill="#ffffff"/>
-<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="700" fill="#14201f" text-anchor="start">RPC replay decode (tok/s)</text>
-<line x1="80.0" y1="224.0" x2="682.0" y2="224.0" stroke="#d5dddc" stroke-width="1"/>
-<text x="72.0" y="228.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">0</text>
-<line x1="80.0" y1="185.5" x2="682.0" y2="185.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="189.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">62.5</text>
-<line x1="80.0" y1="147.0" x2="682.0" y2="147.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="151.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">125</text>
-<line x1="80.0" y1="108.5" x2="682.0" y2="108.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="112.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">188</text>
-<line x1="80.0" y1="70.0" x2="682.0" y2="70.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="74.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">250</text>
-<text x="72.0" y="60.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
-<rect x="564.8" y="40.0" width="12.0" height="12.0" fill="#3f6f9e" rx="2" opacity="1.0"/>
-<text x="582.8" y="50.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="start">macOS / MoltenVK</text>
-<rect x="464.4" y="40.0" width="12.0" height="12.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="482.4" y="50.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="start">Linux / RADV</text>
-<rect x="181.5" y="111.5" width="46.0" height="112.5" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="204.5" y="106.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">183</text>
-<rect x="233.5" y="216.8" width="46.0" height="7.2" fill="#3f6f9e" rx="2" opacity="1.0"/>
-<text x="256.5" y="211.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">11.7</text>
-<text x="230.5" y="242.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">prefill</text>
-<text x="230.5" y="258.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">1.4x</text>
-<rect x="482.5" y="214.7" width="46.0" height="9.3" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="505.5" y="209.7" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">15.0</text>
-<rect x="534.5" y="217.1" width="46.0" height="6.9" fill="#3f6f9e" rx="2" opacity="1.0"/>
-<text x="557.5" y="212.1" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">11.3</text>
-<text x="531.5" y="242.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">decode</text>
-<line x1="80.0" y1="224.0" x2="682.0" y2="224.0" stroke="#8a9997" stroke-width="1"/>
+</div><p class="muted" style="font-size:12.5px">RPC split replay, 13,213-token prompt. Prefill is 15.6x.</p>
+<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="820" height="170" viewBox="0 0 820 170" role="img">
+<rect width="820" height="170" fill="#ffffff"/>
+<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="13" font-weight="700" fill="#14201f" text-anchor="start">RPC replay decode (tok/s)</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="114.0" stroke="#d5dddc" stroke-width="1"/>
+<text x="254.0" y="130.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">0.00</text>
+<line x1="382.0" y1="62.0" x2="382.0" y2="114.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="382.0" y="130.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">62.5</text>
+<line x1="510.0" y1="62.0" x2="510.0" y2="114.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="510.0" y="130.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">125</text>
+<line x1="638.0" y1="62.0" x2="638.0" y2="114.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="638.0" y="130.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">188</text>
+<line x1="766.0" y1="62.0" x2="766.0" y2="114.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="766.0" y="130.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">250</text>
+<text x="766.0" y="54.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
+<rect x="254.0" y="28.0" width="10.0" height="10.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="268.0" y="37.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">Linux / RADV</text>
+<rect x="354.0" y="28.0" width="10.0" height="10.0" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="368.0" y="37.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">macOS / MoltenVK</text>
+<text x="246.0" y="79.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">prefill</text>
+<text x="246.0" y="93.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="9" font-weight="400" fill="#566665" text-anchor="end">1.4x</text>
+<rect x="254.0" y="64.6" width="374.1" height="8.8" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="634.1" y="71.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">183</text>
+<rect x="254.0" y="76.5" width="24.0" height="8.8" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="284.0" y="83.4" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">11.7</text>
+<text x="246.0" y="105.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">decode</text>
+<rect x="254.0" y="90.6" width="30.8" height="8.8" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="290.8" y="97.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">15.0</text>
+<rect x="254.0" y="102.5" width="23.1" height="8.8" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="283.1" y="109.4" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">11.3</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="114.0" stroke="#8a9997" stroke-width="1"/>
 </svg>
-</div><p class="muted" style="font-size:12.5px">RPC split replay, 13,213-token prompt. Prefill is 15.6x; decode is 1.4x.</p>
+</div><p class="muted" style="font-size:12.5px">RPC split replay decode. Decode is 1.4x.</p>
 <div style="border-left:3px solid var(--line);padding:10px 14px;margin:10px 0;background:var(--panel);border-radius:4px"><div class="eyebrow">Event 19</div><h3 style="margin:4px 0 6px;font-family:var(--font-display);font-size:16px">IQ2_XXS bytes lever: scoped, not started</h3><p style="margin:0 0 6px">Requantizing the 35B experts to IQ2_XXS is the real bytes lever, but it is 1.39x fewer bytes, not 3x (0.773 MiB per expert, not 0.35). The int8 MMVQ kernel for IQ2_XXS is a separate thing, lives uncommitted, and measured about 3% slower on the dense path. The 35B's GPU mat-vec is about 3% of its step, so the kernel is not the prize there.</p><p style="margin:4px 0"><b>Verdict:</b> Open — do the cheap variant first (gate/up to IQ2_XXS, down stays IQ3_S, about +5% decode); full requant only after the arena default settles and about 10 GB can be freed.</p><p class="muted" style="font-size:12.5px;margin:4px 0"><code>IQ2XXS_STATUS.md  (plan.py GTT_PER_LAYER 274 -> ~198 for that file)</code></p></div>
 <div style="border-left:3px solid var(--line);padding:10px 14px;margin:10px 0;background:var(--panel);border-radius:4px"><div class="eyebrow">Event 20</div><h3 style="margin:4px 0 6px;font-family:var(--font-display);font-size:16px">Open items</h3><p style="margin:0 0 6px">q4_0 KV perplexity gate at 128k is still open (the +0.14% at 16k is a cross-model proxy). The clamp root cause needs root access. At-depth TTFT for long fills is self-clamped on this adapter. q4_0 KV at 128k for the 35B is unmeasured for quality. IQ2_XXS requant is unstarted.</p><p style="margin:4px 0"><b>Verdict:</b> Pending.</p></div>
 </section>
@@ -1086,100 +1103,107 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
 </div><p class="muted" style="font-size:12.5px">Device placement. The iGPU is 34x slower than the dGPU on decode.</p>
 <div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="900" height="360" viewBox="0 0 900 360" role="img">
 <rect width="900" height="360" fill="#ffffff"/>
-<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="700" fill="#14201f" text-anchor="start">Bandwidth ladder — why the cache wins or loses (GB/s)</text>
-<line x1="80.0" y1="284.0" x2="862.0" y2="284.0" stroke="#d5dddc" stroke-width="1"/>
-<text x="72.0" y="288.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">0</text>
-<line x1="80.0" y1="230.5" x2="862.0" y2="230.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="234.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">125</text>
-<line x1="80.0" y1="177.0" x2="862.0" y2="177.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="181.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">250</text>
-<line x1="80.0" y1="123.5" x2="862.0" y2="123.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="127.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">375</text>
-<line x1="80.0" y1="70.0" x2="862.0" y2="70.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="74.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">500</text>
-<text x="72.0" y="60.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">GB/s</text>
-<rect x="114.2" y="117.2" width="29.3" height="166.8" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="128.9" y="112.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">390</text>
-<text x="128.9" y="302.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">VRAM read (probe)</text>
-<rect x="212.0" y="281.1" width="29.3" height="2.9" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="226.6" y="276.1" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">6.79</text>
-<text x="226.6" y="302.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">GTT read (probe)</text>
-<rect x="309.7" y="281.0" width="29.3" height="3.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="324.4" y="276.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">6.90</text>
-<text x="324.4" y="302.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">pinned upload &gt;=64MiB</text>
-<rect x="407.5" y="282.1" width="29.3" height="1.9" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="422.1" y="277.1" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">4.40</text>
-<text x="422.1" y="302.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">pageable upload &gt;=64MiB</text>
-<rect x="505.2" y="283.3" width="29.3" height="0.7" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="519.9" y="278.3" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">1.75</text>
-<text x="519.9" y="302.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">pageable 336 KiB</text>
-<rect x="603.0" y="282.1" width="29.3" height="1.9" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="617.6" y="277.1" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">4.40</text>
-<text x="617.6" y="302.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">CPU expert compute (35B)</text>
-<rect x="700.7" y="274.8" width="29.3" height="9.2" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="715.4" y="269.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">21.6</text>
-<text x="715.4" y="302.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">CPU expert compute (GPT-OSS)</text>
-<rect x="798.5" y="274.6" width="29.3" height="9.4" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="813.1" y="269.6" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">22.0</text>
-<text x="813.1" y="302.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">CPU RAM read (1 thread)</text>
-<line x1="80.0" y1="284.0" x2="862.0" y2="284.0" stroke="#8a9997" stroke-width="1"/>
+<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="13" font-weight="700" fill="#14201f" text-anchor="start">Bandwidth ladder - why the cache wins or loses (GB/s)</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="304.0" stroke="#d5dddc" stroke-width="1"/>
+<text x="254.0" y="320.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">0.00</text>
+<line x1="402.0" y1="62.0" x2="402.0" y2="304.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="402.0" y="320.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">125</text>
+<line x1="550.0" y1="62.0" x2="550.0" y2="304.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="550.0" y="320.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">250</text>
+<line x1="698.0" y1="62.0" x2="698.0" y2="304.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="698.0" y="320.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">375</text>
+<line x1="846.0" y1="62.0" x2="846.0" y2="304.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="846.0" y="320.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">500</text>
+<text x="846.0" y="54.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="end">GB/s</text>
+<rect x="254.0" y="28.0" width="10.0" height="10.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="268.0" y="37.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">GB/s</text>
+<text x="246.0" y="81.1" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">VRAM read (probe)</text>
+<rect x="254.0" y="72.0" width="461.4" height="10.3" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="721.4" y="80.3" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">390</text>
+<text x="246.0" y="111.4" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">GTT read (probe)</text>
+<rect x="254.0" y="102.2" width="8.0" height="10.3" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="268.0" y="110.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">6.79</text>
+<text x="246.0" y="141.6" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">pinned upload &gt;=64MiB</text>
+<rect x="254.0" y="132.5" width="8.2" height="10.3" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="268.2" y="140.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">6.90</text>
+<text x="246.0" y="171.9" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">pageable upload &gt;=64MiB</text>
+<rect x="254.0" y="162.7" width="5.2" height="10.3" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="265.2" y="171.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">4.40</text>
+<text x="246.0" y="202.1" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">pageable 336 KiB</text>
+<rect x="254.0" y="193.0" width="2.1" height="10.3" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="262.1" y="201.3" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">1.75</text>
+<text x="246.0" y="232.4" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">CPU expert compute (35B)</text>
+<rect x="254.0" y="223.2" width="5.2" height="10.3" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="265.2" y="231.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">4.40</text>
+<text x="246.0" y="262.6" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">CPU expert compute (GPT-OSS)</text>
+<rect x="254.0" y="253.5" width="25.6" height="10.3" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="285.6" y="261.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">21.6</text>
+<text x="246.0" y="292.9" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">CPU RAM read (1 thread)</text>
+<rect x="254.0" y="283.7" width="26.0" height="10.3" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="286.0" y="292.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">22.0</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="304.0" stroke="#8a9997" stroke-width="1"/>
 </svg>
 </div><p class="muted" style="font-size:12.5px">Bandwidth ladder. Pinned experts at 6.9 GB/s versus pageable at 1.75 GB/s is the whole cache story.</p>
-<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="760" height="320" viewBox="0 0 760 320" role="img">
-<rect width="760" height="320" fill="#ffffff"/>
-<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="700" fill="#14201f" text-anchor="start">MTP speculative decoding — decode tok/s</text>
-<line x1="80.0" y1="244.0" x2="722.0" y2="244.0" stroke="#d5dddc" stroke-width="1"/>
-<text x="72.0" y="248.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">0</text>
-<line x1="80.0" y1="200.5" x2="722.0" y2="200.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="204.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">25.0</text>
-<line x1="80.0" y1="157.0" x2="722.0" y2="157.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="161.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">50.0</text>
-<line x1="80.0" y1="113.5" x2="722.0" y2="113.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="117.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">75.0</text>
-<line x1="80.0" y1="70.0" x2="722.0" y2="70.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="74.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">100</text>
-<text x="72.0" y="60.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
-<rect x="137.2" y="230.1" width="46.0" height="13.9" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="160.2" y="225.1" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">8.00</text>
-<text x="160.2" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">35B base</text>
-<rect x="297.8" y="233.7" width="46.0" height="10.3" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="320.8" y="228.7" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">5.90</text>
-<text x="320.8" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">35B MTP</text>
-<rect x="458.2" y="137.9" width="46.0" height="106.1" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="481.2" y="132.9" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">61.0</text>
-<text x="481.2" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">4B base</text>
-<rect x="618.8" y="108.5" width="46.0" height="135.5" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="641.8" y="103.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">77.9</text>
-<text x="641.8" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">4B MTP</text>
-<line x1="80.0" y1="244.0" x2="722.0" y2="244.0" stroke="#8a9997" stroke-width="1"/>
+<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="820" height="200" viewBox="0 0 820 200" role="img">
+<rect width="820" height="200" fill="#ffffff"/>
+<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="13" font-weight="700" fill="#14201f" text-anchor="start">MTP speculative decoding - 35B and 4B (decode tok/s)</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="144.0" stroke="#d5dddc" stroke-width="1"/>
+<text x="254.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">0.00</text>
+<line x1="382.0" y1="62.0" x2="382.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="382.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">25.0</text>
+<line x1="510.0" y1="62.0" x2="510.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="510.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">50.0</text>
+<line x1="638.0" y1="62.0" x2="638.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="638.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">75.0</text>
+<line x1="766.0" y1="62.0" x2="766.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="766.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">100</text>
+<text x="766.0" y="54.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
+<rect x="254.0" y="28.0" width="10.0" height="10.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="268.0" y="37.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">decode tok/s</text>
+<text x="246.0" y="76.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">35B base</text>
+<rect x="254.0" y="68.8" width="41.0" height="7.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="301.0" y="73.7" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">8.00</text>
+<text x="246.0" y="96.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">35B MTP</text>
+<rect x="254.0" y="89.3" width="30.2" height="7.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="290.2" y="94.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">5.90</text>
+<text x="246.0" y="117.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">4B base</text>
+<rect x="254.0" y="109.8" width="312.3" height="7.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="572.3" y="114.7" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">61.0</text>
+<text x="246.0" y="137.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">4B MTP</text>
+<rect x="254.0" y="130.3" width="398.8" height="7.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="658.8" y="135.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">77.9</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="144.0" stroke="#8a9997" stroke-width="1"/>
 </svg>
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="320" viewBox="0 0 760 320" role="img">
-<rect width="760" height="320" fill="#ffffff"/>
-<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="700" fill="#14201f" text-anchor="start">External draft model — decode tok/s</text>
-<line x1="80.0" y1="244.0" x2="722.0" y2="244.0" stroke="#d5dddc" stroke-width="1"/>
-<text x="72.0" y="248.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">0</text>
-<line x1="80.0" y1="200.5" x2="722.0" y2="200.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="204.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">3.00</text>
-<line x1="80.0" y1="157.0" x2="722.0" y2="157.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="161.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">6.00</text>
-<line x1="80.0" y1="113.5" x2="722.0" y2="113.5" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="117.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">9.00</text>
-<line x1="80.0" y1="70.0" x2="722.0" y2="70.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
-<text x="72.0" y="74.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">12.0</text>
-<text x="72.0" y="60.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
-<rect x="137.2" y="97.1" width="46.0" height="146.9" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="160.2" y="92.1" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">10.1</text>
-<text x="160.2" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">no draft (ncm20)</text>
-<rect x="297.8" y="152.2" width="46.0" height="91.8" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="320.8" y="147.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">6.33</text>
-<text x="320.8" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">no draft (ncm30)</text>
-<rect x="458.2" y="182.7" width="46.0" height="61.3" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="481.2" y="177.7" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">4.23</text>
-<text x="481.2" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">draft n-max 2</text>
-<rect x="618.8" y="172.9" width="46.0" height="71.1" fill="#0f8f7a" rx="2" opacity="1.0"/>
-<text x="641.8" y="167.9" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="600" fill="#14201f" text-anchor="middle">4.90</text>
-<text x="641.8" y="262.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="500" fill="#14201f" text-anchor="middle">draft n-max 4</text>
-<line x1="80.0" y1="244.0" x2="722.0" y2="244.0" stroke="#8a9997" stroke-width="1"/>
+</div><p class="muted" style="font-size:12.5px">MTP +28% only when VRAM-resident.</p>
+<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="820" height="230" viewBox="0 0 820 230" role="img">
+<rect width="820" height="230" fill="#ffffff"/>
+<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="13" font-weight="700" fill="#14201f" text-anchor="start">External draft model - decode tok/s</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="174.0" stroke="#d5dddc" stroke-width="1"/>
+<text x="254.0" y="190.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">0.00</text>
+<line x1="382.0" y1="62.0" x2="382.0" y2="174.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="382.0" y="190.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">3.00</text>
+<line x1="510.0" y1="62.0" x2="510.0" y2="174.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="510.0" y="190.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">6.00</text>
+<line x1="638.0" y1="62.0" x2="638.0" y2="174.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="638.0" y="190.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">9.00</text>
+<line x1="766.0" y1="62.0" x2="766.0" y2="174.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="766.0" y="190.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">12.0</text>
+<text x="766.0" y="54.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
+<rect x="254.0" y="28.0" width="10.0" height="10.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="268.0" y="37.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">decode tok/s</text>
+<text x="246.0" y="80.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">no draft (ncm20)</text>
+<rect x="254.0" y="71.2" width="432.2" height="9.5" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="692.2" y="78.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">10.1</text>
+<text x="246.0" y="108.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">no draft (ncm30)</text>
+<rect x="254.0" y="99.2" width="270.1" height="9.5" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="530.1" y="106.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">6.33</text>
+<text x="246.0" y="136.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">draft n-max 2</text>
+<rect x="254.0" y="127.2" width="180.5" height="9.5" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="440.5" y="134.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">4.23</text>
+<text x="246.0" y="164.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">draft n-max 4</text>
+<rect x="254.0" y="155.2" width="209.1" height="9.5" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="469.1" y="162.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">4.90</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="174.0" stroke="#8a9997" stroke-width="1"/>
 </svg>
 </div><p class="muted" style="font-size:12.5px">Speculation: MTP +28% only when VRAM-resident; external draft loses every interleaved pair.</p>
 </section>
