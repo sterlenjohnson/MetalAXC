@@ -29,7 +29,8 @@ GTT_TOTAL  = 7933          # mem_info_gtt_total
 # per-unit budget
 GTT_PER_LAYER = 274.0      # MiB of pinned host experts per --n-cpu-moe layer
 GTT_OTHER     = 520.0      # MiB: --load-mode none weights + slot maps + upload staging
-KV_PER_TOK    = {"f16": 21.3, "q8_0": 10.65, "q4_0": 5.60, "q8_0/q8_0": 10.65, "q8_0/q4_0": 8.1}
+KV_PER_TOK    = {"f16": 21.3, "q8_0": 10.65, "q4_0": 5.60, "q8_0/q8_0": 10.65, "q8_0/q4_0": 8.1,
+                 "q4_0/q4_0": 5.60, "f16/q8_0": 13.2, "f16/q4_0": 9.9}
 W_BASE        = 2280.0     # MiB non-expert weights + compute buffers at ub=256 (host experts EXCLUDED)
 W_PER_UB      = 0.64       # MiB per unit of -ub (compute buffers scale with ubatch)
 VRAM_RESERVE  = 32.0       # measured worst case for a working row is ~27 MiB free => razor's edge
@@ -165,6 +166,9 @@ def main():
     ap.add_argument("--ub", type=int, default=256)
     ap.add_argument("--ncm", type=int)
     ap.add_argument("--arena", type=float)
+    ap.add_argument("--max-arena", action="store_true",
+                    help="print the largest arena (MiB, floored to a multiple of 128) that passes the VRAM "
+                         "rule for --ctx/--kv/--ub/--ncm; bare integer; exit 3 if even arena 0 does not fit")
     ap.add_argument("--csv", action="store_true",
                     help="machine-readable: vram_pred gtt_pred gtt_free verdict  (exit 3 if refused)")
     a = ap.parse_args()
@@ -194,6 +198,14 @@ def main():
         return
 
     ncm = a.ncm if a.ncm is not None else max_ncm()
+    if a.max_arena:
+        raw = max_arena(a.ctx, a.kv, a.ub, ncm)
+        if raw < 0:
+            print(f"REFUSE: ctx {a.ctx} kv {a.kv} ub {a.ub} ncm {ncm} does not fit even with arena 0 "
+                  f"(short by {-raw:.0f} MiB)", file=sys.stderr)
+            sys.exit(3)
+        print(int(raw // 128 * 128))   # floor to 128 MiB; always passes verdict() since floor <= raw
+        return
     if a.csv:
         ok, why, v, vf, g, gf = verdict(a.ctx, a.kv, a.ub, ncm, a.arena or 0.0)
         warn = policy(ncm, gf)

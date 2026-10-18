@@ -1,19 +1,17 @@
-# engine/linux/telemetry — what the GPU and the engine are actually doing
+# engine/linux/telemetry: what the GPU and the engine are doing
 
-Four tools that answer "which component is used, and what is it waiting on" for the 35B-A3B runs on
-this box. They are the instrumentation behind the utilization / placement findings; see `TELEMETRY.md`
-for the reasoning and for how to read each channel.
+Instrumentation for the 35B-A3B runs on the 5600M: which component is busy, and what it waits on.
+Reference (channels, how to read them, hazards, pre-flight gate): [`TELEMETRY.md`](TELEMETRY.md).
 
-| file | what it is |
-|------|------------|
-| `smp3.sh OUT [FAST]` | the sampler. 20 card channels at 1 Hz (GPU busy%, **memory-controller busy%**, **BAR-window use**, DPM states, per-thread CPU ticks, hot-thread share, wakeups/s, RSS, temps) plus a **5 Hz** VRAM/GTT/vis/RSS trace to `FAST` for the first 120 s, where the transient allocation overshoot that precedes `ErrorDeviceLost` happens. |
-| `analyze.py TAG` | turns one log into a component report: `[sampler]` phase table, `[load trace]`, `[scheduler]` split map with per-boundary bytes, `[barriers]` wave sizes, `[placement]` device-vs-host allocations, `[gpu ops]` per-op-class ms/GFLOPS. |
-| `plan.py` | the card-derived budget. `--retrodict` scores the model against completed rows; `--csv` is the pre-flight gate (`exit 3` = will not fit); bare invocation prints the max-arena table per context/KV/ubatch and the GTT headroom per `--n-cpu-moe`. |
-| `TELEMETRY.md` | the instrument ladder: five layers, what each answers, what it costs, and the engine env hooks behind them. |
+| file | role |
+|------|------|
+| `smp3.sh OUT [FAST]` | sampler: 20 card channels at 1 Hz to `OUT`, plus a 5 Hz VRAM/GTT/vis/RSS trace to `FAST` for the first 120 s |
+| `analyze.py TAG` | one log to a component report (`[sampler] [load trace] [scheduler] [barriers] [placement] [gpu ops]`) |
+| `plan.py` | card-derived VRAM/GTT budget and pre-flight gate (details in `TELEMETRY.md`) |
 
-## Enabling the engine-side layers
+## Run
 
-They are plain environment variables, so they need no rebuild and no patch:
+Engine-side layers are plain env vars (no rebuild, no patch):
 
 ```sh
 GGML_SCHED_DEBUG=2            # graph split map (needs -v: the DEBUG level is dropped by default)
@@ -22,16 +20,19 @@ GGML_VK_MEMORY_LOGGER=1       # every allocation: device vs host, with sizes
 GGML_VK_PERF_LOGGER=1 GGML_VK_PERF_LOGGER_FREQUENCY=100000   # one accumulated per-op GPU table
 ```
 
-Run them on **short probes** (2k prompt, `N=4`) at the context you care about: `-c` allocates the whole
-KV cache, so a shallow fill reproduces the allocation layout and the graph for ~20 s instead of 26 min.
+Use **short probes** (2k prompt, `N=4`) at the `-c` you care about: `-c` allocates the whole KV cache,
+so a shallow fill reproduces the allocation layout and graph in ~20 s instead of 26 min.
+Then `./analyze.py <tag> --top 10`.
 
-## Where the runner lives
+## Where things live
 
-The runner that drives these (`inner3.sh` / `run3.sh`, which wire the sampler in, apply the `plan.py`
-gate before each launch, and append the projection to the results CSV) is machine-local and keeps
-absolute paths to the shared GPU lock, so it stays in `~/lin_work/arena_ctx/` together with the specs,
-logs and raw rows. These four files are the copy worth keeping in the repo; `~/lin_work/arena_ctx/` is
-the live one.
+- The runner (`inner3.sh` / `run3.sh`: sampler wiring, `plan.py` gate, `results.csv` append) is
+  machine-local, with absolute paths to the shared GPU lock. The live copy is `~/lin_work/arena_ctx/`,
+  which also holds specs, `logs/` and raw rows. This directory is the repo copy of the tools only.
+- Outputs per run `<tag>`: `<tag>.load` (5 Hz trace), `logs/<tag>.plan` (projection), a row in
+  `results.csv`.
+- `smp3.sh` sources `../gpu_sysfs.sh` (`gpu_busy_pct`, `mem_info_vram_used`, hwmon reads) when run from here.
 
-`gpu_sysfs.sh` (the source of `gpu_busy_pct`, `mem_info_vram_used`, the hwmon reads) lives one directory
-up and is sourced by `smp3.sh` as `../gpu_sysfs.sh` when run from here.
+## Tracker
+
+`python3 -I track.py [--results4 PATH] [--csv OUT] [LOGDIR ...]` parses `llama-completion -v` logs (default `~/lin_work/arena_ctx/logs`) into one row per run and prints a summary table. `samp_ms_per_tok` (sampling ms / decode tokens) flags CPU-thermal throttling: `cpu_throttled` = above 1.0 (normal ~0.5, throttled ~2.1). Stdlib only.
