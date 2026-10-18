@@ -222,6 +222,18 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
         <tr><td><code>--moe-cache-mib</code></td><td class="n bad">−32% pageable</td><td class="n bad">−44%</td><td class="n">hurts with pageable experts; ~2.4× win with pinned (<code>--load-mode none</code>, <code>--n-cpu-moe 27</code>, 2048 cache: 29–31 vs 12–13 tok/s)</td></tr>
       </tbody>
     </table></div>
+    <div class="tablewrap"><table>
+      <thead><tr><th>35B prefill (128k allocation, <code>q4_0</code> KV, <code>--n-cpu-moe 26</code>)</th><th class="n">prompt tok/s</th><th class="n">TTFT</th></tr></thead>
+      <tbody>
+        <tr><td>2k prompt, <code>-ub 256</code> (median of 3)</td><td class="n">158–165</td><td class="n">~22 s</td></tr>
+        <tr><td>2k prompt, <code>-ub 512</code>, 1024 MiB cache (median of 3)</td><td class="n">248</td><td class="n">19.1 s</td></tr>
+        <tr><td>2k prompt, <code>-ub 1024</code> (measured at arena 768)</td><td class="n win">340</td><td class="n">16.2 s</td></tr>
+        <tr><td>~64k real prompt (<code>-ub 256</code> / <code>512</code>)</td><td class="n">113 / 141</td><td class="n">~8–9 min</td></tr>
+        <tr><td>~96k real prompt</td><td class="n">110</td><td class="n">15.2 min</td></tr>
+        <tr><td>~126k real prompt</td><td class="n">81</td><td class="n">~26 min</td></tr>
+      </tbody>
+    </table></div>
+    <p class="muted" style="font-size:13px">Prefill is GPU-bound and barely moved by the CPU clamp below. At depth it is attention (about half of a 126k prompt) plus streaming host experts over PCIe each ubatch (~4.25 ms/token at <code>-ub 256</code>), so a bigger <code>-ub</code> helps most; llama-server prompt caching cuts TTFT for repeated prefixes. Real-prompt rows are single runs.</p>
     <p class="muted" style="font-size:13px"><strong>Why 35B runs swing 2×:</strong> not heat. The platform sometimes clamps the CPU to 800 MHz (and the GPU to 500 MHz) while the package is only ~60 °C, likely SMC PROCHOT on the adapter's power budget. Cached decode is then ~11 tok/s instead of 23–27 at any context from 64k to 192k; the single-thread sampling time (~2.1 vs ~0.5 ms/token) flags it in every log. With the cache, <code>-t 2</code> ≈ <code>-t 8</code> (26.7 vs 27.2), so the +64% at <code>-t 8</code> above was measured against a clamped run. Details: <code>DECODE_CLIFF.md</code>. The first sweep ran while the desktop held 1.0–1.4 GB of VRAM; it now idles at <strong>91 MiB</strong>. A single ascending-pass re-run kept the optimum at <code>--n-cpu-moe</code> 18–20 (11.75 tok/s through <code>llama-bench</code>, ~10.1 through <code>llama-cli</code>, at <code>-t 2</code>): the freed ~1 GB buys about one more resident layer, not four. An earlier <code>-t 16</code> reading of 4.01 came from another single ascending pass without cooldown and is not trusted; <code>-t 7</code>, 8 and 14 are within the ±6% spread.</p>
   </section>
 

@@ -33,6 +33,12 @@ so only effects above ~10% are quoted as real.
 11. **The desktop's VRAM tax went from ~1.4 GB to 91 MiB** after switching GPU modes. → [Desktop VRAM tax](#the-desktops-vram-tax)
 12. **Host-memory bandwidth is a hard 6.8 GB/s** (PCIe 3.0 ×8; VRAM probes at 389.7 GB/s), so the only
     35B long-context levers are fewer bytes: arena hit rate, q4_0 KV, smaller expert types (only ~1.39×, [`IQ2XXS_STATUS.md`](IQ2XXS_STATUS.md)). → [35B long context](#long-context-and-the-budget)
+13. **The last ~20% is three launch-time decisions, not runtime machinery.** `-c 16384` + `-ub 1024` + an
+    arena capped one 128 MiB step *below* the VRAM wall takes a 2k-prompt + 512-token wall clock from
+    **31.3–31.9 s** (128k, `-ub 256`, arena 1280) to **25.5–25.8 s** with decode unchanged within noise —
+    and filling to the wall, which `plan.py --max-arena` used to recommend, is **8–12% slower**. A
+    runtime-adaptive (phase-switched) arena measured only **+2–3%** over the correct static config, so it
+    was not built. → [`arena/DYNAMIC-MEMORY-AUDIT.md`](arena/DYNAMIC-MEMORY-AUDIT.md)
 
 ## Setup and steps
 
@@ -52,8 +58,14 @@ git -C ~/llama.cpp apply "$PWD/patches/p021-heads-first.patch"
 - **Patches.** `p021-heads-first.patch` is the context-crash fix (runtime off switch
   `GGML_VK_DISABLE_P021_MR=1`; skip it to reproduce upstream). The RDNA1 kernels are
   [`patches/rdna1-decode-kernels.patch`](patches/rdna1-decode-kernels.patch), applied after it (test
-  shapes: `patches/rdna1-test-backend-ops-perf-shapes.patch`). `LLAMA_REF=<sha> ./setup_fedora.sh` pins
-  a commit; record the one you used. The 35B MoE-cache experiments are separate:
+  shapes: `patches/rdna1-test-backend-ops-perf-shapes.patch`). On top of those,
+  [`patches/fa-gqa-decode.patch`](patches/fa-gqa-decode.patch) is the GQA decode FA work (each K/V tile
+  staged once per workgroup, lazy O rescale; `GGML_VK_DISABLE_FA_GQA=1` reverts it) — measured in
+  [`LONG_CONTEXT.md`](LONG_CONTEXT.md) §5. `LLAMA_REF=<sha> ./setup_fedora.sh` pins a commit; record the
+  one you used. [`patches/host-overhead.patch`](patches/host-overhead.patch) is instrumentation only and
+  off by default: `GGML_HOST_PROF` (per-slot host wall time), `GGML_VK_PLAN_CACHE` (reuse a split's
+  fusion/flops decisions, keyed by cgraph uid), `GGML_VK_SUBMIT_DIV`, `LLAMA_GREEDY_FAST`. The 35B
+  MoE-cache experiments are separate:
   [`patches/moe-cache-one-sync.patch`](patches/moe-cache-one-sync.patch) (kept, one blocking wait per cached
   layer) and [`patches/moe-no-pcie-decode.patch`](patches/moe-no-pcie-decode.patch) (experimental no-upload
   mode) — both measured in [`MOE_CACHE_REVIEW.md`](MOE_CACHE_REVIEW.md) §9.
@@ -328,9 +340,19 @@ depth and capacity rows are still mostly single runs.
 - **Bandwidth:** VRAM 389.7 GB/s, host 6.79 GB/s (PCIe 3.0 ×8), so host experts cost ~34 ms/token at
   128k whoever reads them; a `Vulkan_Host` buffer-type lever is not worth building.
 - **Budget model** (`telemetry/plan.py`, death-rule mismatches 4/29 observed rows): q8_0 KV caps just past 128k;
-  q4_0 KV fits the full 262144 context. For 128k use `-ctk/-ctv q4_0 --n-cpu-moe 26` with arena ≤1280
-  MiB (predicted VRAM 8113/8176, GTT +289 MiB). `--fit` is advisory with `-ngl 99` set: it prints
-  `abort` and proceeds, then device-loses.
+  q4_0 KV fits the full 262144 context. Two rules — VRAM **and** GTT (host experts past the 7933 MiB pool
+  device-lose at load: `ncm` 28+; it used to warn and proceed). For 128k use
+  `-ctk/-ctv q4_0 --n-cpu-moe 26` with arena ≤1280 MiB (VRAM 8027/8176, GTT +289 MiB). `--fit` is advisory
+  with `-ngl 99` set: it prints `abort` and proceeds, then device-loses.
+- **Sizing the arena — the wall is a trap.** The ceiling is not the frontier: rows that peak at the
+  8167 MiB limit decode 21.2–24.4 tok/s while rows at ≤8104 decode 26.0+ (`dy8.a/b` vs `dy7.c`, same
+  config either side). `plan.py --max-arena` (and `arena=auto`) now answer **ceiling − 128 MiB**, which at
+  16k/`-ub 1024`/n26 is exactly the best measured row; `--wall-margin 0` prints the raw table.
+  → [`arena/DYNAMIC-MEMORY-AUDIT.md`](arena/DYNAMIC-MEMORY-AUDIT.md) §3.
+- **Recommended 35B config (all launch-time):** `-c 16384 -ub 1024` + the arena above, i.e. **pp 340 /
+  decode 26.2 / 25.5–25.8 s** for 2k+512 against **pp 163 / decode 26.8 / 31.3–31.9 s** today. Raising
+  `-ub` is what buys the prefill: at a fixed arena, decode is flat from `ub 256` to `1024` (26.0–27.1) while
+  prefill doubles, so the old "`-ub` costs decode" was an artifact of spending the freed VRAM on arena.
 - **Measured** (`-t 8 -b/-ub 256`, q8 KV): 2k + 2048 arena 27.2 tok/s; a real 126k fill at 128k with a
   768 arena decodes 9.55 tok/s (clamped; see [DECODE_CLIFF.md](DECODE_CLIFF.md)) at 80.55 tok/s prefill. TTFT: 2k 19 s, 32k 3.2 min, 64k 7.6–9.5 min,
   128k 26.7 min.
