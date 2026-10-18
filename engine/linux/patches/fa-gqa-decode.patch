@@ -1,0 +1,373 @@
+From a0b96790bd8a390e58ee0e288810c2c17d825773 Mon Sep 17 00:00:00 2001
+From: Sterlen <sterlenjohnson6@gmail.com>
+Date: Sat, 17 Oct 2026 22:03:07 -0500
+Subject: [PATCH] vulkan: RDNA1 GQA decode FA - stage K/V tiles once per
+ workgroup, lazy O rescale
+
+For multi-row scalar FA with row_split > 1 (GQA-8 decode, e.g. Qwen3.6-35B-A3B: hs256,
+16 q heads on 2 kv heads), every row group loaded and dequantized the same q8_0/q4_0 K/V
+block. On RDNA1 (wide quant loads on):
+ - flag 256: the workgroup dequantizes each V tile once into shared memory
+ - flag 512: the K tile's realigned quant words + scales are staged once (MMQ path)
+ - flag 128: skip the O rescale when no row max changed (factor is exactly 1.0)
+Same arithmetic as before, so results are bit-identical.
+
+GGML_VK_DISABLE_FA_GQA=1 turns all of it off; GGML_VK_FA_GQA_BITS selects a subset.
+GGML_VK_FA_BLOCK_COLS is a tuning aid (Bc override). Adds a no-mask perf case.
+
+hs256 GQA-8 nb1 kv 131072, us/run off -> on: q4_0 982 -> 886, q8_0 1024 -> 925,
+q8_0/q4_0 1012 -> 887. FLASH_ATTN_EXT 5362/5362.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |   3 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          |  45 +++++-
+ .../vulkan-shaders/flash_attn.comp            | 145 +++++++++++++++++-
+ .../vulkan-shaders/flash_attn_base.glsl       |   6 +
+ tests/test-backend-ops.cpp                    |   2 +
+ 5 files changed, 196 insertions(+), 5 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index f26a0d2..dab9959 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1035,6 +1035,9 @@ struct vk_device_struct {
+     bool disable_fa_qsplit;   // GGML_VK_DISABLE_FA_QSPLIT: no extra FA split_k for quantized KV on RDNA1
+     bool disable_fa_wide;     // GGML_VK_DISABLE_FA_WIDE: no 32-bit-word q8_0/q4_0 K/V loads in scalar FA (RDNA1)
+     uint32_t fa_row_split;    // GGML_VK_FA_ROW_SPLIT (tuning aid): force scalar FA row_split (0 = auto)
++    bool disable_fa_gqa;      // GGML_VK_DISABLE_FA_GQA: RDNA1 GQA decode changes off (shared dequantized V tile, lazy O rescale)
++    uint32_t fa_gqa_bits;
++    uint32_t fa_block_cols;   // GGML_VK_FA_BLOCK_COLS: tuning aid, overrides Bc for multi-row scalar FA     // GGML_VK_FA_GQA_BITS: subset of the FA Flags bits above for A/B (default 128|256)
+     bool disable_fa_rs1;      // GGML_VK_DISABLE_FA_RS1: keep upstream row_split for 4..8-row (GQA) decode on RDNA1
+     bool disable_fa_ds4;      // GGML_VK_DISABLE_FA_DS4: keep D_split 8 for quantized-K decode on RDNA1
+     uint32_t fa_d_split;      // GGML_VK_FA_D_SPLIT (tuning aid): force scalar FA D_split (0 = auto)
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 93729ba..f9c4279 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1197,6 +1197,8 @@ void ggml_vk_wait_events(vk_context& ctx, std::vector<vk::Event>&& events) {
+     );
+ }
+ 
++static uint32_t ggml_vk_fa_gqa_flags(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, ggml_type k_type, ggml_type v_type);
++
+ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, uint32_t hsk, uint32_t hsv, uint32_t n_rows, uint32_t n_kv, ggml_type k_type, ggml_type v_type, bool f32acc) {
+ 
+     vk_fa_tuning_params result{};
+@@ -1253,6 +1255,9 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device,
+ 
+         result.block_cols = (D & 8) ? 64 : 32;
+     }
++    if (device->fa_block_cols && n_rows > 1) {
++        result.block_cols = device->fa_block_cols;
++    }
+ 
+     const uint32_t D_lsb = D ^ (D & (D-1));  // extract lowest set bit
+ 
+@@ -1413,6 +1418,7 @@ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_
+     if (params.path == FA_SCALAR && !device->disable_fa_wide && device->vendor_id == VK_VENDOR_ID_AMD &&
+         device->architecture == vk_device_architecture::AMD_RDNA1) {
+         flags |= 32;
++        flags |= ggml_vk_fa_gqa_flags(device, params, hsk, hsv, k_type, v_type);
+     }
+ 
+     const uint32_t subgroup_size = params.disable_subgroups ? 0 : params.subgroup_size;
+@@ -4107,6 +4113,15 @@ vk_device ggml_vk_get_device(size_t idx) {
+             device->fa_row_split = (uint32_t)std::max(1, atoi(e));
+         }
+         device->disable_fa_rs1 = getenv("GGML_VK_DISABLE_FA_RS1") != nullptr;
++        device->disable_fa_gqa = getenv("GGML_VK_DISABLE_FA_GQA") != nullptr;
++        device->fa_block_cols = 0;
++        if (const char * e = getenv("GGML_VK_FA_BLOCK_COLS")) {
++            device->fa_block_cols = (uint32_t)std::max(16, atoi(e));
++        }
++        device->fa_gqa_bits = 128 | 256 | 512;
++        if (const char * e = getenv("GGML_VK_FA_GQA_BITS")) {
++            device->fa_gqa_bits = (uint32_t)atoi(e) & (128 | 256 | 512);
++        }
+         device->disable_fa_ds4 = getenv("GGML_VK_DISABLE_FA_DS4") != nullptr;
+         device->fa_d_split = 0;
+         if (const char * e = getenv("GGML_VK_FA_D_SPLIT")) {
+@@ -8111,6 +8126,29 @@ void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const
+     }
+ }
+ 
++// RDNA1 GQA decode: with row_split > 1 every row group used to load and dequantize the same q8_0/q4_0 V block.
++// Flag 256 has the whole workgroup dequantize each V tile once into shared memory, flag 512 stages the K tile's
++// realigned quant words the same way (same arithmetic, so the result is bit-identical); flag 128 skips the O rescale when no row max changed (exact: the factor is 1.0).
++// GGML_VK_DISABLE_FA_GQA turns all off; GGML_VK_FA_GQA_BITS=<sum of 128/256/512> picks a subset for A/B.
++static uint32_t ggml_vk_fa_gqa_flags(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, ggml_type k_type, ggml_type v_type) {
++    if (params.path != FA_SCALAR || device->disable_fa_wide || device->disable_fa_gqa ||
++        device->vendor_id != VK_VENDOR_ID_AMD || device->architecture != vk_device_architecture::AMD_RDNA1) {
++        return 0;
++    }
++    uint32_t flags = device->fa_gqa_bits & 128;
++    if (params.row_split > 1 && params.shmem_staging == 0 && (v_type == GGML_TYPE_Q8_0 || v_type == GGML_TYPE_Q4_0) &&
++        hsv % 64 == 0 && hsv <= 256) {
++        flags |= device->fa_gqa_bits & 256;
++    }
++    // K: the int8-dot (MMQ) path, one 32-quant block per thread per column
++    if (params.row_split > 1 && params.shmem_staging == 0 && (k_type == GGML_TYPE_Q8_0 || k_type == GGML_TYPE_Q4_0) &&
++        ggml_vk_fa_scalar_uses_mmq(device, k_type, v_type) && hsk % 64 == 0 && hsk <= 256 && params.d_split > 0 &&
++        hsk / params.d_split == 32) {
++        flags |= device->fa_gqa_bits & 512;
++    }
++    return flags;
++}
++
+ bool ggml_vk_flash_attn_scalar_shmem_support(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool f32acc, ggml_type k_type, ggml_type v_type) {
+     GGML_UNUSED(f32acc);
+     // Needs to be kept up to date on shader changes
+@@ -8154,7 +8192,12 @@ bool ggml_vk_flash_attn_scalar_shmem_support(const vk_device& device, const vk_f
+         kblocksh_size = 0;
+     }
+ 
+-    const uint32_t total_size = tmpsh + tmpshv4 + masksh + iq_shmem + Qf + kvsh + kblocksh_size;
++    // shared dequantized V tile (ggml_vk_fa_gqa_flags bit 256)
++    const uint32_t gqa_flags = ggml_vk_fa_gqa_flags(device, params, hsk, hsv, k_type, v_type);
++    const uint32_t vsh = (gqa_flags & 256) ? Bc * (hsv / 4 + 2) * 4 * float_type_size : 0;
++    const uint32_t ksh = (gqa_flags & 512) ? Bc * (hsk / 32) * 9 * sizeof(uint32_t) : 0;
++
++    const uint32_t total_size = tmpsh + tmpshv4 + masksh + iq_shmem + Qf + kvsh + kblocksh_size + vsh + ksh;
+     const bool supported = total_size <= device->properties.limits.maxComputeSharedMemorySize;
+ 
+     VK_LOG_DEBUG("ggml_vk_flash_attn_scalar_shmem_support(HSK=" << hsk << ", HSV=" << hsv << ", mmq=" << mmq << ", total_size=" << total_size << ", supported=" << supported);
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
+index f6df8e6..3223af4 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
+@@ -37,6 +37,9 @@ const uint32_t num_subgroups = SubGroupSize == 0 ? 0 : WorkGroupSize / SubGroupS
+ #define WIDE_V (FA_WIDE && SHMEM_STAGING == 0 && (FaTypeV == GGML_TYPE_Q8_0 || FaTypeV == GGML_TYPE_Q4_0) && (HSV % 64) == 0)
+ // vec4 index of a thread's d-th V/O element: interleaved by default, contiguous per thread for WIDE_V
+ #define VIDX(d) (WIDE_V ? (d_tid * (HSV_per_thread / 4) + (d)) : ((d) * D_split + d_tid))
++// V tile dequantized once per workgroup into vsh (row_split > 1 otherwise repeats it in every row group).
++// The host sets the flag only together with WIDE_V and row_split > 1 (combining them here trips spirv-opt).
++#define VSTAGE FA_VSTAGE
+ 
+ 
+ layout (binding = 0) readonly buffer Q {float data_q[];};
+@@ -77,6 +80,12 @@ shared FLOAT_TYPEV4 kvsh[SHMEM_STAGING != 0 ? Bc * kvsh_stride : 1];
+ shared block_a_cache kblocksh[SHMEM_STAGING != 0 ? Bc * qf_stride : 1];
+ #endif
+ 
++const uint32_t vsh_stride = HSV / 4 + 2;
++shared FLOAT_TYPEV4 vsh[FA_VSTAGE ? Bc * vsh_stride : 1];
++// staged K: per (column, block) 8 realigned quant words (q4_0 uses 4) + the scale as float bits
++const uint32_t ksh_stride = 9;
++shared uint ksh[FA_KSTAGE ? Bc * (HSK / 32) * ksh_stride : 1];
++
+ shared vec4 occupancy_limiter[LIMIT_OCCUPANCY_SHMEM > 0 ? LIMIT_OCCUPANCY_SHMEM : 1];
+ 
+ #ifdef MMQ
+@@ -245,6 +254,99 @@ void main() {
+             }
+         }
+ 
++#ifdef MMQ
++        if (FA_KSTAGE) {
++            // one K block per thread: same words and scale the per-thread WIDE_K path would load
++            barrier();
++            const uint32_t kblk = HSK / 32;
++            [[unroll]] for (uint32_t idx = 0; idx < Bc * kblk; idx += gl_WorkGroupSize.x) {
++                const uint32_t t = idx + tid;
++                if (idx + gl_WorkGroupSize.x <= Bc * kblk || t < Bc * kblk) {
++                    const uint32_t c = t / kblk;
++                    const uint32_t b = t % kblk;
++                    uint32_t kcol;
++                    if (fa_kv_index(j * Bc + c, kcol)) {
++                        const uint ib = kcol * k_stride + b;
++                        const float kd = float(get_k_scale(ib, k_offset).x);
++                        const uint kb = (k_offset + ib) * FaBlockBytesK + 2u;
++                        const uint kw0 = kb >> 2;
++                        const bool kmis = (kb & 2u) != 0;
++                        const uint nkw = FaTypeK == GGML_TYPE_Q8_0 ? 8u : 4u;
++                        uint kw[9];
++                        [[unroll]] for (uint32_t w = 0; w <= nkw; w++) {
++                            kw[w] = k_u32.data[kw0 + w];
++                        }
++                        [[unroll]] for (uint32_t w = 0; w < nkw; w++) {
++                            ksh[t * ksh_stride + w] = kmis ? ((kw[w] >> 16) | (kw[w + 1] << 16)) : kw[w];
++                        }
++                        ksh[t * ksh_stride + 8] = floatBitsToUint(kd);
++                    }
++                }
++            }
++            if (!VSTAGE) {
++                barrier();
++            }
++        }
++#endif
++        if (VSTAGE) {
++            // one q8_0/q4_0 block (32 values) per thread: same dequant arithmetic as the per-thread WIDE_V path
++            if (!FA_KSTAGE) {
++                barrier();  // (the K stage above already synchronized)
++            }
++            const uint32_t vblk = HSV / 32;
++            [[unroll]] for (uint32_t idx = 0; idx < Bc * vblk; idx += gl_WorkGroupSize.x) {
++                const uint32_t t = idx + tid;
++                if (idx + gl_WorkGroupSize.x <= Bc * vblk || t < Bc * vblk) {
++                    const uint32_t c = t / vblk;
++                    const uint32_t b = t % vblk;
++                    FLOAT_TYPEV4 vs[8];
++                    uint32_t vcol;
++                    if (fa_kv_index(j * Bc + c, vcol)) {
++                        const uint ib = vcol * v_stride + b;
++                        FLOAT_TYPE vd;
++                        uint vb;
++                        if (FaTypeV == GGML_TYPE_Q8_0) {
++                            vd = FLOAT_TYPE(v_packed_q8_0.data[v_offset + ib].d);
++                        } else {
++                            vd = FLOAT_TYPE(v_packed_q4_0.data[v_offset + ib].d);
++                        }
++                        vb = (v_offset + ib) * FaBlockBytesV + 2u;
++                        const uint nvw = FaTypeV == GGML_TYPE_Q8_0 ? 8u : 4u;
++                        const uint vw0 = vb >> 2;
++                        const bool vmis = (vb & 2u) != 0;
++                        uint vw[9];
++                        [[unroll]] for (uint32_t w = 0; w <= nvw; w++) {
++                            vw[w] = v_u32.data[vw0 + w];
++                        }
++                        [[unroll]] for (uint32_t w = 0; w < nvw; w++) {
++                            vw[w] = vmis ? ((vw[w] >> 16) | (vw[w + 1] << 16)) : vw[w];
++                        }
++                        if (FaTypeV == GGML_TYPE_Q8_0) {
++                            [[unroll]] for (uint32_t w = 0; w < 8; w++) {
++                                const i8vec4 q = unpack8(int32_t(vw[w]));
++                                vs[w] = vd * FLOAT_TYPEV4(q.x, q.y, q.z, q.w);
++                            }
++                        } else {
++                            [[unroll]] for (uint32_t w = 0; w < 4; w++) {
++                                const u8vec4 lo = unpack8(vw[w] & 0x0F0F0F0Fu);
++                                const u8vec4 hi = unpack8((vw[w] >> 4) & 0x0F0F0F0Fu);
++                                vs[w]     = vd * (FLOAT_TYPEV4(lo.x, lo.y, lo.z, lo.w) - FLOAT_TYPE(8.0f));
++                                vs[4 + w] = vd * (FLOAT_TYPEV4(hi.x, hi.y, hi.z, hi.w) - FLOAT_TYPE(8.0f));
++                            }
++                        }
++                    } else {
++                        [[unroll]] for (uint32_t w = 0; w < 8; w++) {
++                            vs[w] = FLOAT_TYPEV4(0);
++                        }
++                    }
++                    [[unroll]] for (uint32_t w = 0; w < 8; w++) {
++                        vsh[c * vsh_stride + b * 8 + w] = vs[w];
++                    }
++                }
++            }
++            barrier();
++        }
++
+         ACC_TYPE Sf[rows_per_thread][cols_per_thread];
+         [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+             [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
+@@ -406,6 +508,26 @@ void main() {
+                     const uint ib = coord / BLOCK_SIZE_K;
+                     const uint iqs = (coord % BLOCK_SIZE_K);
+ 
++                    if (FA_KSTAGE) {
++                        // host guarantees HSK_per_thread == 32: this thread's block is d_tid, starting at word 0
++                        const uint kbase = ((c * cols_per_iter + col_tid) * (HSK / 32) + d_tid) * ksh_stride;
++                        k_dm = ACC_TYPEV2(uintBitsToFloat(ksh[kbase + 8]), 0.0);
++                        const uint nkw = (FaTypeK == GGML_TYPE_Q4_0 && block8_fast) ? 4u : d_per_step;
++                        uint kw[d_per_step + 1];
++                        [[unroll]] for (uint32_t w = 0; w < nkw; w++) {
++                            kw[w] = ksh[kbase + w];
++                        }
++                        if (FaTypeK == GGML_TYPE_Q8_0) {
++                            [[unroll]] for (uint32_t d = 0; d < d_per_step; d++) {
++                                k_quants[d] = int32_t(kw[d]);
++                            }
++                        } else {
++                            [[unroll]] for (uint32_t d = 0; d < 4; d++) {
++                                k_quants[d    ] = int32_t( kw[d]       & 0x0F0F0F0Fu);
++                                k_quants[d + 4] = int32_t((kw[d] >> 4) & 0x0F0F0F0Fu);
++                            }
++                        }
++                    } else {
+                     k_dm = ACC_TYPEV2(get_k_scale(ib, k_offset));
+ 
+                     if (WIDE_K) {
+@@ -447,6 +569,7 @@ void main() {
+                             k_quants[d] = get_k_qs(ib, iqs + d * 4, k_offset);
+                         }
+                     }
++                    } // !FA_KSTAGE
+                 }
+ 
+                 [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+@@ -514,9 +637,19 @@ void main() {
+             Lf[r] = eMf[r]*Lf[r];
+         }
+ 
+-        [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
++        bool rescale = true;
++        if (FA_LAZY_RESCALE) {
++            // eMf == 1.0 exactly when the row max did not change; multiplying by it is a no-op
++            rescale = false;
+             [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+-                Of[r][d] = FLOAT_TYPE(eMf[r]) * Of[r][d];
++                rescale = rescale || eMf[r] != 1.0f;
++            }
++        }
++        if (rescale) {
++            [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
++                [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
++                    Of[r][d] = FLOAT_TYPE(eMf[r]) * Of[r][d];
++                }
+             }
+         }
+ 
+@@ -559,7 +692,9 @@ void main() {
+             }
+ 
+             FLOAT_TYPEV4 Vw[HSV_per_thread / 4];
+-            if (WIDE_V) {
++            if (VSTAGE) {
++                // V comes from vsh below
++            } else if (WIDE_V) {
+                 // this thread's HSV_per_thread contiguous elements of row vcol
+                 const uint E = HSV_per_thread;
+                 const uint e0 = d_tid * E;
+@@ -613,7 +748,9 @@ void main() {
+ 
+             [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
+                 FLOAT_TYPEV4 Vf;
+-                if (WIDE_V) {
++                if (VSTAGE) {
++                    Vf = vsh[(c * cols_per_iter + col_tid) * vsh_stride + VIDX(d)];
++                } else if (WIDE_V) {
+                     Vf = Vw[d];
+                 } else if (SHMEM_STAGING != 0) {
+                     Vf = kvsh[(c * cols_per_iter + col_tid) * kvsh_stride + (d * D_split + d_tid)];
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl
+index 2104182..70a7d77 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl
+@@ -29,6 +29,12 @@ const bool USE_SPARSE      = (Flags & 16) != 0;
+ // RDNA1 wide quantized K/V loads (GGML_VK_DISABLE_FA_WIDE reverts): 32-bit word loads of q8_0/q4_0
+ // quants with a 16-bit realign, and a contiguous per-thread V slice. Scalar path without staging only.
+ const bool FA_WIDE         = (Flags & 32) != 0;
++// RDNA1 GQA decode (GGML_VK_DISABLE_FA_GQA reverts): 128 skips the O rescale when no row max changed (exact),
++// 256 dequantizes each V tile once per workgroup into shared memory instead of once per row group.
++const bool FA_LAZY_RESCALE = (Flags & 128) != 0;
++const bool FA_VSTAGE       = (Flags & 256) != 0;
++// 512: the K tile's realigned q8_0/q4_0 words and scales are staged once per workgroup (MMQ path, 32 quants per thread).
++const bool FA_KSTAGE       = (Flags & 512) != 0;
+ 
+ // Round up head sizes to a multiple of 16, for coopmat1/coopmat2 paths
+ const uint32_t HSK_pad = (HSK + 15) & ~15;
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index dbe98a9..a754055 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -12075,6 +12075,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+             test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {4, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, tkv[0], tkv[1]));
+             test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {4, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, tkv[0], tkv[1]));
+             test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, tkv[0], tkv[1]));
++            // Qwen3.6-35B-A3B (hs256, 16q/2kv) without a mask: prices the per-block mask pass
++            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 1, false, false, 0, 0, GGML_PREC_F32, tkv[0], tkv[1]));
+             if (kv <= 32768) {
+                 test_cases.emplace_back(new test_flash_attn_ext(128, 128, 16, {1, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, tkv[0], tkv[1]));
+             }
+-- 
+2.55.0
+

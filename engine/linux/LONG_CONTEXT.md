@@ -131,6 +131,7 @@ lanes per row leave each lane 8 elements, so scale loads dominate.
 | change | switch | scope |
 |---|---|---|
 | **Wide quant loads**: q8_0/q4_0 K (MMQ path) and V loaded as aligned 32-bit words with a 16-bit realign; V given a contiguous per-lane slice (one scale load per block) | `GGML_VK_DISABLE_FA_WIDE` | scalar FA, no shmem staging, head size % 64 == 0 |
+| **GQA tile staging**: with `row_split > 1` each row group re-read and re-dequantized the same K/V. Flag 256 dequantizes each q8_0/q4_0 V tile **once per workgroup** into shared memory (a thread's contiguous slice, so the staged layout is bit-identical to the per-thread path); flag 512 stages the K tile's realigned quant words + scale; flag 128 skips the O rescale when no row max changed (the factor is exactly 1.0) | `GGML_VK_DISABLE_FA_GQA`, `GGML_VK_FA_GQA_BITS=128/256/512` for a subset (default 128&#124;256&#124;512) | scalar FA **+ wide loads**, `row_split > 1`, no shmem staging |
 | **RS1**: `row_split = 1` for 4-row (GQA-4) decode, so one row group holds all 4 rows and reads each K/V element once | `GGML_VK_DISABLE_FA_RS1` | scalar FA, n_rows == 4 |
 | **DS4**: `D_split = 4` for quantized-K decode with head size ≤ 128 (16–32 contiguous quants per lane) | `GGML_VK_DISABLE_FA_DS4` | n_rows ≤ 8, only where upstream already uses row_split 1 |
 | (kept) FA split_k ×4/×2 for quantized KV | `GGML_VK_DISABLE_FA_QSPLIT` | from `rdna1-decode-kernels.patch` |
@@ -186,6 +187,13 @@ Then the layout knobs on top of wide (separate interleaved pass, `wide / row_spl
 Net for the Ornith/Qwen3.5 shape at 128k: **q4_0 2594 → 1095 µs (2.37×), q8_0 2274 → 1312 µs (1.73×),
 f16 2198 → 1742 µs (1.26×)**. row_split 1 *hurts* GQA-12/16 (e.g. hs256 2 kv heads ×16 at kv 20000:
 277 → 609 µs), which is why it is limited to 4 rows.
+
+Then the GQA tile staging (`patches/fa-gqa-decode.patch`) on top, hs256 GQA-8 (the 35B's shape) at
+kv 131072, nb 1, µs/run off → on: **q4_0 982 → 886, q8_0 1024 → 925, q8_0/q4_0 1012 → 887**
+(~10-12%), `FLASH_ATTN_EXT` 5362/5362. It only applies where `row_split > 1`, so it does not stack with
+RS1 on GQA-4. ⚠ **Its end-to-end effect is not measured**: by the dilution below, a 25% op-level win at
+kv 131072 became +11% end to end at the depths a 9B actually reaches, so 10-12% at the op level is
+expected to be single-digit at 8k-32k. Measure it before quoting it.
 
 ### Upstream PR #28507 ("enable FA shmem staging on AMD RDNA (scalar path)")
 
