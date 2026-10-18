@@ -35,6 +35,7 @@ the 27B's `-ub`) are worth re-measuring; see `../post_switch_queue.sh`.
 | `bonsai27.csv`, `bonsai27_fit.csv` | `../bonsai27.sh`, `../bonsai27_fit.sh` | The Ternary Bonsai 27B result and the `-ub`/`-ngl` fit sweep |
 | `post_switch_results.csv` | `../post_switch_queue.sh D A B`, then `C E F G H` | The post-fan 27B `-ub` result, the post-switch 35B `--n-cpu-moe` sweep, the LFM2.5-24B perplexity recheck; then 32k fit (C), env switches (E), Bonsai 1.7B/4B vs macOS (F), GPT-OSS 20B vs macOS (G), q4_0 vs q8_0 KV at depth (H). Rows carry the built llama.cpp sha. |
 | `draft_35b.csv` | `../draft_35b.sh` | The external-draft-model result (matrix + interleaved A/B): the loss on the dGPU, the collapse on the iGPU, and the verify-pass cost the break-even argument rests on |
+| `rpc_replay_linux_vs_macos.csv` | `../rpc_replay.py` (run on the hub, this box as the node) | The IPv6-RPC split replayed against the hub's recorded macOS row: `../README.md` §Linux vs macOS: the RPC split, replayed. Linux 16.5 tok/s decode and 183 tok/s prefill over a 13,213-token prompt against macOS's 11.3 / 11.7. The 5600M reads 87% mean busy across that prefill while the 4060 Ti sits at 12%, so the split is node-bound on both OSes and the gap is per-token cost rather than scheduling. |
 
 ## Caveats that are easy to get wrong
 

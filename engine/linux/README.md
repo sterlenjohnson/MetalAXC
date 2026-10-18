@@ -443,6 +443,59 @@ for the edge temperature to reach `COOL_C`. The **hub side needs the same patch*
 node patched, `--rpc "[fd00:…]:50053"` still dies with `Cannot resolve host '[fd00'` — the client's
 own `parse_endpoint` is what splits the literal.
 
+## Linux vs macOS: the RPC split, replayed
+
+The hub's Sep-18 macOS baseline for the 27B Q5 (hub `b_1684`, MoltenVK node over wired IPv6 RPC) is
+replayed here on this box's RADV build with the recorded settings unchanged: 100k ctx, `-ts 36,64`,
+`-ub 128`, q4_0 K/V plus q4_0 draft KV, `--spec-type draft-mtp --spec-draft-n-max 1`, `-np 1`, `-t 4`,
+`-fa auto`, `ngl 99`, `--device RPC0,CUDA0`. The hub moved with the replay — `b_4350` is upstream
+`2a667032d` + [`patches/rpc-ipv6-dualstack.patch`](patches/rpc-ipv6-dualstack.patch) with
+`-DGGML_RPC=ON` and CUDA `89-real;89-virtual` — because a matched pair is mandatory: the Sep-18
+runtime is ggml 0.24.0 (llama.cpp `972d2313`), which cannot talk to a proto-8 node, and no proto-8
+build exists at that commit.
+
+Harness as recorded: a direct container run against llama-server's `/completion` with `n_predict=128`,
+`ignore_eos`, `cache_prompt=false`; three short-context runs (median) then one 13,213-token prompt.
+Draft acceptance is content-dependent, so each decode number is paired with the step time it implies.
+
+| Node OS (5600M) | Decode tok/s | Decode step | Prefill short / 13k | Decode @13k | MTP accept | Hub VRAM | Node VRAM |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Linux / RADV (this box)** | **16.5** (15.8–17.4) | **0.109 s** | **103 / 183** | 15.0 | 0.79 / 0.73 | 14,985 MiB | 7,013 MiB |
+| macOS / MoltenVK (Sep 18) | 11.3 (11.3–11.9) | 0.154 s | 55 / 11.7 | — | 0.73 | 14,800 MiB | — |
+
+- **Long-prompt prefill is 15.6× the macOS rate on the same split, and the node paces it either way.**
+  Across the 13k prefill the 5600M reads 87% mean / 99% peak busy while the 4060 Ti sits at 12% mean:
+  the split is node-bound on both OSes, so the gap is per-token cost, not scheduling. MoltenVK has no
+  fast q5_K batched matmul here (261 GFLOPS — [Finding the slow RPC prefill](#finding-the-slow-rpc-prefill-mac-5600m-moltenvk)),
+  while RADV carries this repo's RDNA1 kernel ladder and reports `fp16: dot2`.
+- **Decode is 1.4×, not 15×.** Per step, acceptance-normalised: 0.109 s against 0.154 s — the same
+  shape as the macOS-side finding that matvec GFLOPS were close and batched matmul was not.
+- **Placement is unchanged:** the split still fits, hub peak 14,985 MiB against the recorded 14,800,
+  and the node holds 7,013 MiB of 8,192 MiB for its 36 layers plus KV share. The hub host is headless
+  (no desktop login), so the container gets essentially the whole 16 GB card.
+- **Caveats:** the hub runtime moved with this replay (`b_1684` `972d2313`/ggml 0.24.0 → `b_4350`
+  `2a667032d`/ggml 0.27.0), so the delta mixes OS and driver with a five-week upstream bump; the
+  recorded prompt text is lost, so acceptance varies with content (0.73–0.81 across these runs) and
+  the "short" column is not like-for-like (that prompt's length is unknown, and prefill tok/s rises
+  with it — a 40-token prompt here, a 200-token one read 99); and this box is not vanilla upstream —
+  the `vk-rdna1-kernels` worktree carries in-progress quantised-matvec Vulkan edits (63 added lines
+  beyond `4652cdcdc`), so part of the prefill gap is kernel work rather than the driver alone.
+
+Two operational notes for a replay:
+
+- **Drive it through the hub, or relaunch per window.** The hub unloads an idle backend after
+  `idleTimeoutMinutes` (10 here). Traffic sent straight to the published container port is invisible to
+  that timer, so this replay's backend was torn down mid-measurement and had to be launched again.
+- **`directUlaReachable: false` on the launch response is not a failure.** That flag only means
+  something in the hub's `direct-ula` addressing mode; under `backendAddressing: ipv6` the container
+  dials this box's ULA with the port published on the hub. Verified mid-load:
+  `ESTAB [fd00:526:2025:1:373:6e7b:3f37:62b5]:50053 ← [fd00:526:2025:25:8d8d:ca3c:7ec8:69b3]:38978`.
+
+The node ran with only `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1` (beside `GGML_VK_VISIBLE_DEVICES=0`) —
+each OS at its own documented default, no `GGML_VK_DISABLE_F16` and no `MAX_NODES_PER_SUBMIT`, which is
+what the Sep-18 row used. Thermals: 53 °C edge before, 62 °C after two 13k prefills; the second run
+was 1% slower than the first.
+
 ## Measurement quality
 
 Single runs of the same 35B config varied pp512 36–128 and tg64 6.2–11.2 (1.7×); OLMoE at 16k

@@ -1,0 +1,8 @@
+node_os,driver,test,prompt_tokens,rate_tok_s,spread,runs,mtp_accept,decode_step_s,hub_vram_mib_peak,node_vram_mib_peak,node_busy_pct_mean,hub_busy_pct_mean,source
+"linux","radv","prefill",40,103.16,"103.0-103.1",3,,,14985,7013,41.6,43.0,"b_4350 proto-8 replay of the recorded settings; first run 46.4 cold"
+"linux","radv","decode",40,16.52,"15.84-17.44",3,0.792,0.1087,14985,7013,41.6,43.0,"b_4350 proto-8 replay; 128 tokens ignore_eos cache_prompt=false"
+"linux","radv","prefill",13213,182.69,"181.64-183.73",2,,,14985,7013,87.0,12.1,"b_4350 proto-8 replay; node-bound, 5600M 99% peak busy"
+"linux","radv","decode",13213,15.03,"14.19-15.87",2,0.726,0.1152,14985,7013,87.0,12.1,"b_4350 proto-8 replay; 128 tokens ignore_eos"
+"macos","moltenvk","prefill",,54.5,,3,,,14800,,,,"recorded 2026-09-18 hub b_1684; short prompt length unknown"
+"macos","moltenvk","prefill",13213,11.7,,1,,,14800,,,,"recorded 2026-09-18 hub b_1684; decode @13k not recorded"
+"macos","moltenvk","decode",,11.26,"11.3-11.9",3,0.73,0.1536,14800,,,,"recorded 2026-09-18 hub b_1684; step derived from (1+accept)/rate"
