@@ -267,6 +267,25 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
   </section>
 
   <section>
+    <h2>The 5600M as a hub node: one RPC split over IPv6, two operating systems</h2>
+    <p>The hub's 4060 Ti can borrow this box's 5600M over the wired ULA: <code>-ts 36,64</code> keeps 64% of the layers on the CUDA card and sends 36% here, which is the only reason the 27B Q5 (18.4 GB) fits a 16 GB card at all. That split had a macOS baseline from 18 September; it now has a Linux twin at the same settings, same harness, same 13,213-token prompt.</p>
+    <div class="tablewrap"><table>
+      <thead><tr><th>Node OS (5600M)</th><th class="n">Decode tok/s</th><th class="n">Decode step</th><th class="n">Prefill short / 13k</th><th class="n">Decode @13k</th><th class="n">MTP accept</th><th class="n">Hub VRAM</th><th class="n">Node VRAM</th></tr></thead>
+      <tbody>
+        <tr><td><b>Linux / RADV</b> (this box)</td><td class="n win">16.5</td><td class="n win">0.109 s</td><td class="n win">103 / 183</td><td class="n">15.0</td><td class="n">0.79 / 0.73</td><td class="n">14.99 GB</td><td class="n">7.01 GB</td></tr>
+        <tr><td>macOS / MoltenVK (Sep 18)</td><td class="n">11.3</td><td class="n">0.154 s</td><td class="n">55 / 11.7</td><td class="n">&#8212;</td><td class="n">0.73</td><td class="n">14.80 GB</td><td class="n">&#8212;</td></tr>
+      </tbody>
+    </table></div>
+    <ul class="notes">
+      <li><strong>Prefill of a 13k prompt is 15.6&#215;, and the node paces it on both OSes.</strong> Across that prefill the 5600M reads 87% mean and 99% peak busy while the 4060 Ti sits at 12% mean: the split is node-bound either way, so the gap is per-token cost rather than scheduling. It is the same batched-matmul hole MoltenVK shows everywhere else on this page &#8212; 261 GFLOPS for q5_K at <code>n=512</code>.</li>
+      <li><strong>Decode is 1.4&#215;, not 15&#215;.</strong> Per step, acceptance-normalised: 0.109 s here against 0.154 s on macOS. Draft acceptance is content-dependent (0.73&#8211;0.81 across these runs), which is why the decode column is quoted next to the step time it came from rather than on its own.</li>
+      <li><strong>The placement does not change.</strong> Hub peak 14.99 GB against the recorded 14.80, and the node holds 7.01 of 8.19 GB for its 36 layers plus its KV share. Decode at 13k loses nothing measurable: 15.0 tok/s against 16.5 at a 40-token prompt.</li>
+      <li><strong>The hub is headless.</strong> Fedora runs there with no desktop login, so the container gets essentially the whole 16 GB card; that is what lets a 14.8&#8211;15.0 GB split sit with room to spare. It is the same accounting as this page's desktop-VRAM note, one machine over.</li>
+    </ul>
+    <p class="muted" style="font-size:13px">Both ends must carry the same RPC protocol: the replay ran a proto-8 pair &#8212; the node on commit <code>2a667032</code> plus the dual-stack patch, the hub image built from the same source with <code>-DGGML_RPC=ON</code> and CUDA <code>89-real;89-virtual</code> &#8212; because upstream's transport was IPv4-only and its endpoint parser split an IPv6 literal at its first group. Three caveats: the hub runtime moved with the replay (ggml 0.24.0 to 0.27.0), so the delta mixes OS and driver with a five-week upstream bump; the recorded prompt text is lost, so the &#8220;short&#8221; column is not like-for-like (its prompt length is unknown, and a 200-token prompt here read 99); and this worktree carries in-progress quantised-mat-vec edits beyond the committed kernels (63 added lines), so part of the prefill gap is kernel work, not the driver alone. Method, raw rows and the harness: <code>engine/linux/README.md</code> &#167;Linux vs macOS: the RPC split, replayed and <code>engine/linux/data/rpc_replay_linux_vs_macos.csv</code>.</p>
+  </section>
+
+  <section>
     <h2>Correctness gate</h2>
     <p>A speed number counts only next to a matching perplexity: wikitext-2, context 512, Linux within 1.5% of macOS.</p>
     <div class="tablewrap"><table>
@@ -293,7 +312,7 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
   </section>
 
   <footer>
-    <div>Sources: <code>engine/linux/README.md</code>, <code>engine/RESULTS.md</code>, <code>engine/linux/data/fa_curve_linux.csv</code>, <code>data/mtp_test.csv</code>, <code>data/mtp_35b.csv</code>. Companion to <code>engine/SPEED_REPORT.html</code>.</div>
+    <div>Sources: <code>engine/linux/README.md</code>, <code>engine/RESULTS.md</code>, <code>engine/linux/data/fa_curve_linux.csv</code>, <code>data/mtp_test.csv</code>, <code>data/mtp_35b.csv</code>, <code>data/rpc_replay_linux_vs_macos.csv</code>. Companion to <code>engine/SPEED_REPORT.html</code>.</div>
     <div>Kernels: <code>engine/linux/patches/rdna1-decode-kernels.patch</code> on llama.cpp branch <code>vk-rdna1-kernels</code>. Not yet tuned: IQ2_XXS / IQ3_XXS mat-vec (89 GB/s), which is the next lever for LFM2.5-24B and the 35B.</div>
   </footer>
 </main>
