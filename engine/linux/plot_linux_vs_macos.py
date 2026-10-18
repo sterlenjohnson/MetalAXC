@@ -3,7 +3,7 @@
 
 Data source: engine/linux/README.md, "Measured results: Linux (RADV) vs macOS
 (MoltenVK)". Host: MacBookPro16,4 / i9-9880H / Radeon Pro 5600M + UHD 630,
-Fedora 44, Mesa 26.2.3 RADV, upstream llama.cpp 2a667032dc78 (2026-10-16).
+Fedora 44, Mesa 26.2.3 RADV, llama.cpp 2a667032dc78 base + p021 + RDNA1 kernels (builds 66ee501/90dde58).
 macOS numbers are from engine/RESULTS.md (MoltenVK, same flags).
 
 No third-party dependencies; writes SVG that GitHub renders inline. Keep the
@@ -59,7 +59,7 @@ PLACEMENT_NOTE = "iGPU decode measured 1.4-2.1 tok/s; plotted at 1.8"
 
 # Qwen3.6-35B-A3B expert placement: (config, pp512, tg)
 QWEN = [
-    ("experts -> CPU", 93.85, 8.35),   # --n-cpu-moe 40, tg @ n=32
+    ("experts -> CPU (--n-cpu-moe 40)", 93.85, 8.35),   # tg @ n=32
     ("experts -> iGPU", 9.43, 2.71),   # -ot ..._exps=Vulkan1 -ts 999/1, tg @ n=32
 ]
 
@@ -75,9 +75,10 @@ CTX = {
         "linux_fix": [158.18, 143.23, 124.08, 91.20, 54.15],
         "linux":   [147.44, 88.23, 56.97, 33.69, 17.80],
         # flash attention, same binary, -fa 1 (f16 KV and q8_0 KV). FA crosses over at ~2k and is
-        # the faster path from 2k up; the 16k row is thermally limited (+-50%), see the README.
+        # the faster path from 2k up. Only the q8 16k point (93.12, post_switch_results.csv H) is
+        # post-fan; every other series is pre-fan (95-98 C at 16k).
         "linux_fa_f16": [159.58, 147.90, 135.81, 104.15, 63.20],
-        "linux_fa_q8":  [151.63, 149.71, 140.63, 118.68, 60.23],
+        "linux_fa_q8":  [151.63, 149.71, 140.63, 118.68, 93.12],
         "mac_new": [104.18, 102.03, 92.57, None, None],
         "mac_old": [70.39, 50.97, 38.99, None, None],
     },
@@ -289,7 +290,8 @@ def line_panel(c, x0, y0, w, h, title, xs, series, *, ymax=None, unit="tok/s",
         c.text(px + pw + 32, ly + 9, name, size=10.5, anchor="start", fill=MUTED)
         ly += 18
     if note:
-        c.text(px + pw + 16, ly + 8, note, size=9.5, anchor="start", fill=MUTED)
+        for k, line in enumerate(note.split("|")):
+            c.text(px + pw + 16, ly + 8 + 12 * k, line, size=9.5, anchor="start", fill=MUTED)
 
     c.line(px, py + ph, px + pw, py + ph, "#8a9997", 1)
 
@@ -389,7 +391,7 @@ def build_context():
                 ("macOS, patched attn kernels", MACOS, d["mac_new"]),
                 ("macOS, upstream kernels", MACOS_UP, d["mac_old"]),
             ]),
-            "16k thermally limited (+-50%)" if fa_used else None, "tok/s",
+            "FA+q8 16k post-fan|rest pre-fan" if fa_used else None, "tok/s",
         ))
     for m in ("OLMoE-1B-7B", "LFM2.5-8B-A1B"):
         d = CTX_PREFILL[m]
@@ -406,7 +408,7 @@ def build_context():
         d["depths"],
         keep([("Linux / RADV", LINUX, d["linux"]),
               ("macOS", MACOS, d["mac_new"])]),
-        "8.176 GiB total", "GiB",
+        "8176 MiB total|pre-switch rows: ~1.4 GB|desktop VRAM included", "GiB",
     ))
 
     H = 40 + len(panels) * (ph + 18) + 28

@@ -97,7 +97,7 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
   <p class="lede">A model that lives entirely in VRAM decodes at the speed of its active parameters. One that spills to system RAM drops to PCIe speed. The MoE models that fit outright are the fastest per unit of capability measured on this machine. This page now includes the results of 14 to 15 October 2026: faster prompt processing, Q8 against Q4, Metal against Vulkan, and where the remaining speed goes.</p>
   <div class="facts">
     <span><b>8 GB</b> HBM2 · <b>394 GB/s</b></span>
-    <span>host link <b>~16 GB/s</b> PCIe</span>
+    <span>host link PCIe 3.0 <b>×8</b> · <b>6.8 GB/s</b> measured</span>
     <span>16 GB system RAM</span>
     <span>flags <b>-ngl 99 -fa 0</b></span>
   </div>
@@ -107,7 +107,7 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
   <div class="k-moe"><div class="big">97.0 <small>tok/s</small></div><div class="cap">LFM2.5-8B-A1B Q5_K_M, 8.5B total, ~1B active, fits in 5.6 GiB</div></div>
   <div class="k-moe"><div class="big">36.9 <small>tok/s</small></div><div class="cap">LFM2.5-24B-A2B IQ2_XXS, 24B total, fits in 7.0 GiB</div></div>
   <div class="k-dense"><div class="big">29.9 <small>tok/s</small></div><div class="cap">Ornith 1.0 9B Q4_K_M, dense, 5.2 GiB (the app's model)</div></div>
-  <div class="k-spill"><div class="big">3.4 <small>tok/s</small></div><div class="cap">Qwen3.6-35B-A3B Q4_K_M, experts spilled to RAM</div></div>
+  <div class="k-spill"><div class="big">3.4 <small>tok/s</small></div><div class="cap">Qwen3.6-35B-A3B Q4_K_M, experts spilled to RAM, macOS. On Fedora/RADV the 35B now decodes at 18.7 tok/s (-t 8): see engine/linux/LINUX_VS_MACOS.html</div></div>
 </section>
 
 <section style="display:flex;flex-direction:column;gap:14px">
