@@ -1,0 +1,209 @@
+From b9429882ee8710fe2b5d28d8f97177c0461a4cd6 Mon Sep 17 00:00:00 2001
+From: Sterlen <sterlenjohnson6@gmail.com>
+Date: Sat, 17 Oct 2026 12:55:28 -0500
+Subject: [PATCH] moe-cache: one blocking wait per cached layer instead of
+ three
+
+Slot maps and the ids readback buffer live in the GPU's pinned host buffer, so
+the ids readback and the slot map copy are direct async copies (Vulkan staged
+both with a full synchronize each). The scheduler calls the copy callback before
+its own synchronize when it has no events, so the cache merges that wait with
+the readback; the large-batch copy_experts path synchronizes itself as the
+scheduler did. LLAMA_MOE_CACHE_SYNC_LEGACY=1 restores the old path.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-backend.cpp | 17 +++++++++--
+ src/llama-context.cpp     |  5 +++
+ src/llama-moe-cache.cpp   | 64 +++++++++++++++++++++++++++++++++++----
+ 3 files changed, 78 insertions(+), 8 deletions(-)
+
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index ffbcba3..dcb14c0 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1837,14 +1837,27 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+         return;
+     }
+ 
++    const bool has_event = sched->events[split_backend_id][sched->cur_copy] != NULL;
++    const bool use_callback = sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input);
++
++    // without events the wait below is a full synchronization of the split backend
++    // the callback is called before it, so that it can merge it with its own synchronization:
++    // a callback that returns true must synchronize the split backend itself before it writes to input_cpy or to anything
++    // the earlier splits may still read, if it returns false the scheduler synchronizes and copies as usual
++    // with events, the callback is called after the split backend was made to wait for the event, as before
++    if (use_callback && !has_event &&
++        sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
++        return;
++    }
++
+     // wait for the split backend to finish using the input before overwriting it
+-    if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
++    if (has_event) {
+         ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
+     } else {
+         ggml_backend_synchronize(split_backend);
+     }
+ 
+-    if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
++    if (use_callback && has_event &&
+         sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
+         return;
+     }
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 9ee64b5..eb689de 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2778,6 +2778,11 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+         return false;
+     }
+ 
++    // without pipeline parallelism the scheduler calls back before it synchronizes the backend, do it here as it did
++    if (!lctx->cparams.pipeline_parallel) {
++        ggml_backend_synchronize(backend);
++    }
++
+     const ggml_tensor * ids = node->src[2];
+     if (ggml_nelements(ids) == 0) {
+         return true;
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index f22d986..d46f918 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -6,6 +6,7 @@
+ #include "ggml-cpp.h"
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <stdexcept>
+ #include <unordered_map>
+ #include <vector>
+@@ -210,16 +211,31 @@ struct llama_moe_cache::impl {
+     std::vector<int32_t> ids;
+     std::vector<moe_cache_lru::fill> fills;
+ 
++    // LLAMA_MOE_CACHE_SYNC_LEGACY=1: slot maps and ids in pageable memory and a scheduler-style synchronization before the
++    // readback, this is the old path, kept for A/B comparisons
++    // otherwise the slot maps and the ids are in the pinned host buffer of the GPU, so the readback of the ids and the copy
++    // of the slot map are plain async copies, the only blocking wait of a cached layer is the readback of its ids
++    bool sync_legacy = false;
++
+     // slot maps in host memory
+     ggml_context_ptr ctx_host;
+     ggml_backend_buffer_ptr buf_host;
+     size_t buf_host_size = 0;
+ 
++    // pinned destination of the ids readback, nullptr in the legacy path
++    ggml_backend_buffer_ptr buf_ids;
++    int32_t * ids_pinned = nullptr;
++    size_t    ids_pinned_n = 0;
++
+     // views used by copy_experts
+     ggml_context_ptr ctx_views;
+ 
+     impl(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size) :
+             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()) {
++        {
++            const char * env = getenv("LLAMA_MOE_CACHE_SYNC_LEGACY");
++            sync_legacy = env != nullptr && atoi(env) != 0;
++        }
+         for (size_t i = 0; i < backends.size(); ++i) {
+             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
+             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+@@ -351,7 +367,14 @@ struct llama_moe_cache::impl {
+         ctx_host  = init_ctx(n_tensors_host);
+         ctx_views = init_ctx(2);
+ 
++        // the pinned host buffer of the first GPU, so that the backend can copy the slot maps without staging them
+         ggml_backend_buffer_type_t buft_host = ggml_backend_cpu_buffer_type();
++        if (!sync_legacy) {
++            ggml_backend_buffer_type_t buft_pinned = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(devices[0].backend));
++            if (buft_pinned != nullptr) {
++                buft_host = buft_pinned;
++            }
++        }
+         const size_t alignment_host = ggml_backend_buft_get_alignment(buft_host);
+ 
+         for (size_t ig = 0; ig < groups.size(); ++ig) {
+@@ -425,6 +448,17 @@ struct llama_moe_cache::impl {
+                     }
+                 }
+             }
++
++            // the ids of a ubatch that uses the cache: at most max_batch tokens, see get_slot_map
++            if (!sync_legacy && buft_host != ggml_backend_cpu_buffer_type()) {
++                ids_pinned_n = (size_t) max_batch*n_expert_used;
++                buf_ids.reset(ggml_backend_buft_alloc_buffer(buft_host, ids_pinned_n*sizeof(int32_t)));
++                if (buf_ids) {
++                    ids_pinned = (int32_t *) ggml_backend_buffer_get_base(buf_ids.get());
++                } else {
++                    ids_pinned_n = 0;
++                }
++            }
+         }
+ 
+         // as weights, the ops that read the banks run on the device and the slot maps are copied with the copy callback
+@@ -440,8 +474,9 @@ struct llama_moe_cache::impl {
+             if (d.host_bytes == 0) {
+                 continue;
+             }
+-            LLAMA_LOG_INFO("%s: %10s MoE cache size = %8.2f MiB for %.2f MiB of host experts\n", __func__,
+-                ggml_backend_buft_name(d.buft), d.buf_size/1024.0/1024.0, d.host_bytes/1024.0/1024.0);
++            LLAMA_LOG_INFO("%s: %10s MoE cache size = %8.2f MiB for %.2f MiB of host experts, slot maps in %s%s\n", __func__,
++                ggml_backend_buft_name(d.buft), d.buf_size/1024.0/1024.0, d.host_bytes/1024.0/1024.0,
++                ggml_backend_buft_name(buft_host), sync_legacy ? " (LLAMA_MOE_CACHE_SYNC_LEGACY)" : "");
+             for (const group & g : groups) {
+                 if (g.id == (int32_t) id) {
+                     LLAMA_LOG_INFO("%s: %2zu layers, %s: %5d slots (%.1f%%)\n", __func__,
+@@ -545,12 +580,28 @@ struct llama_moe_cache::impl {
+         }
+         GGML_ASSERT(ggml_is_contiguous(sel));
+ 
+-        ids.resize(ggml_nelements(sel));
+-        ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
++        // the scheduler does not synchronize the backend before it calls back (see ggml_backend_sched_copy_input),
++        // the legacy path does it here, as the scheduler did
++        if (sync_legacy) {
++            ggml_backend_synchronize(backend);
++        }
++
++        // this synchronization waits for the split that selects the experts and for all the earlier work of the backend:
++        // the uploads below overwrite slots that earlier splits may read, and the slot maps, which the backend reads
++        // from pinned memory when it executes their copies, are changed by plan
++        const size_t n_ids = ggml_nelements(sel);
++        int32_t * ids_data;
++        if (ids_pinned != nullptr && n_ids <= ids_pinned_n) {
++            ids_data = ids_pinned;
++        } else {
++            ids.resize(n_ids);
++            ids_data = ids.data();
++        }
++        ggml_backend_tensor_get_async(backend, sel, ids_data, 0, ggml_nbytes(sel));
+         ggml_backend_synchronize(backend);
+ 
+         size_t n_hit = 0;
+-        if (!g.lru.plan(il, ids.data(), ids.size(), fills, n_hit)) {
++        if (!g.lru.plan(il, ids_data, n_ids, fills, n_hit)) {
+             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+         }
+ 
+@@ -571,12 +622,13 @@ struct llama_moe_cache::impl {
+             }
+         }
+ 
+-        stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
++        stats & st = n_ids <= (size_t) 8*n_expert_used ? stats_small : stats_large;
+         st.hits   += n_hit;
+         st.misses += fills.size();
+         st.bytes  += bytes;
+ 
+         // the next copy synchronizes the backend before it changes the slot map again
++        // the backend reads a pinned slot map when the copy executes (Vulkan stages and synchronizes a pageable one here)
+         ggml_backend_tensor_set_async(backend, dst, src->data, 0, ggml_nbytes(src));
+ 
+         return true;
+-- 
+2.55.0
+
