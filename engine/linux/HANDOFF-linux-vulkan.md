@@ -85,30 +85,42 @@ GTT_PER_LAYER 274.0   GTT_OTHER 520.0   GTT_MAX_NCM 26
 W_BASE 2280 (+0.64 per -ub unit, at ub 256)   VRAM_RESERVE 32
 KV/token: q8_0 10.65 KiB | q4_0 5.60 KiB | f16 21.3 KiB
 VRAM_PRED = W_BASE + 0.64·(ub-256) + 274·(40-ncm) + KV + arena
-GTT_PRED  = 274·ncm + 520          # the only hard rule: VRAM_PRED + 32 <= 8176
+GTT_PRED  = 274·ncm + 520
+
+death rule   : VRAM_PRED + 32 <= 8176  AND  GTT_PRED <= 7933     (both refuse)
+frontier rule: --max-arena answers ceiling - WALL_MARGIN (128 MiB), floored to 128
 ```
 
 * **Retrodiction: 8/10.** Both misses explained — the `mmap` row is a different regime, and
   `p2.128k.q8.m1024` is a knife-edge false-refuse whose identical config failed for the other ⚠ corrected 2026-10-17, see top
   session. All 6 observed FAILs are correctly refused.
-* **GTT headroom by `--n-cpu-moe`:** n24 +837, n25 +563, n26 **+289**, n27 **+15** MiB.
-  n27 is *policy*, not a death prediction — n27 rows do complete at small contexts.
-* **Max arena @ n26**, and the context ceiling it implies:
+* ⚠ **corrected 2026-10-18:** the GTT half is a *death rule*, not policy. `ncm 28` (GTT_PRED 8192) and
+  `ncm 30` (8740) are over the 7933 MiB pool and device-lose at load — `dy5.c` did, twice, and the old
+  gate printed `GTT 8740 / 7933 (free -807)` and returned **PASS**. It refuses now (retrodict 0/55 on
+  `results_dyn.csv`). n27 (7918, +15) still only warns. See [`arena/DYNAMIC-MEMORY-AUDIT.md`](arena/DYNAMIC-MEMORY-AUDIT.md) §5.
+* **GTT headroom by `--n-cpu-moe`:** n24 +837, n25 +563, n26 **+289**, n27 **+15** MiB — so n27 rows do
+  complete at small contexts, but only until any other GTT claimant appears.
+* **Ceiling arena @ n26** (the raw table; `plan.py --max-arena --wall-margin 0`), and the context
+  ceiling it implies. **Use `ceiling − 128`**: rows that peak at the wall decode 8–12% slower
+  (`dy8.a/b` at 8167 → 23.9/24.4 vs `dy7.c` at 8104 → 26.0/26.5), so `--max-arena` now stops 128 MiB
+  short.
 
-| ctx | q8_0 KV max arena | q4_0 KV max arena |
-|---|---|---|
-| 2k | 2007 | 2017 |
-| 32k | 1687 | 1849 |
-| 64k | 1346 | 1670 |
-| 96k | 1006 | 1490 |
-| **128k** | **665** | **1311** |
-| 160k | 324 (edge) | 1132 |
-| 192k | −17 → **won't fit** | 953 |
-| 256k | −698 → **won't fit** | 594 |
+| ctx | q8_0 KV ceiling | q4_0 KV ceiling | q4_0 frontier (usable) |
+|---|---|---|---|
+| 2k | 2007 | 2017 | 1792 |
+| 32k | 1687 | 1849 | 1664 |
+| 64k | 1346 | 1670 | 1536 |
+| 96k | 1006 | 1490 | 1280 |
+| **128k** | **665** | **1311** | **1152** |
+| 160k | 324 (edge) | 1132 | 896 |
+| 192k | −17 → **won't fit** | 953 | 768 |
+| 256k | −698 → **won't fit** | 594 | 384 |
 
 **Answers:** *q8_0 KV caps just past 128k; q4_0 KV reaches the model's full 262144-token train
-length.* The **128k fix is `-ctk/-ctv q4_0 --n-cpu-moe 26` + arena ≤1280**, which sits at
-VRAM 8113/8176 and GTT 7644/7933 (**+289** MiB) instead of the old q8/n27 at (+15).
+length.* The **128k fix is `-ctk/-ctv q4_0 --n-cpu-moe 26` + arena ≤1280** (ceiling 1311; 1280 is
+inside the margin and is measured good at 26.4, so it stays the recommendation for that shape), which
+sits at VRAM 8027/8176 and GTT 7644/7933 (**+289** MiB) instead of the old q8/n27 at (+15). At 16k with
+`-ub 1024` the frontier lands exactly on the best measured row (`dy7.c`, 26.0–26.5 tok/s).
 
 ---
 

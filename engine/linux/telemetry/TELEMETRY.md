@@ -48,7 +48,7 @@ states, load, cpu-ticks, **hot-thread ticks**, n_threads, **ctxt switches/s**, r
 ## Pre-flight gate: `plan.py`
 
 ```
-./plan.py                      # budget summary + max-arena table + GTT headroom per n-cpu-moe
+./plan.py                      # budget summary + max-arena table (usable + ceiling) + GTT headroom
 ./plan.py --retrodict          # score the model against every completed row
 ./plan.py --csv --ctx 131072 --kv q4_0 --ub 256 --ncm 26 --arena 1280   # exit 3 == do not launch
 ```
@@ -57,10 +57,24 @@ states, load, cpu-ticks, **hot-thread ticks**, n_threads, **ctxt switches/s**, r
 `results.csv`, and records `PLAN_REFUSE(...)` instead of launching a configuration that cannot fit the
 card as it is right now. Calibration and residuals: `plan.py --retrodict`.
 
+Two rules, and they are different rules:
+
+- **The death rule** — `VRAM_PRED + 32 <= 8176` **and** `GTT_PRED <= 7933`. Both refuse (exit 3). The
+  GTT half was a warning until 2026-10-18, which let `--n-cpu-moe 28..30` pass the gate and then
+  device-lose at load with `Not enough memory for command submission` (the driver grows the pool past
+  7933 and the submit fails); it now refuses, and retrodicts 0/55 on the dynamic-memory chain.
+- **The frontier rule** — `--max-arena` answers `ceiling - WALL_MARGIN (128 MiB)`, floored to 128, not the
+  ceiling. Rows that peak at the wall decode 8-12% slower than the same config ~128 MiB lower
+  ([`../arena/DYNAMIC-MEMORY-AUDIT.md`](../arena/DYNAMIC-MEMORY-AUDIT.md) §3), so filling to the ceiling
+  is a loss. `--wall-margin 0` (or `--ceiling`) reproduces the raw arithmetic table, which is what the
+  handoff §3 table is.
+
 **Arena `auto`:** put `auto` in the spec's arena field and `inner3.sh` resolves it with
-`plan.py --max-arena --ctx C --kv KV --ub UB --ncm N` (largest arena passing the VRAM rule, floored to a
+`plan.py --max-arena --ctx C --kv KV --ub UB --ncm N` (largest arena *worth using*, floored to a
 multiple of 128 MiB; prints a bare integer, exit 3 if even arena 0 does not fit -> `PLAN_REFUSE`). The
-resolved number is what `.plan` and the `results.csv` arena column record. Test: `tests/test_max_arena.sh`.
+resolved number is what `.plan` and the `results.csv` arena column record. `--max-arena` sizes; the
+`--csv` pre-flight is what refuses, so a GTT-over-budget `ncm` still gets its reason written to `.plan`.
+Test: `tests/test_max_arena.sh`.
 
 ## Hazard: orphaned sampler holds `gpu.lock` (fixed 2026-10-17)
 
