@@ -6,6 +6,33 @@ fresh-context Claude picking up the same box and the 35B workstream. Everything 
 measured on this machine today or explicitly marked open/pending. Single runs on this box swing
 1.5–1.7×, so only effects **>10%** are treated as real, and none of the small deltas here are.
 
+## Status and corrections — 2026-10-17 (later session)
+
+**Main finding:** decode is bimodal (~27 vs ~11 tok/s) because of a platform CPU/GPU clamp (all cores pinned at
+800 MHz, dGPU 1145 to 500 MHz, package only 59-65 C), not context, cache size or heat. Details, tables and the
+root-only confirmation steps: [`DECODE_CLIFF.md`](DECODE_CLIFF.md). Wrong claim, then correction:
+
+- "Arena 0 beats 1024 by 37%" (§5): compared a clamped cached run with an unclamped no-cache run. Unclamped, the cache
+  is **+58%** at 128k (27.2 vs 17.2 tok/s).
+- "Cost scales with allocated context" (§5): that was the clamp. Unclamped shallow-fill decode is 27.03 (64k) to
+  27.22 (128k q4) tok/s.
+- The 64k/128k decode figures (10.1-10.3, 9.55, 11.43) were clamped; unclamped deep fills are still to be measured.
+- "`-t 8` gives +64%" (§5): measured against a clamped run; `-t 2` is about `-t 8` with the cache (26.71 vs 27.20).
+- "CPU pinned-expert read 6.9 GB/s" (§4): that is the DMA upload rate, not a CPU read rate.
+- IQ2_XXS "~3x" (§9.3): the 35B has no IQ2_XXS tensors; ~1.39x fewer bytes. See [`IQ2XXS_STATUS.md`](IQ2XXS_STATUS.md).
+
+**§9 status:** 9.1 and 9.2 done (cache +58%, best arena 1152-1280). 9.3 corrected (above). 9.4 q4_0 KV ppl gate still
+pending. 9.5 answered by the clamp. 9.6 done (`plan.py --max-arena`,
+arena auto).
+
+**Harness:** v3 bugs: `inner3.sh` reads smp3 columns off by one (edge column = VIS_VRAM; OVERLAP check reads
+temperature); `smp3.sh` CPU columns always 0 (`pgrep -x` vs 15-char comm). v4 (`inner4`/`smp4`/`run4`, `results4.csv`)
+fixes them and adds a cool-down wait, `samp_ms`, throttle delta and a `/CPU_THROTTLED` flag. Track with
+`telemetry/track.py --results4 ~/lin_work/arena_ctx/results4.csv`.
+
+New patches: [`patches/moe-cache-one-sync.patch`](patches/moe-cache-one-sync.patch) (neutral unclamped),
+[`patches/moe-no-pcie-decode.patch`](patches/moe-no-pcie-decode.patch) (rejected).
+
 ---
 
 ## 1. Box, stack, scope
@@ -62,7 +89,7 @@ GTT_PRED  = 274·ncm + 520          # the only hard rule: VRAM_PRED + 32 <= 8176
 ```
 
 * **Retrodiction: 8/10.** Both misses explained — the `mmap` row is a different regime, and
-  `p2.128k.q8.m1024` is a knife-edge false-refuse whose identical config failed for the other
+  `p2.128k.q8.m1024` is a knife-edge false-refuse whose identical config failed for the other ⚠ corrected 2026-10-17, see top
   session. All 6 observed FAILs are correctly refused.
 * **GTT headroom by `--n-cpu-moe`:** n24 +837, n25 +563, n26 **+289**, n27 **+15** MiB.
   n27 is *policy*, not a death prediction — n27 rows do complete at small contexts.
@@ -95,7 +122,7 @@ uvec4, verified loads):
 | **VRAM** | **389.7 GB/s** (99% of the 5600M's 394 GB/s HBM2 ⇒ the probe is sound) |
 | **GTT / host memory** | **6.79 GB/s** |
 
-Two independent probes agree (GPU shader stream 6.79; CPU pinned-expert read 6.9; pageable 4.4).
+Two independent probes agree (GPU shader stream 6.79; CPU pinned-expert read 6.9; pageable 4.4). ⚠ corrected 2026-10-17, see top
 The cause is the **PCIe 3.0 ×8** link: 7.88 GB/s theoretical × 86% = 6.8 GB/s. This is a hardware
 ceiling.
 
@@ -122,14 +149,14 @@ This instrument is the point: it reproduces the memory layout and graph of the d
 | `d2.64k.q8.m1536` | 64k | 1536 | q8 | 158.71 | **27.03** | 7944 / 7900 | hit 74.02% |
 | `d2.32k.q8.m1792` | 32k | 1792 | q8 | 157.96 | **11.71** | — / 7933 | recovered row |
 | `p2.128k.q8.m1024` | 128k | 1024 | q8 | 157.67 | **11.43** | 8149 / 7932 | hit 66.9% |
-| `p2.128k.q8.m0` | 128k | **0** | q8 | 157.01 | **15.64** | 7127 / 7932 | **no cache — 37% faster** |
+| `p2.128k.q8.m0` | 128k | **0** | q8 | 157.01 | **15.64** | 7127 / 7932 | **no cache — 37% faster** | ⚠ corrected 2026-10-17, see top
 | `a128k.mmap.m2048` | 128k | 2048 mmap | q8 | 22.58 | 5.03 | 8051 / 1673 | mmap regime — ruled out |
-| their `c131072…m768` | 128k | 768 | q8 | **80.55** | 9.55 | 8133 / 7955 | real 126013-token fill |
+| their `c131072…m768` | 128k | 768 | q8 | **80.55** | 9.55 | 8133 / 7955 | real 126013-token fill | ⚠ corrected 2026-10-17, see top
 
 Three conclusions that survive the noise:
-* **The 128k decode drop is not attention-at-depth.** 2k *filled* at the 128k layout = 11.43 tok/s
+* **The 128k decode drop is not attention-at-depth.** 2k *filled* at the 128k layout = 11.43 tok/s ⚠ corrected 2026-10-17, see top
   vs 27.18 at `-c 2048`. Cost scales with **allocated** context/layout, not with fill depth.
-* **A big MoE cache can be a loss at the 128k layout** (arena 0 beat arena 1024 by 37%). Single
+* **A big MoE cache can be a loss at the 128k layout** (arena 0 beat arena 1024 by 37%). Single ⚠ corrected 2026-10-17, see top
   runs, so *confirm before acting* — but the mechanism is plausible: cache misses pay PCIe uploads
   at 6.8 GB/s (3645 misses / 3901 MiB uploaded in the 64k row).
 * **TTFT decomposition** (prefill): a fill-depth term (attention FLOPs ≈6.1 ms/token at 126k
@@ -138,7 +165,7 @@ Three conclusions that survive the noise:
   peak TFLOPS; `-fa 1` only; quantized KV does not reduce these FLOPs.
   Corrected TTFT: **2k 19 s / 32k 3.2 min / 64k 7.6–9.5 min / 128k 26.7 min**.
 
-Other established results (earlier, still standing): `-t 8` gives **+64%** over `-t 2` (18.70 vs
+Other established results (earlier, still standing): `-t 8` gives **+64%** over `-t 2` (18.70 vs ⚠ corrected 2026-10-17, see top
 11.43-class numbers; t7/t14 no gain); `-fa 1` inverts the macOS result on RADV; MTP pays only when
 the model is fully VRAM-resident; Bonsai 27B wants the **g64** pack (`block_q2_0`), not the PrismML
 g128 fork; the 128k context *crash* fix is `patches/p021-heads-first.patch` (toggle
@@ -205,24 +232,24 @@ bash gpu.sh inner3.sh TAG CTX PROMPTFILE ARENA LOADMODE NCM UB T [KV] [ENV..]
 
 ## 9. What to try next (ranked by expected value per GPU-hour)
 
-1. **Confirm the arena-0 win at the 128k layout.** This is the highest-value single experiment: if
+1. **Confirm the arena-0 win at the 128k layout.** This is the highest-value single experiment: if ⚠ corrected 2026-10-17, see top
    "no MoE cache" really beats a 1024 MiB cache by 37% at large contexts, the default is wrong.
    A/B `--moe-cache-mib 0 / 512 / 1024 / 1536` at `-c 131072` with a 2k fill, **N=192 and 3
    repeats** (single runs swing 1.5–1.7×, so one run proves nothing).
-2. **Now that the fix gives +289 MiB of GTT headroom**, sweep the arena at the *128k q4_0/n26*
+2. **Now that the fix gives +289 MiB of GTT headroom**, sweep the arena at the *128k q4_0/n26* ⚠ corrected 2026-10-17, see top
    config (768 → 1280) and find the decode optimum. The sign of the cache effect may flip once the
    arena is not competing with GTT.
-3. **Finish the IQ2_XXS prototype** — it is the only lever that attacks the irreducible ~232 MiB/token
+3. **Finish the IQ2_XXS prototype** — it is the only lever that attacks the irreducible ~232 MiB/token ⚠ corrected 2026-10-17, see top
    of expert traffic (1.07 MiB → ~0.35 MiB per expert could cut the off-device term ~3×). Sequence:
    rebuild, `test-backend-ops -o MUL_MAT,MUL_MAT_ID`, ppl gate, `iq2xxs_ab.sh`, then **revert and
    document** (as already agreed).
-4. **Price q4_0 KV on quality** (it buys 646 MiB at 128k). Run the ppl gate before adopting it for
+4. **Price q4_0 KV on quality** (it buys 646 MiB at 128k). Run the ppl gate before adopting it for ⚠ corrected 2026-10-17, see top
    real work — the speed case is already won.
-5. **Land the utilization answer** once `specs_tele` runs: `busy%` vs `mem_busy%` vs CPU-parallelism
+5. **Land the utilization answer** once `specs_tele` runs: `busy%` vs `mem_busy%` vs CPU-parallelism ⚠ corrected 2026-10-17, see top
    and hot-thread share for `t.128k.q8.m768.d8` / `t.128k.q8.m0.d8` / `t.2k.q8.m2048.d8` /
    `t.128k.q4.n26.m1280.d8`. This is what tells you whether the remaining ~70 ms/token is GPU work
    or PCIe-wait.
-6. **Make the arena card-derived by default.** `plan.py` already computes the max arena for
+6. **Make the arena card-derived by default.** `plan.py` already computes the max arena for ⚠ corrected 2026-10-17, see top
    ctx/KV/ub/ncm; nothing in the engine does. Either emit the recommended value from the pre-flight
    or wire it into the harness as the default, so a run cannot be started at a size that will OOM.
 7. **Do not build the `Vulkan_Host` path** (see §4) unless (1) and (2) both fail.

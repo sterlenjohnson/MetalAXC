@@ -1,0 +1,8 @@
+ggml_vulkan: Found 1 Vulkan devices:
+ggml_vulkan: 0 = AMD Radeon Pro 5600M (RADV NAVI12) (radv) | uma: 0 | fp16: dot2 | bf16: 0 | fp4: 0 | warp size: 32 | shared memory: 65536 | int dot: 1 | matrix cores: none
+| model                          |       size |     params | backend    | ngl | type_k | type_v |  fa |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | -----: | -----: | --: | --------------: | -------------------: |
+| qwen35 9B Q4_K - Medium        |   5.23 GiB |     8.95 B | Vulkan     |  99 |   q8_0 |   q8_0 |   1 |    tg32 @ d8192 |         37.03 ± 0.00 |
+| qwen35 9B Q4_K - Medium        |   5.23 GiB |     8.95 B | Vulkan     |  99 |   q8_0 |   q8_0 |   1 |   tg32 @ d32768 |         29.97 ± 0.00 |
+
+build: 4652cdcdc (4)

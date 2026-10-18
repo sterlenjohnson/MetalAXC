@@ -1,0 +1,44 @@
+ggml_vulkan: Found 1 Vulkan devices:
+ggml_vulkan: 0 = AMD Radeon Pro 5600M (RADV NAVI12) (radv) | uma: 0 | fp16: dot2 | bf16: 0 | fp4: 0 | warp size: 32 | shared memory: 65536 | int dot: 1 | matrix cores: none
+radv/amdgpu: The CS has been cancelled because the context is lost. This context is innocent.
+ggml_vulkan: device lost on Vulkan0
+[New LWP 3461249]
+[New LWP 3461248]
+[New LWP 3461247]
+
+This GDB supports auto-downloading debuginfo from the following URLs:
+  <ima:enforcing>
+  <https://debuginfod.fedoraproject.org/>
+  <ima:ignore>
+Enable debuginfod for this session? (y or [n]) [answered N; input not from terminal]
+Debuginfod has been disabled.
+To make this setting permanent, add 'set debuginfod enabled off' to .gdbinit.
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/lib64/libthread_db.so.1".
+0x00007f2caae82352 in __syscall_cancel_arch () from /lib64/libc.so.6
+#0  0x00007f2caae82352 in __syscall_cancel_arch () from /lib64/libc.so.6
+#1  0x00007f2caae7654c in __internal_syscall_cancel () from /lib64/libc.so.6
+#2  0x00007f2caae76594 in __syscall_cancel () from /lib64/libc.so.6
+#3  0x00007f2caaee610f in wait4 () from /lib64/libc.so.6
+#4  0x00007f2cadb31dbb in ggml_print_backtrace () from /home/sterl/llama.cpp-ctx/build/bin/libggml-base.so.0
+#5  0x00007f2cadb45cc9 in ggml_uncaught_exception() () from /home/sterl/llama.cpp-ctx/build/bin/libggml-base.so.0
+#6  0x00007f2cab01fabc in __cxxabiv1::__terminate(void (*)()) () from /lib64/libstdc++.so.6
+#7  0x00007f2cab009199 in std::terminate() () from /lib64/libstdc++.so.6
+#8  0x00007f2cab0091b2 in __cxa_rethrow.cold () from /lib64/libstdc++.so.6
+#9  0x00007f2cab41842f in vk_queue_handle_unsynchronized::submit(vk::ArrayProxy<vk::SubmitInfo const>, vk::Fence) [clone .cold] () from /home/sterl/llama.cpp-ctx/build/bin/libggml-vulkan.so.0
+#10 0x00007f2cab46efa3 in ggml_vk_submit(std::shared_ptr<vk_context_struct>&, vk::Fence) () from /home/sterl/llama.cpp-ctx/build/bin/libggml-vulkan.so.0
+#11 0x00007f2cab4d87d8 in ggml_vk_preallocate_buffers(ggml_backend_vk_context*, std::shared_ptr<vk_context_struct>) () from /home/sterl/llama.cpp-ctx/build/bin/libggml-vulkan.so.0
+#12 0x00007f2cab4ee5b5 in ggml_vk_flash_attn(ggml_backend_vk_context*, std::shared_ptr<vk_context_struct>&, ggml_tensor const*, ggml_tensor const*, ggml_tensor const*, ggml_tensor const*, ggml_tensor const*, ggml_tensor*) () from /home/sterl/llama.cpp-ctx/build/bin/libggml-vulkan.so.0
+#13 0x00007f2cab523974 in ggml_vk_build_graph(ggml_backend_vk_context*, ggml_cgraph*, int, ggml_tensor*, int, bool, bool, bool) () from /home/sterl/llama.cpp-ctx/build/bin/libggml-vulkan.so.0
+#14 0x00007f2cab524d99 in ggml_backend_vk_graph_compute(ggml_backend*, ggml_cgraph*) () from /home/sterl/llama.cpp-ctx/build/bin/libggml-vulkan.so.0
+#15 0x00007f2cadb4faf6 in ggml_backend_sched_graph_compute_async () from /home/sterl/llama.cpp-ctx/build/bin/libggml-base.so.0
+#16 0x00007f2cadd627ab in llama_context::graph_compute(ggml_cgraph*, bool) () from /home/sterl/llama.cpp-ctx/build/bin/libllama.so.0
+#17 0x00007f2cadd663cd in llama_context::process_ubatch(llama_ubatch const&, llm_graph_type, llama_memory_context_i*, ggml_status&) () from /home/sterl/llama.cpp-ctx/build/bin/libllama.so.0
+#18 0x00007f2cadd704bb in llama_context::decode(llama_batch_ext const&) () from /home/sterl/llama.cpp-ctx/build/bin/libllama.so.0
+#19 0x00007f2cae80379b in llama_bench(int, char**) () from /home/sterl/llama.cpp-ctx/build/bin/libllama-bench-impl.so
+#20 0x00007f2caae0a681 in __libc_start_call_main () from /lib64/libc.so.6
+#21 0x00007f2caae0a798 in __libc_start_main_impl () from /lib64/libc.so.6
+#22 0x00000000004003b5 in _start ()
+[Inferior 1 (process 3461136) detached]
+terminate called after throwing an instance of 'vk::DeviceLostError'
+  what():  vk::Queue::submit: ErrorDeviceLost

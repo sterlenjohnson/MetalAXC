@@ -18,7 +18,7 @@ the 27B's `-ub`) are worth re-measuring; see `../post_switch_queue.sh`.
 | `threads35_7_8_14.csv` | `../threads_35b.sh` with `THREADS="8 7 14"` | The probes above `-t 8`: **18.70 / 18.02 / 18.89** — leaving a physical core (7) or two SMT threads (14) free buys nothing inside the ±6% within-setting spread. |
 | `moe_cache_35b.csv` | `../moe_cache_35b.sh` | The 2026-10-17 `--cpu-moe` vs `--cpu-moe --moe-cache-mib 3072` A/B at `-t 8`. Only the two `-t 8` rows are valid: the `-t 2` baseline died `vk::DeviceLostError`, kernel-side `amdgpu … Not enough memory for command submission!` + `amdgpu_vm_validate() failed`. |
 | `iq2xxs_ab.csv` | `../iq2xxs_ab.sh`, with `../patches/iq2xxs_mmvq_rejected.patch` applied | The IQ2_XXS int8 MMVQ dense-path A/B, 12 interleaved cooled runs: `-t 8` 97.82 ON vs 101.04 OFF, `-t 2` 98.73 vs 102.25 — a ~3% **loss** both ways. The prototype's MoE/`MUL_MAT_ID` half is still unmeasured. |
-| `profile_ops_24b.csv`, `profile_ops_35b.csv` | `GGML_VK_PERF_LOGGER=1 llama-bench ... -p 0 -n 128`, reduced by `../profile_ops.py` | The per-token op tables of `../KERNEL_NOTES.md` section 8: which types have no int8 mat-vec, and how much of each model's GPU time the elementwise glue holds. Columns are per token, averaged over the log's 129 steps. |
+| `profile_ops_24b.csv`, `profile_ops_35b.csv` | `GGML_VK_PERF_LOGGER=1 llama-bench ... -p 0 -n 128`, reduced by `../profile_ops.py` | The per-token op tables of `../KERNEL_NOTES.md` section 7: which types have no int8 mat-vec, and how much of each model's GPU time the elementwise glue holds. Columns are per token, averaged over the log's 129 steps. |
 | `suite_r1.csv` | the suite protocol (`-ngl 99 -fa 0 -p 512 -n 128 -b 512 -ub 512 -t 2`), r=1 | The OLMoE / LFM2.5-8B / Ornith rows of the Linux side of the speed chart |
 | `suite_r3.csv` | same, `-r 3` | The thermal-instability note: OLMoE reads 1341 ± 230 because `-r 3` back-to-back soaks the card |
 | `p021_ab.csv` | `GGML_VK_DISABLE_P021_MR` A/B, OLMoE decode at depth | The `linux` (upstream) and `linux_fix` (heads-first) series of `linux-context-crash.svg`; the 2.2–3.0× gain |
@@ -27,6 +27,8 @@ the 27B's `-ub`) are worth re-measuring; see `../post_switch_queue.sh`.
 | `ctx_curve_linux.csv` | `../ctx_curve_linux.sh` | `CTX_PREFILL` and `CTX_VRAM` in `../plot_linux_vs_macos.py` — the prefill-vs-depth panel and the 16k fit analysis |
 | `ctx_sweep_linux.sh` output (`ctx_sweep_linux.csv`) | `../ctx_sweep_linux.sh` | The 16k/32k `FIT-FAIL` rows and the parser-bug story |
 | `fa_curve_linux.csv` | `../fa_curve.sh` | The FA-at-depth table in `../README.md` and the FA series of the context chart |
+| `arena_ctx_35b.csv` | `../run5.sh` + `../inner5.sh` (telemetry v4; live copy `~/lin_work/arena_ctx/results4.csv`) | The 35B expert-arena and long-context rows: `cl.*` (arena/ub/depth sweeps), `sy.*` (one-sync and CPU-throttle interleaved A/B) and `kv64.*`/`kv128.*` (64k/128k at k8-v4 and q4-v4). Backs `../arena/RESULTS.md` and `../LONG_CONTEXT.md` §6. Every row carries the sampler columns and the `plan.py` projection; `samp_ms_per_tok > 1.0` is the CPU-throttle flag. |
+| `long_context/` | `../finish_campaign.sh` (2026-10-17 run, live copy `~/lin_work/finish_campaign/`) | The FA end-to-end A/B (`e2e.*`), Ornith on-GPU depth (`depth.*`), FA and KV-quantity perplexity (`ppl.*`), and the capacity matrix including the fresh-process re-checks (`cap.*`). Backs `../LONG_CONTEXT.md` §2/§3/§5/§7. |
 | `moe35_sweep.csv` | `../moe_place_35b.sh`, and `../threads_35b.sh` as it stood then | The expert-placement rows, plus the 35B thread row from the one-ascending-pass attempt. That thread row is **superseded** by `threads35_248.csv` and `threads35_7_8_14.csv` — the pass had the curve inverted. |
 | `mtp_test.csv` | `../mtp_test.sh` | The Qwen3.5-4B MTP result (+28%) in `../README.md` |
 | `mtp_35b.csv` | `../mtp_35b.sh` | The 35B MTP loss (−25% to −34%) |
@@ -83,7 +85,7 @@ the 27B's `-ub`) are worth re-measuring; see `../post_switch_queue.sh`.
   is what produced the original bogus `FIT-FAIL` column.
 - **The 2026-10-16 kernel re-check is in prose, not here.** The independent second pass over the
   Q1_0 / Q2_0 / Q4_0 A/Bs and the LFM2.5-24B protocol row (numbers, command and per-arm values) is
-  section 7 of [`../KERNEL_NOTES.md`](../KERNEL_NOTES.md); it was run by hand rather than by a script
+  section 6 of [`../KERNEL_NOTES.md`](../KERNEL_NOTES.md); it was run by hand rather than by a script
   in this directory, and did not sample VRAM or temperature, so it has no CSV of its own.
 - **The `profile_ops_*.csv` GB/s columns are floors, not throughput.** `GGML_VK_PERF_LOGGER=1` drains
   the queue after every op to read its timestamps, so the same 24B row reads 81.0 tok/s logged and
@@ -96,3 +98,4 @@ the 27B's `-ub`) are worth re-measuring; see `../post_switch_queue.sh`.
 - **`± 0.00` inside one run is not an error bar.** Across processes the same 35B config has read
   pp512 36–128 and tg64 6.2–11.2. Re-run anything ≥10% interleaved, and check the live
   `mem_info_vram_used` before trusting a placement result.
+- `arena_ab_v4.csv` — v4-harness (inner4/smp4/run4) 128k arena/KV/ub/thread A/B behind [`../DECODE_CLIFF.md`](../DECODE_CLIFF.md): header plus the `cl.*` and `sy.*` rows of `~/lin_work/arena_ctx/results4.csv` (`kv64*`/`kv128*` excluded).

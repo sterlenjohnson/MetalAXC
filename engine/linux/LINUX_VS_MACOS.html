@@ -103,7 +103,7 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
     <div><div class="big">3.7–31<small>×</small></div><div class="cap">prefill, Linux over macOS, across 7 models</div></div>
     <div><div class="big">1.2–2.7<small>×</small></div><div class="cap">decode, Linux over macOS</div></div>
     <div><div class="big">3.0<small>×</small></div><div class="cap">OLMoE decode at 16k context from the p021 dispatch-order fix (17.8 → 54.2 tok/s)</div></div>
-    <div><div class="big">18.7<small> tok/s</small></div><div class="cap">Qwen3.6-35B-A3B decode with experts on the CPU at <code>-t 8</code> (9.5 at <code>-t 2</code>; macOS best 3.38)</div></div>
+    <div><div class="big">27.2<small> tok/s</small></div><div class="cap">Qwen3.6-35B-A3B decode at 128k context: pinned host experts + 1280 MiB VRAM expert cache, CPU unclamped (17.2 without the cache; macOS best 3.38)</div></div>
   </section>
 
   <section class="callout">
@@ -215,11 +215,14 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
         <tr><td><code>--n-cpu-moe 20</code>, protocol flags, <code>-t 2</code></td><td class="n">9.50</td><td class="n">3.38</td><td class="n win">2.8×</td></tr>
         <tr><td><code>--n-cpu-moe 20</code>, <code>-fa 1 -ctk q8_0 -ctv q8_0</code></td><td class="n">11.18</td><td class="n">–</td><td class="n">+18% on Linux</td></tr>
         <tr><td><code>-t 8</code>, same config (interleaved, tg64: 11.43 at <code>-t 2</code> → 18.70)</td><td class="n win">18.70</td><td class="n">–</td><td class="n">+64% on Linux</td></tr>
+        <tr><td>128k context, <code>-ctk/-ctv q4_0 --n-cpu-moe 26 --load-mode none --moe-cache-mib 1280</code> (median of 3, CPU unclamped)</td><td class="n win">27.22</td><td class="n">–</td><td class="n">+58% over no cache</td></tr>
+        <tr><td>Same, <code>--moe-cache-mib 0</code></td><td class="n">17.21</td><td class="n">–</td><td class="n">–</td></tr>
+        <tr><td>Same, <code>--moe-cache-mib 1024 -ub 512</code> (prefill 248 tok/s, +51%)</td><td class="n">26.04</td><td class="n">–</td><td class="n">–</td></tr>
         <tr><td>Experts on the iGPU (UHD 630)</td><td class="n">2.71</td><td class="n">0.08</td><td class="n">34×</td></tr>
         <tr><td><code>--moe-cache-mib</code></td><td class="n bad">−32% pageable</td><td class="n bad">−44%</td><td class="n">hurts with pageable experts; ~2.4× win with pinned (<code>--load-mode none</code>, <code>--n-cpu-moe 27</code>, 2048 cache: 29–31 vs 12–13 tok/s)</td></tr>
       </tbody>
     </table></div>
-    <p class="muted" style="font-size:13px">35B runs on this laptop vary 1.5–1.7× between identical runs from heat alone, so only the large effects are safe to quote. The first sweep ran while the desktop held 1.0–1.4 GB of VRAM; it now idles at <strong>91 MiB</strong>. A single ascending-pass re-run kept the optimum at <code>--n-cpu-moe</code> 18–20 (11.75 tok/s through <code>llama-bench</code>, ~10.1 through <code>llama-cli</code>, at <code>-t 2</code>): the freed ~1 GB buys about one more resident layer, not four. An earlier <code>-t 16</code> reading of 4.01 came from another single ascending pass without cooldown and is not trusted; <code>-t 7</code>, 8 and 14 are within the ±6% spread.</p>
+    <p class="muted" style="font-size:13px"><strong>Why 35B runs swing 2×:</strong> not heat. The platform sometimes clamps the CPU to 800 MHz (and the GPU to 500 MHz) while the package is only ~60 °C, likely SMC PROCHOT on the adapter's power budget. Cached decode is then ~11 tok/s instead of 23–27 at any context from 64k to 192k; the single-thread sampling time (~2.1 vs ~0.5 ms/token) flags it in every log. With the cache, <code>-t 2</code> ≈ <code>-t 8</code> (26.7 vs 27.2), so the +64% at <code>-t 8</code> above was measured against a clamped run. Details: <code>DECODE_CLIFF.md</code>. The first sweep ran while the desktop held 1.0–1.4 GB of VRAM; it now idles at <strong>91 MiB</strong>. A single ascending-pass re-run kept the optimum at <code>--n-cpu-moe</code> 18–20 (11.75 tok/s through <code>llama-bench</code>, ~10.1 through <code>llama-cli</code>, at <code>-t 2</code>): the freed ~1 GB buys about one more resident layer, not four. An earlier <code>-t 16</code> reading of 4.01 came from another single ascending pass without cooldown and is not trusted; <code>-t 7</code>, 8 and 14 are within the ±6% spread.</p>
   </section>
 
   <section>
