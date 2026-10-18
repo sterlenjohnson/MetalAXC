@@ -75,7 +75,9 @@ done
   MoE-cache experiments are separate:
   [`patches/moe-cache-one-sync.patch`](patches/moe-cache-one-sync.patch) (kept, one blocking wait per cached
   layer) and [`patches/moe-no-pcie-decode.patch`](patches/moe-no-pcie-decode.patch) (experimental no-upload
-  mode) — both measured in [`MOE_CACHE_REVIEW.md`](MOE_CACHE_REVIEW.md) §9.
+  mode) — both measured in [`MOE_CACHE_REVIEW.md`](MOE_CACHE_REVIEW.md) §9. The cross-machine RPC
+  worker is a separate patch, [`patches/rpc-ipv6-dualstack.patch`](patches/rpc-ipv6-dualstack.patch)
+  (dual-stack TCP transport; [RPC worker over IPv6](#rpc-worker-over-ipv6)).
 - **Always export `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1`** ([why](#memory-placement)).
 - **Builds:** scripts read `LLAMA_BUILD` (default `~/llama.cpp/build-vulkan`); the 35B long-context work
   uses `~/llama.cpp-ctx`.
@@ -413,6 +415,33 @@ The UHD 630 (Gen9.5) gets llama.cpp's generic Vulkan path (`int dot: 0`, no coop
 ~8 GB of shared RAM (macOS: 1527 MiB), so it works, but stays below the CPU.
 
 ![Device placement: dense dGPU vs CPU vs iGPU, and MoE expert placement](linux-device-placement.svg)
+
+## RPC worker over IPv6
+
+`rpc_server_v6.sh` starts this box as the node-side worker for the hub/node A/B replay. Upstream's
+RPC transport is IPv4-only and its endpoint parser split on the first `:`, so an IPv6 literal was
+cut at its first group; [`patches/rpc-ipv6-dualstack.patch`](patches/rpc-ipv6-dualstack.patch)
+replaces `AF_INET`/`inet_addr`/`gethostbyname` with `getaddrinfo(AF_UNSPEC)` on both the accept and
+the dial side, and makes `parse_endpoint` accept `[addr]:port`. The wildcard bind is dual-stack: it
+prefers IPv6 with `IPV6_V6ONLY` cleared, so one socket serves IPv6 and IPv4-mapped clients and falls
+back to IPv4 where IPv6 cannot bind. Applied here onto the `4652cdcdc` engine base, where the two
+`ggml-rpc` files are otherwise unmodified.
+
+Both spellings of an IPv6 literal bind — `-H fd00::1` and `-H [fd00::1]` — as does `-H ::`.
+Measured on the node worker as built from `~/llama.cpp/build-vulkan`: it binds the wired ULA
+(`fd00:526:2025:1::/64`; the hub measured 0.30 ms on the wire against 2.4 ms over WiFi), reports
+`Vulkan0: AMD Radeon Pro 5600M (RADV NAVI12) (8192 MiB)`, and a bracketed client
+(`rpc_v6_test "[fd00:…]:50055"`) completes the handshake.
+
+```bash
+./rpc_server_v6.sh                     # this box's ULA, port 50053, Vulkan0, under the shared GPU flock
+BIND=:: ./rpc_server_v6.sh             # dual-stack wildcard (accepts IPv4 too)
+```
+
+The worker owns the 5600M for the whole replay, so the launcher takes the shared `flock` and waits
+for the edge temperature to reach `COOL_C`. The **hub side needs the same patch**: with only this
+node patched, `--rpc "[fd00:…]:50053"` still dies with `Cannot resolve host '[fd00'` — the client's
+own `parse_endpoint` is what splits the literal.
 
 ## Measurement quality
 

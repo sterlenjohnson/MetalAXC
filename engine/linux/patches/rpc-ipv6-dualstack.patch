@@ -1,0 +1,315 @@
+From 277dda91d6cf46f2192de02ec163604f180ad9a5 Mon Sep 17 00:00:00 2001
+From: Sterlen <sterlenjohnson6@gmail.com>
+Date: Sun, 18 Oct 2026 09:19:35 -0500
+Subject: [PATCH] rpc : dual-stack (IPv6) TCP transport for rpc-server and
+ --rpc clients
+
+The transport was IPv4-only: create_server() used socket(AF_INET) + inet_addr()
+and connect() used gethostbyname(), so rpc-server could not bind an IPv6 address
+(the wired ULA fd00:526:2025:1::/64 here) and a client could not dial one. On top
+of that parse_endpoint() split the endpoint on the first ':', so an IPv6 literal
+was cut at its first group -- which is why the hub's unpatched client reported
+"Cannot resolve host '[fd00'".
+
+- create_server(): getaddrinfo(AF_UNSPEC, AI_PASSIVE). A wildcard host (NULL, ""
+  or the IPv4 literal) prefers IPv6 with IPV6_V6ONLY cleared, so a single socket
+  accepts both families, and falls back to IPv4 when IPv6 cannot bind. The host
+  may be given bare ("fd00::1", "::") or bracketed ("[fd00::1]", "[::]").
+- connect(): getaddrinfo(AF_UNSPEC) and try every returned address, so a name
+  that resolves to both ::1 and 127.0.0.1 still connects (previously
+  gethostbyname() could only ever return IPv4).
+- parse_endpoint(): accepts "[addr]:port"; a bare IPv6 literal is rejected
+  rather than silently mis-parsed, and the port is range-checked.
+- rpc-server: brackets an IPv6 literal when composing the "host:port" endpoint.
+- comm_init: the multi-rank comm port binds the dual-stack wildcard.
+---
+ common/arg.cpp                  |   2 +-
+ ggml/src/ggml-rpc/ggml-rpc.cpp  |  36 +++++++--
+ ggml/src/ggml-rpc/transport.cpp | 137 ++++++++++++++++++++++++--------
+ tools/rpc/rpc-server.cpp        |  12 ++-
+ 4 files changed, 144 insertions(+), 43 deletions(-)
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 8b302d5d7..e95232693 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2682,7 +2682,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+     ).set_examples(mmproj_examples).set_env("LLAMA_ARG_VIDEO_FFMPEG_DIR"));
+     add_opt(common_arg(
+         {"--rpc"}, "SERVERS",
+-        "comma-separated list of RPC servers (host:port)",
++        "comma-separated list of RPC servers (host:port; bracket IPv6 literals, e.g. [::1]:50052)",
+         [](common_params & params, const std::string & value) {
+             if (!llama_supports_rpc()) {
+                 throw std::invalid_argument("RPC not supported in this build");
+diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
+index 49f11073e..7b74acc6e 100644
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -356,16 +356,41 @@ static bool recv_msg(socket_ptr sock, std::vector<uint8_t> & input) {
+ }
+ 
+ static bool parse_endpoint(const std::string & endpoint, std::string & host, int & port) {
+-    size_t pos = endpoint.find(':');
+-    if (pos == std::string::npos) {
++    // accepts "host:port" and, for IPv6 literals, "[addr]:port"; a bare IPv6
++    // literal cannot be used because the port separator would be ambiguous
++    std::string host_str;
++    std::string port_str;
++    if (!endpoint.empty() && endpoint[0] == '[') {
++        size_t close = endpoint.find(']');
++        if (close == std::string::npos || close + 1 >= endpoint.size() || endpoint[close + 1] != ':') {
++            return false;
++        }
++        host_str = endpoint.substr(1, close - 1);
++        port_str = endpoint.substr(close + 2);
++    } else {
++        size_t pos = endpoint.find(':');
++        if (pos == std::string::npos) {
++            return false;
++        }
++        host_str = endpoint.substr(0, pos);
++        port_str = endpoint.substr(pos + 1);
++    }
++    if (host_str.empty() || port_str.empty()) {
+         return false;
+     }
+-    host = endpoint.substr(0, pos);
+     try {
+-        port = std::stoi(endpoint.substr(pos + 1));
++        size_t consumed = 0;
++        port = std::stoi(port_str, &consumed);
++        if (consumed != port_str.size()) {
++            return false;
++        }
+     } catch (...) {
+         return false;
+     }
++    if (port <= 0 || port > 65535) {
++        return false;
++    }
++    host = host_str;
+     return true;
+ }
+ 
+@@ -2234,7 +2259,8 @@ bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_i
+     uint8_t local_caps[RPC_CONN_CAPS_SIZE] = {};
+     uint8_t remote_caps[RPC_CONN_CAPS_SIZE] = {};
+     if (request.rank == 0) {
+-        socket_ptr srv = socket_t::create_server("0.0.0.0", request.port);
++        // dual-stack wildcard: a single socket accepts both families
++        socket_ptr srv = socket_t::create_server(nullptr, request.port);
+         if (srv == nullptr) {
+             LOG_ERROR("[%s] failed to listen on comm port %u\n", __func__, request.port);
+             return true;
+diff --git a/ggml/src/ggml-rpc/transport.cpp b/ggml/src/ggml-rpc/transport.cpp
+index 22b38e00f..dd5dee67c 100644
+--- a/ggml/src/ggml-rpc/transport.cpp
++++ b/ggml/src/ggml-rpc/transport.cpp
+@@ -8,6 +8,7 @@
+ #  endif
+ #  include <windows.h>
+ #  include <winsock2.h>
++#  include <ws2tcpip.h> // getaddrinfo / sockaddr_storage
+ #else
+ #  include <arpa/inet.h>
+ #  include <sys/socket.h>
+@@ -21,6 +22,7 @@
+ #include <cstring>
+ #include <mutex>
+ #include <optional>
++#include <string>
+ 
+ #ifdef GGML_RPC_RDMA
+ #  include <infiniband/verbs.h>
+@@ -721,57 +723,122 @@ socket_ptr socket_t::accept() {
+     return socket_ptr(new socket_t(std::make_unique<impl>(client_socket_fd)));
+ }
+ 
+-socket_ptr socket_t::create_server(const char * host, int port) {
+-    auto sockfd = socket(AF_INET, SOCK_STREAM, 0);
++// close a socket descriptor, ignoring errors
++static void sock_close(sockfd_t sockfd) {
++#ifdef _WIN32
++    closesocket(sockfd);
++#else
++    ::close(sockfd);
++#endif
++}
++
++// bind and listen on a single resolved address, returning the listening socket
++static std::optional<sockfd_t> bind_and_listen(const struct addrinfo * ai) {
++    auto sockfd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+     if (!is_valid_fd(sockfd)) {
+-        return nullptr;
++        return std::nullopt;
+     }
+     if (!set_reuse_addr(sockfd)) {
+         LOG_ERROR("Failed to set SO_REUSEADDR\n");
+-        return nullptr;
++        sock_close(sockfd);
++        return std::nullopt;
+     }
+-    if (inet_addr(host) == INADDR_NONE) {
+-        LOG_ERROR("Invalid host address: %s\n", host);
+-        return nullptr;
++    if (ai->ai_family == AF_INET6) {
++        // accept IPv4-mapped connections on the same socket
++        int v6only = 0;
++        (void) setsockopt(sockfd, IPPROTO_IPV6, IPV6_V6ONLY, (const char *) &v6only, sizeof(v6only));
++    }
++    if (bind(sockfd, ai->ai_addr, (int) ai->ai_addrlen) != 0 || listen(sockfd, 1) != 0) {
++        sock_close(sockfd);
++        return std::nullopt;
+     }
+-    struct sockaddr_in serv_addr;
+-    serv_addr.sin_family = AF_INET;
+-    serv_addr.sin_addr.s_addr = inet_addr(host);
+-    serv_addr.sin_port = htons(port);
++    return sockfd;
++}
+ 
+-    if (bind(sockfd, (struct sockaddr *) &serv_addr, sizeof(serv_addr)) < 0) {
++socket_ptr socket_t::create_server(const char * host, int port) {
++    // tolerate a bracketed IPv6 literal ("[::1]") as well as a bare one
++    std::string host_str = host != nullptr ? host : "";
++    if (host_str.size() >= 2 && host_str.front() == '[' && host_str.back() == ']') {
++        host_str = host_str.substr(1, host_str.size() - 2);
++    }
++
++    struct addrinfo hints;
++    memset(&hints, 0, sizeof(hints));
++    hints.ai_family   = AF_UNSPEC;  // IPv4 or IPv6
++    hints.ai_socktype = SOCK_STREAM;
++    hints.ai_flags    = AI_PASSIVE; // wildcard bind when the node is NULL
++
++    // an empty host (or the IPv4 wildcard literal) means "listen on every address"
++    const bool any_addr = (host_str.empty() || host_str == "0.0.0.0");
++
++    const std::string port_str = std::to_string(port);
++    struct addrinfo * res = nullptr;
++    const int gai = getaddrinfo(any_addr ? nullptr : host_str.c_str(), port_str.c_str(), &hints, &res);
++    if (gai != 0) {
++        LOG_ERROR("Invalid host address '%s': %s\n", any_addr ? "(any)" : host_str.c_str(), gai_strerror(gai));
+         return nullptr;
+     }
+-    if (listen(sockfd, 1) < 0) {
+-        return nullptr;
++
++    // for a wildcard bind try IPv6 first: with IPV6_V6ONLY cleared a single socket
++    // accepts both families, and IPv4 is kept as a fallback
++    for (int pass = 0; pass < 2; pass++) {
++        if (!any_addr && pass > 0) {
++            break;
++        }
++        for (struct addrinfo * ai = res; ai != nullptr; ai = ai->ai_next) {
++            if (any_addr && ai->ai_family != (pass == 0 ? AF_INET6 : AF_INET)) {
++                continue;
++            }
++            auto sockfd = bind_and_listen(ai);
++            if (!sockfd) {
++                continue;
++            }
++            freeaddrinfo(res);
++            LOG_DBG("[%s] listening on %s:%d\n", __func__, any_addr ? "(any)" : host_str.c_str(), port);
++            return socket_ptr(new socket_t(std::make_unique<impl>(*sockfd)));
++        }
+     }
+-    LOG_DBG("[%s] listening on %s:%d\n", __func__, host, port);
+-    return socket_ptr(new socket_t(std::make_unique<impl>(sockfd)));
++
++    freeaddrinfo(res);
++    LOG_ERROR("Failed to bind %s:%d\n", any_addr ? "(any)" : host_str.c_str(), port);
++    return nullptr;
+ }
+ 
+ socket_ptr socket_t::connect(const char * host, int port) {
+-    auto sockfd = socket(AF_INET, SOCK_STREAM, 0);
+-    if (!is_valid_fd(sockfd)) {
+-        return nullptr;
+-    }
+-    if (!set_no_delay(sockfd)) {
+-        LOG_ERROR("Failed to set TCP_NODELAY\n");
+-        return nullptr;
+-    }
+-    struct sockaddr_in addr;
+-    addr.sin_family = AF_INET;
+-    addr.sin_port = htons(port);
+-    struct hostent * server = gethostbyname(host);
+-    if (server == NULL) {
+-        LOG_ERROR("Cannot resolve host '%s'\n", host);
++    struct addrinfo hints;
++    memset(&hints, 0, sizeof(hints));
++    hints.ai_family   = AF_UNSPEC;  // try every address the host resolves to
++    hints.ai_socktype = SOCK_STREAM;
++
++    const std::string port_str = std::to_string(port);
++    struct addrinfo * res = nullptr;
++    const int gai = getaddrinfo(host, port_str.c_str(), &hints, &res);
++    if (gai != 0) {
++        LOG_ERROR("Cannot resolve host '%s': %s\n", host != nullptr ? host : "(null)", gai_strerror(gai));
+         return nullptr;
+     }
+-    memcpy(&addr.sin_addr.s_addr, server->h_addr, server->h_length);
+-    if (::connect(sockfd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+-        return nullptr;
++
++    for (struct addrinfo * ai = res; ai != nullptr; ai = ai->ai_next) {
++        auto sockfd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
++        if (!is_valid_fd(sockfd)) {
++            continue;
++        }
++        if (!set_no_delay(sockfd)) {
++            LOG_ERROR("Failed to set TCP_NODELAY\n");
++            sock_close(sockfd);
++            continue;
++        }
++        if (::connect(sockfd, ai->ai_addr, (int) ai->ai_addrlen) == 0) {
++            freeaddrinfo(res);
++            LOG_DBG("[%s] connected to %s:%d\n", __func__, host, port);
++            return socket_ptr(new socket_t(std::make_unique<impl>(sockfd)));
++        }
++        sock_close(sockfd);
+     }
+-    LOG_DBG("[%s] connected to %s:%d\n", __func__, host, port);
+-    return socket_ptr(new socket_t(std::make_unique<impl>(sockfd)));
++
++    freeaddrinfo(res);
++    LOG_ERROR("Failed to connect to %s:%d\n", host != nullptr ? host : "(null)", port);
++    return nullptr;
+ }
+ 
+ #ifdef _WIN32
+diff --git a/tools/rpc/rpc-server.cpp b/tools/rpc/rpc-server.cpp
+index 2ae11cb3b..ab8f802e7 100644
+--- a/tools/rpc/rpc-server.cpp
++++ b/tools/rpc/rpc-server.cpp
+@@ -105,7 +105,7 @@ static void print_usage(int /*argc*/, char ** argv, rpc_server_params params) {
+     fprintf(stderr, "  -h, --help                       show this help message and exit\n");
+     fprintf(stderr, "  -t, --threads N                  number of threads for the CPU device (default: %d)\n", params.n_threads);
+     fprintf(stderr, "  -d, --device <dev1,dev2,...>     comma-separated list of devices\n");
+-    fprintf(stderr, "  -H, --host HOST                  host to bind to (default: %s)\n", params.host.c_str());
++    fprintf(stderr, "  -H, --host HOST                  host to bind to (default: %s; use :: for dual-stack IPv4+IPv6)\n", params.host.c_str());
+     fprintf(stderr, "  -p, --port PORT                  port to bind to (default: %d)\n", params.port);
+     fprintf(stderr, "  -c, --cache                      enable local file cache\n");
+     fprintf(stderr, "\n");
+@@ -236,7 +236,15 @@ int main(int argc, char * argv[]) {
+         fprintf(stderr, "No devices found\n");
+         return 1;
+     }
+-    std::string endpoint = params.host + ":" + std::to_string(params.port);
++    // accept both "addr" and "[addr]" spellings of an IPv6 literal, then bracket
++    // it so that the "host:port" endpoint stays unambiguous
++    std::string rpc_host = params.host;
++    if (rpc_host.size() >= 2 && rpc_host.front() == '[' && rpc_host.back() == ']') {
++        rpc_host = rpc_host.substr(1, rpc_host.size() - 2);
++    }
++    std::string endpoint = rpc_host.find(':') != std::string::npos
++        ? "[" + rpc_host + "]" : rpc_host;
++    endpoint += ":" + std::to_string(params.port);
+     const char * cache_dir = nullptr;
+     std::string cache_dir_str;
+     if (params.use_cache) {
+-- 
+2.55.0
+
