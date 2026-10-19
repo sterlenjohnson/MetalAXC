@@ -1270,6 +1270,7 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
 <li>q8_0 KV planner ceiling at 128k (planner 640, measured 768): planner is conservative pre-flight.</li>
 <li>GTT budget unreconciled between plan.py (274 + 520) and measured (277 + 398): prefer ncm 26.</li>
 <li>The ported IQ2_S/IQ3_S integer-dot kernels are enabled from a crossover measured at 4096x14336 shapes only, and the 128k bar has not been re-measured with them present.</li>
+<li>Prefill never reaches the ported kernels: at large n the experts go to the matmul family, where iq3_s already has matmul_id_iq3_s_q8_1 and iq2_s has no Q8_1 kernel at all (y falls back to f16); an iq2_s Q8_1 matmul on the fork tc_mmq_int_k machinery is the next prefill-side lever.</li>
 </ul></section>
 <section><h2>Provenance</h2>
 <ul class="notes">
