@@ -280,3 +280,48 @@ correctly, and `tools/diff_reads.py` reports **0 of 524288 operand records diffe
 and Q5_K - the first clean run that diff has ever had.  Against the pre-fix dump the same tool reports
 294912 of 524288 differing, which is the size of what was hidden.  The dot's own gate improves with it
 (Q4_K 4096 x 14336: worst row 0.1012 x -> 0.0499 x of the activation-rounding floor).
+
+## Step 3: the port's method inside the fork (IQ2_S and IQ3_S in the q8_1 DMMV family)
+
+The harness in this directory is standalone; step 3 puts the same method into the fork that runs on
+the 5600M, in the generation that already has the q8_1 (integer dot) DMMV family.  Four files:
+`vulkan-shaders/mul_mat_vecq_funcs.glsl` gains an `mmvq_dot_product` for `DATA_A_IQ2_S` and
+`DATA_A_IQ3_S`, the driver's `K_PER_ITER 32` branch covers them, `vulkan-shaders-gen.cpp` emits the
+whole `mul_mat_vec` and `mul_mat_vec_id` q8_1 shader family for both, and `ggml-vulkan.cpp` registers
+and whitelists them.  The arithmetic is taken from the fork's own verified f32 shaders
+(`mul_mat_vec_iq2_s.comp`, `mul_mat_vec_iq3_s.comp`); the method is the engine's: one loaded q8_1
+activation word pair per 8-weight codebook entry, one `dotPacked4x8EXT` per entry, and the
+sub-block scale applied after the accumulation.  `qs` is read through the packed16 view and the other
+fields as plain bytes, the same accessors the f32 shaders use - the two struct layouts are
+byte-identical.
+
+Parity, 5600M / RADV NAVI12, `test-backend-ops -b Vulkan0` against the CPU reference:
+
+  MUL_MAT     type_a=iq2_s  49/49     type_a=iq3_s  49/49
+  MUL_MAT_ID  type_a=iq2_s   4/4      type_a=iq3_s  12/12
+
+The real model ran in both dispatch states: Qwen3.6-35B-A3B-MTP-UD-IQ3_XXS.gguf, `-ngl 99 -ncmoe 26
+--moe-cache-mib 1024 -ctk q4_0 -ctv q4_0 -fa 1 -t 8 -b 512 -ub 512`, greedy, exit 0.  With the
+ported kernels gated in, its decode text is token-identical to the pre-port FP path.
+
+### The shape where the integer dot actually wins
+
+`test-backend-ops perf`, 4096 x 14336, us/run by column count:
+
+  columns       1       2       3       4       5       8      512
+  iq2_s FP     155.15  193.06  238.69  302.91  403.10  569.70  12496.3
+  iq2_s int    290.94  307.98  308.99  322.54  342.29  431.46  12014.8
+  iq3_s FP     186.62  279.92  377.83  556.28  444.41  592.29  10004.0
+  iq3_s int    197.56  201.44  215.91  294.26  307.68  378.16   9805.1
+
+The integer dot is not the faster kernel at every shape on this GPU.  The fork's per-type FP kernels
+win up to four columns for iq2_s (1.87x at one column) and at one column for iq3_s, while the integer
+dot wins from five columns (iq2_s) and two (iq3_s) on.  Decode is the one-column case, so the dispatch
+is gated to the measured crossover (`ggml_vk_iq_q8_1_mmvq_wins`: iq2_s >= 5, iq3_s >= 2).  Measured
+with the gate in place: 155.84 / 193.52 / 239.17 / 303.23 us at 1..4 columns and 349.92 / 418.31 at 5
+and 8 for iq2_s; 185.57 at one column and 202.79 / 377.80 at two and eight for iq3_s.  That is a
+measured choice between two per-type kernels, not a fall back to a generic path.
+
+`llamacpp-iq2s-iq3s-q8_1-mmvq.patch` in this directory is the whole fork-side change (4 files,
++121/-5), applied in the working tree at `~/llama.cpp` and uncommitted there.  The model-level A/B
+switch is the fork's existing `GGML_VK_DISABLE_MMVQ`, which forces float DMMV.

@@ -188,3 +188,14 @@ Two instruments made the failures above findable in one iteration each, and are 
 `tools/verify_algorithm.py` is the third: a Python transcription of the CUDA kernel checked against the
 dequantized reference. It answers "is my understanding of the algorithm wrong?" separately from "is my
 GLSL wrong?", which is the question that decides where to look next.
+
+## Where it runs
+
+Step 3 of the port is the fork, not this harness: `ggml/src/ggml-vulkan`'s q8_1 DMMV family now has
+IQ2_S and IQ3_S, so the method above runs the 35B on the 5600M instead of only the fixtures.  Both
+dispatch states pass the CPU parity gates, and the shapes where the integer dot wins are measured
+rather than assumed - `ggml_vk_iq_q8_1_mmvq_wins` keeps the per-type FP kernels for iq2_s below five
+columns and for iq3_s below two, which is one-column decode.  `llamacpp-iq2s-iq3s-q8_1-mmvq.patch` is
+that change, `RESULTS.txt` has the table, the parity counts and the model run, and the fork's
+`GGML_VK_DISABLE_MMVQ` is the A/B switch.
+

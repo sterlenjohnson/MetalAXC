@@ -324,7 +324,17 @@ Requantizing the 35B experts to IQ2_XXS is the real bytes lever, but it is 1.39x
 
 `IQ2XXS_STATUS.md (plan.py GTT_PER_LAYER 274 -> ~198 for that file)`
 
-### Event 20 - Open items
+### Event 20 - The port's kernels reach the model: IQ2_S and IQ3_S join the q8_1 DMMV family
+
+The standalone port already matched llama.cpp's bandwidth on its fixtures; this is the same method inside the fork that runs here. mul_mat_vecq_funcs.glsl gains an mmvq_dot_product for DATA_A_IQ2_S and DATA_A_IQ3_S, the driver's K_PER_ITER 32 branch covers them, the generator emits the whole mul_mat_vec and mul_mat_vec_id q8_1 shader family for both, and ggml-vulkan.cpp registers and whitelists them. The arithmetic is the fork's own verified f32 shaders, the method is the engine's: one q8_1 activation word pair per 8-weight codebook entry, one integer dot per entry, and the sub-block scale applied after the accumulation. The 35B runs in both dispatch states and its greedy decode text with the ported kernels gated in is token-identical to the pre-port FP path.
+
+**Data:** 4096x14336 us/run, column counts 1 2 3 4 5 8 512. iq2_s: FP 155.15 193.06 238.69 302.91 403.10 569.70 12496.3 against integer 290.94 307.98 308.99 322.54 342.29 431.46 12014.8. iq3_s: FP 186.62 279.92 377.83 556.28 444.41 592.29 10004.0 against integer 197.56 201.44 215.91 294.26 307.68 378.16 9805.1. Parity against the CPU reference: MUL_MAT 49/49 and 49/49, MUL_MAT_ID 4/4 and 12/12.
+
+**Verdict:** Kept, and gated to the shapes where it is measurably faster. IQ2_S leaves the per-type FP kernels from 5 columns on and IQ3_S from 2; one-column decode stays exactly as it was, so the port cannot cost decode speed on this card.
+
+`GGML_VK_DISABLE_MMVQ forces float DMMV, the A/B switch for this`
+
+### Event 21 - Open items
 
 q4_0 KV perplexity gate at 128k is still open (the +0.14% at 16k is a cross-model proxy). The clamp root cause needs root access. At-depth TTFT for long fills is self-clamped on this adapter. q4_0 KV at 128k for the 35B is unmeasured for quality. IQ2_XXS requant is unstarted.
 
@@ -629,6 +639,7 @@ Every profiler and environment hook named in the kit, with default state.
 - Gemma 4 Q4_0 kernel does not meet the 0.1% perplexity gate (KL 0.101 vs 0.156 upstream).
 - q8_0 KV planner ceiling at 128k (planner 640, measured 768): planner is conservative pre-flight.
 - GTT budget unreconciled between plan.py (274 + 520) and measured (277 + 398): prefer ncm 26.
+- The ported IQ2_S/IQ3_S integer-dot kernels are enabled from a crossover measured at 4096x14336 shapes only, and the 128k bar has not been re-measured with them present.
 
 ## Provenance
 
@@ -637,6 +648,7 @@ Every profiler and environment hook named in the kit, with default state.
 - Patch source commit: 277dda91d on ~/llama.cpp-rpc branch rpc-ipv6 (4 files, 315 lines).
 - Worker build: ~/llama.cpp/build-vulkan (GGML_RPC=ON, GGML_VULKAN=ON), relinked with the consolidated patch; RDNA1 Vulkan files untouched.
 - Patches in the kit: p021-heads-first, rdna1-decode-kernels, rdna1-test-backend-ops-perf-shapes, rdna1-fa-wide-loads, fa-gqa-decode, moe-cache-one-sync, moe-no-pcie-decode (experimental), rpc-ipv6-dualstack.
+- Port patch in the kit: engine/strata-vulkan/llamacpp-iq2s-iq3s-q8_1-mmvq.patch (mul_mat_vecq_funcs.glsl, mul_mat_vecq.comp, vulkan-shaders-gen.cpp, ggml-vulkan.cpp), applied in the working tree at ~/llama.cpp and uncommitted there.
 - Hub build b_4350: upstream 2a667032d plus the rpc patch plus -DGGML_RPC=ON, CUDA sm_89.
 - Companion figures: LINUX_VS_MACOS.html, SPEED_REPORT.html, and the SVGs in this directory.
 
