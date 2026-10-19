@@ -12,6 +12,21 @@
 // local_size_y = WARPS (4).  tid = WARP * threadIdx.y + threadIdx.x reproduces CUDA's flattened
 // thread id, so every index expression below is the CUDA one with no re-derivation.
 //
+// Three differences from the CUDA launch shape, none of which touch the dot or its operands:
+//
+//   * Q8_1 activation words are read as words.  The engine reads them as `const int*`; the first
+//     version of this port rebuilt each word from 4 int8 loads (16 loads per dot call), which the
+//     A/B against llama.cpp's Vulkan kernel priced at about 1.4x of weight bandwidth.  `qsw[]` is
+//     that same buffer seen as int32, so `qsw[i]` is the engine's word exactly (little-endian,
+//     `b0 | b1<<8 | b2<<16 | b3<<24` byte for byte).
+//   * ROWS output rows per workgroup (build.sh compiles ROWS=1/2/4).  Every row needs the same
+//     activation words, so the activation half of the dot is loaded once per iteration and the row
+//     loop reuses it - the second half of the fix the A/B named, since the activation reads were
+//     being paid once per row.  Each row's sum is still one lane's own slice plus the same cross-warp
+//     reduction, so a row's value does not depend on ROWS.
+//   * The debug operand dump is compiled out unless -DDEBUG_DUMP=1 (the `*_dbg` build.sh variant,
+//     used only by --debug-dump).  It writes 20 words per dot call and has no business in the hot path.
+//
 // Reduction: the CUDA kernel reduces 3 non-zero warps' partials through shared memory, then
 // warp_sum (an XOR butterfly over 32 lanes).  subgroupAdd over a 32-wide subgroup is the same sum;
 // only the summation order of the cross-warp step differs, which is why parity is a tolerance,
@@ -23,18 +38,31 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : enable
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+
+#ifndef ROWS
+#define ROWS 1
+#endif
+
+#ifdef DEBUG_DUMP
+#define DOT_DBG_PARAM , inout uint d[DBG_STRIDE]
+#define DOT_DBG_ARG , dbgv
+#else
+#define DOT_DBG_PARAM
+#define DOT_DBG_ARG
+#endif
 
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 // Q4_K: 256 elements per 144-byte block = 36 words: 1 dm (half2) + 3 scales (12 bytes) + 32 qs (128 bytes).
 layout(std430, binding = 0) readonly buffer W { uint w[]; };
 // Q8_1 activations, dense like the engine's own buffer: one ds word per 32 elements, 32 int8 per block.
-// The CUDA kernel reads these as int32 words of the block's qs; here they are packed from bytes, which
-// is the same word bit for bit - only the instruction count differs.
+// ds is one word per block; qsw is the block's 32 quantized bytes seen as words, which is the word
+// the CUDA kernel reads through `const int*` down to the byte order.
 layout(std430, binding = 1) readonly buffer DS { uint ds[]; };
-layout(std430, binding = 2) readonly buffer QS { int8_t qs[]; };
+layout(std430, binding = 2) readonly buffer QS { uint qsw[]; };
 layout(std430, binding = 3) writeonly buffer Y { float y[]; };
 
 layout(push_constant) uniform PC {
@@ -43,13 +71,13 @@ layout(push_constant) uniform PC {
     uint debug;   // 1: also write each lane's raw operands to the debug buffer
 } pc;
 
-// Debug-only: one record per (row, lane) with the operands q4_q8_dot read, so a Python
-// re-implementation of the same kernel can be diffed field by field.  Never read back in normal runs.
+// Debug-only (see DEBUG_DUMP): one record per (row, lane) with the operands q4_q8_dot read, so a
+// Python re-implementation of the same kernel can be diffed field by field.
 layout(std430, binding = 4) writeonly buffer DBG { uint dbg[]; };
 
 const uint DBG_STRIDE = 20u;
 
-shared float partial[3][32];   // [WARPS-1][WARP]
+shared float partial[ROWS][3][32];   // [row][WARPS-1][WARP]
 
 const uint QK = 256u;
 const uint Q8K = 32u;
@@ -57,6 +85,7 @@ const uint QI = 32u;
 const uint VDR = 2u;
 const uint WARP = 32u;
 const uint WARPS = 4u;
+const uint LANES_PER_BLOCK = QI / VDR;                  // 16
 const uint BLOCKS_PER_ITER = VDR * WARPS * WARP / QI;   // 8
 
 // The 12-byte scale array carries six 16-bit words; word k is the (k&1) half of w[base+1+k/2].
@@ -81,19 +110,22 @@ float q4_q8_dot_impl(const uint v[2], const int u[4], const uint sc[2], const ui
     return dm4f.x * sumf_d - dm4f.y * sumf_m;
 }
 
-// Four consecutive Q8_1 bytes as the int32 word the CUDA kernel reads through `const int*`.
-int pack4_q8(const uint byte_off) {
-    const uint b0 = uint(int8_t(qs[byte_off + 0u])) & 0xffu;
-    const uint b1 = uint(int8_t(qs[byte_off + 1u])) & 0xffu;
-    const uint b2 = uint(int8_t(qs[byte_off + 2u])) & 0xffu;
-    const uint b3 = uint(int8_t(qs[byte_off + 3u])) & 0xffu;
-    return int(b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u));
+// This lane's half of the dot that does not depend on the output row: two Q8_1 blocks (one per nibble
+// plane) worth of words and scales.  Hoisted out of the row loop because every row reads the same.
+void load_q8_1(const uint kby, const uint iqs, out int u[4], out float d8[2]) {
+    const uint bq8_offset = 2u * ((iqs / 2u) / 4u);
+    const uint wslot = (iqs / 2u) % 4u;
+    for (uint i = 0u; i < 2u; ++i) {
+        const uint ablock = kby + bq8_offset + i;
+        d8[i] = unpackHalf2x16(ds[ablock]).x;                  // __low2float(ds)
+        const uint woff = ablock * (Q8K / 4u) + wslot;         // the block's qs as words
+        u[2u * i] = int(qsw[woff]);
+        u[2u * i + 1u] = int(qsw[woff + 4u]);                  // +16 bytes, as in the CUDA source
+    }
 }
 
 // One 256-element weight block, one lane's 16-element slice of it (iqs in {0,2,...,30}).
-// `d` receives the raw operands for the debug diff; it is filled unconditionally and only stored
-// when pc.debug is set.
-float q4_q8_dot(const uint block, const uint kby, const uint iqs, inout uint d[DBG_STRIDE]) {
+float q4_q8_dot(const uint block, const uint iqs, const int u[4], const float d8[2] DOT_DBG_PARAM) {
     const uint base = block * 36u;
 
     const uint bq8_offset = 2u * ((iqs / 2u) / 4u);
@@ -118,17 +150,8 @@ float q4_q8_dot(const uint block, const uint kby, const uint iqs, inout uint d[D
     m[0] = aux1 & 0xffu;
     m[1] = (aux1 >> 8u) & 0xffu;
 
-    int u[4];
-    float d8[2];
-    for (uint i = 0u; i < 2u; ++i) {
-        const uint ablock = kby + bq8_offset + i;
-        d8[i] = unpackHalf2x16(ds[ablock]).x;    // __low2float(ds)
-        const uint qoff = ablock * 32u + 4u * ((iqs / 2u) % 4u);
-        u[2u * i] = pack4_q8(qoff);
-        u[2u * i + 1u] = pack4_q8(qoff + 16u);
-    }
-
     const vec2 dm4 = unpackHalf2x16(w[base]);
+#ifdef DEBUG_DUMP
     d[0] = floatBitsToUint(d8[0]);
     d[1] = v[0];
     d[2] = v[1];
@@ -147,59 +170,86 @@ float q4_q8_dot(const uint block, const uint kby, const uint iqs, inout uint d[D
     d[15] = ql;
     d[16] = uint(scale_word(base, 0u));
     d[17] = uint(scale_word(base, 1u));
+#endif
 
     return q4_q8_dot_impl(v, u, sc, m, d8, dm4);
 }
 
 void main() {
-    const uint row0 = gl_WorkGroupID.x;           // ROWS = 1: one workgroup per output row
     const uint tid = WARP * gl_LocalInvocationID.y + gl_LocalInvocationID.x;
+    const uint row0 = gl_WorkGroupID.x * ROWS;
+    const uint iqs = VDR * (tid % LANES_PER_BLOCK);
     const uint blocks_per_row = pc.n_in / QK;
 
-    float tmp = 0.0;
+    float acc[ROWS];
+    [[unroll]] for (uint r = 0u; r < ROWS; ++r) {
+        acc[r] = 0.0;
+    }
+
+#ifdef DEBUG_DUMP
     uint dbgv[DBG_STRIDE];
     bool have_dbg = false;
-    for (uint kbx = tid / (QI / VDR); kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
+#endif
+    for (uint kbx = tid / LANES_PER_BLOCK; kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
         const uint kby = kbx * (QK / Q8K);
-        const uint kqs = VDR * (tid % (QI / VDR));
-        // The CUDA source assumes allocator padding for partial row groups; this guard preserves
-        // every valid row's math without an out-of-bounds read.
-        if (row0 < pc.n_out) {
-            const uint block = row0 * blocks_per_row + kbx;
-            if (!have_dbg) {
-                tmp += q4_q8_dot(block, kby, kqs, dbgv);
-                have_dbg = true;
-            } else {
-                uint scratch[DBG_STRIDE];
-                tmp += q4_q8_dot(block, kby, kqs, scratch);
+        int u[4];
+        float d8[2];
+        load_q8_1(kby, iqs, u, d8);
+        [[unroll]] for (uint r = 0u; r < ROWS; ++r) {
+            const uint row = row0 + r;
+            // The CUDA source assumes allocator padding for partial row groups; this guard preserves
+            // every valid row's math without an out-of-bounds read.
+            if (row < pc.n_out) {
+                const uint block = row * blocks_per_row + kbx;
+#ifdef DEBUG_DUMP
+                if (!have_dbg) {
+                    acc[r] += q4_q8_dot(block, iqs, u, d8 DOT_DBG_ARG);
+                    have_dbg = true;
+                } else {
+                    uint scratch[DBG_STRIDE];
+                    acc[r] += q4_q8_dot(block, iqs, u, d8, scratch);
+                }
+#else
+                acc[r] += q4_q8_dot(block, iqs, u, d8);
+#endif
             }
         }
     }
-    if (pc.debug != 0u && row0 < pc.n_out && have_dbg) {
-        dbgv[18] = floatBitsToUint(tmp);
-        const uint rec = (row0 * (WARPS * WARP) + tid) * DBG_STRIDE;
-        for (uint k = 0u; k < DBG_STRIDE; ++k) {
-            dbg[rec + k] = dbgv[k];
-        }
-    }
 
-    if (gl_LocalInvocationID.y > 0u) {
-        partial[gl_LocalInvocationID.y - 1u][gl_LocalInvocationID.x] = tmp;
+    [[unroll]] for (uint r = 0u; r < ROWS; ++r) {
+        const uint row = row0 + r;
+        if (gl_LocalInvocationID.y > 0u) {
+            partial[r][gl_LocalInvocationID.y - 1u][gl_LocalInvocationID.x] = acc[r];
+        }
+#ifdef DEBUG_DUMP
+        if (pc.debug != 0u && row < pc.n_out && have_dbg) {
+            dbgv[18] = floatBitsToUint(acc[r]);
+            const uint rec = (row * (WARPS * WARP) + tid) * DBG_STRIDE;
+            for (uint k = 0u; k < DBG_STRIDE; ++k) {
+                dbg[rec + k] = dbgv[k];
+            }
+        }
+#endif
     }
     barrier();
     if (gl_LocalInvocationID.y > 0u) {
         return;
     }
 
-    float t = tmp;
-    for (uint l = 0u; l < WARPS - 1u; ++l) {
-        t += partial[l][gl_LocalInvocationID.x];
-    }
-    t = subgroupAdd(t);
-    if (pc.debug != 0u && row0 < pc.n_out) {
-        dbg[(row0 * (WARPS * WARP) + tid) * DBG_STRIDE + 19u] = floatBitsToUint(t);
-    }
-    if (gl_LocalInvocationID.x == 0u && row0 < pc.n_out) {
-        y[row0] = t;
+    [[unroll]] for (uint r = 0u; r < ROWS; ++r) {
+        float t = acc[r];
+        for (uint l = 0u; l < WARPS - 1u; ++l) {
+            t += partial[r][l][gl_LocalInvocationID.x];
+        }
+        t = subgroupAdd(t);
+        const uint row = row0 + r;
+#ifdef DEBUG_DUMP
+        if (pc.debug != 0u && row < pc.n_out) {
+            dbg[(row * (WARPS * WARP) + tid) * DBG_STRIDE + 19u] = floatBitsToUint(t);
+        }
+#endif
+        if (gl_LocalInvocationID.x == 0u && row < pc.n_out) {
+            y[row] = t;
+        }
     }
 }

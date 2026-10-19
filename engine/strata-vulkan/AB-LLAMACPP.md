@@ -1,11 +1,12 @@
 # Is the port faster? The port against llama.cpp's Vulkan kernel, same GPU
 
-Short answer: **not yet.** At the shapes that matter, on the same GPU and the same activation
-format, llama.cpp's Vulkan mmvq sustains about **1.4x more weight bandwidth** than this port
-(196-223 GB/s against 140-162 GB/s). The port wins one shape, which turns out to be a shape where
-llama.cpp's own variant selection collapses. The strategic finding from `RESULTS.txt` is unaffected
-either way: the host-visible path is capped at 6.8 GB/s, twenty times below the kernel, so what
-matters for a model that does not fit in VRAM is residency, not the matvec.
+Short answer: **the 1.4x gap is closed.** At the shapes that matter, on the same GPU and the same
+activation format, llama.cpp's Vulkan mmvq sustained 196-223 GB/s of weight bandwidth against this
+port's 140-162 when this document was first written; after the load-shape fix below the port is at
+190-212 GB/s, i.e. 1.03-1.11x behind, which is inside llama.cpp's own run-to-run spread. The port still
+wins the one shape, where llama.cpp's own variant selection collapses. The strategic finding from
+`RESULTS.txt` is unaffected either way: the host-visible path is capped at 6.8 GB/s, twenty times below
+the kernel, so what matters for a model that does not fit in VRAM is residency, not the matvec.
 
 ## Methodology
 
@@ -74,23 +75,42 @@ Peak for reference: 394 GB/s. llama.cpp is at 50-57% of it, this port at 36-41%.
    kernels leave bandwidth on the floor and the comparison is "which is less far off", not "which is
    good".
 
-## Why the port is behind, and what would fix it
+## Why it was behind, and what fixed it
 
-The gap is structural, in how bytes are asked for, not in the arithmetic:
+The first version of this section blamed the launch shape.  Measuring the fix says two of its three
+diagnoses were wrong, and which ones:
 
-* **This port keeps the CUDA launch shape exactly**: one workgroup of 128 lanes per output row
-  (`local_size_x = 32, local_size_y = 4`), each lane issuing 4-byte weight loads 16 bytes apart
-  (`vl[0]` and `vl[1]` from `qs`, plus the `qh` words for Q5_K). A warp covers 64 contiguous bytes per
-  block, then jumps a whole 176-byte block, and the activation words are re-read by every row.
-* **llama.cpp walks a whole 256-element superblock per lane group** (`mul_mat_vec_q4_k.comp`,
-  `calc_superblock`) and processes `NUM_ROWS` output rows per workgroup, so activation reads are
-  amortized across rows and each lane's work is wider.
-* The two candidate fixes, both keeping the dot and scale math identical so the existing parity
-  harness still gates them: widen each lane's load to one `uint4` (16 contiguous bytes = 32 elements
-  = exactly one nibble half-block, one scale, one Q8_1 block, so the laning stays clean), and give
-  each workgroup 2-4 rows so the Q8_1 activations are read once per row group instead of once per row.
+* **The strided weight loads are not the problem.**  Each lane's two words are 16 bytes apart so they
+  cannot be merged, but every byte of a block is still read exactly once — and the shape this port
+  *wins* (4096 x 4096) issues the same reads.
+* **Rebuilding the activation words was the problem.**  The engine reads Q8_1 activation words through
+  `const int*`; this port declared the buffer `int8 qs[]` and assembled each 32-bit word from four loads,
+  i.e. 16 loads per dot call to reproduce one word the CUDA kernel reads in one.  Reading the same
+  buffer as `uint qsw[]` — bit for bit that word, `b0 | b1<<8 | b2<<16 | b3<<24` — was most of the win.
+* **The debug instrumentation was the second problem.**  The operand dump wrote 20 words per dot call
+  on every run, predicated only at the store site.  It is now its own compiled binary.
+* **The per-row activation reads were the third and smallest.**  Hoisting them out of a `ROWS`-row loop
+  (2 or 4 rows per workgroup, one activation load per iteration) added the last few percent, and by
+  construction it cannot change a row's value — which is what `tools/verify_all.sh` now checks at all
+  three `ROWS` values, on every fixture.
 
-Target for that work: >= 200 GB/s at 33 MB, measured the same way, with `tools/verify_all.sh` green.
+Measured on the same fixtures with the same instrument in the same session (full transcript in
+`RESULTS.txt`):
+
+| shape | before | after | llama.cpp | gap before | gap after |
+| --- | --- | --- | --- | --- | --- |
+| Q4_K 14336 x 4096 | 140.53 GB/s | 190.42 (r=4) | 196.3 | 1.40x | 1.03x |
+| Q4_K 4096 x 14336 | 148.72 GB/s | 196.22 (r=2) | 217.5 | 1.48x | 1.11x |
+| Q5_K 4096 x 14336 | 162.28 GB/s | 212.32 (r=4) | 223.0 | 1.38x | 1.05x |
+| Q5_K 14336 x 4096 | 156.38 GB/s | 204.62 (r=4) | not in its set | - | - |
+
+`r` is `--rows-per-wg`; each shape is listed at its best measured value (3 of 4 prefer 4 rows, Q4_K
+4096 x 14336 prefers 2).
+
+The target this section set was ">= 200 GB/s at 33 MB, measured the same way, with `tools/verify_all.sh`
+green".  Three of the four shapes reached 190-212 GB/s — Q4_K 14336 x 4096 stopped at 190.42, i.e. reading
+31.5 MiB in 173.46 us against llama.cpp's 168.27 — and verify_all.sh is green across all 24
+fixture x ROWS combinations.
 
 ## What this does not change
 

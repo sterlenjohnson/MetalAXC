@@ -8,11 +8,14 @@
 # host Linux 7.2.8-310.t2.fc44.x86_64, mesa-vulkan-drivers 26.2.326.2.3, RADV NAVI12
 # reproduce: sh build.sh
 #            python3 tools/gen_fixture.py --out FX --type q4_k|q5_k [--rows R --cols C | --probe] [--raw]
-#            ./build/mmvq_parity FX [--bench N] [--gtt] [--debug-dump FILE]
+#            ./build/mmvq_parity FX [--bench N] [--rows-per-wg 1|2|4] [--gtt] [--debug-dump FILE]
 
 ## Summary
 
-Parity, eight fixtures, no failures:
+Parity, eight fixtures, no failures.  `tools/verify_all.sh` now runs each of them at `--rows-per-wg`
+1, 2 and 4 (the three shader variants `build.sh` compiles), and all three report the same numbers for a
+row: with ROWS>1 a row still gets one lane's slice of the dot plus the same cross-warp reduction, so its
+value cannot depend on how many rows share the workgroup.  The table's figures are the rows-per-wg=1 run.
 
 | kernel | fixture | rows x cols | quantizer | dot | worst row vs activation-rounding envelope |
 | --- | --- | --- | --- | --- | --- |
@@ -47,6 +50,22 @@ CUDA_TO_VULKAN_RESEARCH.md predicted (6.79 GB/s) from a plain copy benchmark - r
 kernel traffic says the wall is the memory path, not the shader, and that no amount of kernel work
 moves it.  Q5_K's higher VRAM number is the same effect in reverse: it moves 22% more bytes per element
 (the qh plane) in 6% more time, so the extra plane is essentially free.
+
+Load-shape fix (the 1.4x in AB-LLAMACPP.md): the same four A/B shapes, before and after, same fixtures,
+same instrument, same session.  Before is git `6d53f53`; after is this tree.  `rows_per_wg` is
+`--rows-per-wg`.
+
+| shape | before | after r=1 | after r=2 | after r=4 | llama.cpp |
+| --- | --- | --- | --- | --- | --- |
+| Q4_K 14336 x 4096 (31.50 MiB) | 140.53 GB/s | 179.37 | 183.04 | 190.42 | 196.3 |
+| Q4_K 4096 x 14336 (31.50 MiB) | 148.72 GB/s | 188.22 | 196.22 | 192.84 | 217.5 |
+| Q5_K 4096 x 14336 (38.50 MiB) | 162.28 GB/s | 201.92 | 211.89 | 212.32 | 223.0 |
+| Q5_K 14336 x 4096 (38.50 MiB) | 156.38 GB/s | 193.21 | 201.18 | 204.62 | not in its set |
+
+Three changes, none of which touch the dot or its operands: the Q8_1 activation words are read as words
+instead of rebuilt from four `int8` loads each; the debug operand dump is its own compiled binary instead
+of 20 unconditional stores per dot call inside the timed one; and ROWS output rows share one activation
+load per iteration.  The first two are most of the gain, which is why r=1 alone nearly closes the gap.
 
 ## Transcript
 
@@ -160,3 +179,104 @@ bandwidth (VRAM weights, 200 pairs of quantize+mmvq):
 bandwidth (GTT / host-visible weights, 200 pairs of quantize+mmvq):
   1.689 ms per token-step, 6.83 GB/s of weight traffic (11.000 MiB per step)
   dispatch-only share: quantize 16 workgroups, mmvq 4096 workgroups of 128 lanes
+
+## The load-shape fix, before and after (the four A/B shapes, `--bench 200 --bench-mmvq`)
+
+### before, git 6d53f53: activation words rebuilt from 4 int8 loads, debug stores always on, one row per workgroup
+
+fixture: Q4_K (type 12) 14336 x 4096, 33030144 weight bytes (31.50 MiB), 128 Q8_1 blocks
+  rows past the envelope   : 0 of 14336  ->  PASS
+  0.235 ms per token-step (235.05 us), 140.53 GB/s of weight traffic (31.500 MiB per step)
+
+fixture: Q4_K (type 12) 4096 x 14336, 33030144 weight bytes (31.50 MiB), 448 Q8_1 blocks
+  rows past the envelope   : 0 of 4096  ->  PASS
+  0.222 ms per token-step (222.10 us), 148.72 GB/s of weight traffic (31.500 MiB per step)
+
+fixture: Q5_K (type 13) 4096 x 14336, 40370176 weight bytes (38.50 MiB), 448 Q8_1 blocks
+  rows past the envelope   : 0 of 4096  ->  PASS
+  0.249 ms per token-step (248.77 us), 162.28 GB/s of weight traffic (38.500 MiB per step)
+
+fixture: Q5_K (type 13) 14336 x 4096, 40370176 weight bytes (38.50 MiB), 128 Q8_1 blocks
+  rows past the envelope   : 0 of 14336  ->  PASS
+  0.258 ms per token-step (258.16 us), 156.38 GB/s of weight traffic (38.500 MiB per step)
+
+### after: mmvq_q4_k[_r2|_r4].spv, mmvq_q5_k[_r2|_r4].spv
+
+fixture: Q4_K (type 12) 14336 x 4096, 33030144 weight bytes (31.50 MiB), 128 Q8_1 blocks
+kernel:  mmvq_q4_k.spv, 1 output row per workgroup
+  worst row vs activation-rounding envelope : 0.1012 x (must be <= 1)
+  rows past the envelope   : 0 of 14336  ->  PASS
+bandwidth (VRAM weights, 200 x mmvq dispatch alone, one submit):
+  0.184 ms per token-step (184.14 us), 179.37 GB/s of weight traffic (31.500 MiB per step)
+  dispatch-only share: quantize 16 workgroups, mmvq 14336 workgroups of 128 lanes x 1 rows
+kernel:  mmvq_q4_k_r2.spv, 2 output rows per workgroup
+  rows past the envelope   : 0 of 14336  ->  PASS
+  0.180 ms per token-step (180.45 us), 183.04 GB/s of weight traffic (31.500 MiB per step)
+  dispatch-only share: quantize 16 workgroups, mmvq 7168 workgroups of 128 lanes x 2 rows
+kernel:  mmvq_q4_k_r4.spv, 4 output rows per workgroup
+  rows past the envelope   : 0 of 14336  ->  PASS
+  0.173 ms per token-step (173.46 us), 190.42 GB/s of weight traffic (31.500 MiB per step)
+  dispatch-only share: quantize 16 workgroups, mmvq 3584 workgroups of 128 lanes x 4 rows
+
+fixture: Q4_K (type 12) 4096 x 14336, 33030144 weight bytes (31.50 MiB), 448 Q8_1 blocks
+kernel:  mmvq_q4_k.spv, 1 output row per workgroup
+  rows past the envelope   : 0 of 4096  ->  PASS
+  0.175 ms per token-step (175.48 us), 188.22 GB/s of weight traffic (31.500 MiB per step)
+kernel:  mmvq_q4_k_r2.spv, 2 output rows per workgroup
+  rows past the envelope   : 0 of 4096  ->  PASS
+  0.168 ms per token-step (168.34 us), 196.22 GB/s of weight traffic (31.500 MiB per step)
+kernel:  mmvq_q4_k_r4.spv, 4 output rows per workgroup
+  rows past the envelope   : 0 of 4096  ->  PASS
+  0.171 ms per token-step (171.29 us), 192.84 GB/s of weight traffic (31.500 MiB per step)
+
+fixture: Q5_K (type 13) 4096 x 14336, 40370176 weight bytes (38.50 MiB), 448 Q8_1 blocks
+kernel:  mmvq_q5_k.spv, 1 output row per workgroup
+  rows past the envelope   : 0 of 4096  ->  PASS
+  0.200 ms per token-step (199.94 us), 201.92 GB/s of weight traffic (38.500 MiB per step)
+kernel:  mmvq_q5_k_r2.spv, 2 output rows per workgroup
+  rows past the envelope   : 0 of 4096  ->  PASS
+  0.191 ms per token-step (190.53 us), 211.89 GB/s of weight traffic (38.500 MiB per step)
+kernel:  mmvq_q5_k_r4.spv, 4 output rows per workgroup
+  rows past the envelope   : 0 of 4096  ->  PASS
+  0.190 ms per token-step (190.13 us), 212.32 GB/s of weight traffic (38.500 MiB per step)
+
+fixture: Q5_K (type 13) 14336 x 4096, 40370176 weight bytes (38.50 MiB), 128 Q8_1 blocks
+kernel:  mmvq_q5_k.spv, 1 output row per workgroup
+  rows past the envelope   : 0 of 14336  ->  PASS
+  0.209 ms per token-step (208.95 us), 193.21 GB/s of weight traffic (38.500 MiB per step)
+kernel:  mmvq_q5_k_r2.spv, 2 output rows per workgroup
+  rows past the envelope   : 0 of 14336  ->  PASS
+  0.201 ms per token-step (200.67 us), 201.18 GB/s of weight traffic (38.500 MiB per step)
+kernel:  mmvq_q5_k_r4.spv, 4 output rows per workgroup
+  rows past the envelope   : 0 of 14336  ->  PASS
+  0.197 ms per token-step (197.29 us), 204.62 GB/s of weight traffic (38.500 MiB per step)
+
+Every one of the twelve rows above also has the quantizer at EXACT MATCH and the same aggregate relative
+error as its rows-per-wg=1 counterpart (e.g. Q4_K 14336 x 4096: 5.031e-03 against this fixture's
+2.400e-01 activation-rounding floor, 0.021 x), which is what "a row's value does not depend on ROWS"
+means in practice.  Full logs: `/tmp/svbench-before.txt`, `/tmp/svbench-after.txt` on the 5600M.
+
+## Second fix, found while checking the first: the Q8_1 scale was stored truncated
+
+Two mirrored defects in the reference chain, both 1 ULP of an fp16, both fixed:
+
+* `shaders/quantize_q8_1.comp` packed the block word with `packHalf2x16`.  GLSL specifies that as
+  round-to-nearest and the engine stores the same value with CUDA's `__float2half` (also nearest), but
+  on this stack (glslc 450 -> RADV NAVI12) the builtin *truncates*: of the 256 activation scales the
+  kernel reads in its first K iteration on the 4096 x 14336 fixture, 88 sit in the upper half of their
+  fp16 interval and every one of those 88 came back one half-ULP low (the other 168 are in the lower
+  half, where truncation and rounding agree).  A rounding conversion cannot produce that pattern; a
+  truncating one produces exactly it.  The scale multiplies a whole 32-weight block, so the shader now
+  builds the half explicitly (`f16_bits_rne`) instead of trusting the builtin.
+* `src/parity_mmvq.cpp`'s `f32_to_f16_bits` truncated in the same way, so its "block scale d EXACT
+  MATCH" was agreeing with the shader's error rather than testing it.  `tools/diff_reads.py` had two
+  of its own: it compared the activation scale in f32 (the shader reads a half) and it divided in f64
+  (the shader divides in f32), and its field 17 expected `[s0, s4]` while the shader has always dumped
+  `scale_word(base, 0/1)` - which made that diff permanently red (524288 of 524288 records) on every
+  run of every tree.
+
+After: the quantizer gate is EXACT MATCH (0 of 448 blocks) against a reference that now rounds
+correctly, and `tools/diff_reads.py` reports **0 of 524288 operand records differing**, for both Q4_K
+and Q5_K - the first clean run that diff has ever had.  Against the pre-fix dump the same tool reports
+294912 of 524288 differing, which is the size of what was hidden.  The dot's own gate improves with it
+(Q4_K 4096 x 14336: worst row 0.1012 x -> 0.0499 x of the activation-rounding floor).

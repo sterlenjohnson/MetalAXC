@@ -24,8 +24,21 @@ mkdir -p "$OUT"
 
 for shader in "$ROOT"/shaders/*.comp; do
     name=$(basename "$shader" .comp)
-    "$GLSLC" --target-env=vulkan1.2 -O "$shader" -o "$OUT/$name.spv"
-    echo "  shader $name.spv"
+    case "$name" in
+        mmvq_*)
+            # One binary per rows-per-workgroup, plus the operand dump as its own binary so that it
+            # is compiled out of the hot path rather than predicated inside it.
+            "$GLSLC" --target-env=vulkan1.2 -O "$shader" -o "$OUT/$name.spv"
+            "$GLSLC" --target-env=vulkan1.2 -O -DROWS=2 "$shader" -o "$OUT/${name}_r2.spv"
+            "$GLSLC" --target-env=vulkan1.2 -O -DROWS=4 "$shader" -o "$OUT/${name}_r4.spv"
+            "$GLSLC" --target-env=vulkan1.2 -O -DDEBUG_DUMP=1 "$shader" -o "$OUT/${name}_dbg.spv"
+            echo "  shader $name.spv + _r2, _r4, _dbg"
+            ;;
+        *)
+            "$GLSLC" --target-env=vulkan1.2 -O "$shader" -o "$OUT/$name.spv"
+            echo "  shader $name.spv"
+            ;;
+    esac
 done
 
 # The loader is present system-wide; the headers are not.  Link the versioned soname so no dev

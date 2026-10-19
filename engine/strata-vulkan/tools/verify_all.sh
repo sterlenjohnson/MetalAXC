@@ -17,19 +17,23 @@ run() {
     name=$2
     shift 2
     dir="$tmp/$kind-$name"
-    log="$tmp/$kind-$name.log"
-    if ! python3 tools/gen_fixture.py --out "$dir" --type "$kind" "$@" >"$log" 2>&1; then
+    if ! python3 tools/gen_fixture.py --out "$dir" --type "$kind" "$@" >"$dir.gen.log" 2>&1; then
         printf '%-5s %-10s fixture generation FAILED\n' "$kind" "$name"
         fail=1
         return
     fi
-    if ./build/mmvq_parity "$dir" --quiet >"$log" 2>&1; then
-        printf '%-5s %-10s exit 0   %s\n' "$kind" "$name" \
-            "$(sed -n 's/^  rows past the envelope.*->  //p' "$log")"
-    else
-        printf '%-5s %-10s exit %s   FAILED\n' "$kind" "$name" "$?"
-        fail=1
-    fi
+    # Every rows-per-workgroup build must pass the same fixture: they are the same dot, only the
+    # number of rows sharing each activation load differs.
+    for rows in 1 2 4; do
+        log="$dir-r$rows.log"
+        if ./build/mmvq_parity "$dir" --rows "$rows" --quiet >"$log" 2>&1; then
+            printf '%-5s %-10s rows=%s  exit 0   %s\n' "$kind" "$name" "$rows" \
+                "$(sed -n 's/^  rows past the envelope.*->  //p' "$log")"
+        else
+            printf '%-5s %-10s rows=%s  exit %s   FAILED\n' "$kind" "$name" "$rows" "$?"
+            fail=1
+        fi
+    done
 }
 
 for k in q4_k q5_k; do

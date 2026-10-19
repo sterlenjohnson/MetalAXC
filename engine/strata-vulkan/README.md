@@ -30,21 +30,34 @@ The port is a transcription, not a redesign:
   at pipeline creation (`VK_EXT_subgroup_size_control`).  RADV's default wave64 would reduce the
   quantizer over 64 elements and quantize against the wrong `amax`, so the device is refused rather
   than run at the wrong width.
-* The workgroup is CUDA's launch shape (`local_size_x = WARP = 32`, `local_size_y = WARPS = 4`), and
+* The lane mapping is CUDA's launch shape (`local_size_x = WARP = 32`, `local_size_y = WARPS = 4`), and
   `tid = WARP * threadIdx.y + threadIdx.x` reproduces CUDA's flattened thread id — every index
-  expression in the shader is the CUDA one, unmodified.
+  expression in the shader is the CUDA one, unmodified.  What is no longer CUDA's is how many output
+  rows a workgroup takes: `ROWS` (1, 2 or 4) is a compile-time constant, `build.sh` compiles all three
+  and `--rows-per-wg` selects one.  With `ROWS > 1` each row still gets one lane's slice of the dot plus
+  the same cross-warp reduction, so a row's value cannot depend on `ROWS` (that is what
+  `tools/verify_all.sh` checks by running every fixture through all three).
 * Block layouts are byte-for-byte the engine's (`Q4KBlock` = 144 B, `Q5KBlock` = 176 B,
   `Q81Block` = 36 B).
 
-Two deliberate differences, neither numerical:
+Three deliberate differences from the CUDA launch shape:
 
 1. The Q8_1 activation buffer is split into a dense `uint ds[]` (one word per 32 elements) and a dense
-   `int8 qs[]`, and the shader packs four bytes into the int32 word the dot needs.  The word is bit
-   for bit CUDA's; only the instruction count differs, and it is on the small side of the traffic.
+   `uint qsw[]` holding the block's 32 quantized bytes as words — exactly the `const int*` the CUDA
+   kernel reads through, so `qsw[i]` *is* its word, byte for byte.  The first version of this port
+   declared `int8 qs[]` and rebuilt every word from four loads; that rebuild was most of the 1.4x in
+   `AB-LLAMACPP.md`, and the word view is the fix.
 2. The cross-warp reduction is `subgroupAdd` instead of CUDA's shared-memory + `warp_sum`.  Same sum,
    different floating-point order, so the dot is checked against a computed error bound rather than
    bitwise — the bound the engine's own `iq_parity.cpp` describes for this dot ("within the activation
    rounding").  See the parity section below for what that bound is and why it is a real gate.
+3. The debug operand dump is its own compiled binary (`build.sh` builds the `*_dbg` variant), not a
+   `pc.debug`-predicated path inside the timed one: 20 stores per dot call is not free, and the first
+   version paid for them on every timed run.
+4. The Q8_1 block word is packed by hand (`f16_bits_rne`) rather than with `packHalf2x16`.  The builtin
+   is specified to round the scale to nearest, but on this stack it truncates while the engine's
+   `__float2half` rounds, so depending on it would have put a systematically low scale on a third of the
+   blocks.  Measured, and how it was found: `RESULTS.txt`, "Second fix".
 
 ## Verified against what
 
@@ -52,7 +65,8 @@ The engine validates its MMVQ kernels against a **dequantized float reference of
 (`src/kernels/iq_parity.cpp`, fixtures from generated raw block bytes).  This port is checked the same
 way, and does not need a CUDA machine in the loop:
 
-    sh tools/verify_all.sh   # every fixture shape, every ported kernel: one line and one exit code each
+    sh tools/verify_all.sh   # every fixture shape and every ported kernel, at rows-per-wg 1, 2 and 4:
+                             # one line and one exit code each
     python3 tools/gen_fixture.py --out fixtures --type q4_k --rows 640 --cols 2560
     build/mmvq_parity fixtures
 
@@ -113,15 +127,22 @@ the reported bandwidth is the kernel's.
 
 ## Is it faster?
 
-Against llama.cpp's own Vulkan kernel for the same GEMV, same GPU, same Q8_1 format: **no, not yet -
-about 1.4x behind.**  See `AB-LLAMACPP.md` (raw output in `AB-llamacpp-raw.txt`).  llama.cpp sustains
-196-223 GB/s of weight traffic at 14-40 MB where this port sustains 140-162 (394 GB/s HBM2 peak, so both
-are leaving bandwidth on the floor).  The gap is structural and identified: this port keeps CUDA's launch
-shape of one 128-lane workgroup per output row with 4-byte loads 16 bytes apart, while llama.cpp walks a
-whole superblock per lane group and reuses the activations across several rows per workgroup.  Widening
-each lane's load to 16 contiguous bytes (one `uint4` = one nibble half-block = one scale = one Q8_1 block)
-and taking 2-4 rows per workgroup are the two changes that close it, both re-verifiable with the existing
-harness.
+Against llama.cpp's own Vulkan kernel for the same GEMV, same GPU, same Q8_1 format: **it was 1.4x
+behind and it is now level.**  See `AB-LLAMACPP.md` (raw output in `AB-llamacpp-raw.txt`, before/after
+numbers in `RESULTS.txt`).  llama.cpp sustains 196-223 GB/s of weight traffic at 14-40 MB; this port went
+from 140-162 GB/s to 190-212 GB/s, so the gap is 1.03-1.11x at the shapes llama.cpp publishes (190.42,
+196.22, 212.32 and 204.62 GB/s, each shape at its best rows-per-wg).
+
+The measured cause was not the load width the first diagnosis guessed at.  Three things were being paid
+per dot call or per row, in this order: every activation word was rebuilt from four `int8` loads instead
+of read as the word the engine reads; the debug operand dump wrote 20 words on every call even when
+nothing read them; and the activations were re-read once per output row.  Fixing the first two and
+hoisting the third out of a 2-4 row loop closed almost all of it.
+
+What is left is llama.cpp's own run-to-run instability (see the caveat in `AB-LLAMACPP.md`: its n=1
+shapes swing up to 1.9x across separate runs), so the residual 1.03-1.11x is not resolvable with this
+instrument.  Both are still well short of the 394 GB/s HBM2 peak, so "which is less far off" remains the
+honest comparison.
 
 ## Build
 

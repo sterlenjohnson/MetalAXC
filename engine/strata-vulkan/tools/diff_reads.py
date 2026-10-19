@@ -46,10 +46,24 @@ def f32(bits):
     return struct.unpack("<f", struct.pack("<I", bits))[0]
 
 
+def hround(v):
+    """The bits of an f32 after the trip through the fp16 the Q8_1 buffer stores it in.
+
+    Q81Block.d is a half, so the word the shader unpacks is fp16(amax/127), not the fp32 quotient.
+    The parity runner's own reference rounds through fp16 for the same reason; without it here,
+    d8_0/d8_1 mismatch in their last bits on every record of every run.
+    """
+    return struct.unpack("<I", struct.pack("<f", f16(struct.unpack("<H", struct.pack("<e", v))[0])))[0]
+
+
 def quantize_q8_1(x, blk):
     seg = x[blk * 32:(blk + 1) * 32]
     amax = max(abs(v) for v in seg)
-    d = amax / 127.0
+    # f32, because that is the precision the shader divides in: the fp16 store rounds the f32
+    # quotient, and rounding a float64 quotient instead lands on the other side of the tie for a
+    # fraction of the blocks (the harness's own C++ reference divides in f32 and matched the
+    # shader's stored d on all of them).
+    d = struct.unpack("<f", struct.pack("<f", amax / 127.0))[0]
     qs = []
     for v in seg:
         if amax == 0.0:
@@ -102,10 +116,15 @@ def expected_reads(weights, ds, qs_bytes, blocks_per_row, row, tid, kind):
 
     dmw = u32(weights, base)
     if kind[0] == "q4_k":
-        extra = [s0, s4]
-    fields = [struct.unpack("<I", struct.pack("<f", d8[0]))[0], v[0], v[1], u[0] & 0xFFFFFFFF,
+        # The first two of the block's six packed 16-bit scale words, i.e. what the shader's
+        # scale_word(base, 0) and scale_word(base, 1) return: the low and high halves of the word at
+        # byte offset 4.  (This used to be [s0, s4] - two of the raw get_scale_min_k4 inputs - which
+        # no shader ever dumped, so field 17 mismatched on every record of every run and the diff
+        # could not be read as a gate.)
+        extra = [u32(weights, base + 4) & 0xFFFF, u32(weights, base + 4) >> 16]
+    fields = [hround(d8[0]), v[0], v[1], u[0] & 0xFFFFFFFF,
               u[1] & 0xFFFFFFFF, u[2] & 0xFFFFFFFF, u[3] & 0xFFFFFFFF, sc[0], sc[1], m[0], m[1],
-              struct.unpack("<I", struct.pack("<f", d8[1]))[0],
+              hround(d8[1]),
               struct.unpack("<I", struct.pack("<f", f16(dmw & 0xFFFF)))[0],
               struct.unpack("<I", struct.pack("<f", f16(dmw >> 16)))[0],
               bq8_offset, ql, extra[0], extra[1]]

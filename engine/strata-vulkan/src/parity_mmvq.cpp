@@ -17,6 +17,10 @@
 //   --bench-mmvq   with --bench: time the mmvq dispatch alone (activations quantized once up front).
 //                  Separates the weight-traffic bandwidth of the kernel from the cost of the quantize
 //                  dispatch and the two barriers this harness needs per pair.
+//   --rows-per-wg N  output rows per workgroup (1, 2 or 4; default 1).  All rows in a workgroup share
+//                  one activation load per iteration, which is the second half of the gap the
+//                  llama.cpp A/B named; N>1 selects the matching shader variant (see build.sh).  Not to
+//                  be confused with gen_fixture.py's --rows, which is the fixture's output-row count.
 //   --gtt          put the weights in host-visible memory (GTT) instead of device-local VRAM
 //
 // Pass criteria:
@@ -147,7 +151,11 @@ float f16_bits_to_f32(uint16_t h) {
     return out;
 }
 
-// Round an f32 through fp16 and back, the way the shader's fp16 stores do.
+// Round an f32 through fp16 and back, the way the shader's fp16 stores do: to nearest, ties to even.
+//
+// This used to truncate (it just dropped the low 13 mantissa bits), which made the gate below blind
+// to a matching truncation in the shader - the two errors agreed and the reference's "EXACT MATCH"
+// meant nothing.  The engine's __float2half rounds to nearest, so this rounds the same way.
 uint16_t f32_to_f16_bits(float v) {
     uint32_t bits;
     std::memcpy(&bits, &v, 4);
@@ -160,7 +168,18 @@ uint16_t f32_to_f16_bits(float v) {
     if (exp >= 31) {
         return (uint16_t) (sign | 0x7c00u);
     }
-    return (uint16_t) (sign | ((uint32_t) exp << 10) | (man >> 13));
+    uint32_t m = man >> 13;
+    const uint32_t rem = man & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (m & 1u) != 0u)) {
+        ++m;
+        if (m == 0x400u) {
+            m = 0;
+            if (++exp >= 31) {
+                return (uint16_t) (sign | 0x7c00u);
+            }
+        }
+    }
+    return (uint16_t) (sign | ((uint32_t) exp << 10) | m);
 }
 
 // The reference Q8_1 quantizer, transcribed from include/strata/kernels/q8_1_finite.hpp.
@@ -207,6 +226,7 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);   // keep progress visible if the driver ever faults
     std::string dir, shader_dir = "build", debug_dump;
     int bench = 0;
+    int rows = 1;
     bool gtt = false;
     bool bench_sync = false;
     bool bench_mmvq_only = false;
@@ -215,6 +235,8 @@ int main(int argc, char** argv) {
         const std::string a = argv[i];
         if (a == "--bench" && i + 1 < argc) {
             bench = std::atoi(argv[++i]);
+        } else if (a == "--rows-per-wg" && i + 1 < argc) {
+            rows = std::atoi(argv[++i]);
         } else if (a == "--shaders" && i + 1 < argc) {
             shader_dir = argv[++i];
         } else if (a == "--bench-sync") {
@@ -232,9 +254,20 @@ int main(int argc, char** argv) {
         }
     }
     if (dir.empty()) {
-        std::fprintf(stderr, "usage: %s <fixture-dir> [--shaders DIR] [--bench N] [--bench-sync|--bench-mmvq] [--gtt] [--debug-dump FILE] [--quiet]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <fixture-dir> [--shaders DIR] [--bench N] [--rows-per-wg 1|2|4] [--bench-sync|--bench-mmvq] [--gtt] [--debug-dump FILE] [--quiet]\n", argv[0]);
         return 2;
     }
+    if (rows != 1 && rows != 2 && rows != 4) {
+        std::fprintf(stderr, "--rows-per-wg must be 1, 2 or 4 (build.sh compiles exactly those three)\n");
+        return 2;
+    }
+    if (!debug_dump.empty() && rows != 1) {
+        std::fprintf(stderr, "--debug-dump records one row per workgroup; forcing --rows-per-wg 1\n");
+        rows = 1;
+    }
+    // The debug dump is its own binary (ROWS=1), so the timed runs never carry its 20-word stores.
+    const std::string variant = !debug_dump.empty() ? "_dbg"
+                              : (rows > 1 ? "_r" + std::to_string(rows) : "");
 
     Fixture fx = load_fixture(dir);
     const uint32_t n_in = (uint32_t) fx.cols;
@@ -254,6 +287,8 @@ int main(int argc, char** argv) {
     }
     std::printf("fixture: %s (type %d) %u x %u, %zu weight bytes (%.2f MiB), %u Q8_1 blocks\n", kind->name,
                 fx.type, n_out, n_in, weight_bytes, weight_bytes / 1048576.0, k_blocks);
+    std::printf("kernel:  %s%s.spv, %d output row%s per workgroup\n", kind->shader, variant.c_str(), rows,
+                rows == 1 ? "" : "s");
 
     svk::Ctx ctx(!quiet);
     const svk::Capabilities& caps = ctx.caps();
@@ -264,8 +299,8 @@ int main(int argc, char** argv) {
                 caps.dot4x8_accelerated ? "yes" : "NO - dotPacked4x8EXT is emulated on this driver");
 
     auto quant = ctx.make_pipeline("quantize_q8_1", shader_dir + "/quantize_q8_1.spv", sizeof(uint32_t), 3, true);
-    auto mmvq = ctx.make_pipeline(kind->shader, shader_dir + "/" + kind->shader + ".spv", sizeof(uint32_t) * 3, 5,
-                                  true);
+    auto mmvq = ctx.make_pipeline(kind->shader, shader_dir + "/" + kind->shader + variant + ".spv",
+                                  sizeof(uint32_t) * 3, 5, true);
 
     // Buffers.  Weights go where the run asks: VRAM (device-local) or GTT (host-visible).
     VkBuffer b_w = gtt ? ctx.make_host_buffer(fx.weights.data(), weight_bytes)
@@ -294,7 +329,7 @@ int main(int argc, char** argv) {
             }
             ctx.bind(cmd, mmvq);
             ctx.push(cmd, mmvq, mmvq_pc, sizeof(mmvq_pc));
-            vkCmdDispatch(cmd, n_out, 1, 1);
+            vkCmdDispatch(cmd, (n_out + (uint32_t) rows - 1) / (uint32_t) rows, 1, 1);
             ctx.dispatch_barrier(cmd);   // the next iteration overwrites qs/ds this one read
         }
         return ctx.end_one_shot(cmd);
@@ -465,8 +500,8 @@ int main(int argc, char** argv) {
                     bench_sync ? ", one submit and wait each" : ", one submit");
         std::printf("  %.3f ms per token-step (%.2f us), %.2f GB/s of weight traffic (%.3f MiB per step)\n",
                     per * 1e3, per * 1e6, (double) weight_bytes / per / 1e9, weight_bytes / 1048576.0);
-        std::printf("  dispatch-only share: quantize %u workgroups, mmvq %u workgroups of 128 lanes\n",
-                    (n_in + kQuantThreads - 1) / kQuantThreads, n_out);
+        std::printf("  dispatch-only share: quantize %u workgroups, mmvq %u workgroups of 128 lanes x %d rows\n",
+                    (n_in + kQuantThreads - 1) / kQuantThreads, (n_out + (uint32_t) rows - 1) / (uint32_t) rows, rows);
     }
 
     return pass ? 0 : 1;
