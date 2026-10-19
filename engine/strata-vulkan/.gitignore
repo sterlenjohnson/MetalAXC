@@ -1,0 +1,5 @@
+build/
+fixtures/
+fixtures-*/
+__pycache__/
+*.pyc

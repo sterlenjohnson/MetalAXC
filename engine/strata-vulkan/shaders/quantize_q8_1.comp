@@ -1,0 +1,67 @@
+// quantize_q8_1.comp - Vulkan/GLSL port of UnbiasedStrata's
+// src/kernels/cuda/native_mmvq.cu :: native_quantize_q8_1_kernel.
+//
+// One workgroup of QUANT_THREADS invocations covers QUANT_THREADS elements; each 32-lane
+// subgroup is exactly one CUDA warp, so the warp_max/warp_sum pair becomes subgroupMax /
+// subgroupAdd over a 32-wide subgroup.  The subgroup width is pinned to 32 at pipeline
+// creation (VK_EXT_subgroup_size_control), because RADV's wave64 default would otherwise
+// reduce over 64 lanes and quantize against the wrong amax.
+//
+// Block layout (36 bytes / 32 elements, write side): word 0 = half2(scale, sum),
+// words 1..8 = 32 int8 quantized activations.  Kept identical to Q81Block so the
+// activation buffer the engine hands a kernel is the buffer this shader writes.
+//
+// The scale/sum are clamped to the largest finite half before storing (q8_1_finite.hpp,
+// #606): a 32-value block with one massive activation would otherwise round the sum to
+// inf and the following dot product would read inf * 0 = NaN.
+
+#version 450
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer QS { int8_t qs[]; };
+layout(std430, binding = 2) writeonly buffer DS { uint ds[]; };
+layout(push_constant) uniform PC {
+    uint n_in;
+} pc;
+
+const float kHalfMax = 65504.0;
+
+float q8_1_finite(const float v) {
+    return abs(v) > kHalfMax ? (v < 0.0 ? -kHalfMax : kHalfMax) : v;
+}
+
+// 0 for an all-zero block; otherwise round(x/d) held to the int8 range.
+int q8_1_quant(const float xi, const float d, const float amax) {
+    if (amax == 0.0) {
+        return 0;
+    }
+    const float q = round(xi / d);
+    const float c = q > 127.0 ? 127.0 : (q < -127.0 ? -127.0 : q);
+    return int(c);
+}
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n_in) {
+        return;
+    }
+
+    const float xi = x[i];
+    const float amax = subgroupMax(abs(xi));
+    const float sum = subgroupAdd(xi);
+
+    const float d = q8_1_finite(amax / 127.0);
+    qs[i] = int8_t(q8_1_quant(xi, d, amax));
+
+    // i % 32 == 0 is the first lane of the subgroup: one ds word per Q8_1 block.
+    if ((i & 31u) == 0u) {
+        ds[i >> 5u] = packHalf2x16(vec2(q8_1_finite(d), q8_1_finite(sum)));
+    }
+}
