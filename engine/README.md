@@ -1,6 +1,6 @@
 # Intel Mac + llama.cpp review
 
-This folder contains a repeatable check for an Intel 16-inch MacBook Pro with the Radeon Pro 5600M. It does not download models automatically. The manually downloaded Gemma 4 QAT and Prism ML Bonsai files, branch, hashes, and smoke-test results are recorded in [`DOWNLOADS.md`](DOWNLOADS.md); [`GGUF_INVENTORY.txt`](GGUF_INVENTORY.txt) lists the GGUF files found under `$HOME`; ROCm/Vulkan feasibility research is in [`BACKEND_RESEARCH.md`](BACKEND_RESEARCH.md); additional flag and source-level optimization research is in [`OPTIMIZATION_RESEARCH.md`](OPTIMIZATION_RESEARCH.md).
+This folder contains a repeatable check for an Intel 16-inch MacBook Pro with the Radeon Pro 5600M. It does not download models automatically. The manually downloaded Gemma 4 QAT and Prism ML Bonsai files, branch, hashes, and smoke-test results are recorded in [`DOWNLOADS.md`](DOWNLOADS.md); [`GGUF_INVENTORY.txt`](GGUF_INVENTORY.txt) lists the GGUF files found under `$HOME`; ROCm/Vulkan feasibility research is in [`BACKEND_RESEARCH.md`](BACKEND_RESEARCH.md); additional flag and source-level optimization research is in [`OPTIMIZATION_RESEARCH.md`](OPTIMIZATION_RESEARCH.md); the CUDA→Vulkan port study is in [`CUDA_TO_VULKAN_RESEARCH.md`](CUDA_TO_VULKAN_RESEARCH.md).
 
 ## Executive result
 

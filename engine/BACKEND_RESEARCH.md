@@ -34,6 +34,12 @@ That distinction matters:
 - Vulkan still ultimately uses Apple's Metal driver through MoltenVK, so it is not independent of the graphics stack.
 - The installed MoltenVK ICD and `Vulkan0` AMD device are valid for testing.
 
+One later finding qualifies the first bullet: MoltenVK does not report
+`integerDotProduct4x8BitPackedSignedAccelerated`, and llama.cpp folds that flag into its
+integer-dot-product capability, so on macOS the int8 `mul_mmq` path is disabled rather than merely
+slower. [`CUDA_TO_VULKAN_RESEARCH.md`](CUDA_TO_VULKAN_RESEARCH.md) covers that asymmetry and the rest
+of the CUDA→Vulkan picture.
+
 The previously measured mainline Vulkan winner remains the useful historical comparison baseline: 8 threads, batch/ubatch 128, flash attention off, AMD `Vulkan0`. The 2026-08-10 Prism/MoltenVK 1.4.2 recheck also measured FA on and off; keep FA off for Llama/Gemma speed, not because FA is unvalidated.
 
 ## Model/backend implications
