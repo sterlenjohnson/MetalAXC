@@ -6,6 +6,8 @@ Vulkan 1.4.354, upstream llama.cpp `2a667032dc788c3a071d538e0b572e45a3f12731` (+
 2026-10-16/17. Single runs on this laptop swing 1.5–1.7× ([measurement quality](#measurement-quality)),
 so only effects above ~10% are quoted as real.
 
+**The full record is [`ORDER_OF_EVENTS.md`](ORDER_OF_EVENTS.md)** — every event in order, the data behind it, the innovations ledger, the rejected ideas, the instrument hooks and the open items. Generated, with its human-report twin [`ORDER_OF_EVENTS.html`](ORDER_OF_EVENTS.html), by `order_of_events.py` and `order_of_events_md.py`.
+
 ## Headline results
 
 1. **The 35B's slow decode (~11 tok/s) is a platform CPU clamp at 800 MHz (likely SMC PROCHOT), not context or cache size.** Unclamped, cached decode holds 23–27 tok/s from 64k to 192k. See [DECODE_CLIFF.md](DECODE_CLIFF.md).

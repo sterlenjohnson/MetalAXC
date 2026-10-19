@@ -14,3 +14,6 @@ app/models/
 # macOS / stray local files
 .DS_Store
 /docs.sqlite
+
+# Python bytecode from the generator scripts.
+__pycache__/
