@@ -11,6 +11,12 @@
 //
 //   --shaders DIR  where the .spv files are (default: build, relative to the working directory)
 //   --bench N      after parity, time N dispatch pairs and report ms and weight GB/s
+//   --bench-sync   with --bench: submit and wait per sample, the way a token step pays it and the way
+//                  llama.cpp's own perf harness measures; without it the N pairs share one submit and
+//                  the launch cost is amortized away.  Report both when comparing against another engine.
+//   --bench-mmvq   with --bench: time the mmvq dispatch alone (activations quantized once up front).
+//                  Separates the weight-traffic bandwidth of the kernel from the cost of the quantize
+//                  dispatch and the two barriers this harness needs per pair.
 //   --gtt          put the weights in host-visible memory (GTT) instead of device-local VRAM
 //
 // Pass criteria:
@@ -202,6 +208,8 @@ int main(int argc, char** argv) {
     std::string dir, shader_dir = "build", debug_dump;
     int bench = 0;
     bool gtt = false;
+    bool bench_sync = false;
+    bool bench_mmvq_only = false;
     bool quiet = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -209,6 +217,10 @@ int main(int argc, char** argv) {
             bench = std::atoi(argv[++i]);
         } else if (a == "--shaders" && i + 1 < argc) {
             shader_dir = argv[++i];
+        } else if (a == "--bench-sync") {
+            bench_sync = true;
+        } else if (a == "--bench-mmvq") {
+            bench_mmvq_only = true;
         } else if (a == "--gtt") {
             gtt = true;
         } else if (a == "--debug-dump" && i + 1 < argc) {
@@ -220,7 +232,7 @@ int main(int argc, char** argv) {
         }
     }
     if (dir.empty()) {
-        std::fprintf(stderr, "usage: %s <fixture-dir> [--shaders DIR] [--bench N] [--gtt] [--debug-dump FILE] [--quiet]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <fixture-dir> [--shaders DIR] [--bench N] [--bench-sync|--bench-mmvq] [--gtt] [--debug-dump FILE] [--quiet]\n", argv[0]);
         return 2;
     }
 
@@ -271,13 +283,15 @@ int main(int argc, char** argv) {
     const uint32_t quant_pc[1] = {n_in};
     uint32_t mmvq_pc[3] = {n_in, n_out, 0};
 
-    auto run_once = [&](int reps) {
+    auto run_once = [&](int reps, bool with_quant = true) {
         VkCommandBuffer cmd = ctx.begin_one_shot();
         for (int r = 0; r < reps; ++r) {
-            ctx.bind(cmd, quant);
-            ctx.push(cmd, quant, quant_pc, sizeof(quant_pc));
-            vkCmdDispatch(cmd, (n_in + kQuantThreads - 1) / kQuantThreads, 1, 1);
-            ctx.dispatch_barrier(cmd);   // mmvq reads the Q8_1 blocks this dispatch wrote
+            if (with_quant) {
+                ctx.bind(cmd, quant);
+                ctx.push(cmd, quant, quant_pc, sizeof(quant_pc));
+                vkCmdDispatch(cmd, (n_in + kQuantThreads - 1) / kQuantThreads, 1, 1);
+                ctx.dispatch_barrier(cmd);   // mmvq reads the Q8_1 blocks this dispatch wrote
+            }
             ctx.bind(cmd, mmvq);
             ctx.push(cmd, mmvq, mmvq_pc, sizeof(mmvq_pc));
             vkCmdDispatch(cmd, n_out, 1, 1);
@@ -432,13 +446,25 @@ int main(int argc, char** argv) {
 
     // ---- bandwidth -----------------------------------------------------------------------------
     if (bench > 0) {
-        run_once(1);   // warm
-        const double secs = run_once(bench);
+        run_once(1);   // warm; also leaves the activations quantized for --bench-mmvq
+        double secs;
+        if (bench_mmvq_only) {
+            secs = run_once(bench, false);
+        } else if (bench_sync) {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < bench; ++i) {
+                run_once(1);
+            }
+            secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        } else {
+            secs = run_once(bench);
+        }
         const double per = secs / bench;
-        std::printf("\nbandwidth (%s weights, %d pairs of quantize+mmvq):\n", gtt ? "GTT / host-visible" : "VRAM",
-                    bench);
-        std::printf("  %.3f ms per token-step, %.2f GB/s of weight traffic (%.3f MiB per step)\n", per * 1e3,
-                    (double) weight_bytes / per / 1e9, weight_bytes / 1048576.0);
+        std::printf("\nbandwidth (%s weights, %d x %s%s):\n", gtt ? "GTT / host-visible" : "VRAM", bench,
+                    bench_mmvq_only ? "mmvq dispatch alone" : "quantize+mmvq pair",
+                    bench_sync ? ", one submit and wait each" : ", one submit");
+        std::printf("  %.3f ms per token-step (%.2f us), %.2f GB/s of weight traffic (%.3f MiB per step)\n",
+                    per * 1e3, per * 1e6, (double) weight_bytes / per / 1e9, weight_bytes / 1048576.0);
         std::printf("  dispatch-only share: quantize %u workgroups, mmvq %u workgroups of 128 lanes\n",
                     (n_in + kQuantThreads - 1) / kQuantThreads, n_out);
     }

@@ -105,6 +105,24 @@ Q5_K 113.19 against 6.83.  The GTT figures are the research document's 6.79 GB/s
 with real kernel traffic instead of a copy benchmark - that is the wall, and it is not a shader
 problem.
 
+`--bench-sync` reports the same pair with one submit and wait per sample, i.e. the latency a token step
+actually pays rather than the GPU's throughput with the launch cost amortized; `--bench-mmvq` times the
+MMVQ dispatch alone, which separates the kernel's own bandwidth from the quantize dispatch and the two
+barriers this harness needs per pair.  At 14336 x 4096 the pair and MMVQ-alone figures are 0.6% apart, so
+the reported bandwidth is the kernel's.
+
+## Is it faster?
+
+Against llama.cpp's own Vulkan kernel for the same GEMV, same GPU, same Q8_1 format: **no, not yet -
+about 1.4x behind.**  See `AB-LLAMACPP.md` (raw output in `AB-llamacpp-raw.txt`).  llama.cpp sustains
+196-223 GB/s of weight traffic at 14-40 MB where this port sustains 140-162 (394 GB/s HBM2 peak, so both
+are leaving bandwidth on the floor).  The gap is structural and identified: this port keeps CUDA's launch
+shape of one 128-lane workgroup per output row with 4-byte loads 16 bytes apart, while llama.cpp walks a
+whole superblock per lane group and reuses the activations across several rows per workgroup.  Widening
+each lane's load to 16 contiguous bytes (one `uint4` = one nibble half-block = one scale = one Q8_1 block)
+and taking 2-4 rows per workgroup are the two changes that close it, both re-verifiable with the existing
+harness.
+
 ## Build
 
     sh build.sh
