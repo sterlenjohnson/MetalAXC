@@ -325,3 +325,44 @@ measured choice between two per-type kernels, not a fall back to a generic path.
 `llamacpp-iq2s-iq3s-q8_1-mmvq.patch` in this directory is the whole fork-side change (4 files,
 +121/-5), applied in the working tree at `~/llama.cpp` and uncommitted there.  The model-level A/B
 switch is the fork's existing `GGML_VK_DISABLE_MMVQ`, which forces float DMMV.
+
+
+### Where the ported kernels actually dispatch (small n vs large n)
+
+Three dispatch sites were instrumented with temporary stderr prints (the matmul b-type chooser at
+ggml-vulkan.cpp L6413, the dense MMVQ gate at L6848, the id MMVQ gate at L7882), the model was run
+twice, and the tree was restored afterwards (md5 identical, `git apply -R --check` on the patch still
+clean).  The instrumented binary was never committed.
+
+  run A: 1-token prompt, 8 tokens out
+    40  [port] id_mmvq type=iq2_s ne11=1 ne12=2 k=2048 q8_1=0
+    20  [port] id_mmvq type=iq3_s ne11=8 ne12=2 k=512  q8_1=1
+        matmul path: never called for iq2_s/iq3_s
+
+  run B: 320-token prompt, 1 token out
+    40  [port] id_mmvq       type=iq2_s ne11=1 ne12=2 k=2048 q8_1=0
+    20  [port] id_mmvq       type=iq3_s ne11=8 ne12=2 k=512  q8_1=1
+    40  [port] matmul_b_type type=iq2_s can_q8_1=1 mul_mat_id=1 y_is_q8_1=0
+    20  [port] matmul_b_type type=iq3_s can_q8_1=1 mul_mat_id=1 y_is_q8_1=1
+
+Both sites print at most 60 times, so the 40/20 split is the per-layer interleave (two gate/up iq2_s
+plus one down iq3_s per layer, i.e. the first twenty layers) and per-call phase attribution is not
+proven.  What the counts do establish is the split by batch size: the matmul family is used for
+IQ2_S/IQ3_S only in the large-n case, and the MMVQ path only in the small-n case.  In the MMVQ path
+the gate behaves exactly as measured: iq3_s takes the ported Q8_1 kernel at two columns, iq2_s
+declines it there (crossover is five).  `ne12` is the fork's own column count for this path - the
+pre-existing heuristic at L7882 already passes `ne12` as the `n` of `ggml_vk_should_use_mmvq` - so the
+gate compares the same axis the fork does.
+
+The consequence for prefill and TTFT is that this port is not on their path.  Large-n expert matmuls
+go to the batched matmul family, where the upstream kernels already include an int-dot Q8_1 variant
+for iq3_s (`matmul_id_iq3_s_q8_1`) and none at all for iq2_s: `can_q8_1=1` while `y_is_q8_1=0`, so
+iq2_s prefill runs f16 y.  An iq2_s Q8_1 matmul (the fork's existing tc_mmq_int_k machinery) is
+therefore the next prefill-side lever, and a matvec-kernel swap could never have shown up as a pp
+change on this model.
+
+Incidental model readings from those two runs, `-c 4096`, this box (swap in use, ~15 GB RAM, 14 GB
+model): prompt 5.5 t/s and 5.5 t/s on the 1-token prompt; 49.0 t/s and 51.1 t/s on the 320-token
+prompt, i.e. TTFT about 6.3-6.5 s for 320 tokens; generation 6.4 and 6.7 t/s.  Single runs here swing
+1.5-1.7x, so these are not evidence about the kernels; they are recorded because they are the only
+pp/decode/TTFT readings taken with the ported kernels in the binary.
