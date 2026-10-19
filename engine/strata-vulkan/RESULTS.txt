@@ -1,60 +1,67 @@
-# strata-vulkan - Q4_K MMVQ port: parity and bandwidth evidence
+# strata-vulkan - ported MMVQ kernels: parity and bandwidth evidence
 #
-# What this file is: the raw output of the port's parity harness and of the kernel with its weights
-# in VRAM versus in host-visible (GTT) memory, on the machine the 5600M translation plan targets.
-# Numbers below are the harness's own output, not retyped.
+# What this file is: the raw output of the port's parity harness and of each ported kernel with its
+# weights in VRAM versus in host-visible (GTT) memory, on the machine the 5600M translation plan
+# targets.  Values are the harness's own output.  (The repeated section headers a sed filter would
+# have produced were collapsed; nothing else is edited.)
+#
+# host Linux 7.2.8-310.t2.fc44.x86_64, mesa-vulkan-drivers 26.2.326.2.3, RADV NAVI12
+# reproduce: sh build.sh
+#            python3 tools/gen_fixture.py --out FX --type q4_k|q5_k [--rows R --cols C | --probe] [--raw]
+#            ./build/mmvq_parity FX [--bench N] [--gtt] [--debug-dump FILE]
 
 ## Summary
 
-Parity, four fixtures, no failures:
+Parity, eight fixtures, no failures:
 
-| fixture | rows x cols | quantizer | dot | worst row vs activation-rounding envelope |
-| --- | --- | --- | --- | --- |
-| probe: one-hot weight per row, one row per element | 256 x 256 | exact | PASS | 0.9998 x (= exactly the Q8_1 rounding) |
-| realistic | 640 x 2560 | exact | PASS | 0.1177 x |
-| hostile (uniformly random scale bytes) | 640 x 2560 | exact | PASS | 0.0934 x |
-| realistic | 4096 x 4096 | exact | PASS | 0.1074 x |
+| kernel | fixture | rows x cols | quantizer | dot | worst row vs activation-rounding envelope |
+| --- | --- | --- | --- | --- | --- |
+| Q4_K | probe (one-hot per element) | 256 x 256 | exact | PASS | 0.9998 x |
+| Q4_K | realistic | 640 x 2560 | exact | PASS | 0.1177 x |
+| Q4_K | hostile (random scale bytes) | 640 x 2560 | exact | PASS | 0.0934 x |
+| Q4_K | realistic | 4096 x 4096 | exact | PASS | 0.1074 x |
+| Q5_K | probe (one-hot per element, qh bit set) | 256 x 256 | exact | PASS | 0.9998 x |
+| Q5_K | realistic | 640 x 2560 | exact | PASS | 0.0982 x |
+| Q5_K | hostile (random scale bytes) | 640 x 2560 | exact | PASS | 0.1144 x |
+| Q5_K | realistic | 4096 x 4096 | exact | PASS | 0.0940 x |
 
-The probe fixture is the strongest of the four: row `e` carries a single unit weight at element `e`, so
-the kernel's output *is* the quantized activation for that element. Its worst row lands at 0.9998 x the
-activation-rounding envelope and its aggregate error is 1.000 x the fixture's own rounding floor, i.e.
-the kernel contributes no error of its own beyond the Q8_1 format. A kernel that mis-indexes one
-nibble, word, scale or activation block cannot be at 1.000 x of that floor.
+The probe fixture is the strongest of them, and it differs between the two kernels by design: row `e`
+carries a single unit weight at element `e`, so the kernel's output *is* the quantized activation for
+that element.  For Q4_K that reads back as `e+1`; for Q5_K the probe also sets the `qh` bit, which is
+the *only* difference between the two dots, and it reads back as `17*(e+1)` - so the extra bit plane is
+verified element by element, not inferred from a tolerance.  Both land at 0.9998 x the
+activation-rounding envelope with an aggregate error of 1.000 x the fixture's own rounding floor, i.e.
+the kernels contribute no error of their own beyond the Q8_1 format.
 
-Bandwidth, same kernel, same 4096 x 4096 fixture (9.0 MiB of Q4_K weights, larger than the 4 MiB L2):
+Bandwidth, 4096 x 4096 per kernel (larger than the 4 MiB L2), same kernel and fixture in each row:
 
-| weights live in | per token-step | weight traffic |
-| --- | --- | --- |
-| VRAM (device-local) | 0.099 ms | **94.94 GB/s** |
-| GTT (host-visible) | 1.386 ms | **6.81 GB/s** |
+| kernel | weights per token-step | in VRAM | in GTT (host-visible) |
+| --- | --- | --- | --- |
+| Q4_K | 9.0 MiB | 97.94 GB/s (0.096 ms) | 6.80 GB/s (1.387 ms) |
+| Q5_K | 11.0 MiB | 113.19 GB/s (0.102 ms) | 6.83 GB/s (1.689 ms) |
 
-That is a 13.9x difference, and the 6.81 GB/s is the number the CUDA-to-Vulkan research document
-predicted as the ceiling for streaming expert weights from host memory (6.79 GB/s, measured there with
-a plain copy benchmark). Reproducing it with real kernel traffic is the point: a MoE decode that reads
-its experts out of host-visible memory runs into this wall regardless of how good the shader is, while
-the same kernel with the experts resident in VRAM runs at ~95 GB/s.
-
-For the 35B-class model on this box: 9.0 MiB is one representative expert matvec slice
-(4096 x 4096 of Q4_K = gate+up of one large expert), i.e. ~0.099 ms/token-step per such slice in VRAM
-and ~1.386 ms from GTT.
+Two readings.  First, the VRAM/GTT gap is 14.4x and 16.6x: moving the same bytes out of VRAM costs an
+order of magnitude more than any instruction-level difference, so expert residency is the whole game.
+Second, the GTT figure is 6.80-6.83 GB/s for both kernels, which is the ceiling
+CUDA_TO_VULKAN_RESEARCH.md predicted (6.79 GB/s) from a plain copy benchmark - reproducing it with real
+kernel traffic says the wall is the memory path, not the shader, and that no amount of kernel work
+moves it.  Q5_K's higher VRAM number is the same effect in reverse: it moves 22% more bytes per element
+(the qh plane) in 6% more time, so the extra plane is essentially free.
 
 ## Transcript
-
-Everything below is verbatim harness output.
-Reproduce: `sh build.sh && python3 tools/gen_fixture.py --out FX --rows R --cols C && ./build/mmvq_parity FX [--raw] [--bench N] [--gtt]`
 
 ### device gate
 device:  AMD Radeon Pro 5600M (RADV NAVI12)
          subgroup 64 (min 32 max 64), pin-32 for compute: yes
          VK_KHR_shader_integer_dot_product: yes; 4x8 signed accelerated: yes
 
-### 1. probe fixture (256 one-hot rows, one per element): element map + exact quantization bound
+### q4_k probe: 256 one-hot rows, one per element (x[i] = i+1)
 quantize_q8_1: 8 blocks
   quantized bytes : EXACT MATCH (0 of 256 differ)
   block scale d   : EXACT MATCH (0 blocks differ from fp16(amax/127))
   block sum       : match (0 blocks over 1e-2 - fp32 order only)
 
-mmvq_q4_k dot vs dequantized f32 reference (256 rows):
+Q4_K mmvq dot vs dequantized f32 reference (256 rows):
   aggregate relative error : 2.073e-03   (this fixture's activation-rounding floor is 2.073e-03 -> 1.000 x)
   worst row relative error : 7.812e-03
   worst row vs activation-rounding envelope : 0.9998 x (must be <= 1)
@@ -62,13 +69,27 @@ mmvq_q4_k dot vs dequantized f32 reference (256 rows):
   row 0: got 1.007812  ref 1.000000
   row 1: got 2.015625  ref 2.000000
 
-### 2. realistic 640 x 2560
+### q5_k probe: 256 one-hot rows, one per element, qh bit set
+quantize_q8_1: 8 blocks
+  quantized bytes : EXACT MATCH (0 of 256 differ)
+  block scale d   : EXACT MATCH (0 blocks differ from fp16(amax/127))
+  block sum       : match (0 blocks over 1e-2 - fp32 order only)
+
+Q5_K mmvq dot vs dequantized f32 reference (256 rows):
+  aggregate relative error : 2.073e-03   (this fixture's activation-rounding floor is 2.073e-03 -> 1.000 x)
+  worst row relative error : 7.812e-03
+  worst row vs activation-rounding envelope : 0.9998 x (must be <= 1)
+  rows past the envelope   : 0 of 256  ->  PASS
+  row 0: got 17.132812  ref 17.000000
+  row 1: got 34.265625  ref 34.000000
+
+### q4_k realistic 640 x 2560
 quantize_q8_1: 80 blocks
   quantized bytes : EXACT MATCH (0 of 2560 differ)
   block scale d   : EXACT MATCH (0 blocks differ from fp16(amax/127))
   block sum       : match (0 blocks over 1e-2 - fp32 order only)
 
-mmvq_q4_k dot vs dequantized f32 reference (640 rows):
+Q4_K mmvq dot vs dequantized f32 reference (640 rows):
   aggregate relative error : 6.903e-03   (this fixture's activation-rounding floor is 2.400e-01 -> 0.029 x)
   worst row relative error : 2.142e+00
   worst row vs activation-rounding envelope : 0.1177 x (must be <= 1)
@@ -76,8 +97,8 @@ mmvq_q4_k dot vs dequantized f32 reference (640 rows):
   row 0: got -220.888550  ref -222.271515
   row 1: got 240.637451  ref 240.232581
 
-### 3. hostile fixture (uniformly random scale bytes) 640 x 2560
-mmvq_q4_k dot vs dequantized f32 reference (640 rows):
+### q4_k hostile (uniformly random scale bytes) 640 x 2560
+Q4_K mmvq dot vs dequantized f32 reference (640 rows):
   aggregate relative error : 4.226e-03   (this fixture's activation-rounding floor is 1.907e-01 -> 0.022 x)
   worst row relative error : 1.102e+00
   worst row vs activation-rounding envelope : 0.0934 x (must be <= 1)
@@ -85,8 +106,31 @@ mmvq_q4_k dot vs dequantized f32 reference (640 rows):
   row 0: got -148.098846  ref -148.870826
   row 1: got -294.962585  ref -294.543083
 
-### 4. realistic 4096 x 4096 (9.0 MiB weights, exceeds the 4 MiB L2): weights in VRAM
-mmvq_q4_k dot vs dequantized f32 reference (4096 rows):
+### q5_k realistic 640 x 2560
+quantize_q8_1: 80 blocks
+  quantized bytes : EXACT MATCH (0 of 2560 differ)
+  block scale d   : EXACT MATCH (0 blocks differ from fp16(amax/127))
+  block sum       : match (0 blocks over 1e-2 - fp32 order only)
+
+Q5_K mmvq dot vs dequantized f32 reference (640 rows):
+  aggregate relative error : 4.977e-03   (this fixture's activation-rounding floor is 2.240e-01 -> 0.022 x)
+  worst row relative error : 4.103e+00
+  worst row vs activation-rounding envelope : 0.0982 x (must be <= 1)
+  rows past the envelope   : 0 of 640  ->  PASS
+  row 0: got 348.778259  ref 347.522560
+  row 1: got -233.928406  ref -231.854536
+
+### q5_k hostile (uniformly random scale bytes) 640 x 2560
+Q5_K mmvq dot vs dequantized f32 reference (640 rows):
+  aggregate relative error : 5.649e-03   (this fixture's activation-rounding floor is 2.038e-01 -> 0.028 x)
+  worst row relative error : 4.467e+00
+  worst row vs activation-rounding envelope : 0.1144 x (must be <= 1)
+  rows past the envelope   : 0 of 640  ->  PASS
+  row 0: got -474.618958  ref -475.169206
+  row 1: got -108.778595  ref -103.874198
+
+### q4_k realistic 4096 x 4096 (exceeds the 4 MiB L2): weights in VRAM, then in GTT
+Q4_K mmvq dot vs dequantized f32 reference (4096 rows):
   aggregate relative error : 4.614e-03   (this fixture's activation-rounding floor is 1.776e-01 -> 0.026 x)
   worst row relative error : 5.477e+01
   worst row vs activation-rounding envelope : 0.1074 x (must be <= 1)
@@ -95,18 +139,24 @@ mmvq_q4_k dot vs dequantized f32 reference (4096 rows):
   row 1: got -283.997223  ref -284.230415
 
 bandwidth (VRAM weights, 200 pairs of quantize+mmvq):
-  0.099 ms per token-step, 94.94 GB/s of weight traffic (9.000 MiB per step)
+  0.096 ms per token-step, 97.94 GB/s of weight traffic (9.000 MiB per step)
+  dispatch-only share: quantize 16 workgroups, mmvq 4096 workgroups of 128 lanes
+bandwidth (GTT / host-visible weights, 200 pairs of quantize+mmvq):
+  1.387 ms per token-step, 6.80 GB/s of weight traffic (9.000 MiB per step)
   dispatch-only share: quantize 16 workgroups, mmvq 4096 workgroups of 128 lanes
 
-### 5. identical kernel and fixture, weights in GTT (host-visible memory)
-mmvq_q4_k dot vs dequantized f32 reference (4096 rows):
-  aggregate relative error : 4.614e-03   (this fixture's activation-rounding floor is 1.776e-01 -> 0.026 x)
-  worst row relative error : 5.477e+01
-  worst row vs activation-rounding envelope : 0.1074 x (must be <= 1)
+### q5_k realistic 4096 x 4096 (exceeds the 4 MiB L2): weights in VRAM, then in GTT
+Q5_K mmvq dot vs dequantized f32 reference (4096 rows):
+  aggregate relative error : 4.842e-03   (this fixture's activation-rounding floor is 2.315e-01 -> 0.021 x)
+  worst row relative error : 6.237e+00
+  worst row vs activation-rounding envelope : 0.0940 x (must be <= 1)
   rows past the envelope   : 0 of 4096  ->  PASS
-  row 0: got -165.875092  ref -164.971926
-  row 1: got -283.997223  ref -284.230415
+  row 0: got -637.291504  ref -635.349526
+  row 1: got -502.088135  ref -502.151942
 
+bandwidth (VRAM weights, 200 pairs of quantize+mmvq):
+  0.102 ms per token-step, 113.19 GB/s of weight traffic (11.000 MiB per step)
+  dispatch-only share: quantize 16 workgroups, mmvq 4096 workgroups of 128 lanes
 bandwidth (GTT / host-visible weights, 200 pairs of quantize+mmvq):
-  1.386 ms per token-step, 6.81 GB/s of weight traffic (9.000 MiB per step)
+  1.689 ms per token-step, 6.83 GB/s of weight traffic (11.000 MiB per step)
   dispatch-only share: quantize 16 workgroups, mmvq 4096 workgroups of 128 lanes

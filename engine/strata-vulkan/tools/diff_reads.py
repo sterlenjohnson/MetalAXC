@@ -6,9 +6,10 @@ CUDA kernel, field by field.
     diff_reads.py <fixture-dir> dump.bin
 
 The shader writes one record per (row, lane) with the raw operands of its first K iteration:
-  0 d8_0  1 v0  2 v1  3 u0  4 u1  5 u2  6 u3  7 sc0  8 sc1  9 m0  10 m1
- 11 d8_1  12 dm.x  13 dm.y  14 bq8_offset  15 ql  16 scales16_0  17 scales16_1
- 18 tmp (bitcast)  19 unused
+  0 d8_0  1 vl0  2 vl1  3 u0  4 u1  5 u2  6 u3  7 sc0  8 sc1  9 m0  10 m1
+ 11 d8_1  12 dm.x  13 dm.y  14 bq8_offset  15 ql
+ 16,17 kernel-specific: Q4_K the first two scale words, Q5_K the two pre-shifted qh words
+ 18 tmp (bitcast)  19 the reduced value
 
 Raw bits are compared (uint words and float bit patterns), so a mismatch names the exact field that
 diverged instead of showing a tolerance failure.
@@ -20,8 +21,17 @@ QK, Q8K, QI, VDR, WARP, WARPS = 256, 32, 32, 2, 32, 4
 BLOCKS_PER_ITER = VDR * WARPS * WARP // QI
 DBG_STRIDE = 20
 
-FIELDS = ["d8_0", "v0", "v1", "u0", "u1", "u2", "u3", "sc0", "sc1", "m0", "m1",
-          "d8_1", "dm.d", "dm.dmin", "bq8_offset", "ql", "scales16_0", "scales16_1", "tmp_bits"]
+# ggml type id -> (name, block bytes, offsets).  Q5_K keeps Q4_K's dm and 12-byte scales and inserts a
+# 32-byte qh plane between them and qs, which is the only layout difference.
+TYPES = {
+    12: ("q4_k", 144, None),
+    13: ("q5_k", 176, 48),   # qs byte offset; qh then starts at 16
+}
+
+# Words 16 and 17 mean different things per kernel: Q4_K dumps the first two scale words (the packed
+# 6-bit scale/min words), Q5_K dumps the two pre-shifted high-bit words it ORs into the nibbles.
+FIELDS = ["d8_0", "vl0", "vl1", "u0", "u1", "u2", "u3", "sc0", "sc1", "m0", "m1",
+          "d8_1", "dm.d", "dm.dmin", "bq8_offset", "ql", "extra0", "extra1", "tmp_bits"]
 
 
 def u32(b, o):
@@ -49,18 +59,27 @@ def quantize_q8_1(x, blk):
     return d, qs
 
 
-def expected_reads(weights, ds, qs_bytes, blocks_per_row, row, tid):
+def expected_reads(weights, ds, qs_bytes, blocks_per_row, row, tid, kind):
     """The operands the CUDA kernel's first K iteration reads for this (row, lane)."""
+    name, block_bytes, qs_off = kind
     kbx = tid // (QI // VDR)
     if kbx >= blocks_per_row:
         return None
     kby = kbx * (QK // Q8K)
     kqs = VDR * (tid % (QI // VDR))
-    base = (row * blocks_per_row + kbx) * 144
+    base = (row * blocks_per_row + kbx) * block_bytes
 
     bq8_offset = 2 * ((kqs // 2) // 4)
-    ql = 4 * bq8_offset + ((kqs // 2) % 4)
-    v = [u32(weights, base + 16 + 4 * ql), u32(weights, base + 16 + 4 * ql + 16)]
+    wslot = (kqs // 2) % 4
+    ql = 4 * bq8_offset + wslot
+    qs_base = 16 if qs_off is None else qs_off
+    v = [u32(weights, base + qs_base + 16 * bq8_offset + 4 * wslot),
+         u32(weights, base + qs_base + 16 * bq8_offset + 4 * wslot + 16)]
+    extra = [0, 0]
+    if kind[0] == "q5_k":
+        # qh: 32 bytes at offset 16, one extra bit per element; the CUDA source pre-shifts the word.
+        extra = [u32(weights, base + 16 + 4 * wslot) >> bq8_offset,
+                 u32(weights, base + 16 + 4 * wslot + 16) >> bq8_offset]
 
     j, jm = bq8_offset // 2, (bq8_offset // 2) & 1
     s0 = (u32(weights, base + 4 + 4 * (jm // 2)) >> (16 * (jm % 2))) & 0xFFFF
@@ -82,21 +101,27 @@ def expected_reads(weights, ds, qs_bytes, blocks_per_row, row, tid):
         u[2 * i + 1] = struct.unpack_from("<i", qs_bytes, off + 16)[0]
 
     dmw = u32(weights, base)
+    if kind[0] == "q4_k":
+        extra = [s0, s4]
     fields = [struct.unpack("<I", struct.pack("<f", d8[0]))[0], v[0], v[1], u[0] & 0xFFFFFFFF,
               u[1] & 0xFFFFFFFF, u[2] & 0xFFFFFFFF, u[3] & 0xFFFFFFFF, sc[0], sc[1], m[0], m[1],
               struct.unpack("<I", struct.pack("<f", d8[1]))[0],
               struct.unpack("<I", struct.pack("<f", f16(dmw & 0xFFFF)))[0],
               struct.unpack("<I", struct.pack("<f", f16(dmw >> 16)))[0],
-              bq8_offset, ql, s0, s4]
+              bq8_offset, ql, extra[0], extra[1]]
     return fields
 
 
 def main():
     fx_dir, dump_path = sys.argv[1], sys.argv[2]
-    blob = open(fx_dir + "/Q4_K.bin", "rb").read()
-    _, rows, cols = struct.unpack_from("<iii", blob, 0)
+    blob = open(fx_dir + "/weights.bin", "rb").read()
+    type_id, rows, cols = struct.unpack_from("<iii", blob, 0)
+    if type_id not in TYPES:
+        print("fixture type %d is not ported" % type_id)
+        return 1
+    kind = TYPES[type_id]
     weights = blob[12:]
-    x = struct.unpack("<%df" % cols, open(fx_dir + "/Q4_K.x", "rb").read())
+    x = struct.unpack("<%df" % cols, open(fx_dir + "/act.f32", "rb").read())
     dump = open(dump_path, "rb").read()
 
     blocks_per_row = cols // QK
@@ -107,14 +132,14 @@ def main():
         ds.append(d)
         qs_bytes += bytes(q & 0xFF for q in qs)
 
-    print("fixture Q4_K %d x %d; dump %d bytes; lanes that run a first K iteration: %d"
-          % (rows, cols, len(dump), min(blocks_per_row * (QI // VDR), WARPS * WARP)))
+    print("fixture %s %d x %d; dump %d bytes; lanes that run a first K iteration: %d"
+          % (kind[0], rows, cols, len(dump), min(blocks_per_row * (QI // VDR), WARPS * WARP)))
 
     mismatched = 0
     checked = 0
     for row in range(rows):
         for tid in range(WARPS * WARP):
-            want = expected_reads(weights, ds, bytes(qs_bytes), blocks_per_row, row, tid)
+            want = expected_reads(weights, ds, bytes(qs_bytes), blocks_per_row, row, tid, kind)
             rec = (row * WARPS * WARP + tid) * DBG_STRIDE
             got = [u32(dump, (rec + k) * 4) for k in range(DBG_STRIDE)]
             if want is None:

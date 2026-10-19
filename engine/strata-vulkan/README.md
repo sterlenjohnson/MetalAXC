@@ -10,11 +10,16 @@ a bandwidth-bound box.  This directory is that port, started at the hot end.
 | Kernel | Source (UnbiasedStrata) | Shader | State |
 | --- | --- | --- | --- |
 | Q8_1 activation quantize | `src/kernels/cuda/native_mmvq.cu :: native_quantize_q8_1_kernel` | `shaders/quantize_q8_1.comp` | ported, verified |
-| Q4_K MMVQ (batch-1 GEMV) | `native_q4_k_mmvq_kernel` + `q4_q8_dot` + `q4_q8_dot_impl` | `shaders/mmvq_q4_k.comp` | ported, verified (see `RESULTS.txt`) |
+| Q4_K MMVQ (batch-1 GEMV) | `native_q4_k_mmvq_kernel` + `q4_q8_dot` + `q4_q8_dot_impl` | `shaders/mmvq_q4_k.comp` | ported, verified |
+| Q5_K MMVQ (batch-1 GEMV) | `native_q5_k_mmvq_kernel` + `q5_q8_dot` + `q5_q8_dot_impl` | `shaders/mmvq_q5_k.comp` | ported, verified |
 
-Q4_K is not a random starting point: the 35B this machine runs (`UD-Q4_K_XL`) keeps **gate and up
-projections of every expert in Q4_K**, and those are the weights the token loop reads.  Q5_K (the
-down projections, same file), Q6_K, and the IQ family follow the same shape and are next.
+(Every claim in that column is backed by `RESULTS.txt`, which is harness output, not prose.)
+
+These two are not a random starting point: the 35B this machine runs (`UD-Q4_K_XL`) keeps **gate and up
+projections of every expert in Q4_K and the down projections in Q5_K**, so this is the whole decode-time
+expert path - the weights the token loop reads, once per token.  Q6_K and the IQ family follow the same
+shape and are next; the harness takes a new type by adding one row to a table in the runner and one
+entry to the generator.
 
 ## How the port stays faithful
 
@@ -28,7 +33,8 @@ The port is a transcription, not a redesign:
 * The workgroup is CUDA's launch shape (`local_size_x = WARP = 32`, `local_size_y = WARPS = 4`), and
   `tid = WARP * threadIdx.y + threadIdx.x` reproduces CUDA's flattened thread id — every index
   expression in the shader is the CUDA one, unmodified.
-* Block layouts are byte-for-byte the engine's (`Q4KBlock` = 144 B, `Q81Block` = 36 B).
+* Block layouts are byte-for-byte the engine's (`Q4KBlock` = 144 B, `Q5KBlock` = 176 B,
+  `Q81Block` = 36 B).
 
 Two deliberate differences, neither numerical:
 
@@ -36,8 +42,9 @@ Two deliberate differences, neither numerical:
    `int8 qs[]`, and the shader packs four bytes into the int32 word the dot needs.  The word is bit
    for bit CUDA's; only the instruction count differs, and it is on the small side of the traffic.
 2. The cross-warp reduction is `subgroupAdd` instead of CUDA's shared-memory + `warp_sum`.  Same sum,
-   different floating-point order — which is why parity is a tolerance, exactly as the engine's own
-   `iq_parity.cpp` states for this dot ("a few 1e-3 relative", not bitwise).
+   different floating-point order, so the dot is checked against a computed error bound rather than
+   bitwise — the bound the engine's own `iq_parity.cpp` describes for this dot ("within the activation
+   rounding").  See the parity section below for what that bound is and why it is a real gate.
 
 ## Verified against what
 
@@ -45,11 +52,24 @@ The engine validates its MMVQ kernels against a **dequantized float reference of
 (`src/kernels/iq_parity.cpp`, fixtures from generated raw block bytes).  This port is checked the same
 way, and does not need a CUDA machine in the loop:
 
-    python3 tools/gen_fixture.py --out fixtures --rows 640 --cols 2560
+    sh tools/verify_all.sh   # every fixture shape, every ported kernel: one line and one exit code each
+    python3 tools/gen_fixture.py --out fixtures --type q4_k --rows 640 --cols 2560
     build/mmvq_parity fixtures
 
-`tools/gen_fixture.py` writes raw Q4_K block bytes, the f32 matrix those blocks dequantize to
-(a transcription of ggml's `dequantize_row_q4_K` + `get_scale_min_k4`), and the activation vector.
+`tools/gen_fixture.py` writes raw block bytes for the requested type (`--type q4_k|q5_k`), the f32
+matrix those blocks dequantize to (a transcription of ggml's `dequantize_row_q4_K` /
+`dequantize_row_q5_K` + `get_scale_min_k4`), and the activation vector, as
+`weights.bin` / `ref.f32` / `act.f32`.  Three fixture shapes are available:
+
+* default - weights whose groups are centred near zero (`m = round(mean(q) * sc)`), which is what a real
+  tensor looks like;
+* `--raw` - uniformly random scale bytes, a hostile fixture whose rows cancel almost completely;
+* `--probe` - the one-hot element map described below.
+
+The `--probe` fixture is worth running first on a new kernel.  Row `e` carries a single unit weight at
+element `e` and the activations are distinct, so the output maps, element by element, which element each
+lane/nibble/bit/scale slot actually addresses.  For Q5_K it also sets the `qh` bit, so the probe reads
+back `17*(e+1)` and the extra bit plane is verified per element rather than inferred.
 
 Pass criteria:
 
@@ -79,6 +99,11 @@ in `RESULTS.txt`.
 Both numbers matter on this target.  The research document's ceiling argument for the 5600M is about
 which memory the weights come from, so the runner reports the same kernel with the weights in each,
 plus the MiB moved per token-step, which is what a tok/s figure divides into.
+
+Measured (4096 x 4096, i.e. past the 4 MiB L2): Q4_K 97.94 GB/s in VRAM against 6.80 GB/s in GTT, and
+Q5_K 113.19 against 6.83.  The GTT figures are the research document's 6.79 GB/s ceiling, now confirmed
+with real kernel traffic instead of a copy benchmark - that is the wall, and it is not a shader
+problem.
 
 ## Build
 

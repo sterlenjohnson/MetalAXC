@@ -38,6 +38,29 @@ constexpr uint32_t kQuantThreads = 256;
 constexpr uint32_t kDbgStride = 20;      // must match DBG_STRIDE in mmvq_q4_k.comp
 constexpr uint32_t kLanesPerRow = 128;   // WARPS * WARP
 
+// One entry per ported kernel.  `type` is ggml's block type id; `block_bytes` is the size of one
+// 256-element block, which is what the weights buffer is laid out in.
+struct KernelKind {
+    const char* name;
+    const char* shader;
+    int type;
+    uint32_t block_bytes;
+};
+
+constexpr KernelKind kKinds[] = {
+    {"Q4_K", "mmvq_q4_k", 12, 144},   // d,dmin + scales(12) + qs(128)
+    {"Q5_K", "mmvq_q5_k", 13, 176},   // ... + qh(32)
+};
+
+const KernelKind* kind_for_type(int type) {
+    for (const KernelKind& k : kKinds) {
+        if (k.type == type) {
+            return &k;
+        }
+    }
+    return nullptr;
+}
+
 struct Fixture {
     int type = 0;
     int rows = 0;   // n_out
@@ -65,9 +88,9 @@ std::vector<uint8_t> read_all(const std::string& path) {
 
 Fixture load_fixture(const std::string& dir) {
     Fixture f;
-    std::vector<uint8_t> bin = read_all(dir + "/Q4_K.bin");
+    std::vector<uint8_t> bin = read_all(dir + "/weights.bin");
     if (bin.size() < 12) {
-        std::fprintf(stderr, "%s/Q4_K.bin is too short\n", dir.c_str());
+        std::fprintf(stderr, "%s/weights.bin is too short\n", dir.c_str());
         std::exit(2);
     }
     std::memcpy(&f.type, bin.data(), 4);
@@ -75,17 +98,18 @@ Fixture load_fixture(const std::string& dir) {
     std::memcpy(&f.cols, bin.data() + 8, 4);
     f.weights.assign(bin.begin() + 12, bin.end());
 
-    std::vector<uint8_t> rf = read_all(dir + "/Q4_K.f32");
+    std::vector<uint8_t> rf = read_all(dir + "/ref.f32");
     f.ref.resize((size_t) f.rows * f.cols);
     std::memcpy(f.ref.data(), rf.data(), f.ref.size() * 4);
 
-    std::vector<uint8_t> rx = read_all(dir + "/Q4_K.x");
+    std::vector<uint8_t> rx = read_all(dir + "/act.f32");
     f.x.resize((size_t) f.cols);
     std::memcpy(f.x.data(), rx.data(), f.x.size() * 4);
 
-    const size_t expect = (size_t) f.rows * (size_t) (f.cols / 256) * 144;
-    if (f.weights.size() != expect) {
-        std::fprintf(stderr, "weights are %zu bytes, expected %zu (rows=%d cols=%d)\n", f.weights.size(), expect,
+    // The block size depends on the type, so the weight-size check lives in main() where the kernel
+    // for this fixture has been selected.
+    if (f.rows <= 0 || f.cols <= 0 || f.cols % 256 != 0) {
+        std::fprintf(stderr, "fixture header is not usable: rows=%d cols=%d (cols must be a multiple of 256)\n",
                      f.rows, f.cols);
         std::exit(2);
     }
@@ -196,7 +220,7 @@ int main(int argc, char** argv) {
         }
     }
     if (dir.empty()) {
-        std::fprintf(stderr, "usage: %s <fixture-dir> [--shaders DIR] [--bench N] [--gtt] [--quiet]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <fixture-dir> [--shaders DIR] [--bench N] [--gtt] [--debug-dump FILE] [--quiet]\n", argv[0]);
         return 2;
     }
 
@@ -205,8 +229,19 @@ int main(int argc, char** argv) {
     const uint32_t n_out = (uint32_t) fx.rows;
     const uint32_t k_blocks = n_in / 32;              // Q8_1 blocks
     const size_t weight_bytes = fx.weights.size();
-    std::printf("fixture: Q4_K %u x %u, %zu weight bytes (%.2f MiB), %u Q8_1 blocks\n", n_out, n_in, weight_bytes,
-                weight_bytes / 1048576.0, k_blocks);
+    const KernelKind* kind = kind_for_type(fx.type);
+    if (!kind) {
+        std::fprintf(stderr, "fixture type %d is not ported\n", fx.type);
+        return 2;
+    }
+    const size_t expect_bytes = (size_t) n_out * (n_in / 256) * kind->block_bytes;
+    if (weight_bytes != expect_bytes) {
+        std::fprintf(stderr, "fixture says %s but carries %zu weight bytes; expected %zu for %u x %u\n",
+                     kind->name, weight_bytes, expect_bytes, n_out, n_in);
+        return 2;
+    }
+    std::printf("fixture: %s (type %d) %u x %u, %zu weight bytes (%.2f MiB), %u Q8_1 blocks\n", kind->name,
+                fx.type, n_out, n_in, weight_bytes, weight_bytes / 1048576.0, k_blocks);
 
     svk::Ctx ctx(!quiet);
     const svk::Capabilities& caps = ctx.caps();
@@ -217,7 +252,8 @@ int main(int argc, char** argv) {
                 caps.dot4x8_accelerated ? "yes" : "NO - dotPacked4x8EXT is emulated on this driver");
 
     auto quant = ctx.make_pipeline("quantize_q8_1", shader_dir + "/quantize_q8_1.spv", sizeof(uint32_t), 3, true);
-    auto mmvq = ctx.make_pipeline("mmvq_q4_k", shader_dir + "/mmvq_q4_k.spv", sizeof(uint32_t) * 3, 5, true);
+    auto mmvq = ctx.make_pipeline(kind->shader, shader_dir + "/" + kind->shader + ".spv", sizeof(uint32_t) * 3, 5,
+                                  true);
 
     // Buffers.  Weights go where the run asks: VRAM (device-local) or GTT (host-visible).
     VkBuffer b_w = gtt ? ctx.make_host_buffer(fx.weights.data(), weight_bytes)
@@ -349,7 +385,7 @@ int main(int argc, char** argv) {
     const double agg = sum_abs_ref > 0 ? sum_abs_err / sum_abs_ref : 0.0;
     const double floor_rel = sum_abs_ref > 0 ? sum_floor / sum_abs_ref : 1.0;
     const double agg_frac = floor_rel > 0 ? agg / floor_rel : (agg > 0 ? 1e9 : 0.0);
-    std::printf("\nmmvq_q4_k dot vs dequantized f32 reference (%u rows):\n", n_out);
+    std::printf("\n%s mmvq dot vs dequantized f32 reference (%u rows):\n", kind->name, n_out);
     std::printf("  aggregate relative error : %.3e   (this fixture's activation-rounding floor is %"
                 ".3e -> %.3f x)\n", agg, floor_rel, agg_frac);
     std::printf("  worst row relative error : %.3e\n", worst_rel);
@@ -399,7 +435,8 @@ int main(int argc, char** argv) {
         run_once(1);   // warm
         const double secs = run_once(bench);
         const double per = secs / bench;
-        std::printf("\nbandwidth (%s weights, %d pairs of quantize+mmvq):\n", gtt ? "GTT / host-visible" : "VRAM", bench);
+        std::printf("\nbandwidth (%s weights, %d pairs of quantize+mmvq):\n", gtt ? "GTT / host-visible" : "VRAM",
+                    bench);
         std::printf("  %.3f ms per token-step, %.2f GB/s of weight traffic (%.3f MiB per step)\n", per * 1e3,
                     (double) weight_bytes / per / 1e9, weight_bytes / 1048576.0);
         std::printf("  dispatch-only share: quantize %u workgroups, mmvq %u workgroups of 128 lanes\n",
