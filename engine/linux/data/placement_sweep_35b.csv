@@ -1,0 +1,7 @@
+ncpu_moe,rep,prefill_tok_s,decode_tok_s,edge_start_c,jct_start_c,note
+26,1,318.11,21.16,41,41,baseline; fits in VRAM (800 MiB free)
+26,2,317.22,18.96,51,52,baseline; fits in VRAM (800 MiB free)
+21,1,108.23,10.76,46,48,5 more layers' experts on the GPU; VRAM overflow
+21,2,108.82,10.71,49,50,5 more layers' experts on the GPU; VRAM overflow
+15,1,115.72,8.08,50,52,11 more layers' experts on the GPU; VRAM overflow
+15,2,113.24,8.03,49,51,11 more layers' experts on the GPU; VRAM overflow
