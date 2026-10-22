@@ -30,6 +30,10 @@ RUNS = [
     ("g4lad.128k",  126013, 40, "the fixed-cap ladder, 40 W"),
     ("g4cap30.32k", 32367, 30, "the cap sweep at 32k"),
     ("g4cap35.32k", 32367, 35, "the cap sweep at 32k"),
+    ("g4lad3.2k",   2001,  35, "the ladder, second rep (the VRAM junction is sampled)"),
+    ("g4lad3.32k",  32367, 35, "the ladder, second rep (the VRAM junction is sampled)"),
+    ("g4lad3.64k",  63094, 30, "the ladder, second rep (the VRAM junction is sampled)"),
+    ("g4lad3.128k", 126013, 30, "the ladder, second rep (the VRAM junction is sampled)"),
 ]
 
 
