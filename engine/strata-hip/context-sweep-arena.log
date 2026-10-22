@@ -1,0 +1,41 @@
+=== depth 2048 (max-context 4096) ===
+  fixed set at 4096 tokens: 2026 MiB = weights 1603 + drafter 0 (no --mtp) + KV 22 + session 99 + CUDA context 0 + reserve 300 (prefill borrows cache slots)
+strata generate: expert cache 5065 slots, 5.36 GiB of VRAM; policy is
+strata generate: prefill 2047 tokens in 8 chunks, 15408.8 ms (132.8 tok/s); experts streamed 18519 (18519 by DMA, host 157.0 ms), resident 34807; PLE 0.0 ms
+verify window            wait for rings 18.479  pool 2.751  host 0.000  commit 0.026 ms/round; CPU experts 0.71 distinct / 0.71 routed per layer
+decode                   32 tokens in 873.0 ms  ->  36.65 tok/s
+TIME 37.08 s  MAXRSS 12068412 KB
+Mem:            15Gi       2.0Gi        11Gi       106Mi       2.4Gi        13Gi
+=== depth 4096 (max-context 6144) ===
+  fixed set at 6144 tokens: 2037 MiB = weights 1603 + drafter 0 (no --mtp) + KV 33 + session 100 + CUDA context 0 + reserve 300 (prefill borrows cache slots)
+strata generate: expert cache 5052 slots, 5.34 GiB of VRAM; policy is
+strata generate: prefill 4095 tokens in 16 chunks, 43029.5 ms (95.2 tok/s); experts streamed 37778 (37778 by DMA, host 246.1 ms), resident 68457; PLE 0.0 ms
+verify window            wait for rings 29.660  pool 1.653  host 0.000  commit 0.028 ms/round; CPU experts 0.39 distinct / 0.39 routed per layer
+decode                   32 tokens in 1239.6 ms  ->  25.81 tok/s
+TIME 60.60 s  MAXRSS 12200168 KB
+Mem:            15Gi       2.1Gi        11Gi       106Mi       2.1Gi        13Gi
+=== depth 8192 (max-context 10240) ===
+  fixed set at 10240 tokens: 2061 MiB = weights 1603 + drafter 0 (no --mtp) + KV 56 + session 101 + CUDA context 0 + reserve 300 (prefill borrows cache slots)
+strata generate: expert cache 5030 slots, 5.32 GiB of VRAM; policy is
+strata generate: prefill 8191 tokens in 32 chunks, 117153.2 ms (69.9 tok/s); experts streamed 75433 (75433 by DMA, host 495.2 ms), resident 136071; PLE 0.0 ms
+verify window            wait for rings 34.574  pool 3.318  host 0.000  commit 0.027 ms/round; CPU experts 0.80 distinct / 0.80 routed per layer
+decode                   32 tokens in 1482.2 ms  ->  21.59 tok/s
+TIME 134.54 s  MAXRSS 12288216 KB
+Mem:            15Gi       2.1Gi        11Gi       106Mi       2.0Gi        13Gi
+=== depth 16384 (max-context 18432) ===
+  fixed set at 18432 tokens: 2108 MiB = weights 1603 + drafter 0 (no --mtp) + KV 101 + session 103 + CUDA context 0 + reserve 300 (prefill borrows cache slots)
+strata generate: expert cache 4988 slots, 5.28 GiB of VRAM; policy is
+strata generate: prefill 16383 tokens in 64 chunks, 243463.5 ms (67.3 tok/s); experts streamed 160452 (160452 by DMA, host 2314.4 ms), resident 269346; PLE 0.0 ms
+verify window            wait for rings 21.893  pool 27.337  host 0.001  commit 0.102 ms/round; CPU experts 1.86 distinct / 1.86 routed per layer
+decode                   32 tokens in 2083.2 ms  ->  15.36 tok/s
+TIME 265.25 s  MAXRSS 12477860 KB
+Mem:            15Gi       2.0Gi        12Gi       107Mi       1.4Gi        13Gi
+=== depth 32768 (max-context 34816) ===
+  fixed set at 34816 tokens: 2202 MiB = weights 1603 + drafter 0 (no --mtp) + KV 191 + session 107 + CUDA context 0 + reserve 300 (prefill borrows cache slots)
+strata generate: expert cache 4900 slots, 5.18 GiB of VRAM; policy is
+strata generate: prefill 32767 tokens in 128 chunks, 465226.4 ms (70.4 tok/s); experts streamed 368584 (368584 by DMA, host 9195.8 ms), resident 528590; PLE 0.0 ms
+verify window            wait for rings 26.762  pool 20.986  host 0.001  commit 0.138 ms/round; CPU experts 1.41 distinct / 1.41 routed per layer
+decode                   32 tokens in 2094.6 ms  ->  15.28 tok/s
+TIME 491.38 s  MAXRSS 12909480 KB
+Mem:            15Gi       2.0Gi        12Gi       106Mi       1.5Gi        13Gi
+SWEEP DONE

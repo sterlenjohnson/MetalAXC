@@ -1,0 +1,56 @@
+=== depth 1024 (max-context 3072) ===
+[1024]   fixed set at 3072 tokens: 2020 MiB = weights 1603 + drafter 0 (no --mtp) + KV 16 + session 99 + CUDA context 0 + reserve 300 (prefill borrows cache slots)
+[1024] strata generate: expert cache 5070 slots, 5.36 GiB of VRAM; policy is
+[1024] strata prefill timing: 1023 tokens, GPU timeline 8486 ms, wall 8495 ms, host staging 667 ms: embed+steps 55 (0.6%) hc read 35 (0.4%) gdn 1501 (17.7%) qsa proj 484 (5.7%) qsa attn 184 (2.2%) router+shared 304 (3.6%) host grouping 82 (1.0%) gather 524 (6.2%) wait copy 281 (3.3%) dequant 982 (11.6%) gemm gate/up 2323 (27.4%) gemm down 1124 (13.2%) combine 24 (0.3%) gdn conv+gates 16 (0.2%) gdn recurrence 102 (1.2%) gdn out proj 467 (5.5%)
+[1024] strata prefill timing: host: chunk setup (PLE rows, the expert stream plan) 54 ms, waiting for each chunk 0 ms, after each chunk (the draft layer, progress) 0 ms, PLE 0 ms
+[1024] strata generate: prefill 1023 tokens in 4 chunks, 8495.0 ms (120.4 tok/s); experts streamed 8063 (7537 by DMA, host 667.1 ms), resident 17456; PLE 0.0 ms
+[1024] verify window            wait for rings 16.362  pool 13.796  host 0.002  commit 0.208 ms/round; CPU experts 0.87 distinct / 0.87 routed per layer
+[1024] decode                   32 tokens in 1648.2 ms  ->  19.41 tok/s
+[1024] [1024] wall 63.26 s maxrss 11650628 KB
+=== depth 2048 (max-context 4096) ===
+[2048]   fixed set at 4096 tokens: 2026 MiB = weights 1603 + drafter 0 (no --mtp) + KV 22 + session 99 + CUDA context 0 + reserve 300 (prefill borrows cache slots)
+[2048] strata generate: expert cache 5065 slots, 5.36 GiB of VRAM; policy is
+[2048] strata prefill timing: 2047 tokens, GPU timeline 19464 ms, wall 19470 ms, host staging 908 ms: embed+steps 35 (0.2%) hc read 44 (0.2%) gdn 4028 (20.7%) qsa proj 971 (5.0%) qsa attn 665 (3.4%) router+shared 608 (3.1%) host grouping 169 (0.9%) gather 814 (4.2%) wait copy 649 (3.3%) dequant 1925 (9.9%) gemm gate/up 6165 (31.7%) gemm down 2173 (11.2%) combine 47 (0.2%) gdn conv+gates 31 (0.2%) gdn recurrence 203 (1.0%) gdn out proj 935 (4.8%)
+[2048] strata prefill timing: host: chunk setup (PLE rows, the expert stream plan) 35 ms, waiting for each chunk 0 ms, after each chunk (the draft layer, progress) 0 ms, PLE 0 ms
+[2048] strata generate: prefill 2047 tokens in 8 chunks, 19469.6 ms (105.1 tok/s); experts streamed 18519 (17395 by DMA, host 907.8 ms), resident 34807; PLE 0.0 ms
+[2048] verify window            wait for rings 17.343  pool 11.275  host 0.001  commit 0.211 ms/round; CPU experts 0.71 distinct / 0.71 routed per layer
+[2048] decode                   32 tokens in 1487.6 ms  ->  21.51 tok/s
+[2048] [2048] wall 71.32 s maxrss 11674500 KB
+=== depth 4096 (max-context 6144) ===
+[4096]   fixed set at 6144 tokens: 2037 MiB = weights 1603 + drafter 0 (no --mtp) + KV 33 + session 100 + CUDA context 0 + reserve 300 (prefill borrows cache slots)
+[4096] strata generate: expert cache 5052 slots, 5.34 GiB of VRAM; policy is
+[4096] strata prefill timing: 4095 tokens, GPU timeline 34353 ms, wall 34361 ms, host staging 1339 ms: embed+steps 46 (0.1%) hc read 78 (0.2%) gdn 5625 (16.4%) qsa proj 1939 (5.6%) qsa attn 2527 (7.4%) router+shared 1215 (3.5%) host grouping 338 (1.0%) gather 1466 (4.3%) wait copy 1350 (3.9%) dequant 3786 (11.0%) gemm gate/up 9300 (27.1%) gemm down 4246 (12.4%) combine 95 (0.3%) gdn conv+gates 63 (0.2%) gdn recurrence 407 (1.2%) gdn out proj 1872 (5.4%)
+[4096] strata prefill timing: host: chunk setup (PLE rows, the expert stream plan) 46 ms, waiting for each chunk 0 ms, after each chunk (the draft layer, progress) 0 ms, PLE 0 ms
+[4096] strata generate: prefill 4095 tokens in 16 chunks, 34360.9 ms (119.2 tok/s); experts streamed 37778 (35331 by DMA, host 1338.9 ms), resident 68457; PLE 0.0 ms
+[4096] verify window            wait for rings 19.043  pool 6.389  host 0.001  commit 0.151 ms/round; CPU experts 0.39 distinct / 0.39 routed per layer
+[4096] decode                   32 tokens in 1361.9 ms  ->  23.50 tok/s
+[4096] [4096] wall 99.70 s maxrss 11736708 KB
+=== depth 8192 (max-context 10240) ===
+[8192]   fixed set at 10240 tokens: 2061 MiB = weights 1603 + drafter 0 (no --mtp) + KV 56 + session 101 + CUDA context 0 + reserve 300 (prefill borrows cache slots)
+[8192] strata generate: expert cache 5030 slots, 5.32 GiB of VRAM; policy is
+[8192] strata prefill timing: 8191 tokens, GPU timeline 76644 ms, wall 76654 ms, host staging 2271 ms: embed+steps 46 (0.1%) hc read 146 (0.2%) gdn 11484 (15.0%) qsa proj 4176 (5.4%) qsa attn 11266 (14.7%) router+shared 2595 (3.4%) host grouping 722 (0.9%) gather 3072 (4.0%) wait copy 2653 (3.5%) dequant 7366 (9.6%) gemm gate/up 19341 (25.2%) gemm down 8770 (11.4%) combine 194 (0.3%) gdn conv+gates 126 (0.2%) gdn recurrence 836 (1.1%) gdn out proj 3851 (5.0%)
+[8192] strata prefill timing: host: chunk setup (PLE rows, the expert stream plan) 45 ms, waiting for each chunk 0 ms, after each chunk (the draft layer, progress) 0 ms, PLE 0 ms
+[8192] strata generate: prefill 8191 tokens in 32 chunks, 76653.8 ms (106.9 tok/s); experts streamed 75433 (70169 by DMA, host 2271.0 ms), resident 136071; PLE 0.0 ms
+[8192] verify window            wait for rings 18.678  pool 15.828  host 0.001  commit 0.113 ms/round; CPU experts 0.80 distinct / 0.80 routed per layer
+[8192] decode                   32 tokens in 1736.7 ms  ->  18.43 tok/s
+[8192] [8192] wall 142.62 s maxrss 11847224 KB
+REAL_SWEEP_DONE 1024 2048 4096 8192
+=== depth 16384 (max-context 18432) ===
+[16384]   fixed set at 18432 tokens: 2108 MiB = weights 1603 + drafter 0 (no --mtp) + KV 101 + session 103 + CUDA context 0 + reserve 300 (prefill borrows cache slots)
+[16384] strata generate: expert cache 4988 slots, 5.28 GiB of VRAM; policy is
+[16384] strata prefill timing: 16383 tokens, GPU timeline 189517 ms, wall 189523 ms, host staging 4189 ms: embed+steps 45 (0.0%) hc read 282 (0.1%) gdn 23639 (12.5%) qsa proj 9227 (4.9%) qsa attn 52253 (27.6%) router+shared 5553 (2.9%) host grouping 1419 (0.7%) gather 6037 (3.2%) wait copy 5756 (3.0%) dequant 15294 (8.1%) gemm gate/up 41093 (21.7%) gemm down 18556 (9.8%) combine 398 (0.2%) gdn conv+gates 256 (0.1%) gdn recurrence 1733 (0.9%) gdn out proj 7975 (4.2%)
+[16384] strata prefill timing: host: chunk setup (PLE rows, the expert stream plan) 42 ms, waiting for each chunk 0 ms, after each chunk (the draft layer, progress) 0 ms, PLE 0 ms
+[16384] strata generate: prefill 16383 tokens in 64 chunks, 189522.3 ms (86.4 tok/s); experts streamed 160452 (149599 by DMA, host 4189.1 ms), resident 269346; PLE 0.0 ms
+[16384] verify window            wait for rings 21.894  pool 29.702  host 0.002  commit 0.254 ms/round; CPU experts 1.86 distinct / 1.86 routed per layer
+[16384] decode                   32 tokens in 2433.8 ms  ->  13.15 tok/s
+[16384] [16384] wall 249.90 s maxrss 11668740 KB
+=== depth 32768 (max-context 34816) ===
+[32768]   fixed set at 34816 tokens: 2202 MiB = weights 1603 + drafter 0 (no --mtp) + KV 191 + session 107 + CUDA context 0 + reserve 300 (prefill borrows cache slots)
+[32768] strata generate: expert cache 4900 slots, 5.18 GiB of VRAM; policy is
+[32768] strata prefill timing: 32767 tokens, GPU timeline 499346 ms, wall 499352 ms, host staging 9318 ms: embed+steps 50 (0.0%) hc read 562 (0.1%) gdn 47866 (9.6%) qsa proj 19033 (3.8%) qsa attn 213779 (42.8%) router+shared 11318 (2.3%) host grouping 3062 (0.6%) gather 12299 (2.5%) wait copy 13515 (2.7%) dequant 32886 (6.6%) gemm gate/up 85420 (17.1%) gemm down 38547 (7.7%) combine 803 (0.2%) gdn conv+gates 515 (0.1%) gdn recurrence 3514 (0.7%) gdn out proj 16176 (3.2%)
+[32768] strata prefill timing: host: chunk setup (PLE rows, the expert stream plan) 44 ms, waiting for each chunk 0 ms, after each chunk (the draft layer, progress) 0 ms, PLE 0 ms
+[32768] strata generate: prefill 32767 tokens in 128 chunks, 499351.3 ms (65.6 tok/s); experts streamed 368584 (345220 by DMA, host 9318.4 ms), resident 528590; PLE 0.0 ms
+[32768] verify window            wait for rings 26.745  pool 22.415  host 0.001  commit 0.107 ms/round; CPU experts 1.41 distinct / 1.41 routed per layer
+[32768] decode                   32 tokens in 2279.7 ms  ->  14.04 tok/s
+[32768] [32768] wall 569.03 s maxrss 11485408 KB
+=== depth 65536 (max-context 67584) ===

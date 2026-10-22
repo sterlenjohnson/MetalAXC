@@ -11,6 +11,7 @@ set -e
 
 ROOT=$(cd "$(dirname "$0")" && pwd)
 SYSROOT=${SYSROOT:-$HOME/lin_work/sysroot}
+VKSHADERS=${VKSHADERS:-$HOME/llama.cpp/ggml/src/ggml-vulkan/vulkan-shaders}
 GLSLC=${GLSLC:-$SYSROOT/usr/bin/glslc}
 CXX=${CXX:-clang++}
 OUT=${OUT:-$ROOT/build}
@@ -26,13 +27,27 @@ for shader in "$ROOT"/shaders/*.comp; do
     name=$(basename "$shader" .comp)
     case "$name" in
         mmvq_*)
-            # One binary per rows-per-workgroup, plus the operand dump as its own binary so that it
-            # is compiled out of the hot path rather than predicated inside it.
             "$GLSLC" --target-env=vulkan1.2 -O "$shader" -o "$OUT/$name.spv"
             "$GLSLC" --target-env=vulkan1.2 -O -DROWS=2 "$shader" -o "$OUT/${name}_r2.spv"
             "$GLSLC" --target-env=vulkan1.2 -O -DROWS=4 "$shader" -o "$OUT/${name}_r4.spv"
             "$GLSLC" --target-env=vulkan1.2 -O -DDEBUG_DUMP=1 "$shader" -o "$OUT/${name}_dbg.spv"
             echo "  shader $name.spv + _r2, _r4, _dbg"
+            ;;
+        grouped_gu)
+            "$GLSLC" --target-env=vulkan1.2 -O -I"$VKSHADERS" -DTYPE=22 "$shader" -o "$OUT/grouped_gu_type22.spv"
+            "$GLSLC" --target-env=vulkan1.2 -O -I"$VKSHADERS" -DTYPE=21 "$shader" -o "$OUT/grouped_gu_type21.spv"
+            echo "  shader grouped_gu_type22.spv, grouped_gu_type21.spv"
+            ;;
+        grouped_down)
+            "$GLSLC" --target-env=vulkan1.2 -O -I"$VKSHADERS" -DD_TYPE=21 -DENTRIES=1 "$shader" -o "$OUT/grouped_down_type21_entries1.spv"
+            "$GLSLC" --target-env=vulkan1.2 -O -I"$VKSHADERS" -DD_TYPE=21 -DENTRIES=4 "$shader" -o "$OUT/grouped_down_type21_entries4.spv"
+            "$GLSLC" --target-env=vulkan1.2 -O -I"$VKSHADERS" -DD_TYPE=23 -DENTRIES=1 "$shader" -o "$OUT/grouped_down_type23_entries1.spv"
+            "$GLSLC" --target-env=vulkan1.2 -O -I"$VKSHADERS" -DD_TYPE=23 -DENTRIES=4 "$shader" -o "$OUT/grouped_down_type23_entries4.spv"
+            echo "  shader grouped_down_type21/23 entries1/4"
+            ;;
+        swiglu_q8_1)
+            "$GLSLC" --target-env=vulkan1.2 -O "$shader" -o "$OUT/swiglu_q8_1.spv"
+            echo "  shader swiglu_q8_1.spv"
             ;;
         *)
             "$GLSLC" --target-env=vulkan1.2 -O "$shader" -o "$OUT/$name.spv"
@@ -52,5 +67,9 @@ fi
 # shellcheck disable=SC2086
 "$CXX" -std=c++17 -O2 -Wall -Wextra -I"$SYSROOT/usr/include" "$ROOT/src/parity_mmvq.cpp" \
     -o "$OUT/mmvq_parity" $VK_LIB
-
 echo "  runner $OUT/mmvq_parity"
+
+# shellcheck disable=SC2086
+"$CXX" -std=c++17 -O2 -Wall -Wextra -I"$SYSROOT/usr/include" "$ROOT/src/grouped_parity.cpp" \
+    -o "$OUT/grouped_parity" $VK_LIB
+echo "  runner $OUT/grouped_parity"

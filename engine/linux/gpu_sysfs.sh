@@ -61,10 +61,11 @@ gpu_cool_to() {
 
 # Index to put in GGML_VK_VISIBLE_DEVICES to select the discrete AMD device; empty if unknown.
 #
-# Do NOT derive this from vulkaninfo. GGML_VK_VISIBLE_DEVICES indexes the order ggml gets from
-# vkEnumeratePhysicalDevices *inside the llama.cpp process*, and that is not vulkaninfo's order: on
-# this machine vulkaninfo lists the Radeon as GPU1 while ggml lists it as Vulkan0. Verified:
-# GGML_VK_VISIBLE_DEVICES=0 gives "0 = AMD Radeon Pro 5600M", =1 gives the Intel iGPU. Ask llama.cpp.
+# Do NOT hardcode this index and do NOT derive it from vulkaninfo: GGML_VK_VISIBLE_DEVICES indexes
+# the order ggml gets from vkEnumeratePhysicalDevices *inside the llama.cpp process*, and that order
+# is not stable across boots or driver updates. Verified 2026-10-19 (post-reboot): ggml listed
+# Vulkan0 = Intel UHD 630 and Vulkan1 = AMD Radeon Pro 5600M, so =0 selects the *iGPU*; earlier
+# boots recorded the reverse (=0 = the 5600M). Always ask the binary, never a saved recipe.
 amd_vulkan_index() {
   local bin="${LLAMA_BIN:-$LLAMA_BUILD/bin/llama-bench}"
   [ -x "$bin" ] || return 0

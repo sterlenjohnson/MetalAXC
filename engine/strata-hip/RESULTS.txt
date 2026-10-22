@@ -1,0 +1,1056 @@
+# strata-hip - the Strata engine on the Radeon Pro 5600M (gfx1011) via ROCm/HIP
+
+What this file is: the measurement record of porting Strata's engine (UnbiasedStrata, the published tree) to
+this laptop's GPU and running `Qwen3.6-35B-A3B-MTP-UD-IQ3_XXS.gguf` with it.  Every number here is one
+measurement on this machine; single runs are labelled, and the 1.5-1.7x run-to-run spread of this box applies
+unless a number was repeated.
+
+Same rules as `engine/linux/ORDER_OF_EVENTS.md`: AC power, lid open, nothing else running, one process, cool
+to about 65 C before a run.  This card turns out not to throttle at the temperatures reached here (its
+fastest decode runs were at 95 C), but the platform clamp (BD PROCHOT) and host-memory pressure do change
+the numbers; where a run is affected it is marked and not used for a conclusion.
+
+## Toolchain (nothing installed system-wide)
+
+Fedora 44's ROCm 7.1.1 packages extracted under `/tmp/rocm` (RAM-backed: it vanishes on reboot):
+
+| piece | path |
+| --- | --- |
+| clang | `/tmp/rocm/usr/lib64/rocm/llvm/bin/amdclang++` |
+| device libs | `/tmp/rocm/usr/lib64/rocm/llvm/lib/clang/20/lib/amdgcn/bitcode` |
+| hip headers | `/tmp/rocm/usr/include` |
+| libs | `/tmp/rocm/usr/lib64` |
+
+`rocminfo` reports `gfx1011`, "AMD Radeon Pro 5600M", 40 CU, `amdgcn-amd-amdhsa--gfx1011:xnack-` plus
+`gfx10-1-generic`.  There is no gfx1011 Tensile library in the packages (rocBLAS ships gfx1010 and gfx1012
+only), so the engine is compiled for **gfx1012** and run with `HSA_OVERRIDE_GFX_VERSION=10.1.2`.  A HIP
+kernel returns v=42 and a hipBLAS SGEMM returns 16.0 under the override; without it rocBLAS fails with
+`Cannot read .../TensileLibrary.dat: Illegal seek for GPU arch : gfx1011`.
+
+## Build
+
+Source tree: the published UnbiasedStrata tree (not a git checkout).  Three patches, in `patches/`:
+
+- `q2k-q3k-iq-kernels.patch` - Q2_K and Q3_K dots, dequant and format registrations in
+  `src/kernels/cuda/iq_kernels.cu` (the MTP draft block is Q2_K gate/up + Q3_K down; without this the
+  drafter pack tool refuses the file), plus `__shared__ alignas(16)` -> `__shared__ __align__(16)` at two
+  sites, which is what RDNA1's compiler accepts.
+- `q2k-q3k-mtp-packer.patch` - the same two types added to the packer's early check
+  (`tools/mtp_qwen36_pack.py`).
+- `attn-bench-harness.patch` - test-only: a timing mode for the attention harness (below).  Not needed to
+  build the engine; apply it when you want to measure an attention kernel without running a prompt.
+
+```sh
+source /tmp/rocm-env.sh
+cmake -S <tree> -B /tmp/strata-build -G Ninja \
+  -DSTRATA_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1012 \
+  -DCMAKE_HIP_COMPILER=/tmp/rocm/usr/lib64/rocm/llvm/bin/amdclang++ \
+  -DCMAKE_CXX_COMPILER=/usr/bin/g++ \
+  -DCMAKE_HIP_FLAGS=-I/tmp/rocm/usr/include -DCMAKE_CXX_FLAGS=-I/tmp/rocm/usr/include \
+  -DSTRATA_PREFILL_MMQ=ON
+ninja strata
+```
+
+`STRATA_PREFILL_MMQ` is **OFF by default**; OFF means the prompt path dequantizes every expert to FP16 and
+runs hipBLAS GEMMs (25 tok/s prefill at the best chunk).  ON compiles llama.cpp's MMQ kernels and takes the
+same prompt to 109-174 tok/s.  Build with ON; it is the single largest prefill lever found here.
+
+Run:
+
+```sh
+export HSA_OVERRIDE_GFX_VERSION=10.1.2
+LD_LIBRARY_PATH=/tmp/rocm/usr/lib64 ./strata \
+  --native /home/sterl/models/Qwen3.6-35B-A3B-MTP-UD-IQ3_XXS.gguf \
+  --pack /tmp/qwen36-pack \
+  --tokens "9419,11,1814,0,2500,513,488,30" \
+  --max-new 128 --max-context 4096 --kv q4_0 \
+  --spec 2 --suffix-draft 0 --prefill auto \
+  --expert-profile /tmp/qwen36-pack/expert-profile.bin --expert-cache auto
+```
+
+The binary takes no `generate` subcommand despite its usage text.  `--suffix-draft 0` is required for a
+clean 1-token window: the default suffix drafter raises `--spec 2` to 4 and pads the window to 4 rows even
+when nothing is drafted (`strata generate` line 1839), which cost 217 ms/round on the first run.
+Prompt token ids come from `tools/strata_tokenizer.py` (`Tokenizer.from_gguf`); `llama-tokenize` segfaults
+on this tree.
+
+Add `--mmap-experts --resident-budget-gib 8` whenever the desktop has anything open: without it the engine
+takes a 10.84 GiB anonymous arena, and with ~11 GiB free it was OOM-killed (exit 137) even on the 7-token
+prompt above.  Same command plus those two flags: prefill 0.5 s, decode 31.6 tok/s.
+
+Where the files live: this host has 16 GB of RAM and Fedora mounts `/tmp` as a 7.8 GB tmpfs, so the ROCm
+tree (2.5 GB), the build dir, the packs and the source tree were **4 GB of RAM**, most of it swapped into
+zram (which is RAM too).  They now live in `~/strata-work/` on disk, with symlinks at the old `/tmp` paths,
+so every command above still works unchanged.  A user unit (`strata-tmp-links.service`, in
+`~/.config/systemd/user/`) recreates the symlinks at login, since tmpfs is wiped at boot.  After the move:
+`/tmp` 4.0 GB -> 109 MB, swap 4.4 GB -> 640 MB, available RAM 10 -> 13 GiB.  The root half
+(`~/strata-work/reclaim.sh`) has also been run: the journal went 3.9 GB -> 187 MB (`/` free 2.3 -> 6.1 GB,
+it had been 96% full), `vm.swappiness` is 10, and docker, containerd, ollama, the abrt units and avahi are
+disabled (`systemctl enable --now <unit>` brings any of them back).  gdm, cups, ModemManager and bluetooth
+were left alone.  The effect on the engine is measured in "Arena mode vs mmap" below.
+
+## Pack
+
+`tools/iq_pack.py` on the 14.07 GB GGUF: 613 tensors, 252 native (served from the GGUF blocks), 140 exact
+BF16 conversions, 54.6 MB arena, `blk.40` (NextN) excluded.  Model geometry: 40 trunk layers (10 attention,
+30 GDN), 256 experts / 8 used, n_embd 2048, n_ff 512, gate/up IQ2_S, down IQ3_S on 37 layers and IQ4_XS on
+34/38/39.
+
+## VRAM plan (4096-token context, KV q4_0)
+
+| item | value |
+| --- | --- |
+| budget | 8150 MiB |
+| fixed set | 2026 MiB = weights 1603 + KV 22 + session 99 + reserve 300 |
+| expert slots, planned | 5652 of 10240 (55%) at 6123 MiB |
+| expert slots, runtime | 5065 (5.36 GiB) |
+| RAM tier | 5.88 GiB page-locked, 4588 experts (the full arena, 10.84 GiB, does not fit) |
+| PCIe probe | 6.8 GB/s host->device, `pcie_frac` 0.19 |
+
+CPU is AVX2 only (no AVX-512); the expert pool runs the multi-token i-quant gate/up rows.
+
+## Decode (1-token windows, no drafter)
+
+| run | tokens | wall | tok/s | window | pool | CPU experts/layer | host RAM at load |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| warm, 32 | 32 | 1078 ms | 29.68 | 15.8 ms | 5.4 ms | 1.50 | clean |
+| warm, 128 | 128 | 3785 ms | 33.82 | 19.9 ms | 3.9 ms | 1.08 | clean |
+| 128, repeat at 95 C | 128 | 3524 ms | **36.32** | 17.5 ms | 4.0 ms | 1.08 | clean |
+| 128, repeat at 95 C | 128 | 4496 ms | 28.47 | 24.0 ms | 4.2 ms | 1.08 | clean |
+| 128, arena short by 0.07 GiB | 128 | 7385 ms | 17.33 | 46.4 ms | 4.0 ms | 1.08 | **short** |
+| 128, arena short by 0.06 GiB | 64 | 20592 ms | 3.11 | 308.7 ms | 5.6 ms | 1.28 | **short** |
+
+The headline is **28-36 tok/s** (four clean 128-token runs: 33.8, 36.3, 28.5, plus the 32-token 29.7), versus
+llama.cpp's best recorded **18.1 tok/s** on this box with `-ngl 99 -ncmoe 26 -ctk q4_0 -ctv q4_0 -fa 1 -b
+512 -ub 512`, and above the 27 tok/s fast-path figure.  Decode is GPU-window bound: the verify window's
+`wait for rings` is 17-20 ms of the ~28 ms token, the CPU pool (4 ms) overlaps it, and only ~1.1 experts per
+layer miss the VRAM tier.
+
+Read the absolute, not just the ratio: on 2026-10-20, with the host clean and mmap mode swapping nothing, the
+same 7-token/128-token shape gave **20.7 / 20.5 tok/s**.  The difference from the 33.8/36.3 rows above is not
+the engine or the GPU: the CPU was pinned at its 800 MHz minimum for those runs (pool 16.5 ms instead of
+3.9 ms, while the GPU window was *shorter*, 15.6 vs 19.9 ms).  See "State swings" - check the CPU clock before
+quoting a decode number.
+
+The two slow rows are **not** heat: the repeats above ran at 95 C and were the fastest of the set, and
+`pp_dpm_sclk` reads 1145 MHz throughout.  They are host-memory pressure.  The pinned expert arena is
+10.84 GiB, and when it does not quite fit the engine prints `the expert arena needs 10.84 GiB of RAM but
+10.76 GiB is available (0.07 GiB short)` and the load runs at 1.1-1.4 GiB/s instead of 2.1; from then on the
+GPU window is 2.4x and 15x longer while every other counter (pool, CPU experts, slots) is unchanged.  Close
+everything else, or use `--mmap-experts --resident-budget-gib N` to stay under the limit, before quoting a
+decode number.
+
+Same-session A/B (one run each, 32 tokens): llama.cpp 6.5 tok/s while its GPU sat at 200-500 MHz (the BD
+PROCHOT clamp, with 26 layers' experts loading the CPU), Strata 8.5 tok/s in a run that also hit the
+short-arena warning (the pair loaded llama.cpp's 14 GB file first and left the host tight).  Neither of those
+is a clean number: the 28-36 above and the recorded 18.1 are the figures taken with the host clear, and the
+pair shows that on a loaded box the environment moves both engines more than the engine difference does.
+
+## Prefill
+
+142-token prompt, `--prefill CHUNK`.  Two builds: FP16 expert path (`STRATA_PREFILL_MMQ=OFF`, the default) and
+the MMQ path (`ON`).
+
+| chunk | FP16 chunks | FP16 wall | FP16 tok/s | MMQ wall | MMQ tok/s |
+| --- | --- | --- | --- | --- | --- |
+| 8 | 18 | 33284 ms | 4.3 | - | - |
+| 32 | 5 | 7299 ms | 19.5 | - | - |
+| 64 | 3 | 5584 ms | 25.4 | 2264 ms | 62.7 |
+| 128 | 2 | 7166 ms | 19.8 | - | - |
+| 256 | 1 | 10407 ms | 13.6 | 1299 ms | **109.3** |
+
+Phase breakdown, 142 tokens (`STRATA_PREFILL_TIMING=1`):
+
+| phase | FP16, chunk 64 | MMQ, chunk 64 | MMQ, chunk 256 |
+| --- | --- | --- | --- |
+| gemm gate/up | 2595 ms (46.5%) | 492 ms (21.8%) | 373 ms (28.9%) |
+| gdn | 1298 ms (23.2%) | 600 ms (26.6%) | 257 ms (19.9%) |
+| gemm down | 594 ms (10.6%) | 225 ms (10.0%) | 176 ms (13.6%) |
+| dequant/gather | 423 ms (7.6%) | 244 ms (10.8%) | 152 ms (11.7%) |
+| qsa proj | 200 ms (3.6%) | 201 ms (8.9%) | 83 ms (6.4%) |
+| gdn out proj | 195 ms (3.5%) | 195 ms (8.6%) | 91 ms (7.1%) |
+| router+shared | 177 ms (3.2%) | 177 ms (7.8%) | 61 ms (4.7%) |
+
+The FP16 path writes every expert out as FP16 and then multiplies; the MMQ path gathers the native blobs into
+group buffers and runs llama.cpp's int8 MMQ, which is 2.5x at chunk 64 and 8x at chunk 256.  With MMQ the
+best chunk is the largest one (256, the default `auto`), the opposite of the FP16 path's sweet spot at 64.
+
+Longer prompt, 866 tokens, chunk 256 / `auto` (repeat runs): **174.0** (4977 ms), **133.3** (6499 ms),
+**133.3** (6533 ms), **108.7** (7966 ms), 114.2 with `--mmap-experts --resident-budget-gib 8`, and one
+outlier at 67.4 (12848 ms).  Chunk 512 on the same prompt: 137.8.  llama.cpp's recorded prefill is 144.5
+tok/s, so on this prompt the two engines are at parity: **about 110-135 tok/s typical, 174 best**.
+
+The spread is not noise from the clock.  The runs that streamed 4085 distinct experts took 4.9-6.3 s; the
+runs that streamed 5790 took 6.5-8.0 s, and the outlier's time is almost all in `gemm down` (7087 ms of
+12848 vs 699 of 6271).  Routing depends on the activations, and the GPU-resident experts round differently
+from the CPU ones, so how many experts a chunk touches drifts between runs - and the down GEMM is where a
+bigger expert set costs the most.
+
+### Decode at depth
+
+Decode on the 866-token prompt with the host clear: **28.5 tok/s**, window **16.0 ms/round** - the same
+window as a 7-token prompt, so attention over ~900 KV cells is not a decode cost on this card.  An earlier
+4-token run in a pressured session gave 15.85 tok/s and 42.5 ms, which is the same host-memory effect as
+the slow rows in the decode table, not depth.  Long fills do have a TTFT cost: ~4.6 s of load plus the
+prefill above.
+
+### Context depth (real text)
+
+162k tokens of this repository's own prose, each depth a prefix of the same stream, `--max-new 32`,
+`--max-context depth + 2048`, chunk 256, `--mmap-experts --resident-budget-gib 8` (the arena mode swaps on
+this 16 GB host and produces 2-second windows).  One engine at a time.
+
+| depth | KV MiB | slots | prefill tok/s | window ms | pool ms | CPU exp/layer | decode tok/s | qsa attn |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1k | 16 | 5070 | 120.4 | 16.4 | 13.8 | 0.87 | 19.4 | 0.18 s (2.2%) |
+| 2k | 22 | 5065 | 105.1 | 17.3 | 11.3 | 0.71 | 21.5 | 0.67 s (3.4%) |
+| 4k | 33 | 5052 | 119.2 | 19.0 | 6.4 | 0.39 | 23.5 | 2.5 s (7.4%) |
+| 8k | 56 | 5030 | 106.9 | 18.7 | 15.8 | 0.80 | 18.4 | 11.3 s (14.7%) |
+| 16k | 101 | 4988 | 86.4 | 21.9 | 29.7 | 1.86 | 13.2 | 52.3 s (27.6%) |
+| 32k | 191 | 4900 | 65.6 | 26.7 | 22.4 | 1.41 | 14.0 | 213.8 s (42.8%) |
+
+No cliff in either direction, two different slopes:
+
+- **Prefill is the quadratic one.** The attention phase goes 0.18 s -> 213.8 s for 32x depth, almost exactly
+  depth^2 (x61 at 8x, x4.1 per doubling at the top), and it grows from 2% to 43% of the prompt pass while
+  everything else (experts, GDN) grows linearly.  Prefill tok/s therefore slides 120 -> 106 -> 86 -> 66;
+  extrapolating the same fit gives ~60 tok/s at 64k and ~35 at 128k.  (The 64k/128k runs were started and
+  stopped: 32k already takes 8.3 min, 128k would be about an hour of attention alone.)
+- **Decode's window is nearly flat** (16.4 -> 26.7 ms over 32x depth); the loss is the **CPU pool**.  As the
+  prompt's routing spreads over more of the 10,240 experts, the profile-based 5.28 GiB cache covers less of
+  the working set: CPU experts per layer 0.4-0.9 at <= 8k, 1.9 at 16k, and the pool goes from 6-16 ms to
+  22-30 ms per token.  Decode settles near 13-14 tok/s at 16-32k.
+
+The decode column here is not comparable with the 28-36 tok/s headline above: these runs use the
+memory-safe mmap mode (pool 6-30 ms instead of 4) and average the slow first window after a long prefill
+into 32 rounds.
+
+### Arena mode vs mmap, after the RAM reclaim (2026-10-20)
+
+The host had 4 GB of its RAM sitting in `/tmp` (tmpfs) and another 2.6 GB of zram holding it; after moving
+that to disk and vacuuming the journal the machine has 13 GiB available, `vm.swappiness=10` and no
+background services.  That made the 10.84 GiB anonymous arena fit, so this is the state in which arena mode
+can be judged.  Everything below is the same binary, same flags otherwise, one engine at a time, and pairs
+are interleaved in one session.
+
+| depth | mmap prefill | arena prefill | mmap decode | arena decode | mmap maxrss | arena maxrss |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1k | 132.5 / 133.4 | 141.1 / 140.3 | 20.98 / 20.93 | 31.97, 22.16, 13.46, 11.28, **3.41** | 14.0 GB | 12.1 GB |
+| 2k | 131.2 | 137.2 | 22.20 | 23.30 | 14.1 GB | 12.1 GB |
+| 4k | 127.7 | 133.1 | 23.89 | 25.08 | 14.2 GB | 12.1 GB |
+| 8k | 114.6 / 111.7 | 112.2 / 113.2 | 19.89 / 19.80 | 21.67 / 21.68 | 13.9-14.2 GB | 12.2 GB |
+| 16k | 91.4 | 91.3 | 13.72 | 15.15 | 14.0 GB | 12.5 GB |
+| 32k | 69.9 | 70.4 | 14.23 | 15.28 | 14.0 GB | 12.9 GB |
+
+Three things came out of this, and the first one corrects the sweep above:
+
+- **The mid-depth prefill dips in the arena sweep were state, not mode.**  That sweep, run back to back,
+  reported 95.2 tok/s at 4k, 69.9 at 8k and 67.3 at 16k; interleaved pairs give 112-113 at 8k for *both*
+  modes and 91.3-91.4 at 16k.  Arena prefill is 5-6% better at <= 4k and identical from 8k up.
+- **Decode: arena is 5-10% ahead when its arena stays resident, at every depth, but it is bimodal at short
+  context.**  At 1k the same arena command produced 31.97, 22.16, 13.46, 11.28 and 3.41 tok/s in five runs,
+  while mmap produced 20.95, 20.98, 20.93, 20.10 and 21.00 in five.  The swap counter says why: measuring
+  `pswpout` around each run, mmap swapped out 2-19 MiB and arena swapped out 48 MiB in a good run and
+  **1,259 MiB in the 3.41 tok/s run** (swap used +169 MiB).  The arena is registered `cudaHostRegister
+  PORTABLE` and that register does not stop this driver reclaiming it.  A partly-swapped arena is the 308 ms
+  window / 3.11 tok/s row in the decode table above.  It does *not* explain the 1.5x session swing below:
+  that happens in mmap mode too, with zero swap.
+- **mmap uses *more* RSS, not less** (14.0-14.2 GB vs 12.1-12.9 GB at 32k), because it page-locks a 5.5 GiB
+  resident complement on top of the weights.  The arena's problem is not its size but that it is unswappable
+  in principle yet reclaimed in practice.
+
+**So the default stays `--mmap-experts --resident-budget-gib 8`.**  Arena mode buys 5-10% decode and loses
+it all to a 6x collapse at random; it is worth using only for a single deliberate long run on an idle host.
+
+Repeating the headline shape (7-token prompt, `--max-new 128`, 4096 context) in the same session gives
+**20.67 / 20.49 tok/s in mmap** and **22.33 / 15.78 in arena**.  Those runs were taken with the CPU pinned at
+800 MHz (pool 16.5 ms, see "State swings"), so they understate both modes; what they establish is the pairing
+between modes, not the absolute.  The arena numbers in the 1k row above straddle the moment the CPU clamp
+appeared, which is why the 1k row is the noisiest one in the table.
+
+### Optimisation attempts (none of them paid)
+
+| attempt | result |
+| --- | --- |
+| `--expert-cache 5400` at 16k | clamped to the same 4988 slots - VRAM is fully committed, so "more slots" is not available |
+| `STRATA_ADAPT_NOWAIT=1` at 16k | 13.7 vs 13.2 tok/s, pool unchanged: the swaps are not on the critical path |
+| prompt-attention chunk `D1_CH` 32 -> 64 | 105.1 vs 106.9 tok/s at 8k, attention phase 11.7 vs 11.3 s: no gain, the loop is not overhead-bound |
+| `STRATA_IQ256_GATHER=1` (AVX2 gather in the pool's IQ3 grid decode) at 16k | 13.5 vs 13.2-13.7 tok/s: inside the run-to-run spread (see "state swings" below), so no effect was measured either way |
+| `--pool-workers 14` (hyperthread oversubscription) at 16k | 12.8 vs 13.2-13.7 tok/s: also inside the spread.  The reason to expect no gain stands: the pool is capped by **experts per layer**, not threads - at 16k that is 1.86, so at most two workers are busy at once |
+| lower KV quant | not available: `--kv` offers fp16 / int8 / k8v4 / q4_0 at 2.0 / 1.03 / 0.80 / 0.56 bytes per element.  q4_0 is already the floor, and at 16k the whole KV is 101 MiB (~94 slots of 10,240 experts) |
+
+Repeated 8k runs also showed the pool/window split is not stable (pool 15.8 / window 18.7 once, pool 3.6 / window 34.3 another time, same 48-54 ms per token): the GPU window absorbs time the CPU pool is late, so only the total decode rate is meaningful for A/B.
+
+### Prompt attention: what it actually costs
+
+`qsa_prompt_attn.cu`'s `dispatch()` has no HIP path except the RDNA4 WMMA kernel
+(`__gfx1200__`/`__gfx1201__`), so on gfx1012 it returns false and `prefill.cpp:2485` runs the **decode**
+attention kernel (`qsa_decode_attn_batch`) over the whole prompt, 32 queries per call.  `blockIdx.z` is the
+query, so a prompt re-reads the pooled KV once per query.
+
+Measured in isolation (`hip_prompt_attn_wmma`, built with `-DSTRATA_BUILD_TESTS=ON`, `STRATA_ATTN_BENCH=1`
+switches it to a timing-only mode; the harness times the exact call prefill.cpp makes), dense q4_0 KV,
+context 8,192, 1,024 queries: **317 ms per chunk**, i.e. ~0.4 TFLOP/s on a card with 8.7 TFLOP/s of FP32.
+That is 20 ns per (query, cell) and it is linear in cells (a 2,051-cell sparse selection takes 85 ms, a
+7,700-cell dense one 317 ms).
+
+Ablations, each one change against that 317 ms baseline in the same session:
+
+| change | time | reading |
+| --- | --- | --- |
+| none (baseline) | 317 ms | |
+| score dot products skipped (loads kept) | 124 ms | the q.k score phase is ~61% of the kernel |
+| `warp_sum` replaced by a lane-local value | 267 ms | the five-shuffle reduction is ~16% on its own |
+| V element replaced by 1.0 (load dropped, FMA kept) | 313 ms | the V global loads are under 2% - this is not a bandwidth wall |
+| value loop unrolled 2x/4x, branch-free | 318-335 ms | no gain; 4 cells costs registers |
+
+The kernel uses 66 VGPRs (no spills) at 256 threads, so ~3 blocks per CU - not an occupancy cliff.  The
+shape of the numbers (61% FMA+shuffle in the score phase, ~88% of issue slots stalled, and a flat response
+to more in-flight loads) says the fix is a kernel that stages a 64-cell K/V tile in shared memory once and
+then runs both phases out of it, with the K reuse across queries made explicit.  `fdot2` (fp16x2, 2 MAC per
+instruction) is the other half.  Neither is a flag; both are new kernels, and the harness above is the
+way to check them without touching the engine.
+
+Reproduce that harness (test-only, `attn-bench-harness.patch`):
+
+```
+cmake -DSTRATA_BUILD_TESTS=ON . && ninja hip_prompt_attn_wmma
+STRATA_ATTN_BENCH=1 HSA_OVERRIDE_GFX_VERSION=10.1.2 ./hip_prompt_attn_wmma 8192 1024 3
+# BENCH q4_0-dense ctx 8192, 1024 queries: decode kernel 317.5 ms per chunk (prompt kernel refused)
+```
+
+`fmt 3` in that harness is the engine's dense case (every cell up to the query, identity ids, identity page
+table); `fmt 2` is the same KV mode with the sparse selection the parity test uses, `fmt 1` int8.  It times
+exactly the call `prefill.cpp` makes, so a new kernel can be A/B'd in seconds, and the same binary still runs
+the original parity checks when `STRATA_ATTN_BENCH` is unset (on a non-gfx12 card that means it skips, as
+before).
+
+Chunk-count and page-table experiments ruled out the two cheap explanations: `kMaxChunks` 128 -> 16 (an 8x
+cut in partial-scratch traffic) changed nothing, and giving the harness an identity page table instead of a
+shuffled one changed nothing either.
+
+### The RDNA1 port of the q4_0 prompt attention: correct, and slower
+
+The CUDA prompt attention has no path on this card (no `mma.sync`, no `cp.async`), so a HIP port of the
+Q4_0 mode was written: `src/kernels/cuda/qsa_prompt_attn_hip.cu` (the patch is in `patches/`).  It keeps
+the CUDA kernel's shape - one block per (query, KV head), the K and V chunk staged in shared memory with
+coalesced 16-byte loads, the K row reused across the query heads, the streaming softmax - and scores with
+scalar FMAs and one 5-shuffle reduction per (cell, head), with the q4_0 codes entering exactly as int8 and
+their per-32 scale applied in FP32.
+
+**It is correct.**  The parity harness (`hip_prompt_attn_wmma`, the same binary the bench uses) passes with
+0 failures: against the FP64 reference 2.29e-05 (the old kernel 7e-06) on an output scale of 7.34, and
+against the decode kernel 2.57e-05, which is 3.3e-06 of the output scale.
+
+**And it is 1.5x slower than the kernel it replaces**: 475.6 ms per chunk against 316.4 ms for the decode
+kernel, on the dense q4_0 8192-cell / 1024-query case; 129.2 against 85.5 on the sparse case; 61.1 against
+43.6 at 1500 cells.  The port is not a candidate as written, and it is **opt-in**
+(`STRATA_HIP_PROMPT_ATTN=1`) so the engine's default is unchanged.
+
+### The same port with the tree's 12-head reduction: 0.67x becomes 0.80x
+
+The score phase is the whole cost of the kernel: with 12 heads per KV head it is 96 FMAs against **60
+shuffles** (a five-shuffle reduction per cell per head).  The tree's own PR #540 trick reduces all the heads
+in one reduce-scattered pass - 16 shuffles instead of 12 x 5 - and each head's total comes out bit for bit
+warp_sum's, because every level adds the same two operands.  Applied to the port:
+
+| | dense q4_0, 8192 cells, 1024 queries | sparse | 1500 cells |
+| --- | --- | --- | --- |
+| the decode kernel (the fallback) | 316.4 ms | 85.5 ms | 43.6 ms |
+| the port, one reduction per head | 475.6 ms (0.67x) | 129.2 ms (0.66x) | 61.1 ms (0.71x) |
+| the port, one reduction for all the heads | **413.8 ms (0.80x)** | 110.4 ms (0.80x) | 53.7 ms (0.82x) |
+
+The parity numbers are unchanged (2.29e-05 against the FP64 reference, 2.57e-05 against the decode kernel),
+as they must be if the reduction is the same sum in a different order.
+
+It is still behind the fallback, and the instruction counts say why that is the *end* of the scalar road:
+the decode kernel does the same 96 FMAs per cell per lane, so a scalar port cannot beat it on the
+arithmetic, and the shared-memory staging is a net *cost* on top - the decode kernel's "uncoalesced"
+8-byte gathers are served by the L1 (the chunk's K rows are 4.6 KB and are re-read by all 12 heads), so
+staging them in LDS adds the gather, the barrier and the LDS bank conflicts without removing a memory
+bottleneck that was not one.
+
+### The matrix path does not exist on this silicon, and that is the whole story
+
+The CUDA kernel's advantage is one `mma.sync.m16n8k16` - 2048 MACs and their reduction in a single
+instruction.  On this card that instruction has no equivalent, and the reason is architectural rather than
+a missing compiler feature:
+
+| instruction | gfx1012 |
+| --- | --- |
+| `v_mfma_f32_16x16x16_f16` | **not supported on this GPU** |
+| `v_mfma_f32_16x16x4_f32` | **not supported on this GPU** |
+| `v_mfma_f32_16x16x4_f16` | the shape exists |
+| `v_mfma_f32_4x4x4_f16` / `_f32` | the shape exists |
+| `v_mfma_f32_16x4x4_f16` / `_f32` | the shape exists |
+| `v_mfma_f32_4x4x1_f32` | the shape exists |
+
+**RDNA1 has matrix cores, but not the 16x16x16 shape** - that is RDNA2 and later.  The best this card
+offers is 16x16x4 f16, a K of 4 instead of 16, so a port would issue four times the instructions for the
+same output tile, with a different operand layout, on wave32 instructions inside a wave64 machine.
+
+That is also why the toolchain looks the way it does, and it was measured rather than assumed:
+
+- the extracted ROCm 7.1.1 tree has **no `hip_wmma.h` at all** - there is no WMMA API to call;
+- the Clang builtins for gfx10 are absent: `__builtin_amdgcn_wmma_f32_16x16x16_f16` (and its `_w32`, `_w64`
+  and `_gfx11` spellings) do not compile for gfx1012, while
+  `__builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12` compiles for gfx1201 - the tree's RDNA4 kernel's
+  builtin, and the reason that kernel is gated to gfx12;
+- the inline-asm route reaches the narrow shapes only, and the 16x16x16 one is rejected by the assembler
+  with "instruction not supported on this GPU" (a different message from the "invalid instruction" that a
+  wrong operand layout gives, so the two are distinguishable).
+
+So the ceiling for this port on this card is: the scalar path can reach parity with the fallback and no
+more, and the matrix path would buy a quarter of what the same kernel buys on RDNA4.  The honest summary is
+that **the attention port is not where this engine's time goes on this machine** - 43 percent of the 32k
+prefill is attention, so even a perfect kernel would take the prefill from 493 s to about 320 s, and the
+run still dies of heat at 45 W.  The thing that decides whether Strata does 32k is the shared cooler and the
+CPU's heat, not the arithmetic.
+
+
+The instruction counts say why, and they are the useful part of this result.  Per cell per lane the score
+phase costs 8 FMAs per head plus 5 shuffles per head, and the harness's shape has 12 heads per KV head, so
+the reduction is 60 shuffles against 96 FMAs: **the shuffles are two thirds of the score phase**.  The CUDA
+kernel does not have that problem - one `mma.sync.m16n8k16` replaces 2048 FMAs and their reduction.  The
+scalar port cannot win that contest, and the shared-memory staging does not pay for itself either: the
+decode kernel's "uncoalesced" 8-byte gathers are served by the L1 (the chunk's K rows are 4.6 KB and are
+re-read by all 12 heads), so staging them in LDS adds work - the gather, the barrier, and the LDS bank
+conflicts on the 8-byte lane reads - without removing a memory bottleneck that was not one.
+
+What would win it, in order:
+
+1. **the matrix cores.**  RDNA1 has no int8 matrix core but does have WMMA f16 (`v_mfma_f32_16x16x16_f16`)
+   and the packed dots (`v_dot2_f32_f16`, `v_dot4_f32_i8_i8`).  A WMMA port of the CUDA kernel's structure
+   would replace the 60 shuffles per cell with 16 matrix instructions.  The catch is the wave size: the
+   gfx12 WMMA kernel in this tree is wave32 and RDNA1 is wave64, so the fragment layouts do not carry over
+   and the port has to be written against `hip::wmma` on a wave64.
+2. **the multi-head reduction.**  The tree's own PR #540 trick reduces 12 heads with 16 shuffles instead of
+   12 x 5.  Applied to the score phase that is 60 shuffles -> 16 per cell, a 3.75x cut on the dominant
+   term - worth about 1.4x overall, and it is the cheap half of the answer.
+3. **double buffering** to hide the gather's latency behind the previous chunk's arithmetic.
+
+None of these is a large change, and (1) is the one that matters: until the scores are computed by
+something wider than a scalar FMA, the port cannot beat a fallback that is allowed to use the L1.
+
+### The 32k run: broken, with a profiled cap
+
+The 32k limit was a heat wall, and the wall has two parts that have to be separated, because the cap
+answers one of them and not the other.
+
+**The load phase.**  At 45 W and at 40 W the junction went 50 -> 103-104 C in 65-68 s and the watchdog
+killed the run - *during the load*, while the engine was still copying its 6.19 GiB page-locked expert cache
+with the GPU at 44-45 W and the CPU at 4.6 GHz.  The shared cooler cannot take the GPU and the host at once,
+and the junction is the sensor the watchdog watches.  **Holding the cap at 20 W until the engine reports the
+session up, then raising it, moves that load to 66-71 C.**  The cap is changed through LACT's socket
+(`/run/lactd.sock`, group-accessible - no sudo) and *confirmed*, because an unconfirmed LACT change reverts
+after five seconds to LACT's last confirmed value.
+
+**The prefill phase.**  This is where the cap turns out not to be the knob the name suggests.  At 40 W the
+junction climbs 0.42 C/s and reaches 104 C in 55 s; at 35 W it still reaches 103 C; at 45 W it reaches 103 C.
+**The junction is flat against the cap** - 103, 104, 103 C at 45, 40, 35 W - because the card is at its
+equilibrium whatever the ceiling: Strata's dense-GEMM path lands the hot spot where the cooler cannot take
+it, where llama.cpp's int8 MMQ path at the same 35 W reads 92 C.  The host's contribution is real but second
+order: one pool worker instead of the default slows the climb 2.7x (0.42 -> 0.16 C/s) without moving the
+plateau.
+
+**What moves the plateau is the cap's floor.**  At 30 W the junction settles at 97-98 C and the run finishes:
+
+```
+strata generate: prefill 32366 tokens in 4 chunks, 504490.9 ms (64.2 tok/s);
+                 experts streamed 29992 (23404 by DMA, host 475.6 ms), resident 10404
+decode                   128 tokens in 8817.0 ms  ->  14.52 tok/s
+prefill                  32366 tokens in 505325.5 ms  ->  64.05 tok/s  (time to first token 513555.2 ms)
+jct peak 99 C     rc=0
+```
+
+**So the 32k limit is broken**, and the recipe is: 20 W through the load, 30 W for the prefill and the
+decode.  What it buys is reach, not speed: at 32k Strata's 64 tok/s of prefill is 3.4x behind llama.cpp's
+220 at 35 W, and its 14.5 tok/s of decode is behind llama.cpp's 20.8.  The deep Strata run is now possible,
+and it is still the slower engine there - which is the same conclusion the A/B reached, now with a row for
+the depth that used to be impossible.
+
+The measurement also says what a *dynamic* cap in the engine would have to be, because the cap's ceiling is
+not the knob: a governor on the junction that moves the cap's **floor** (45 -> 40 -> 35 -> 30 W) and the
+pool's worker count together, with hysteresis, plus the phase profile that holds a low cap through the load.
+The cap can be written without root, through LACT's socket, so the governor needs no privileged helper of
+its own.
+
+### What the Strata work handed to llama.cpp: the SMC's own dGPU request
+
+The Strata side found that the SMC publishes a dGPU power *step* and that the daemon can
+translate a step into a cap.  The daemon on this box runs in FIXED mode (`--dgpu-cap-w 40`),
+so the SMC's request is never honoured.  The daemon logs the request at 4 Hz, which is how the
+gap shows up: during the 128k llama.cpp run the SMC held its MAXIMUM dGPU step (15 of 16) for
+137 s while the cap sat at 40 W, and the run was killed by the 100 C watchdog at 79872 of
+126013 tokens - 63% through.  **The SMC was asking for exactly the thing that would have saved
+the run.**
+
+The transfer is `engine/linux/smc_cap_follow.py`: read the SMC's step from `smc_plimit_raw`,
+map it to a cap on the daemon's own scale (16 steps over the cap's range - a 2 W grid, finer
+than the 5 W manual ladder), and write it through LACT's socket.  No root, no systemd change,
+reversible by stopping the process.
+
+The A/B at 128k, same prompt, same binary, back to back:
+
+| arm | what the cap did | outcome |
+| --- | --- | --- |
+| fixed 40 W | ignored the SMC's step 15 for 137 s | **killed at 101 C**, 79872/126013 tokens |
+| SMC-following, bounded 30-40 W | 32 cap changes, 39 -> 34 W and back | **finished**: 126013 tokens in 964.9 s at 130.60 tok/s, then 127 tokens decoded at 17.09 tok/s, junction peak 99 C |
+
+The SMC's maximum request never rose past step 9 in the second arm, because the cap relieved
+the pressure that made it.  The cost is the other end of the same trade: with the GPU's request
+met, the SMC took the heat out of the CPU instead - `cpu_step` reached 33 and the applied CPU
+ceiling fell from 4.8 to 3.0 GHz for 194 s.  That is the clamp section's mechanism arriving from
+the other direction: **on this box the SMC trades the CPU for the GPU, and which one it takes
+depends on which one is asking.**
+
+The 32k depth shows the same law with the sign reversed - the SMC never asks there (step 0
+throughout), the card runs at 37-43 W with 1067 MHz of sclk, and the two arms land within 2% of
+each other, inside the noise floor.
+
+### The expert profile: what the ranking has to match
+
+Strata's `expert-profile.bin` is a *ranking* of the 10240 (layer, expert) pairs of the 35B by
+routing frequency, and llama.cpp's fork can read it (`--moe-cache-profile`, the same STRP
+format).  The transfer is only half the story, and the measurements say what the other half is:
+
+- The shipped profile ranks **every** expert, so marking all of them hot makes the protection
+  degenerate back to the LRU.  It has to be pruned to the cache's slot count first
+  (`engine/linux/prune_expert_profile.py`), and to the layers the cache actually covers.
+- The engine counts the MTP head as a layer (`qwen35moe.nextn_predict_layers = 1`, so
+  `n_layer_all = 41` for 40 trunk layers), so a 40-layer profile is rejected by a strict
+  equality check.  The check now accepts a profile that covers fewer layers.
+- With the quota sized as the profile's share of the slots, a profile pruned to exactly the slot
+  count makes the quota EQUAL the hot count - no churn pool - and every cold request has to
+  evict a hot expert.  The hit rate then falls BELOW the plain LRU's.
+
+The sweep at 32k, 640 MiB arena, 596 slots, one rep each:
+
+| hot protection | hit rate | uploaded | decode |
+| --- | --- | --- | --- |
+| none (plain LRU) | 55.57% | 12753.84 MiB | 20.67 tok/s |
+| profile, no protection | 56.34% | 12534.43 MiB | 20.79 tok/s |
+| profile, 1/4 of the share hot | 55.29% | 12834.12 MiB | 20.51 tok/s |
+| profile, 1/3 | 54.93% | 12939.01 MiB | 20.76 tok/s |
+| profile, 1/2 | 54.16% | 13185.18 MiB | 20.76 tok/s |
+| profile, 2/3 | 51.22% | 14036.08 MiB | 20.25 tok/s |
+| profile, 3/4 | 50.46% | 14254.42 MiB | 20.43 tok/s |
+
+**Monotone downward: the more hot experts are protected, the WORSE the hit rate gets.**  The
+reason is the ranking's mismatch.  The profile says which experts a DIFFERENT trace routed to;
+the cache is filled by THIS prompt's routing; a protected expert this prompt does not want
+occupies a slot this prompt would have used.
+
+The control that settles it is a profile saved from the live workload, which is exactly what
+llama.cpp's own `--moe-cache-profile-save` writes (3869 ranked pairs for the 32k prompt, spread
+over the 26 cached layers the way the traffic actually falls):
+
+| profile | hit rate | uploaded | decode |
+| --- | --- | --- | --- |
+| none (plain LRU) | 55.57% | 12753.84 MiB | 20.67 tok/s |
+| the Strata profile (a foreign trace) | 54.16% | 13185.18 MiB | 20.36 tok/s |
+| **this workload's own profile** | **57.66%** | **12285.05 MiB** | **21.46 tok/s** |
+
+At 64k, where the LRU's hit rate is worst (49.77%), the same test:
+
+| profile | hit rate | uploaded |
+| --- | --- | --- |
+| none (plain LRU) | 49.77% | 14419.25 MiB |
+| the Strata profile (a foreign trace) | 47.75% | 15032.54 MiB |
+| **this workload's own profile** | **51.66%** | **14053.20 MiB** |
+
+The rule generalises: **the profile's value grows with the traffic, and a foreign ranking loses more as the traffic
+grows.**  The 64k LRU row reproduces the ladder's own row exactly (49.77%, 14419.25 MiB), so the arms are comparable.
+
+And at 128k, where the LRU's hit rate is 58.45%:
+
+| profile | hit rate | uploaded | prefill | decode |
+| --- | --- | --- | --- | --- |
+| none (plain LRU) | 58.45% | 11927.56 MiB | 136.43 tok/s | 18.01 tok/s |
+| the Strata profile (a foreign trace) | 55.33% | 12867.30 MiB | 135.04 tok/s | 17.59 tok/s |
+
+**But the speed does not follow the hit rate.**  Across all three depths the self profile moves the cache metrics
+deterministically and in the predicted direction, and the tok/s does not move at all:
+
+| depth | hit rate | uploaded | decode |
+| --- | --- | --- | --- |
+| 32k | 55.57% -> 57.66% (+2.09 pp) | -468 MiB (-3.7%) | 20.80 -> 21.10 tok/s (+1.4%) |
+| 64k | 49.77% -> 51.66% (+1.89 pp) | -366 MiB (-2.5%) | 18.75 -> 18.58 tok/s (-0.9%) |
+
+Every one of those is inside the noise floor.  The reason is that **the expert cache is not on the decode's critical
+path**: 12754 MiB uploaded over a 137 s run is 93 MiB/s on a 12 GB/s link, and the decode's budget is the CPU's 26
+expert layers at 2.05 ms each - about 53 ms against a 48 ms token.  The cache decides *where* the experts come from;
+the time is set by the host's expert compute.  So the profile is a real and repeatable improvement to the cache and
+a null one to the clock, and the honest way to put it is: **it makes the cache cheaper, and the cache was not what
+the decode was waiting for.**
+
+So the mechanism the profile was invented for is real and the transfer works - **as long as the
+ranking matches the live routing.**  A foreign profile is worse than no profile at all.
+
+### The card's cooling, and the 32k death
+
+Two things measured on 2026-10-21, both about why Strata dies where llama.cpp does not.
+
+**The amdgpu fan is a phantom.**  `hwmon6/fan1_input` reads 0 RPM with `fan1_max` 4950, and `pwm1` is
+writable - but the 5600M has no blower of its own.  The t2linux community says it for this exact machine:
+"your model has two fans, both are controlled by applesmc.  I think the amdgpu fan doesn't actually exist,
+it's just there because other computers have fans attached to their gpus" and "under the big copper heat pipe
+there's both the gpu and cpu, and both fans try to cool the heat pipe".  The GPU and the CPU share one
+cooler, so the card's junction is a function of the CPU's heat as well, and LACT's fan control on this
+device has nothing to control.
+
+**The 32k run dies in the load phase, and the cap does not save it.**  With the clamp cleared, at a 45 W
+cap, the junction went 50 -> 103 C in 65 s and the watchdog killed the run - during the load, while the
+engine copied 6.19 GiB of experts into its page-locked host cache with the GPU at 44-45 W and the CPU at
+4.6 GHz.  The same workload at a **40 W** cap died the same way: 104 C, 68 s in, `rc=143`.  The cap is
+therefore not Strata's lever: a power-limited chip lowers its clock rather than its temperature, and the
+shared cooler puts the CPU's heat into the GPU's junction.  What Strata's prefill does that llama.cpp's
+does not is run the CUs flat out (the MoE GEMMs have an arithmetic intensity near 1000 FLOP/byte on a
+part with 394 GB/s and 5.3 TFLOPS), which is the highest power density the card can produce.
+
+**A caution on the cap, measured on the same day.**  The 40 W run above did start at 40 W (the harness
+printed it), but later in the session the cap was found at 50 W with the daemon's drop-in still saying
+`--dgpu-cap-w 40`.  The cause is a two-writer problem with a twist: `t2-zone-power` writes
+`power1_cap` directly, and LACT (the ROCm-era GPU daemon that is also installed and running) keeps its
+own confirmed value and reverts any unconfirmed config change after five seconds - to **its** last
+confirmed value, not to whatever the kernel currently has.  So a rejected LACT call (a fan-control
+request with a malformed settings object) silently put the cap back to 50 W.  LACT's API also gives the
+no-sudo path: `set_power_cap` over `/run/lactd.sock` works from the user's group, and it must be
+**confirmed** (`confirm_pending_config`) or it reverts.  Any harness that changes the cap has to own the
+cap, not share it.
+
+### The card's capability envelope (what the 5600M is)
+
+Navi 12, 7 nm, 209 mm2 die with two HBM2 stacks: 40 CUs, wave64 RDNA1, LLVM target **gfx1011** (LLVM
+corrected the AMDGPU docs in 2025 to say so), 8 GB HBM2 on a 2048-bit bus at 1.54 Gbps = **394 GB/s**,
+5.3 TFLOPS FP32 at 1035-1145 MHz, 50 W TGP, and a `power1_cap` range of 20-50 W thanks to the KaiT2en
+amdgpu patch.
+
+The numbers that decide the engine work:
+
+- **compute : bandwidth = ~15 FLOP/byte** (a 5700 XT is ~22).  This part is bandwidth-rich and
+  compute-poor, and it wants memory-bound work - which is why llama.cpp's Vulkan MMQ path wins on both
+  speed and heat, and why the int8 path (4 MACs per instruction through the packed dot) is the
+  energy-efficient one.
+- **no overclock and no undervolt**: `pp_od_clk_voltage` is empty (`OD_RANGE:` with no levels), and
+  `power_dpm_force_performance_level` takes only `auto`.  The only clock control is the state selection
+  (sclk 0/300/1145 MHz, mclk 316/337/680/770 MHz - the last two are the HBM2 at 1.36 and 1.54 Gbps, so
+  356 and 394 GB/s).
+- **no int8 matrix core**, no `cp.async`, no `mma.sync`; WMMA f16 and the packed dots only.
+- **ROCm support is development tier**: RDNA1 is not in the released compatibility matrix, but TheRock's
+  supported-GPU list has gfx1011 as build-passing, sanity-tested and release-ready.  The community path
+  this box runs (an extracted ROCm 7.1.1 tree, compiled for gfx1012 and run with
+  `HSA_OVERRIDE_GFX_VERSION=10.1.2` because the packages ship no gfx1011 Tensile library) would be
+  replaced by a supported stack, and the override with it.
+
+### State swings: why single-run A/Bs below ~20% are not evidence
+
+The same unmodified kernel measured 317 ms at the start of this work and 319 ms again later, but a
+different build of it measured 214 ms and 193 ms in between - and re-measuring that "faster" build in the
+later, stable state gave 335 ms.  `pp_dpm_sclk` reads 1145 MHz in every one of those runs, so the clock
+counter does not show the difference and the engine's own window time does not either.  The 16k prefill
+moved 189 s -> 236 s -> 207 s across three runs of the same binary in this session.
+
+Practical rule for this machine: measure the variant and the baseline back to back, repeat each at least
+three times, and treat anything under ~20% as unresolved.  Several entries in the tables above were taken
+with one run per side and should be read that way.
+
+Two mechanical causes have since been separated out, and neither is the GPU:
+
+- **The CPU intermittently pins at its minimum clock.**  In the same boot, the same binary and flags give
+  pool 3.9 ms / window 19.9 ms / 33.8 tok/s in one stretch and pool 16.5-19.3 ms / window 15.1-15.6 ms /
+  18.7-20.4 tok/s in another.  The GPU window is *better* when the host is slow, so this is not GPU state;
+  it is the host.  Evidence that the CPU is pinned: `scaling_cur_freq` reads 800 MHz on all 16 threads with
+  8 threads pegged, an `openssl speed -evp sha256` tops out at 101 MB/s (should be 1.5-2 GB/s), SHA-256 of
+  256 MiB takes 2.78 s, and a 10^9-iteration integer loop takes 6.8 s.  Nothing is hot (cores 59-62 C, PCH
+  62 C, GPU 65-68 C), every cooling device reads 0/10, TCC offset is 5/63, `no_turbo=0`, `max_perf_pct=100`,
+  the governor is `intel_pstate`/powersave with EPP `balance_performance`, the box is on AC and the battery
+  reports Full.  On this hardware the likely source is an external PROCHOT (the EC/SMC) of the same family
+  as the GPU-side BD PROCHOT clamp already recorded for llama.cpp; it appeared mid-session after ~40 min of
+  continuous GPU sweeps and survives the GPU going idle.  It also slows the load phase (the 5.48 GiB
+  page-locked complement was at layer 8/40 after 30 s instead of ~2 s).  Before quoting any decode number,
+  check `openssl speed -evp sha256 -seconds 1`: ~100 MB/s means every pool measurement is ~5x low.
+- **Arena reclaim** is separate and measurable: `pswpout` around the run, 2-19 MiB for mmap versus up to
+  1.3 GiB for arena mode, with decode collapsing to 3.4 tok/s.  Use mmap mode and this cause disappears
+  (see "Arena mode vs mmap").
+
+Practical rule for this machine: check the CPU clock and the swap counter before measuring; measure the
+variant and the baseline back to back; repeat each at least three times; treat anything under ~20% as
+unresolved.  Absolute tok/s from different days are not comparable - quote ratios from paired runs.
+
+`tools/mtp_qwen36_pack.py` now builds the draft pack from this file's `blk.40` (Q2_K gate/up, Q3_K down),
+## MTP drafter
+
+`tools/mtp_qwen36_pack.py` now builds the draft pack from this file's `blk.40` (Q2_K gate/up, Q3_K down),
+291 MB of experts + 35 MB dense, after the kernel patch above.  With `--mtp`:
+
+| metric | value |
+| --- | --- |
+| draft acceptance | 21 of 30 (70.0%) |
+| tokens per round | 2.91 |
+| decode | 18.53 tok/s (32 tokens, 1726.7 ms) |
+| verify window | 75.1 ms/round for 4 rows (vs 19.9 ms for 1) |
+| CPU pool | 22.0 ms/round, 7.18 routed experts/layer |
+| drafting | 6.5 ms/round, 487 MiB VRAM |
+
+The drafter works, and the kernel patch is what makes it load.  On this card it is a **net loss**: a 4-row
+window costs 3.8x a 1-row window (75.1 vs 19.9 ms), so 2.91 accepted tokens per round is below the 4 rows
+paid for.  The window cost is row-linear because the per-row work (dense, attention, GDN) is not
+weight-read-bound at these sizes, and the 4-row expert footprint pushes more experts to the CPU pool (7.18
+vs 1.08 routed per layer).  Speculation would need >75% acceptance or a sublinear window to pay here.
+
+## The SMC power-limit steps and the dGPU cap
+
+The 800 MHz pin is the Mac SMC running out of its shared heatpipe/power budget and asking the OS for
+staged power reductions.  `t2smc` exposes that request (`smc_plimit_raw`: CPU, iGPU, memory and idle
+step bytes plus a dGPU byte) and `t2-zone-power.py` applies it to `scaling_max_freq`, `power1_max`, the
+memory clock and the amdgpu `power1_cap`.  The amdgpu side needs KAIT2EN patch 0009, which gives Apple
+Navi boards the 40 % floor macOS uses: the cap range becomes 20-50 W instead of 50-50 W.
+
+Two boot-path traps cost a reboot each:
+
+- the initramfs carried its own **stock** amdgpu, and udev loaded it before the root filesystem's
+  `updates/` overlay was visible, so `power1_cap` stayed 50..50.  `modinfo -n` shows the file that
+  would load, not the one running; the module build-id is the test.  `proper-fix.sh fix-boot` keeps
+  amdgpu out of the initramfs (`omit_drivers`) and `pin-amdgpu` puts the patched build at the
+  kernel-tree path as well.
+- `/etc/modules-load.d/t2-modules.conf` names `applesmc` explicitly, and an explicit name bypasses the
+  modprobe blacklist, so applesmc loaded beside t2smc.
+
+What the SMC actually asks for (1 Hz sampling, cap range live, daemon logging every 250 ms):
+
+| load | first request | dGPU steps | CPU steps |
+| --- | --- | --- | --- |
+| 8k, 2 min | 45-60 s | 0 -> 15 in 4 s, held | none |
+| 16k, 4.5 min | 44 s | 0 -> 15 in 4 s, held | 1..12 from 231 s |
+
+The CPU bytes only move when the dGPU request goes unfulfilled for about three minutes: the SMC cuts
+the GPU first and, when the freed budget does not come back, starts taking the CPU down 100 MHz at a
+time.  That is the beginning of the 800 MHz pin.  With the cap following the dGPU request, the CPU
+steps never appeared.
+
+8k pair, same prompt (`ORDER_OF_EVENTS.md` prefix, 2.29 experts/layer):
+
+| | cap 50 W (daemon off) | cap follows SMC |
+| --- | --- | --- |
+| prefill | 92.60 tok/s | 99.65 tok/s |
+| decode | 22.22 tok/s | 18.54 tok/s |
+| window / pool | 21.7 / 9.3 ms | 29.8 / 8.5 ms |
+| GPU junction max | 105 C | 102 C |
+| battery assist | 42 % of samples | 53 % of samples |
+
+16k baseline (daemon off): prefill 67.54 tok/s, decode 19.66 tok/s, junction 106 C, core 99 C, the SMC
+at dgpu 15 with the CPU steps climbing to 12 when the run ended.  A second uncapped run repeated the
+escalation (CPU 1..6) and decoded at 14.59 tok/s with the pool at 24.5 ms, showing how much the CPU
+state alone moves that number.
+
+16k with the cap following (daemon on): prefill 56.55 tok/s, decode 14.26 tok/s, window 51.7 ms, pool
+5.8 ms, junction 102 C, core 97 C, battery assist 12 %.  The SMC settled at dgpu 10-11 (28-30 W) and
+**never asked for a CPU step**.  So the dGPU cut prevents the escalation, but it also slows the
+attention window (32 -> 52 ms) enough to cancel the gain: for this GPU-bound workload the CPU half of
+the budget is the cheaper place to give the SMC its 20 W.
+
+16k with the dGPU left at 50 W and only the CPU steps applied (`cpu` mode, daemon --no-dgpu): prefill
+66.39 tok/s, decode 20.36 tok/s, window 31.8 ms, pool 6.2 ms, junction 105 C, core 99 C, battery
+assist 17 %.  The SMC still asked for 1..19 CPU steps and the daemon applied them (CPU 4.8 -> 2.9 GHz),
+so the escalation is not fully satisfied by the CPU alone, but decode is the best of the three because
+the GPU window stays at 32 ms.  This is the configuration to beat.
+
+So the GPU power dominates the window: at 50 W the window is 32 ms, at 30 W it is 52 ms, while the pool
+is a much smaller term (6-9 ms).  The SMC's model (cut the GPU, keep the CPU fast) is the wrong trade
+for this GPU-bound workload — the CPU half is the cheap place to give the 20 W.
+
+16k with a 3.5 GHz CPU floor under `cpu` mode (`--cpu-floor-mhz 3500`): prefill 65.30 tok/s, decode
+18.70 tok/s, window 36.8 ms, pool 5.6 ms, junction 105 C, core 97 C, battery assist 17 %.  The floor
+held (the daemon refused to go below 3.5 GHz even as the SMC asked for step 33), so the 800 MHz pin is
+avoided, but keeping the CPU at 3.5 GHz added heat and slowed the GPU window from 31.8 to 36.8 ms.
+
+So the GPU power dominates the window: at 50 W the window is 32 ms, at 30 W it is 52 ms, while the pool
+is a much smaller term (6-9 ms).  The SMC's model (cut the GPU, keep the CPU fast) is the wrong trade
+for this GPU-bound workload — the CPU half is the cheap place to give the 20 W.
+
+But the SMC's CPU cuts are themselves a cooling mechanism for the shared heatpipe: when the CPU is
+allowed to fall (2.9 GHz) the GPU junction stays at 105 C and the window is 31.8 ms; when the CPU is
+floored at 3.5 GHz the extra CPU heat pushes the junction to 105 C and the window to 36.8 ms.  So a
+lower floor (about 3.0 GHz) should keep the window near 32 ms while still preventing the 800 MHz pin.
+
+16k with a 3.0 GHz CPU floor under `cpu` mode (`--cpu-floor-mhz 3000`, no idle injection): prefill
+66.72 tok/s, decode 21.83 tok/s, window 28.05 ms, pool 6.55 ms, junction 105 C, core 96 C, battery
+assist 17 %.  The SMC asked for 1..25 CPU steps and the daemon clamped at 3.0 GHz, so the 800 MHz pin is
+avoided.  Decode improved over the unfloored `cpu` run because the 3.0 GHz CPU gave the GPU more
+thermal headroom (window 28.05 vs 31.84 ms).  This was the best decode until the 45 W test.
+
+16k with a 45 W dGPU floor under `cpu` mode (`--cpu-floor-mhz 3000 --dgpu-floor-w 45`, no idle): prefill
+67.21 tok/s, decode 22.63 tok/s, window 27.19 ms, pool 6.02 ms, junction 105 C, core 98 C, battery
+assist 16 %.  The 5 W trim did not hurt throughput (prefill 67.21 vs 66.72) and the window improved
+slightly (27.19 vs 28.05 ms); the SMC still escalated the CPU (1..38) but the 3.0 GHz floor held.
+This is the best configuration measured.
+
+So the GPU power dominates the window: at 45 W the window is 27 ms, at 50 W it is 28-32 ms, at 30 W it
+is 52 ms, while the pool is a much smaller term (6-9 ms).  The SMC's model (cut the GPU, keep the CPU
+fast) is the wrong trade for this GPU-bound workload — the CPU half is the cheap place to give the 20 W.
+
+But the SMC's CPU cuts are themselves a cooling mechanism for the shared heatpipe: when the CPU is
+allowed to fall (2.9 GHz) the GPU junction stays at 105 C and the window is 31.8 ms; when the CPU is
+floored at 3.5 GHz the extra CPU heat pushes the junction to 105 C and the window to 36.8 ms.  A 3.0
+GHz floor keeps the window near 27-28 ms while preventing the 800 MHz pin, and a 45 W GPU floor on top
+shaves another 1 ms off.
+
+16k with a 40 W dGPU floor under `cpu` mode (`--cpu-floor-mhz 3000 --dgpu-floor-w 40`, no idle): prefill
+77.47 tok/s, decode 14.87 tok/s, window 22.55 ms, pool 23.09 ms, junction 106 C, core 96 C, battery
+assist 13 %.  The 10 W trim made prefill 15 % faster (the GPU is thermally stable at 40 W) but the CPU
+was PROCHOT-pinned to 800 MHz for the last ~30 s of the run (spin 1.36 s, pool 23 ms), so decode
+collapsed.  The 40 W GPU freed heat for the CPU in principle, but the shared heatpipe still saturated
+and the SMC clamped the CPU.
+
+So the sweet spot is 45 W: at 40 W the GPU window is 22.5 ms but the CPU is pinned to 800 MHz and
+decode is 14.87; at 45 W the window is 27.2 ms, the CPU stays at 3.0 GHz and decode is 22.63; at 50 W
+the window is 28.1 ms and decode is 21.83.  The 5 W cut (50 -> 45) is the only trim that helps both
+prefill and decode without triggering the pin.
+
+16k with the CPU capped at 2.5 GHz and the GPU left at 50 W (`--cpu-cap-mhz 2500`, `--no-dgpu`, no idle):
+prefill 86.51 tok/s, decode 15.41 tok/s, window 22.41 ms, pool 21.17 ms, junction 106 C, core 97 C,
+battery assist 17 %.  The CPU was PROCHOT-pinned to 800 MHz (spin 1.36 s) despite the 2.5 GHz cap,
+because the SMC's dGPU steps were ignored: with the GPU at 50 W the SMC escalated to hardware PROCHOT
+regardless of the CPU cap.  Capping the CPU does not prevent the pin; the SMC must be satisfied via the
+dGPU.
+
+So the GPU power dominates the window: at 45 W the window is 27 ms (step-following) or 22 ms (fixed
+ceiling, PROCHOT'd), at 50 W it is 28-32 ms, at 30 W it is 52 ms, while the pool is a much smaller
+term (6-9 ms).  The SMC's model (cut the GPU, keep the CPU fast) is the wrong trade for this
+GPU-bound workload — the CPU half is the cheap place to give the 20 W.
+
+But the SMC's CPU cuts are themselves a cooling mechanism for the shared heatpipe: when the CPU is
+allowed to fall (2.9 GHz) the GPU junction stays at 105 C and the window is 31.8 ms; when the CPU is
+floored at 3.5 GHz the extra CPU heat pushes the junction to 106 C and the window to 22.4 ms (and
+PROCHOTs).  A 3.0 GHz floor keeps the window near 27-28 ms while preventing the 800 MHz pin, and a
+45 W GPU floor on top shaves another 1 ms off.
+
+The SMC must be followed, not ignored: a fixed 45 W ceiling (ignoring steps) gives the fastest prefill
+(87.44) but PROCHOTs the CPU; following the SMC's steps with a 45 W floor gives 22.63 decode with no
+pin.  The step-following is the mechanism by which the SMC is satisfied; ignoring it causes the
+hardware clamp.
+
+Capping the CPU instead of the GPU does not work either: the SMC PROCHOTs the CPU regardless of the
+CPU cap, because the GPU is still at 50 W and the SMC's zone model is unsatisfied.  The GPU must give
+the 5 W.
+
+16k with a 40 W ceiling and a 2.5 GHz CPU cap (`--cpu-cap-mhz 2500 --dgpu-cap-w 40`, no idle): prefill
+86.15 tok/s, decode 15.03 tok/s, window 22.56 ms, pool 22.47 ms, junction 104 C, core 82 C, battery
+assist 0 %.  The 2.5 GHz CPU cap did not prevent PROCHOT: the GPU junction hit 104 C and the CPU was
+pinned to 800 MHz (spin 1.37 s).  No battery assist (total draw 63 W, under the 90 W adapter), but the
+GPU junction was still hot enough to trigger the clamp.  Capping the CPU does not help when the GPU
+junction is the trigger.
+
+So the GPU junction temperature is the PROCHOT trigger, not the CPU or the power budget: at 45 W the
+junction is 105 C (no PROCHOT), at 40 W it is 104-106 C (PROCHOT).  The GPU clocks higher at lower
+power (more compute per watt), keeping the junction just as hot or hotter.  The 5 W between 40 and 45
+is where the SMC's threshold sits.
+
+The SMC must be followed, not ignored: a fixed 45 W ceiling (ignoring steps) gives the fastest prefill
+(87.44) but PROCHOTs the CPU; following the SMC's steps with a 45 W floor gives 22.63 decode with no
+pin.  The step-following is the mechanism by which the SMC is satisfied; ignoring it causes the
+hardware clamp.
+
+Capping the CPU instead of the GPU does not work either: the SMC PROCHOTs the CPU regardless of the
+CPU cap, because the GPU is still at 50 W (or 40 W) and the SMC's zone model is unsatisfied.  The GPU
+must give the 5 W, and the SMC's steps must be followed.
+
+## A/B against llama.cpp Vulkan, same caps (2026-10-20)
+
+The comparison the sections above could not make: both engines, same GPU, same caps, same prompt, same
+run rules.  The caps are the ones this box sat under all day - the daemon in
+`--cpu-cap-mhz 2500 --dgpu-cap-w 35` mode, RAPL PL1 20 W / PL2 25 W (both measured as not binding:
+halving them changed neither throughput nor temperature), AC, lid open, one process, cooled to edge
+<= 65 C **and** junction <= 68 C before each run.  Cooling on the edge alone is not enough: it leaves
+the junction 10-15 C hot, and the thermal numbers then compare start states, not engines.
+
+llama.cpp is `~/llama.cpp-ctx/build/bin/llama-completion`, sha `e43a51bb4090`; Strata is
+`~/strata-work/strata-build/strata` with `HSA_OVERRIDE_GFX_VERSION=10.1.2`.  The prompt is the same
+2001 tokens on both sides: `p2000.txt` tokenized with Strata's own tokenizer (round trip verified),
+fed to llama.cpp as the text file and to Strata as `--tokens-file`.  `-n 128`, ctx 131072, `--kv q4_0`,
+no drafter on either side (Strata `--spec 2 --suffix-draft 0` is a 1-row window).
+
+**First, the mistake this section originally recorded.**  The first A/B compared Strata against
+llama.cpp in its `-ub 256 --moe-cache-mib 1152` configuration and concluded that Strata was 24% faster
+on prefill.  That was wrong: it was Strata's best against llama.cpp's *worst* of the two recorded
+configurations.  llama.cpp's own best (`-ub 512 --moe-cache-mib 1024`, the `cl.ub.q4.m1024.u512` row
+in `engine/linux/data/arena_ab_v4.csv`) was not in the comparison.  With both sides at their best the
+result is a draw with a heat difference, not a backend difference.
+
+Same caps, 2k prompt, 128k ctx, 128 new tokens, `-n 128`, `--kv q4_0`, no drafter:
+
+| | prefill | decode | junction peak | VRAM mem peak |
+| --- | --- | --- | --- | --- |
+| llama.cpp `-ub 256`, arena 1152 | 165.3 tok/s | 26.60 tok/s | 79 C | 69 C |
+| llama.cpp `-ub 512`, arena 1024 | **248.8 tok/s** | 24.24 tok/s | 78 C | 69 C |
+| Strata HIP | 226.7 tok/s | **29.86 tok/s** | 89 C | 75 C |
+
+(These are the `gpu45c35` caps: dGPU 45 W floor / 50 W cap, CPU 3.5 GHz floor, the SMC's steps
+followed, both fans at max.  The earlier 35 W / 2.5 GHz rows: Strata 186.6 prefill and 25.86 decode,
+llama.cpp `-ub 256` 150.2 and 22.5.)
+
+### The same A/B at 45 W with BD PROCHOT cleared
+
+`ceil45` (dGPU 45 W fixed cap, CPU 3.0 GHz floor, fans max) with `MSR_POWER_CTL` bit 0 cleared (see
+the clamp section below), 2k prompt, 128k ctx, 1 rep each:
+
+| | prefill | decode | junction peak | VRAM mem peak |
+| --- | --- | --- | --- | --- |
+| llama.cpp `-ub 512`, arena 1024 | 244.5 tok/s | 25.52 tok/s | 82 C | 73 C |
+| llama.cpp `-ub 1024`, arena 640 | **259.0 tok/s** | 21.48 tok/s | 101 C | 73 C |
+| Strata HIP | 240.2 tok/s | **31.69 tok/s** | 94 C | 79 C |
+
+Strata's decode goes 25.86 -> 31.69 tok/s against the 35 W / 2.5 GHz-CPU rows: its decode is CPU-bound
+in the host expert pool, so the CPU clock is what it needs, and the clamp was the thing capping the
+CPU.  Its cost is 12 C of junction.  llama.cpp's decode is GPU-bound, so the CPU clock barely moves
+it (25.2-25.5 either way) - but its *prefill* moves a lot, and the price of the big ubatch is
+temperature: `-ub 1024` does 6% more prefill than `-ub 512` and runs 19 C hotter.
+
+**There is no backend winner here, and the reason is the power cap, not the API.**  The two engines
+reach the same wall from opposite directions: Strata's dense-GEMM path pins the card at the cap and
+downclocks (72% of samples at the cap and ~830 MHz sclk in its 32k prefill), llama.cpp's kernels sit
+at ~1040 MHz and take the cap in bursts but ask for 37-53 W at `-ub 512`.  Strata ends up hottest
+(89-92 C junction) and llama.cpp coolest (78-79 C), and the fastest configuration of each is
+different.  The wall is watts -> junction; which engine wins at a given cap is a placement-policy
+question (Strata keeps 4389 experts resident in VRAM plus a 6.19 GiB RAM tier, llama.cpp runs 26
+layers' experts on the CPU behind a 68-72% host cache).
+
+llama.cpp's flash attention is the one place Vulkan is unambiguously ahead: at 32k it prefills at
+127.4 tok/s, while Strata's scalar QSA attention is O(n^2) and its 32k prefill could not be finished
+at the 35 W cap (see below).
+
+### The 35 W regime (dGPU fixed cap, CPU capped 2.5 GHz, SMC's steps ignored)
+
+| 2k prompt, 128k ctx | llama.cpp Vulkan | Strata HIP |
+| --- | --- | --- |
+| prefill | 149.5-152.0 tok/s (mean 150.2, n=7) | 166-195 tok/s (mean 186.6, n=6) |
+| decode | 21.5-23.6 tok/s (mean 22.5, n=7) | 25.58-26.01 tok/s (mean 25.86, n=6) |
+| TTFT (load + prefill + first token) | 28.6 s | 20.4 s |
+| GPU junction peak | 79-81 C | 80-85 C |
+| GPU sclk under the cap | ~1100 MHz | ~730 MHz |
+
+Here Strata did lead, by 15% on decode and 24% on prefill - but against llama.cpp's `-ub 256`
+configuration.  Both engines sit at the cap, and the gap is the MoE placement, not the backend.
+
+Depth, 32k prompt (32367 tokens), ctx 131072:
+
+| | llama.cpp | Strata |
+| --- | --- | --- |
+| prefill | 127.37 tok/s (254 s) | not measured - see below |
+| decode | 20.90 tok/s | - |
+| GPU junction peak | 90 C | 92 C, stopped |
+
+llama.cpp's flash attention survives depth: prefill -15%, decode -7% against its own 2k numbers.
+Strata's scalar QSA attention is O(n^2), and its sustained prefill **plateaus the junction at 92 C
+under the 35 W cap**; a watchdog killed the run there (junction crit 105 C, memory 94 C).  Same wall
+as the 45-50 W rows above, reached earlier.  The junction is a function of how long the card sits at
+the cap: a 10 s prefill (2k prompt) peaks at 80-85 C, an 8 min one (32k) reaches the 92 C plateau.
+
+The 128k context allocation is free for both engines at 2k depth:
+
+| 2k prompt, ctx 4096 | llama.cpp | Strata |
+| --- | --- | --- |
+| prefill | 148.65 tok/s | 183.7 tok/s |
+| decode | 22.22 tok/s | 25.68 tok/s |
+| expert slots | 1152 MiB host cache | 5065 VRAM slots (vs 4389 at 128k) |
+
+Strata gives up 676 of its 5065 expert slots to the 128k KV (720 MiB instead of 22 MiB) and loses
+nothing: the adaptive tier's swaps (1311 experts moved every 4 rounds) cover it.  llama.cpp's host
+cache is a fixed 1152 MiB either way.
+
+## The SMC's clamp is a hardware assertion, and MSR 0x1FC bit 0 is the switch
+
+The 800 MHz pin in the rows above is not the daemon giving in: the daemon was holding a CPU *floor*
+of 3.0 GHz and the CPU still fell to 800 MHz, and no software floor can be overridden by software.
+So it is a hardware PROCHOT assertion from outside the CPU, and on this platform the switch for that
+is `MSR_POWER_CTL` (0x1FC) bit 0 - the BD PROCHOT enable bit, the same bit ThrottleStop's "BD
+PROCHOT" checkbox toggles.  This machine reads `0x1FC = 0x6c005d` (bit 0 set, so the CPU still
+obeys the SMC).
+
+### What clearing it measured (2026-10-21)
+
+The tool is `/tmp/opencode/prochot.py` (`status` / `off` / `on` / `watch`): per-CPU, volatile, it saves
+the original value and restores it byte-for-byte, and it re-reads after the write to catch an EC
+that re-asserts the bit.
+
+- `off` wrote all 16 CPUs and **all 16 read back as desired after 1 s**; the baseline `0x6c005d` is
+  saved per CPU.  A 90-minute `watch` found `0x1FC = 0x6c005c` on **every** sample - the EC did not
+  re-assert it once.  (The upstream writeups warn that some ECs rewrite the bit within milliseconds;
+  this one does not.)
+- With the bit cleared, the CPU held **4.0-4.5 GHz** through a 32k Strata prefill with the GPU
+  junction at **99 C** and the CPU package at 76-80 C, where the record's 16k runs had it at 800 MHz.
+  Decode-phase clock distribution: median 3795 MHz, max 4553, 1 of 8 samples at 800.
+- `0x64F` during the same runs shows only the CPU's **own** reasons - `turbo-limit`, `PL6`, `PL1` -
+  and `0x19C` has the thermal-status log bit set with the monitor count moving.  The external
+  assertion is gone; the CPU's internal thermal monitor and PL1 remain, and they should.
+- That is what makes a **fixed** dGPU cap safe here: "ignore the SMC's steps" was the pattern that
+  caused the pin in the 40 W rows above, and with bit 0 clear the SMC can no longer slam the CPU to
+  800 MHz for objecting to our cap.
+
+**What the clamp costs, measured (A/B, same prompt, same cap, only bit 0 differs):**
+
+| run | clamp | prefill | decode | CPU MHz while busy | junction |
+| --- | --- | --- | --- | --- | --- |
+| llama.cpp 32k, 45 W | off | 259.0 tok/s | **21.48** tok/s | median 3795, last 4437 | 101 C |
+| llama.cpp 32k, 45 W | on | 262.4 tok/s | **20.33** tok/s | median 2124, **last 800**, 30/102 samples under 1000 MHz | 97 C |
+| Strata 2k, 45 W | off | 240.2 tok/s | 31.69 tok/s | - | 94 C |
+| Strata 2k, 45 W | on | 200.4 tok/s | 31.57 tok/s | median 4100, none under 2000 | 88 C |
+
+The clamp is **conditional**: it only fires when the shared pipe saturates.  In the llama.cpp 32k case
+the pipe did (97-101 C) and the CPU ended the run at the 800 MHz hardware minimum, costing 5.4% of the
+decode while the GPU-bound prefill did not care.  In the Strata 2k case the pipe never got there
+(88-94 C), the SMC never asserted, and the clamp was worth nothing.  The lower junction in the
+clamped llama.cpp run is the clamp working as intended: the throttled CPU put less heat into the
+pipe.  Strata's 32k at 45 W is not measurable either way - it dies of heat (103 C) before its decode,
+with the clamp on or off.
+
+What the research says about using it:
+
+- The t2linux wiki links it directly as "Disable thermal throttling (better performance but higher
+  temperatures)": https://github.com/yyearth/turnoff-BD-PROCHOT - `rdmsr 0x1FC`, clear bit 0 with a
+  mask, `wrmsr` it back.
+- The robust form (read, mask, write, **verify**, and re-apply after every resume) is
+  https://github.com/fralapo/Disable-BD-PROCHOT-on-LINUX - two systemd oneshots over one worker
+  script, because some ECs rewrite the bit within milliseconds.
+- https://github.com/erpalma/throttled is the same idea taken further: a resident daemon that
+  re-applies PL1/PL2/temperature-target in MSR *and* MCHBAR, with experimental BD PROCHOT controls.
+  It also documents the second, independent throttle path on modern platforms: a firmware power
+  limit applied through MCHBAR with Intel DPTF and `thermald`, which clearing 0x1FC does not touch.
+  `thermald` is active on this box.
+- Caveat from all of them: this removes one layer of thermal defence.  The CPU's own internal trip
+  (TjMax 100 C, still in force) survives; what goes away is the SMC's "the shared heatpipe is
+  saturated" signal.  Kernel lockdown does not block it here (`/sys/kernel/security/lockdown` is
+  `[none]`).
+
+The tool is `/tmp/opencode/prochot.py` (`status` / `off` / `on` / `watch`).  It is per-CPU, volatile,
+saves the original value and restores it byte-for-byte, and re-reads after the write to catch an EC
+that re-asserts the bit.
+
+## Open items
+
+- **The high-context ceiling is the scalar attention kernel.**  Prefill is depth^2 in `qsa attn` (43% of the
+  pass at 32k), and HIP cannot use the file's MMA kernel: `qsa_prompt_attn.cu` sets `STRATA_PA_SM80 0` under
+  `__HIPCC__`, and RDNA1 has no matrix cores anyway.  A gfx10 blocked/`fdot2` attention kernel is the one
+  change that would move 32k+ prefill; chunk size, KV quant and NOWAIT were all checked and are flat.
+- **The 16-32k decode ceiling is the CPU pool** (22-30 ms/token computing 1.4-1.9 experts per layer at
+  13 GB/s).  More VRAM slots are not available (the 16k request clamped to the same 4988), so the levers are
+  the pool's i-quant GEMV and the cache policy (the profile is static, ranked by frequency, no eviction).
+- Prefill with MMQ is at parity with llama.cpp on short prompts (110-135 typical, 174 best, vs 144.5).  The
+  variance is the down GEMM reacting to how many experts a chunk streams (4085 vs 5790 in these runs).
+- Q2_K/Q3_K expert pairs are in the generic per-entry kernel; the gfx906 fast paths (fused/LDS) do not
+  cover them, and a Split specialization would be the next step if the drafter were kept.
+- MTP would need a cheaper window (or a larger expert cache) to pay on this card; 4-row windows are the
+  wrong shape for 8 GB.
+- 64k and 128k were started and stopped: the fit says ~60 tok/s prefill at 64k and ~35 at 128k, with decode
+  staying in the 13-20 tok/s band.  Raw runs: `engine/strata-hip/context-sweep.log` (mmap, 1k-32k),
+  `context-sweep-arena.log` (arena, 2k-32k) and `ab-arena-mmap.log` (interleaved pairs, plus the swap deltas).
+- `/tmp` is RAM-backed: `/tmp/rocm`, `/tmp/strata-build`, `/tmp/qwen36-pack` and `/tmp/qwen36-mtp` are now
+  symlinks into `~/strata-work/` (see "Where the files live" above); after a reboot the data is still there,
+  and `strata-tmp-links.service` recreates the links at login.
+- The box's two failure modes are separate: the **BD PROCHOT clamp** (200-500 MHz, CPU-heavy configs like
+  llama.cpp's 26-layer offload) and **host-memory pressure**.  The second one is not only the arena being
+  short at load time: even with 13 GiB free the kernel reclaims part of the 10.84 GiB arena at random, and a
+  run that loses 1.3 GB of it decodes at 3.4 tok/s instead of 22 (measured with `pswpout`, see "Arena mode vs
+  mmap").  Neither is thermal: the fastest decode runs here were at 95 C.  Check the arena warning and the
+  swap counter, not just the clock.

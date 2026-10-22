@@ -1,0 +1,27 @@
+--- a/tools/mtp_qwen36_pack.py
++++ b/tools/mtp_qwen36_pack.py
+@@ -27,8 +27,9 @@
+                 so the shipped data/draft_vocab*.bin carry over), copied from --draft-vocab unless `none`
+ 
+ Refused by name: a file without exactly one nextn block, fused expert tensors, a projection or head type outside
+-NATIVE_PROJECTION_TYPES, an expert type pair the native kernels lack (the IQ4_XS-MTP file's Q3_K gate/up with Q4_K down:
+-only the Q4_K_XL-MTP file's Q4_K / Q5_K block is served today), an F32 router that is not BF16-exact.
++NATIVE_PROJECTION_TYPES, an expert type pair the native kernels lack (the IQ4_XS-MTP file's Q3_K gate/up with Q4_K
++down is served since the Q2_K / Q3_K kernels landed; only pairs outside the three STRATA_*_FMTS lists are refused), an
++F32 router that is not BF16-exact.
+ """
+ from __future__ import annotations
+ 
+@@ -51,9 +52,9 @@
+ # the native GPU expert kernels' type pairs (src/kernels/cuda/iq_kernels.cu, the three STRATA_*_FMTS lists; the gate/up
+ # and down lists of docs/qwen36-port/step3-experts.md section 2).  The engine asks `native_expert_supported` again at
+ # load; this is the early refusal with the tensor named.
+-GU_TYPES = {16, 17, 18, 21, 22, 23, 29, 42, 12, 13, 14, 6, 8}
+-D_TYPES = {20, 23, 42, 7, 6, 8, 18, 13, 14}
+-D_TYPES_256 = {18, 13, 14, 23}          # 256-value blocks: need n_ff % 256 == 0 as a down projection
++GU_TYPES = {10, 11, 16, 17, 18, 21, 22, 23, 29, 42, 12, 13, 14, 6, 8}
++D_TYPES = {10, 11, 20, 23, 42, 7, 6, 8, 18, 13, 14}
++D_TYPES_256 = {10, 11, 18, 13, 14, 23}          # 256-value blocks: need n_ff % 256 == 0 as a down projection
+ # the dense tensors of the draft block, by role (names without the blk.N. prefix)
+ NORMS = ("attn_norm.weight", "post_attention_norm.weight", "attn_q_norm.weight", "attn_k_norm.weight",
+          "nextn.enorm.weight", "nextn.hnorm.weight", "nextn.shared_head_norm.weight")

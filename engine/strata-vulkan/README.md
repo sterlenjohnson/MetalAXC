@@ -189,6 +189,25 @@ Two instruments made the failures above findable in one iteration each, and are 
 dequantized reference. It answers "is my understanding of the algorithm wrong?" separately from "is my
 GLSL wrong?", which is the question that decides where to look next.
 
+## The card-derived arena (`--vram-arena auto`)
+
+The kernel port does not move the wall that actually binds this box: at 8 GB, most of the 35B's
+experts are in host memory, and the expert cache's hit rate is what decides how many bytes cross PCIe
+per token.  The fork already had the expert-granular cache (`src/llama-moe-cache.cpp`); what it lacked
+was Strata's plan for sizing it.  `--vram-arena auto` now computes the cache from the card after the
+model is placed:
+
+    arena = free_after_model - (compute_margin + KV_estimate + 128 MiB)
+
+with the KV term estimated from `n_ctx` and `-ctk`/`-ctv` (the measured 35B constants in
+`engine/linux/telemetry/plan.py`).  On this card the same command yields 1,689 MiB at 2k and 983 MiB
+at 128k; both load and run.  At 2k the auto arena hit 70.4% against 59.7% for the hand-picked
+1,024 MiB, and uploaded 26% fewer expert bytes; `RESULTS.txt` has the three-run A/B and the caveat
+that the active decode clamp mutes the tok/s difference.  `--pool-workers N` is the engine's name for
+the CPU expert-pool width and maps to `-t`/`-tb`; the separate Strata prefetch pool is not implemented
+yet.  The remaining option-B work is profile-ranked per-layer quotas, a hit-rate-first replacement
+policy, and choosing `--n-cpu-moe` from the GTT budget.
+
 ## Where it runs
 
 Step 3 of the port is the fork, not this harness: `ggml/src/ggml-vulkan`'s q8_1 DMMV family now has

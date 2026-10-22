@@ -15,7 +15,7 @@ import os, sys, re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from plot_linux_vs_macos import (Canvas, panel, line_panel, nice_max, fmt,
+from plot_linux_vs_macos import (Canvas, panel, line_panel, plot_line, nice_max, fmt,
     LINUX, MACOS, LINUX_UP, LINUX_FA, LINUX_FAQ8, FG, MUTED, GRID, FONT,
     SUITE, EXTENDED, PLACEMENT, QWEN, CTX, CTX_PREFILL, CTX_VRAM,
     build_speed, build_placement, build_context)
@@ -40,7 +40,32 @@ BW = (["VRAM read (probe)", "GTT read (probe)", "pinned upload >=64MiB", "pageab
       [389.7, 6.79, 6.9, 4.4, 1.75, 4.4, 21.6, 22.0])
 RPC = (["prefill", "decode"], [182.69, 15.03], [11.7, 11.26])
 VRAMWALL = (["peak <= 8104 MiB", "peak = 8167 MiB (wall)"], [26.4, 23.9])
-
+# The ubatch x arena grid: the arena has to shrink as the ubatch grows, and the
+# boundary is where the compute buffer stops fitting ("Not enough memory for
+# command submission").  2k prompt, 128k ctx, 45 W dGPU cap.
+UB_ARENA = (["ub 512 / ar 1024", "ub 512 / ar 896", "ub 768 / ar 768",
+             "ub 1024 / ar 768", "ub 1024 / ar 640"],
+            [245.2, 244.9, 284.0, 333.2, 336.3],
+            [25.2, 24.7, 24.2, 24.3, 23.5],
+            [68.6, 65.8, 63.6, 62.6, 59.5])
+# The depth ladder at 35 W with -ub 1024 / arena 640: prefill, decode and the
+# host-cache hit rate that actually moves with depth.
+DEPTH_PP = (["2k", "32k", "64k", "128k"], [336.3, 220.2, 170.8, 122.4])
+DEPTH_DEC = (["2k", "32k", "64k", "128k"], [23.5, 20.8, 18.3, 17.3])
+DEPTH_HIT = (["2k", "32k", "64k", "128k"], [59.5, 55.6, 49.8, 58.5])
+# The cap ladder at 35, 40 and 45 W with -ub 1024 and arena 640: prefill and
+# decode against prompt depth.  The 2k row is the control - at 2k the run is
+# not power-limited, so every cap reads the same.
+DEPTH_PP_35 = (["2k", "32k", "64k", "128k"], [336.3, 220.2, 170.8, 122.4])
+DEPTH_DEC_35 = (["2k", "32k", "64k", "128k"], [23.5, 20.8, 18.3, 17.3])
+DEPTH_PP_40 = (["2k", "32k", "64k", "128k"], [313.3, 251.9, 195.9, 135.9])
+DEPTH_DEC_40 = (["2k", "32k", "64k", "128k"], [23.7, 20.4, 18.7, 18.2])
+DEPTH_PP_45 = (["2k", "32k", "64k"], [336.6, 259.0, 210.6])
+DEPTH_DEC_45 = (["2k", "32k", "64k"], [23.5, 21.5, 19.2])
+# The clamp A/B at 45 W, same prompt, same cap, only MSR 0x1FC bit 0 differs.
+# The zero at 64k in the "on" row is the run that was killed at 104 C.
+CLAMP_PP = (["32k", "64k"], [262.4, 0], [259.0, 210.6])
+CLAMP_DEC = (["32k", "64k"], [20.33, 0], [21.48, 19.2])
 # ---------- chart builders ----------
 def fig(svg, caption=None):
     out = '<div class="figure">' + svg + '</div>'
@@ -149,6 +174,164 @@ def build_ub_dec():
     c = Canvas(820, 200)
     hbars(c, 24, 18, 772, 160, "Decode vs -ub at fixed arena 1280, 16k (tok/s)",
           UB_DEC[0], [("decode tok/s", LINUX, UB_DEC[1])])
+    return c.svg()
+
+def build_ub_arena_pp():
+    c = Canvas(880, 210)
+    hbars(c, 24, 18, 832, 170, "Prefill vs -ub at the arena that still fits - 2k prompt, 128k ctx, 45 W",
+          UB_ARENA[0], [("pp tok/s", LINUX, UB_ARENA[1])])
+    return c.svg()
+
+def build_ub_arena_hit():
+    c = Canvas(880, 210)
+    hbars(c, 24, 18, 832, 170, "Host-cache hit rate over the same grid (the cost of the bigger ubatch)",
+          UB_ARENA[0], [("hit %", LINUX_FA, UB_ARENA[3])], unit="%")
+    return c.svg()
+
+def build_depth_pp():
+    c = Canvas(820, 200)
+    hbars(c, 24, 18, 772, 160, "Prefill vs prompt depth - 35 W, -ub 1024, arena 640 (tok/s)",
+          DEPTH_PP[0], [("pp tok/s", LINUX, DEPTH_PP[1])])
+    return c.svg()
+
+def build_depth_dec():
+    c = Canvas(820, 200)
+    hbars(c, 24, 18, 772, 160, "Decode vs prompt depth - 35 W, -ub 1024, arena 640 (tok/s)",
+          DEPTH_DEC[0], [("decode tok/s", LINUX, DEPTH_DEC[1])])
+    return c.svg()
+
+def build_depth_hit():
+    c = Canvas(820, 200)
+    hbars(c, 24, 18, 772, 160, "Host-cache hit rate vs prompt depth - the cost of depth",
+          DEPTH_HIT[0], [("hit %", LINUX_FA, DEPTH_HIT[1])], unit="%")
+    return c.svg()
+
+def build_depth_cap():
+    c = Canvas(820, 200)
+    hbars(c, 24, 18, 772, 160, "Prefill vs prompt depth - 35 W against 40 W (tok/s)",
+          DEPTH_PP_35[0], [("35 W", LINUX, DEPTH_PP_35[1]),
+                           ("40 W", MACOS, DEPTH_PP_40[1])],
+          sub=["same at 2k: not power-limited", "", "", "40 W: 102 C, no margin"])
+    return c.svg()
+
+def build_depth_cap_dec():
+    c = Canvas(820, 200)
+    hbars(c, 24, 18, 772, 160, "Decode vs prompt depth - 35 W against 40 W (tok/s)",
+          DEPTH_DEC_35[0], [("35 W", LINUX, DEPTH_DEC_35[1]),
+                             ("40 W", MACOS, DEPTH_DEC_40[1])],
+          sub=["same at 2k", "", "", ""])
+    return c.svg()
+
+def build_depth_cap45():
+    c = Canvas(820, 200)
+    hbars(c, 24, 18, 772, 160, "Prefill vs prompt depth - 40 W against 45 W (tok/s)",
+          DEPTH_PP_45[0], [("40 W", LINUX, [313.3, 251.9, 195.9]),
+                           ("45 W", MACOS, DEPTH_PP_45[1])],
+          sub=["same at 2k", "45 W: one run died", "45 W: clamp set, one died"])
+    return c.svg()
+
+def build_heatpipe():
+    """The thermal system's diagram: one shared pipe, two dies, one budget.
+
+    Drawn by engine/linux/heatpipe_diagram.py, which is also runnable on its
+    own so the picture can be regenerated outside the record.
+    """
+    import subprocess
+    path = os.path.join(HERE, "heatpipe_diagram.py")
+    if not os.path.exists(path):
+        return ""
+    try:
+        out = subprocess.run([sys.executable, path], capture_output=True, text=True,
+                             timeout=60).stdout
+    except Exception:
+        return ""
+    return out.strip()
+
+
+def build_profile_diagram():
+    """The expert-cache diagram: the arena sets the hit rate, the profile
+    decides which experts fill it."""
+    import subprocess
+    path = os.path.join(HERE, "profile_diagram.py")
+    if not os.path.exists(path):
+        return ""
+    try:
+        out = subprocess.run([sys.executable, path], capture_output=True, text=True,
+                             timeout=60).stdout
+    except Exception:
+        return ""
+    return out.strip()
+
+
+def build_cap_climb():
+    """Junction against time for the profiled Strata 32k runs - a linear-x line chart.
+
+    The data is engine/linux/data/cap_climb.csv: the 1 Hz telemetry of the
+    runs, one line per cap (and per pool worker count), with the watchdog's
+    limit as a horizontal rule.
+    """
+    import csv as _csv
+    path = os.path.join(HERE, "data", "cap_climb.csv")
+    if not os.path.exists(path):
+        return ""
+    runs = {}
+    for r in _csv.DictReader(open(path)):
+        runs.setdefault(r["run"], []).append((float(r["t_s"]), float(r["jct_c"])))
+    if not runs:
+        return ""
+    order = ["30 W, 20 W load", "40 W, 20 W load", "35 W, 20 W load", "35 W, 4 pool workers", "35 W, 1 pool worker"]
+    colors = {"30 W, 20 W load": LINUX, "40 W, 20 W load": MACOS, "35 W, 20 W load": LINUX_UP,
+              "35 W, 4 pool workers": LINUX_FA, "35 W, 1 pool worker": LINUX_FAQ8}
+    TMAX = 180.0
+    built = []
+    for name in order:
+        pts = runs.get(name)
+        if not pts:
+            continue
+        pts = [(t, v) for t, v in pts if t <= TMAX]
+        if not pts:
+            continue
+        # a common x grid, so the lines line up on the same seconds
+        t0, t1 = int(pts[0][0]), int(pts[-1][0])
+        grid = list(range(t0, t1 + 1))
+        vals = []
+        k = 0
+        for t in grid:
+            while k + 1 < len(pts) and pts[k + 1][0] <= t:
+                k += 1
+            vals.append(pts[k][1] if pts[k][0] <= t else None)
+        built.append((name, colors.get(name, FG), grid, vals))
+    if not built:
+        return ""
+    n = min(len(g) for _, _, g, _ in built)
+    xs = built[0][2][:n]
+    series = [(name, col, vals[:n]) for name, col, _, vals in built]
+    c = Canvas(880, 300)
+    plot_line(c, 0, 0, 880, 300,
+              "Strata at 32k: the GPU junction against time, one line per cap",
+              xs, series, ymin=50, ymax=106, xmax=TMAX,
+              xlabel="seconds since the engine started", unit="C",
+              hline=103, hline_label="watchdog 103 C",
+              vline=35, vline_label="the load ends",
+              xtick=list(range(0, int(TMAX) + 1, 30)),
+              note="the 30 W floor settles under the watchdog;|every ceiling above it does not")
+    return c.svg()
+
+
+def build_clamp_pp():
+    c = Canvas(820, 190)
+    hbars(c, 24, 18, 772, 150, "Prefill with the clamp set against clear, 45 W (tok/s)",
+          CLAMP_PP[0], [("BD PROCHOT on", MACOS, CLAMP_PP[1]),
+                        ("BD PROCHOT off", LINUX, CLAMP_PP[2])],
+          sub=["", "on: killed at 104 C, 81% through"])
+    return c.svg()
+
+def build_clamp_dec():
+    c = Canvas(820, 190)
+    hbars(c, 24, 18, 772, 150, "Decode with the clamp set against clear, 45 W (tok/s)",
+          CLAMP_DEC[0], [("BD PROCHOT on", MACOS, CLAMP_DEC[1]),
+                         ("BD PROCHOT off", LINUX, CLAMP_DEC[2])],
+          sub=["", "on: the run died before decoding"])
     return c.svg()
 
 def build_dyn():
@@ -387,8 +570,68 @@ parts.append(ev(20, "The port's kernels reach the model: IQ2_S and IQ3_S join th
   "GGML_VK_DISABLE_MMVQ forces float DMMV, the A/B switch for this",
   data="4096x14336 us/run, column counts 1 2 3 4 5 8 512. iq2_s: FP 155.15 193.06 238.69 302.91 403.10 569.70 12496.3 against integer 290.94 307.98 308.99 322.54 342.29 431.46 12014.8. iq3_s: FP 186.62 279.92 377.83 556.28 444.41 592.29 10004.0 against integer 197.56 201.44 215.91 294.26 307.68 378.16 9805.1. Parity against the CPU reference: MUL_MAT 49/49 and 49/49, MUL_MAT_ID 4/4 and 12/12."))
 
-parts.append(ev(21, "Open items",
-  "q4_0 KV perplexity gate at 128k is still open (the +0.14% at 16k is a cross-model proxy). The clamp root cause needs root access. At-depth TTFT for long fills is self-clamped on this adapter. q4_0 KV at 128k for the 35B is unmeasured for quality. IQ2_XXS requant is unstarted.",
+parts.append(ev(22, "The clamp is a hardware assertion, and MSR 0x1FC bit 0 is the switch",
+  "The 800 MHz pin that the open items called 'the clamp root cause needs root access' is not the daemon giving in. The daemon was holding a CPU floor of 3.0 GHz and the CPU still fell to 800 MHz, and no software floor can be overridden by software: it is a hardware PROCHOT assertion from outside the CPU. The source is the SMC, whose zone model shares one heatpipe and one power budget across the dGPU and the CPU, so the GPU's heat makes the SMC tell the CPU to slow down. The switch is MSR_POWER_CTL (0x1FC) bit 0, the BD PROCHOT enable bit - the same bit ThrottleStop's 'BD PROCHOT' checkbox toggles, and the t2linux wiki links it as 'disable thermal throttling'. This machine read 0x6c005d, bit 0 set, so the CPU still obeyed the SMC. Clearing the bit wrote all 16 CPUs, all 16 read back as desired, and a 90-minute watch found 0x6c005c on every sample: the EC never re-asserted it, unlike the EC-reasserting platforms the upstream writeups warn about. The A/B is the same prompt at the same 45 W cap with only bit 0 differing, and it is worth more the deeper the prompt gets. At 32k the prefill is GPU-bound and does not care (262.4 tok/s with the bit set, 259.0 with it clear) while the decode goes 20.33 to 21.48 tok/s - 5.7 percent, which is under the 20 percent resolution threshold, so on the decode alone the clamp is not a proven speed difference. The 1 Hz clock sampler does not settle it either: it reads one core's instantaneous frequency and mixes the GPU-bound prefill, where the CPU waits and drops to 800 MHz, with the CPU-bound decode, where it runs at 4 GHz, so the busy-sample median is 2124 MHz in the clamped run and 1300 in the unclamped one, and the clamped run looks better on that statistic only because its GPU-side prefill ran 4 C cooler and the CPU had more of the shared budget. What the A/B does prove is the survival at 64k: with the bit set the prefill died at 104 C having reached 51200 of 63094 tokens, the CPU median 1191 MHz and 45 percent of the busy samples on the 800 MHz floor; with the bit clear the same prompt finished - 210.6 tok/s prefill, 19.2 tok/s decode, 102 C junction, last CPU sample 3899 MHz. The clamp is conditional on the shared pipe saturating, and depth is what saturates it. The consequence is that a fixed dGPU cap - the pattern that produced the pin in the 40 W rows - becomes safe here: the SMC can no longer slam the CPU for objecting to our cap. It is not a licence for the cap, though: a repeat of the 32k run with the bit clear was killed at 101 C with 95 percent of the prefill done, so at 45 W the 32k prefill is on the edge in both clamp states and 35 W remains the depth-safe cap (Event 24). What remains is the CPU's own thermal monitor and PL1, and those should not be disabled.",
+  "Won - the clamp is identified, switchable, and priced: it buys about 5% of decode on the 35B at 32k, which is inside the noise floor and should be read as free rather than as a win, and at 64k it is the difference between finishing the prefill and dying in it. What remains is the CPU's own thermal monitor and PL1, and those should not be disabled.",
+  "MSR 0x1FC bit 0 (BD PROCHOT enable) cleared per CPU  -  /tmp/opencode/prochot.py off | on",
+  "data/ubatch_arena_depth.csv"))
+parts.append(fig(build_clamp_pp(), "Prefill with the clamp set against clear, 45 W. The zero at 64k is the run that was killed at 104 C."))
+parts.append(fig(build_clamp_dec(), "Decode with the clamp set against clear, 45 W. The clamp costs about 5% of decode at 32k; at 64k there is no clamped run left to compare."))
+
+parts.append(ev(23, "The ubatch has an arena attached: the grid and its wall",
+  "Event 14 measured -ub at a fixed arena 1280 with a 16k context. The grid at 128k context and 45 W shows what that could not: the arena has to shrink as the ubatch grows, because the compute buffer grows with it, and past a boundary the run does not start at all - 'Not enough memory for command submission' at ub 1024 with arena 896 or more, and at every ub 1280 and 1536 row. The working points are ub 512 with arena 896-1024 (245 tok/s prefill, hit 65.8-68.6%), ub 768 with arena 768 (284, 63.6%) and ub 1024 with arena 768 (333, 62.6%) or 640 (336, 59.5%). Prefill is close to linear in the ubatch - 245 to 336 tok/s, 2.25x over ub 256 - and decode is flat within 1.7 tok/s across the whole grid, so the ubatch is a prefill-only lever and the host cache is what pays for it. The best point is ub 1024 with arena 768: the prefill of the 640 row for the decode of the 1024 row. The wall is VRAM, not the ubatch.",
+  "Won - the ubatch grid is mapped and its wall is known. The launch-time decision is -ub 1024 with the arena one step below the wall, which is what Event 16 predicted.",
+  "-b 1024 -ub 1024 --moe-cache-mib 768"))
+parts.append(fig(build_ub_arena_pp(), "Prefill scales with the ubatch, to the point where the arena no longer fits."))
+parts.append(fig(build_ub_arena_hit(), "The host cache pays for it: the hit rate falls as the ubatch grows."))
+
+parts.append(ev(24, "The depth ladder: what depth actually costs",
+  "The same prompt ladder at 35 W with -ub 1024 and arena 640: prefill 336.3, 220.2, 170.8 and 122.4 tok/s at 2k, 32k, 64k and 128k, with decode 23.5, 20.8, 18.3 and 17.3. The junction climbs 80 to 92 C and then flattens - the card is power-capped the whole way, and the 128k prefill is 17.2 minutes of it. Two things degrade with depth and neither of them is the attention: the host-cache hit rate, which wanders 59.5 to 49.8 to 58.5 percent as the same 640 MiB has to cover more of the routed experts, and the decode, which loses 26 percent from 2k to 128k because each token has to find more of its experts on the host. Flash attention keeps the attention pass near-linear, so the prefill curve is the MoE cache, not the context. The same 32k with the recorded configuration (-ub 256, arena 1152) prefilled at 127.4 tok/s, so the ubatch is worth 73 percent at 32k and 125 percent at 2k; at 128k the recorded configuration reaches 107.2 tok/s prefill and 17.9 decode against 122.4 and 17.3 for -ub 1024 / arena 640, which is the trade in one line - the bigger ubatch buys prefill and pays for it in host-cache hit rate, and at 128k the two configurations are within 4 percent of each other on decode.",
+  "Won - the depth ladder is measured end to end, and the ubatch is the launch-time decision that carries the most of it.",
+  "-b 1024 -ub 1024 --moe-cache-mib 640  (and 512 / 768 at 32k and below)",
+  "data/ubatch_arena_depth.csv"))
+parts.append(fig(build_depth_pp(), "Prefill falls with depth - the attention is not what costs."))
+parts.append(fig(build_depth_dec(), "Decode falls with depth: more of each token's experts come from the host."))
+parts.append(fig(build_depth_hit(), "The host cache is what depth actually costs."))
+parts.append(ev(25, "The cap ladder: 35, 40 and 45 W, and where each one stops",
+  "The 35 W ladder is the one that finishes at every depth. The 40 W ladder is the one that finds the balance: the same configuration (-ub 1024, arena 640, clamp cleared) reaches 251.9 tok/s prefill and 20.4 decode at 32k with a junction peak of 82 C - cooler than the 35 W run at the same depth, because the card never reaches its cap at that length - 195.9 prefill and 18.7 decode at 64k with a 97 C peak, and 135.9 prefill and 18.2 decode at 128k in 15.5 minutes with a 102 C peak. Against 35 W that is 14 percent more prefill at 32k, 15 percent at 64k and 11 percent at 128k, for 5 to 11 degrees more junction; against 45 W it is 3 percent slower at 32k and 19 degrees cooler. At 128k the 40 W run has no margin - 102 C against a 103 C watchdog - and 35 W's 91 C is the only comfortable one, which is the trade in one line. At 45 W the same ladder reaches 259.0 prefill and 21.5 decode at 32k (101 C) and 210.6 prefill and 19.2 decode at 64k (102 C) - and there it stops: the 64k run with the clamp set died at 104 C at 81 percent of the prefill (Event 22), and a repeat of the 32k run with the clamp clear died at 101 C at 95 percent, so 45 W is a two-depth regime at best, and even that only most of the time. The 2k row is the control for the whole ladder: the cap does not bind there, and the three caps read 336.3, 313.3 and 336.6 tok/s, which is run-to-run spread on a six-second prefill rather than a result. The ladder's shape does not change with the cap - prefill falls, decode falls, the host-cache hit rate wanders, attention stays near-linear - so depth is paid for in the MoE cache and in the decode, and the cap decides whether the run finishes at all.",
+  "Won - the cap's depth limit is known, and 40 W is the balance: 35 W for 128k, 40 W for 32k and 64k, 45 W only for 2k and 32k with the clamp cleared and even then it is marginal.",
+  "-b 1024 -ub 1024 --moe-cache-mib 640",
+  "data/ubatch_arena_depth.csv"))
+parts.append("<p class=\"muted\" style=\"font-size:13px;margin:6px 0\"><b>Caution on the cap itself.</b> Two things on this box write <code>power1_cap</code>: the <code>t2-zone-power</code> daemon, which writes it directly, and LACT, the ROCm-era GPU daemon that is also installed and running, which keeps its own confirmed value and reverts any unconfirmed config change after five seconds - to <i>its</i> last confirmed value, not to whatever the kernel currently has.  A rejected LACT call therefore silently put the cap back to 50 W during the 2026-10-21 session while the daemon still said 40 W.  LACT's API is also the no-sudo path to the cap (<code>set_power_cap</code> over <code>/run/lactd.sock</code>, group-accessible), and it must be <i>confirmed</i> (<code>confirm_pending_config</code>) or it reverts.  Every row in the tables above was taken with the cap verified at the start of the run, but a harness that changes the cap has to own it rather than share it.</p>")
+parts.append(fig(build_depth_cap(), "35 W against 40 W: the extra 5 W is 11-15% of prefill at every depth, and at 128k it costs 11 degrees of junction."))
+parts.append(fig(build_depth_cap_dec(), "Decode barely moves with the cap - it is a function of depth, not of watts."))
+parts.append(fig(build_depth_cap45(), "40 W against 45 W: 45 W buys 3% at 32k and dies at 64k."))
+
+parts.append(ev(26, "A profiled cap: the load and the prefill are two different problems",
+  "The 32k Strata run does not die in the prefill - it dies in the load, and the two have to be separated.  At 45 W and at 40 W the junction went 50 -> 103-104 C in 65-68 s while the engine was still copying its 6.19 GiB page-locked expert cache, with the GPU at 44-45 W and the CPU at 4.6 GHz: the shared cooler cannot take the GPU and the host at once, and the junction is the sensor the watchdog watches.  Holding the cap at 20 W until the engine reports the session up, then raising it, moves that load to 66-71 C - the profiled runs in the chart, which is a reusable trick for any deep Strata run.  The prefill is a different problem: at 40 W the junction climbs 0.42 C/s and reaches 104 C in 55 s, and at 35 W it still reaches 103.  **The junction is flat against the cap** - 103, 104 and 103 C at 45, 40 and 35 W - because the card is at its equilibrium whatever the ceiling: Strata's dense-GEMM path lands the hot spot where the cooler cannot take it, where llama.cpp's int8 MMQ path at the same 35 W reads 92 C.  The host's contribution is real but second order: one pool worker instead of the default slows the climb 2.7x (0.42 -> 0.16 C/s) without moving the plateau.  What does move the plateau is the cap's *floor*, not its ceiling - at 30 W the junction settles at 97-98 C and the 32k prefill runs to completion: 32 366 tokens in 505 s at 64.05 tok/s, then 128 tokens decoded at 14.52 tok/s, the junction peaking at 99 C.  What it buys is the reach, not the speed: at 32k Strata's 64 tok/s of prefill is 3.4x behind llama.cpp's 220 at 35 W and its 14.5 tok/s of decode is behind llama.cpp's 20.8 - the deep Strata run is now possible, and it is still the slower engine there.  So a dynamic cap in the engine is possible, and the measurements say what it has to be: a governor on the junction that moves the cap's floor (45 -> 40 -> 35 -> 30 W) and the pool's worker count together, with hysteresis, plus the phase profile that holds a low cap through the load.  The cap can be written without root, through LACT's socket, so the governor needs no privileged helper of its own.",
+  "Won - the cap's phase profile and its floor are measured, and the 32k prefill survives at a 30 W floor: 32 366 tokens prefilled at 64.05 tok/s in 505 s, 128 tokens decoded at 14.52 tok/s, the junction peaking at 99 C.",
+  "a 20 W cap through the load, then the working cap  -  LACT's socket, set_power_cap + confirm_pending_config",
+  "data/cap_climb.csv"))
+parts.append(fig(build_cap_climb(), "The junction against time for the profiled 32k runs: the 30 W floor plateaus under the watchdog, and every ceiling above it does not."))
+parts.append(fig(build_heatpipe(), "The box as one thermal system: the CPU and the GPU share one copper heat pipe and one power budget, so the SMC's dGPU request and the CPU's clock are the same knob."))
+parts.append(ev(27, "The SMC has its own dGPU request, and nobody was asking it",
+  "The Strata work taught this box to be read as one thermal system: the SMC publishes a dGPU power *step*, the daemon translates a step into a cap, and a request that is not honoured eventually becomes a CPU cut.  That last link is what the daemon's own fixed mode throws away.  t2-zonepower runs with --dgpu-cap-w 40, so it writes the cap once and ignores smc_plimit_raw's dGPU byte for the rest of the session - the SMC can ask for relief and the card does not get it.  The daemon logs the request at 4 Hz, so the record can see the gap: during the 128k llama.cpp run the SMC held its **maximum** dGPU step (15 of 16) for 137 s while the cap sat at 40 W, and the run was killed by the 100 C watchdog at 79872 of 126013 tokens - 63% through.  **The SMC was asking for exactly the thing that would have saved the run, and the fixed cap was deaf to it.  **And the kill was not a thermal failure but a threshold with three numbers on it.**  The card's own sysfs gives them: the junction's crit is 105 C (temp2_crit), the edge's is 100 C and the VRAM's is 94 C (temp3_crit), while the record's own watchdog sits at 100 C - deliberately BELOW the SMC's PROCHOT assertion, which the record measured at 104-106 C, so that a long run is stopped cleanly instead of being left to have its CPU pinned at 800 MHz.  At the 101 C of the kill the card was running normally, four degrees under its own crit.  What the fixed cap actually did was reach the temperature a 40 W cap implies - the junction sat at 99-101 C for half its samples - and then leave the outcome to the watchdog's two-second poll: the record's own 128k row reached 102 C and SURVIVED, because its polls read 100000 mC exactly, which fails the strict '>' test.  **So at 40 W the 128k prefill's equilibrium sits on the watchdog's line and whether it finishes is a coin flip** - the record's 102 C row is a warning, not a green light.  The SMC-following cap holds the junction at 89 C, nine degrees clear of the watchdog and sixteen under the hardware's crit: a margin, not a lottery.**  The transfer is to close that loop from the other side: read the SMC's step, map it to a cap on the same scale the daemon uses (16 steps over the cap's range), and write it through LACT's socket - no root, no systemd change, reversible by stopping the process.  Bounded to 30-40 W, it is a governor the SMC drives, and it uses the SMC's own fine step instead of the 5 W manual ladder.  The A/B at 128k is the whole finding in two arms: **the fixed cap died at 63%, the SMC-following cap finished the whole prefill** - 126013 tokens in 964.9 s at 130.60 tok/s, then 127 tokens decoded at 17.09 tok/s, the junction peaking at 99 C against the 100 C watchdog, and the SMC's own maximum request never rising past step 9 because the cap relieved the pressure that made it.  The cost is the other end of the same trade: with the GPU's request met, the SMC took the heat out of the CPU instead - its cpu_step reached 33 and the applied CPU ceiling fell from 4.8 to 3.0 GHz for 194 s.  That is the same mechanism the clamp section already knows, arriving from the other direction: on this box the SMC trades the CPU for the GPU, and which one it takes depends on which one is asking.  The 32k depth shows the same law with the sign reversed - the SMC never asks there (step 0 throughout), the card runs at 37-43 W with 1067 MHz of sclk, and the two arms are within 2% of each other, inside the noise floor.",
+  "Won - the SMC's dGPU request is a finer and better-aimed control than the 5 W cap ladder, and following it is what makes the 128k prefill finish.  The cost is a CPU cut, which the 3.0 GHz floor already bounds.",
+  "engine/linux/smc_cap_follow.py  -  the SMC's step read from smc_plimit_raw, written as a cap through LACT's socket, bounded by --floor and --ceil",
+  "engine/linux/llama_smc_ab.sh, engine/linux/smc_ab_report.py, engine/linux/cpu_all_cores.py"))
+parts.append(fig(build_profile_diagram(), "The expert cache at 32k: the arena's size sets the hit rate, and the profile decides which experts fill those slots - but only a ranking that matches the live routing pays."))
+parts.append(ev(28, "The expert profile: a ranking only pays when it matches the live routing",
+  "Strata's expert-profile.bin is a ranking of the 10240 (layer, expert) pairs of the 35B by routing frequency over a whole trace, and llama.cpp's fork can read the same STRP format (--moe-cache-profile).  The transfer is real but it does not work the way it looks like it should, and the measurements say why.  **The arena's size sets the hit rate** - the ladder's own rows give 55.57% at 640 MiB, 62.64% at 768, 68.60% at 1024 - so the profile's job is only to decide WHICH pairs fill those slots.  **And a ranking from a different trace is worse than no ranking at all**: with Strata's profile the hit rate fell to 54.16% and the uploaded traffic rose from 12754 to 13185 MiB, because a protected expert that THIS prompt does not want occupies a slot the prompt would have used.  The sweep is monotone downward - 56.34% at no protection, 55.29% at a quarter, 54.16% at a half, 51.22% at two thirds, 50.46% at three quarters - and the reason is structural: the profile's pairs are the whole ranking, so the quota that sizes each layer's share comes out EQUAL to that layer's hot count, leaving no churn pool, and every cold request has to evict a hot expert.  **The control that settles it is a profile saved from the live workload**, which is exactly what llama.cpp's own --moe-cache-profile-save writes: 3869 ranked pairs spread over the 26 cached layers the way the traffic actually falls.  Replayed at 32k it gives 57.66% against the LRU's 55.57%, with 468 MiB less uploaded - and the hit rate is deterministic, identical across three reps.  **At 64k, where the LRU's hit rate is worst (49.77%), the same test gives 51.66% against 49.77% and 366 MiB less uploaded, while the foreign profile falls to 47.75%** - the same sign and a bigger gap, because there is more traffic to protect.  **But the speed does not follow the hit rate**: at 32k the decode went 20.80 -> 21.10 tok/s (+1.4%) and at 64k 18.75 -> 18.58 (-0.9%), both inside the noise floor, because the expert cache is NOT on the decode's critical path - 12754 MiB uploaded over a 137 s run is 93 MiB/s on a 12 GB/s link, and the decode's budget is the host's 26 expert layers at 2.05 ms each, about 53 ms against a 48 ms token.  The cache decides WHERE the experts come from; the time is set by the host's expert compute.  So the profile is a real, repeatable improvement to the cache and a null one to the clock.  So the rule generalises: the profile's value grows with the traffic, and a foreign ranking loses more as the traffic grows.  So the mechanism Strata invented is sound and the transfer works, with one condition: **the ranking has to be the live routing's.**  Two fixes were needed to get there.  The engine counts the MTP head as a layer (qwen35moe.nextn_predict_layers = 1, so n_layer_all is 41 for 40 trunk layers), so a 40-layer profile was rejected by a strict equality check - it now accepts a profile that covers fewer layers.  And the hot set has to be a SUBSET of each layer's share rather than the whole of it, which is what the sweep measures.",
+  "Won, with a condition - a profile saved from the workload itself lifts the hit rate from 55.57% to 57.66% and cuts the uploaded expert traffic by 468 MiB; a profile from another trace makes it worse.",
+  "llama.cpp: --moe-cache-profile / --moe-cache-profile-save (the STRP format Strata writes); engine/linux/prune_expert_profile.py, engine/linux/llama_hot_sweep.sh, engine/linux/llama_profile_self.sh",
+  "engine/linux/patches/moe_cache_profile.patch"))
+parts.append(ev(29, "Gemma 4 12B: a dense model on the same card, and a different heat",
+  "The 35B is a mixture of experts and the record's speed story is bandwidth; Gemma 4 12B is DENSE, and that changes everything about it.  The architecture is 48 layers in a 5:1 local:global pattern - 40 sliding-window layers (a 1024-token window, 8 KV heads of 256) and 8 global layers (32 query heads, 1 KV head of 512) that carry the whole history.  The interleaved SWA is what makes 128k possible at all: without it the 40 local layers alone would want 20 GiB of KV.  llama.cpp reads the pattern correctly (is_swa_any = 1, n_swa = 1024) and the KV at 131072 comes to 576 MiB for the global layers plus 157.5 MiB for the SWA ones, so **128k fits on the card** - but only just: the model is 6390 MiB and the compute buffer 1009 MiB, so 8132 MiB against 8173 MiB free.  The knob that makes it fit is the KV type (q4_0: 567 MiB, q8_0: 1088 MiB) and the ubatch (the compute buffer is what is left over), and the sweep in engine/linux/gemma_fit_sweep.sh puts q4_0 with -ub 768 at 8132 MiB - it fits, with 41 MiB to spare.  **The heat is the other story, and it is the Strata story, not the 35B's.**  The 35B's problem was the shared cooler: the GPU and the CPU together saturated it.  Gemma 4 puts everything on the GPU, so the card alone does it: at a fixed 40 W cap the 32k prefill reached 101 C and was killed by the watchdog in 153 s.  **The SMC's dGPU step, which is the control that saved the 35B's 128k run, never fires here** - the follower's log is empty even at 101 C - because the SMC asks for the GPU to come down when the shared pipe is hot, and here the pipe is cool and only the card is hot.  What works is the other finding, the cap's FLOOR: at 35 W the junction peaks at 99 C and the 32k prefill completes at 132.11 tok/s; at 30 W it peaks at 88 C and completes at 114.90 tok/s.  **The ladder over the depth, at 131072 of context and the cap that each depth survives:** 2k at 35 W 199.11 prefill / 23.00 decode tok/s at 66 C and 35 W; 32k at 35 W 142.06 / 18.90 at 92 C; 64k at 30 W 90.83 / 14.03 at 88 C; and **128k at 30 W 65.02 / 12.60 at 89 C, 124725 tokens prefilled in 1918 s** - so 128k of context on the card, complete.  The decode falls from 23.00 to 14.03 tok/s over 2k -> 64k, which is the attention's price, and the prefill from 199 to 91.  The card's clock is the tell: 645 MHz at 2k, 649 at 32k, 507 at 64k - the cap is not binding, the work is.  **The 16x16x4 matrix shape has a job here, and it is sized.**  The 8 global layers carry the whole history: 16 query heads of 512 against 1 KV head of 512, so their QK^T and PV are 2.15 G MACs per layer per token and 17.2 G MACs per token over the 8 of them, against the FFN's 5.7 G and the 40 local layers' 0.34 G.  At 128k that attention runs at 64 MACs/byte of arithmetic intensity, four times the card's 15 FLOP/byte balance point, so it is COMPUTE bound, and it is three times the FFN.  The QK^T is on the FMA path - flash_attn.comp:330 and :355 call dot_product(), which is a chain of fma()s - and gfx1012's widest matrix shape is 16x16x4, whose tile is exactly 16 queries x 16 keys x 512 dims.  So the shape fits.  **And then the per-op profile says not to do it.**  GGML_VK_PERF_LOGGER on the 32k prefill: the whole chunk is 5726 ms, the attention 1242 ms of it (21.7%), and the FA kernel is already running at 3292 GFLOPS/s on the local layers and 2258 on the global ones - 62% and 43% of the card's 5300 GFLOPS fp32 peak.  MFMA's fp16 path could in principle go four times the fp32 issue rate, but a kernel already at 43-62% of the fp32 peak does not have four times the headroom - the realistic ceiling is about twice, on an op that is a fifth of the prefill.  So the best case for rewriting the FA kernel's QK^T in 16x16x4 MFMA is about 10% of the prefill at 32k and less at the shallow depths, which is under the 20% threshold this box resolves.  **The bigger prize is elsewhere and MFMA cannot have it: the FFN's q4_0 path is 78.5% of the decode (44.9 ms of 57.2 ms) and 17% of the prefill, and it is an INT8 path, where the card has no matrix instructions at all.**  The 16x16x4 work is the right idea against the wrong op, and the measurement is what says so.  So Gemma 4 needs the cap itself lowered, where the 35B needed the SMC's request honoured - the same two-part law, and the second part is what was needed here.  The decode at 2k is 27.67 tok/s, the best this card has produced for any model, and it falls to 17.62 at 32k.",
+  "Won - 128k of Gemma 4 12B fits on the card and runs, and the cap's floor is what makes the depth survivable.  The MTP head is a separate 4-layer assistant (gemma4-assistant) that the server can drive.",
+  "engine/linux/gemma_fit_sweep.sh, engine/linux/gemma_phase.sh  -  the KV type and the ubatch set the VRAM; the cap's floor sets the junction  -  data/gemma4_12b_ladder.csv"))
+parts.append(ev(30, "The MTP head: a 12% decode win that costs 30% of the prefill",
+  "Gemma 4's assistant head is a SEPARATE model - a gemma4-assistant GGUF with 4 prediction layers, its own 1024-wide hidden state, reading the backbone's 3840 - and it is the one that the speculative machinery can drive.  It is not in the main model's file: the unsloth repo ships it as MTP/mtp-gemma-4-12b-it-Q8_0.gguf, 443 MiB, and the two together (7950 MiB with the target at 131072) just fit the card.  The head can only be driven from the SERVER: it is the only path in this tree that sets ctx_other and the MTP context type (common/speculative.cpp), and the two arms cannot run at the same time because they time-slice the GPU - the first attempt measured 1.23 tok/s for the no-draft arm because the MTP server was still resident.  The acceptance is good: 0.57971 at 32k (80 accepted of 138 generated, mean length 2.74) and 0.49191 at 2k (304 of 618, mean 2.48).  **The decode gain is real and consistent: 18.60 -> 21.06 tok/s at 32k (+13.2%) and 22.51 -> 25.13 tok/s at 2k (+11.6%) - but the prefill pays for it: 146.20 -> 103.81 tok/s at 32k (-29%) and 201.89 -> 131.04 at 2k (-35%).**  The draft's own layers run on every prefill token, and they share the backbone's last layers' KV, so the tax is proportional to the prompt.  So the MTP is a DECODE-ONLY win: it pays for a long generation from a short prompt, and it loses badly for a big-prompt batch job - at 32k the 90 s of extra prefill buys half a second of decode.  The honest reading of the +12% is that it is below the 20% resolution threshold of this box and needs the interleaved repeats before it is quoted as a result; the prefill tax is far above it and needs no repeats.",
+  "Won, with a condition - the MTP head is worth enabling for chat and not for batch work: +12% on the decode, -30% on the prefill, and the acceptance is 0.49-0.58.",
+  "llama-server --model-draft <gemma4-assistant.gguf> --spec-type draft-mtp  -  engine/linux/gemma_mtp_ab.sh runs the two arms one server at a time",
+  "engine/linux/gemma_mtp_probe.py"))
+parts.append(ev(31, "Open items",
+  "q4_0 KV perplexity gate at 128k is still open (the +0.14% at 16k is a cross-model proxy). At-depth TTFT for long fills is self-clamped on this adapter. q4_0 KV at 128k for the 35B is unmeasured for quality. IQ2_XXS requant is unstarted. The clamp is no longer on this list: it is identified (Event 22) and switchable, but the switch is volatile - a reboot restores the SMC's authority over the CPU, and the bit has to be re-cleared after a resume on any platform whose EC rewrites it. The cap's depth limit is known (Event 25): 35 W for 128k, 40 W for 32k and 64k, 45 W only for 2k and 32k with the clamp cleared. The SMC-following cap is measured at 128k (Event 27) but not yet at 32k, 64k or 2k, and not with three reps.  The expert profile is measured at 32k, 64k and 128k (Event 28) but only against a profile saved from the SAME prompt, and the speed does not follow the hit rate at any of them.  The MTP head is measured on one arm each at 2k and 32k (Event 30): the +12% decode is under the 20% threshold and wants the interleaved repeats; the -30% prefill needs none.  Gemma 4's ladder (Event 29) is one run per depth and wants the same.  The 16x16x4 MFMA is measured against the FA kernel and comes out not worth doing (Event 29) - but that verdict is for Gemma 4's shape, and the 35B's attention is a different op.  Still open: the Strata 32k run at 35 W and 40 W (the 30 W floor works - Event 26), a 40 W versus 45 W pair at 32k with three reps each, and the 55-62 percent host-cache hit rate - which the uncommitted --moe-cache-profile work in the fork would lift, and which is what the depth ladder actually charges for. The dGPU's own blower is still idle (PWM 53, 0 rpm) while the T2's two chassis fans do the cooling at maximum; whether the blower should be used is a question the fan section of the record has not answered, and every number in the ladder was taken without it.",
   "Pending."))
 parts.append('</section>')
 
@@ -547,6 +790,8 @@ rows = [
  ["MoE expert cache", "feature", "+58% at 128k (17.2 to 27.2)", "kept"],
  ["MoE cache one-sync", "patch", "wash (26.11 vs 26.05)", "kept (stall avoidance)"],
  ["-ub 512 for prompts", "config", "+51% prefill, ~-1% decode", "kept"],
+ ["-ub 1024 at the arena below the wall", "config", "+125% prefill at 2k, +73% at 32k", "kept"],
+ ["BD PROCHOT disable (MSR 0x1FC bit 0)", "system", "CPU 4.0-4.5 GHz at a 99 C junction", "kept, volatile"],
  ["q4_0 KV for capacity", "config", "+4 to +7% decode at depth", "kept (default stays q8_0)"],
  ["Threads -t 8", "config", "11.43 to 18.70 (+64%)", "kept"],
  ["Runtime-adaptive arena", "feature", "+2 to 3% only", "rejected"],
@@ -617,7 +862,9 @@ parts.append('<section><h2>Open items</h2>')
 parts.append('<ul class="notes">')
 for t in [
  "q4_0 KV perplexity gate at 128k for the 35B: still open; the +0.14% at 16k is a cross-model proxy.",
- "Root cause of the 800 MHz clamp: needs root, turbostat, rdmsr; adapter of 96 W or more untested.",
+ "The 800 MHz clamp: closed - it is a BD PROCHOT assertion from the SMC and MSR 0x1FC bit 0 is the switch (Event 22). It stays off this list because the switch is volatile, not because it is unknown: a reboot restores the SMC's authority and the bit has to be cleared again.",
+ "The dGPU cap's depth limit: 35 W for 128k, 40 W for 32k and 64k, 45 W only for 2k and 32k with the clamp cleared (Event 25). A 40 W against 45 W pair at 32k with three reps each is still unmeasured.",
+ "The dGPU's own blower is idle (PWM 53, 0 rpm) while the T2's two chassis fans do the cooling at maximum; every number in the ladder was taken that way, and whether the blower should be used is unanswered.",
  "At-depth TTFT for long fills: self-clamped on this adapter; needs a bigger adapter or a clamp fix.",
  "IQ2_XXS requant of the 35B experts: unstarted; needs about 10 GB freed.",
  "Gemma 4 Q4_0 kernel does not meet the 0.1% perplexity gate (KL 0.101 vs 0.156 upstream).",

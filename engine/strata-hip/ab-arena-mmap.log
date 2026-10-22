@@ -1,0 +1,103 @@
+# Arena vs mmap pairs, same session, clean host (13 GiB available, swappiness 10), 2026-10-20
+# 32 new tokens, chunk 256, max-context depth+2048. mmap = --mmap-experts --resident-budget-gib 8.
+
+=== mmap depth 8192 ===
+strata generate: prefill 8191 tokens in 32 chunks, 71481.8 ms (114.6 tok/s); experts streamed 75433 (70169 by DMA, host 2035.1 ms), resident 136071; PLE 0.0 ms
+verify window            wait for rings 18.751  pool 12.607  host 0.001  commit 0.205 ms/round; CPU experts 0.80 distinct / 0.80 routed per layer
+decode                   32 tokens in 1609.1 ms  ->  19.89 tok/s
+TIME 122.80 s MAXRSS 13863664 KB
+Mem:            15Gi       2.0Gi       7.1Gi        94Mi       6.8Gi        13Gi
+=== arena depth 8192 ===
+strata generate: prefill 8191 tokens in 32 chunks, 73013.1 ms (112.2 tok/s); experts streamed 75433 (75433 by DMA, host 1889.1 ms), resident 136071; PLE 0.0 ms
+verify window            wait for rings 18.767  pool 12.168  host 0.001  commit 0.135 ms/round; CPU experts 0.80 distinct / 0.80 routed per layer
+decode                   32 tokens in 1476.8 ms  ->  21.67 tok/s
+TIME 120.82 s MAXRSS 12243276 KB
+Mem:            15Gi       1.9Gi        12Gi        94Mi       1.2Gi        13Gi
+=== mmap depth 8192 ===
+strata generate: prefill 8191 tokens in 32 chunks, 73301.9 ms (111.7 tok/s); experts streamed 75433 (70169 by DMA, host 2181.7 ms), resident 136071; PLE 0.0 ms
+verify window            wait for rings 18.659  pool 13.113  host 0.001  commit 0.243 ms/round; CPU experts 0.80 distinct / 0.80 routed per layer
+decode                   32 tokens in 1616.0 ms  ->  19.80 tok/s
+TIME 131.42 s MAXRSS 14187164 KB
+Mem:            15Gi       2.1Gi       7.0Gi        94Mi       6.8Gi        13Gi
+=== arena depth 8192 ===
+strata generate: prefill 8191 tokens in 32 chunks, 72342.2 ms (113.2 tok/s); experts streamed 75433 (75433 by DMA, host 1894.3 ms), resident 136071; PLE 0.0 ms
+verify window            wait for rings 18.719  pool 12.153  host 0.001  commit 0.111 ms/round; CPU experts 0.80 distinct / 0.80 routed per layer
+decode                   32 tokens in 1476.3 ms  ->  21.68 tok/s
+TIME 119.99 s MAXRSS 12269956 KB
+Mem:            15Gi       2.0Gi        11Gi        94Mi       2.1Gi        13Gi
+=== mmap depth 16384 ===
+strata generate: prefill 16383 tokens in 64 chunks, 179152.8 ms (91.4 tok/s); experts streamed 160452 (149599 by DMA, host 4362.7 ms), resident 269346; PLE 0.0 ms
+verify window            wait for rings 21.822  pool 27.871  host 0.001  commit 0.159 ms/round; CPU experts 1.86 distinct / 1.86 routed per layer
+decode                   32 tokens in 2332.5 ms  ->  13.72 tok/s
+TIME 235.54 s MAXRSS 14031116 KB
+Mem:            15Gi       2.0Gi       7.3Gi        94Mi       6.6Gi        13Gi
+=== arena depth 16384 ===
+strata generate: prefill 16383 tokens in 64 chunks, 179450.3 ms (91.3 tok/s); experts streamed 160452 (160452 by DMA, host 3941.3 ms), resident 269346; PLE 0.0 ms
+verify window            wait for rings 21.978  pool 27.538  host 0.001  commit 0.160 ms/round; CPU experts 1.86 distinct / 1.86 routed per layer
+decode                   32 tokens in 2112.9 ms  ->  15.15 tok/s
+TIME 229.92 s MAXRSS 12455696 KB
+Mem:            15Gi       2.0Gi        11Gi        94Mi       2.0Gi        13Gi
+AB DONE
+
+# short-context pairs (mmap/arena at 1k twice, then 2k, 4k)
+=== mmap depth 1024 ===
+strata generate: prefill 1023 tokens in 4 chunks, 7718.8 ms (132.5 tok/s); experts streamed 8063 (7537 by DMA, host 499.9 ms), resident 17456; PLE 0.0 ms
+verify window            wait for rings 16.360  pool 13.431  host 0.001  commit 0.152 ms/round; CPU experts 0.87 distinct / 0.87 routed per layer
+decode                   32 tokens in 1524.9 ms  ->  20.98 tok/s
+TIME 61.86 s MAXRSS 14041068 KB
+Mem:            15Gi       2.0Gi       8.0Gi        93Mi       5.9Gi        13Gi
+=== arena depth 1024 ===
+strata generate: prefill 1023 tokens in 4 chunks, 7249.5 ms (141.1 tok/s); experts streamed 8063 (8063 by DMA, host 260.1 ms), resident 17456; PLE 0.0 ms
+verify window            wait for rings 27.975  pool 14.076  host 0.002  commit 0.123 ms/round; CPU experts 0.87 distinct / 0.87 routed per layer
+decode                   32 tokens in 2376.8 ms  ->  13.46 tok/s
+TIME 58.50 s MAXRSS 12107248 KB
+Mem:            15Gi       1.8Gi        11Gi        94Mi       2.4Gi        13Gi
+=== mmap depth 1024 ===
+strata generate: prefill 1023 tokens in 4 chunks, 7669.5 ms (133.4 tok/s); experts streamed 8063 (7537 by DMA, host 433.1 ms), resident 17456; PLE 0.0 ms
+verify window            wait for rings 16.327  pool 13.504  host 0.001  commit 0.198 ms/round; CPU experts 0.87 distinct / 0.87 routed per layer
+decode                   32 tokens in 1528.8 ms  ->  20.93 tok/s
+TIME 61.20 s MAXRSS 14142748 KB
+Mem:            15Gi       1.9Gi       6.9Gi        93Mi       7.0Gi        13Gi
+=== arena depth 1024 ===
+strata generate: prefill 1023 tokens in 4 chunks, 7290.7 ms (140.3 tok/s); experts streamed 8063 (8063 by DMA, host 277.6 ms), resident 17456; PLE 0.0 ms
+verify window            wait for rings 60.199  pool 13.390  host 0.001  commit 0.114 ms/round; CPU experts 0.87 distinct / 0.87 routed per layer
+decode                   32 tokens in 2837.7 ms  ->  11.28 tok/s
+TIME 87.07 s MAXRSS 12104016 KB
+Mem:            15Gi       1.8Gi        11Gi        92Mi       2.4Gi        13Gi
+=== mmap depth 2048 ===
+strata generate: prefill 2047 tokens in 8 chunks, 15604.5 ms (131.2 tok/s); experts streamed 18519 (17395 by DMA, host 763.2 ms), resident 34807; PLE 0.0 ms
+verify window            wait for rings 17.185  pool 11.108  host 0.001  commit 0.103 ms/round; CPU experts 0.71 distinct / 0.71 routed per layer
+decode                   32 tokens in 1441.1 ms  ->  22.20 tok/s
+TIME 70.87 s MAXRSS 14092996 KB
+Mem:            15Gi       1.9Gi       7.1Gi        92Mi       6.9Gi        13Gi
+=== arena depth 2048 ===
+strata generate: prefill 2047 tokens in 8 chunks, 14923.5 ms (137.2 tok/s); experts streamed 18519 (18519 by DMA, host 544.3 ms), resident 34807; PLE 0.0 ms
+verify window            wait for rings 17.270  pool 10.893  host 0.001  commit 0.098 ms/round; CPU experts 0.71 distinct / 0.71 routed per layer
+decode                   32 tokens in 1373.5 ms  ->  23.30 tok/s
+TIME 67.02 s MAXRSS 12082396 KB
+Mem:            15Gi       1.9Gi        12Gi        92Mi       1.4Gi        13Gi
+=== mmap depth 4096 ===
+strata generate: prefill 4095 tokens in 16 chunks, 32071.5 ms (127.7 tok/s); experts streamed 37778 (35331 by DMA, host 1284.6 ms), resident 68457; PLE 0.0 ms
+verify window            wait for rings 19.094  pool 6.308  host 0.001  commit 0.107 ms/round; CPU experts 0.39 distinct / 0.39 routed per layer
+decode                   32 tokens in 1339.6 ms  ->  23.89 tok/s
+TIME 85.11 s MAXRSS 14240360 KB
+Mem:            15Gi       1.9Gi       7.0Gi        91Mi       7.0Gi        13Gi
+=== arena depth 4096 ===
+strata generate: prefill 4095 tokens in 16 chunks, 30775.4 ms (133.1 tok/s); experts streamed 37778 (37778 by DMA, host 1017.4 ms), resident 68457; PLE 0.0 ms
+verify window            wait for rings 19.195  pool 6.084  host 0.001  commit 0.134 ms/round; CPU experts 0.39 distinct / 0.39 routed per layer
+decode                   32 tokens in 1275.8 ms  ->  25.08 tok/s
+TIME 75.25 s MAXRSS 12148784 KB
+Mem:            15Gi       1.9Gi        12Gi        92Mi       1.6Gi        13Gi
+AB DONE
+
+# swap accounting, 1k x 32 tokens (pswpout delta around each run)
+mmap:  20.10 tok/s  swap +7 MiB    swapped out 19 MiB
+arena: 22.16 tok/s  swap +16 MiB   swapped out 48 MiB
+mmap:  21.00 tok/s  swap +5 MiB    swapped out 8 MiB
+arena:  3.41 tok/s  swap +169 MiB  swapped out 1259 MiB
+
+# swap accounting, headline shape (7-token prompt, --max-new 128, 4096 ctx)
+mmap:  20.67 tok/s  swapped out 10 MiB
+arena: 22.33 tok/s  swapped out 426 MiB  (swap used +154 MiB)
+mmap:  20.49 tok/s  swapped out 2 MiB
+arena: 15.78 tok/s  swapped out 422 MiB  (swap used +177 MiB)

@@ -141,10 +141,14 @@ class Canvas:
             f'font-weight="{weight}" fill="{fill}" text-anchor="{anchor}"{st}>{esc(s)}</text>'
         )
 
-    def rect(self, x, y, w, h, fill, rx=0, opacity=1.0):
+    def rect(self, x, y, w, h, fill, rx=0, opacity=1.0, stroke=None, width=1, dash=None):
+        st = ""
+        if stroke:
+            d = f' stroke-dasharray="{dash}"' if dash else ""
+            st = f' stroke="{stroke}" stroke-width="{width}"{d}'
         self.parts.append(
             f'<rect x="{x:.1f}" y="{y:.1f}" width="{max(w,0):.1f}" height="{max(h,0):.1f}" '
-            f'fill="{fill}" rx="{rx}" opacity="{opacity}"/>'
+            f'fill="{fill}" rx="{rx}" opacity="{opacity}"{st}/>'
         )
 
     def line(self, x1, y1, x2, y2, stroke, width=1, dash=None):
@@ -292,6 +296,79 @@ def line_panel(c, x0, y0, w, h, title, xs, series, *, ymax=None, unit="tok/s",
     if note:
         for k, line in enumerate(note.split("|")):
             c.text(px + pw + 16, ly + 8 + 12 * k, line, size=9.5, anchor="start", fill=MUTED)
+
+    c.line(px, py + ph, px + pw, py + ph, "#8a9997", 1)
+
+
+def plot_line(c, x0, y0, w, h, title, xs, series, *, ymin=0.0, ymax=None, xmax=None,
+              xlabel="", unit="", note=None, hline=None, hline_label="", vline=None,
+              vline_label="", xtick=None):
+    """A line chart with a LINEAR x axis - for a time series.
+
+    `line_panel` above is for a value against a log2 depth; this is for a value
+    against time (the junction against the seconds, say), with an optional
+    horizontal rule (a limit) and a vertical marker (a phase boundary).
+    series = [(name, color, [v or None]), ...], one value per x.
+    """
+    pad_l, pad_r, pad_t, pad_b = 58, 176, 46, 46
+    px, py = x0 + pad_l, y0 + pad_t
+    pw, ph = w - pad_l - pad_r, h - pad_t - pad_b
+    c.text(x0, y0 + 20, title, size=14, anchor="start", weight="700")
+
+    vals = [v for _, _, vs in series for v in vs if v is not None]
+    if not vals:
+        return
+    top = ymax if ymax is not None else nice_max(max(vals) * 1.06)
+    lo = ymin
+    xhi = xmax if xmax is not None else xs[-1]
+
+    def X(x):
+        return px + pw * (min(x, xhi) - xs[0]) / max(1e-9, (xhi - xs[0]))
+
+    def Y(v):
+        return py + ph - ph * (v - lo) / max(1e-9, (top - lo))
+
+    steps = 4
+    for i in range(steps + 1):
+        v = lo + (top - lo) * i / steps
+        y = Y(v)
+        c.line(px, y, px + pw, y, GRID, 1, dash=None if i == 0 else "3 3")
+        c.text(px - 8, y + 4, fmt(v) if v else "0", size=11, anchor="end", fill=MUTED)
+    if unit:
+        c.text(px - 8, py - 10, unit, size=11, anchor="end", fill=MUTED)
+    if xtick:
+        for x in xtick:
+            c.text(X(x), py + ph + 18, str(x), size=11, anchor="middle", fill=MUTED)
+    if xlabel:
+        c.text(px + pw / 2, py + ph + 36, xlabel, size=11, anchor="middle", fill=MUTED)
+
+    if hline is not None:
+        yh = Y(hline)
+        c.line(px, yh, px + pw, yh, MACOS, 1.5, dash="5 4")
+        c.text(px + pw + 6, yh + 4, hline_label, size=10.5, anchor="start", fill=MACOS)
+    if vline is not None:
+        c.line(X(vline), py, X(vline), py + ph, MUTED, 1, dash="2 5")
+        c.text(X(vline) + 4, py + 12, vline_label, size=10, anchor="start", fill=MUTED)
+
+    for name, color, vs in series:
+        prev = None
+        for i, v in enumerate(vs):
+            if v is None:
+                prev = None
+                continue
+            x, y = X(xs[i]), Y(v)
+            if prev is not None:
+                c.line(prev[0], prev[1], x, y, color, 2)
+            prev = (x, y)
+
+    ly = py - 24
+    for name, color, _ in series:
+        c.rect(px, ly, 10, 10, color, rx=2)
+        c.text(px + 15, ly + 9, name, size=11, anchor="start", fill=MUTED)
+        ly += 18
+    if note:
+        for k, line in enumerate(note.split("|")):
+            c.text(px, ly + 10 + 12 * k, line, size=9.5, anchor="start", fill=MUTED)
 
     c.line(px, py + ph, px + pw, py + ph, "#8a9997", 1)
 

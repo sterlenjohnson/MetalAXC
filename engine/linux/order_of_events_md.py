@@ -42,7 +42,7 @@ def capture_charts():
     """Run order_of_events.py with its chart builders instrumented."""
     import plot_linux_vs_macos as plm
 
-    for name, kind in (("panel", "bars"), ("line_panel", "line")):
+    for name, kind in (("panel", "bars"), ("line_panel", "line"), ("plot_line", "line")):
         orig = getattr(plm, name)
 
         def wrapper(c, x0, y0, w, h, title, cats, series,
@@ -264,6 +264,15 @@ class Md:
                 svgs = k.find_all("svg")
                 for svg in svgs:
                     self.chart_tables(svg)
+                # a diagram carries its own text: the markdown twin has to carry
+                # it too, or the picture's content is lost to an agent reading
+                # the .md
+                for svg in svgs:
+                    texts = [norm(inline(t)) for t in svg.find_all("text")]
+                    texts = [t for t in texts if t]
+                    if texts and not svg.find_all("table"):
+                        self.emit("> " + " / ".join(texts))
+                        self.emit()
                 for p in k.find_all("p"):
                     t = norm(inline(p))
                     if t:

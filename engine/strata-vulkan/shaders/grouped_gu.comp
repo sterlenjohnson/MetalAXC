@@ -1,0 +1,82 @@
+// grouped_gu.comp - Vulkan/GLSL port of UnbiasedStrata's native_gu_kernel (gate/up) for one
+// expert entry at a time: rows 0..n_ff-1 gate, n_ff..2*n_ff-1 up.  One dispatch per entry.
+//
+// TYPE is set at compile time (22 = IQ2_S, 21 = IQ3_S).  n_in = n_embd, n_out = n_ff.
+
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : enable
+
+#define FLOAT_TYPE float
+#define FLOAT_TYPEV2 vec2
+
+#if TYPE == 22
+#define DATA_A_IQ2_S
+#elif TYPE == 21
+#define DATA_A_IQ3_S
+#endif
+
+#include "types.glsl"
+#if defined(DATA_A_IQ2_S)
+#define iq2s_grid iq2s_grid_const
+#endif
+#if defined(DATA_A_IQ3_S)
+#define iq3s_grid iq3s_grid_const
+#endif
+
+int32_t cache_b_qs[8];
+vec2 cache_b_ds;
+
+layout(std430, binding = 0) readonly buffer W  { A_TYPE data_a[]; };
+layout(std430, binding = 1) readonly buffer WP { A_TYPE_PACKED16 data_a_packed16[]; };
+layout(std430, binding = 2) readonly buffer DS { uint ds[]; };
+layout(std430, binding = 3) readonly buffer QS { uint qsw[]; };
+
+#include "mul_mat_vecq_funcs.glsl"
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 4) writeonly buffer GATE { float gate[]; };
+layout(std430, binding = 5) writeonly buffer UP   { float up[]; };
+
+layout(push_constant) uniform PC {
+    uint n_in;          // n_embd
+    uint n_ff;
+    uint token;         // token index for this entry
+    uint entry;         // global entry index
+    uint n_blocks_in;   // n_in / 32  (q8_1 blocks per activation row)
+} pc;
+
+
+void main() {
+    const uint row = gl_WorkGroupID.x;   // 0 .. 2*n_ff-1
+    if (row >= 2u * pc.n_ff) return;
+    const bool is_up = row >= pc.n_ff;
+    const uint r = is_up ? row - pc.n_ff : row;
+
+    const uint nb = pc.n_in / 256u;       // 256-blocks per row
+    const uint act_base = pc.token * pc.n_blocks_in;   // q8_1 block index of activation row start
+    const uint row_base_block = (is_up ? (pc.n_ff + r) : r) * nb;
+
+    const uint lane = gl_LocalInvocationID.x;
+    float acc = 0.0;
+    for (uint k = lane; k < nb * 8u; k += 32u) {
+        const uint kbx = k / 8u;
+        const uint iqs = k % 8u;
+        const uint act_block = act_base + kbx * 8u + iqs;
+        cache_b_ds = vec2(unpackHalf2x16(ds[act_block]).x, 0.0);
+        for (uint j = 0u; j < 8u; ++j) cache_b_qs[j] = int(qsw[act_block * 8u + j]);
+        const uint w_block = row_base_block + kbx;
+        acc += mmvq_dot_product(w_block * 8u + iqs, 0u);
+    }
+    acc = subgroupAdd(acc);
+    if (gl_LocalInvocationID.x == 0u) {
+        if (is_up) up[pc.entry * pc.n_ff + r] = acc; else gate[pc.entry * pc.n_ff + r] = acc;
+    }
+}

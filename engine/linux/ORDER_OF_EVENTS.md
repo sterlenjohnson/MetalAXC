@@ -34,6 +34,8 @@ llama.cpp's default buffer choice on RADV resolves to GTT, system RAM streamed o
 | tok/s | 8.03 | 171 |
 | change | 1511 MiB VRAM / 4087 MiB GTT | 5789 MiB VRAM / 245 MiB GTT |
 
+> Memory placement - OLMoE, -ngl 99, decode tg128 / 0.00 / 50.0 / 100 / 150 / 200 / tok/s / tok/s / default (GTT) / 1511 MiB VRAM / 4087 MiB GTT / 8.03 / VRAM (fix) / 5789 MiB VRAM / 245 MiB GTT / 171
+
 OLMoE, -ngl 99, decode tg128. The single biggest win in the whole record.
 
 ### Event 2 - Device selection: the iGPU silently benched at 0.5 tok/s
@@ -111,6 +113,8 @@ The non-flash score product walked the cache a row apart per workgroup, so decod
 
 *8176 MiB total|pre-switch rows: ~1.4 GB|desktop VRAM included*
 
+> Decode at depth - OLMoE-1B-7B / 0 / 50.0 / 100 / 150 / 200 / tok/s / 512 / 2k / 4k / 8k / 16k / 158 / 143 / 124 / 91.2 / 54.1 / 147 / 88.2 / 57.0 / 33.7 / 17.8 / 160 / 148 / 136 / 104 / 63.2 / 152 / 150 / 141 / 119 / 93.1 / 104 / 102 / 92.6 / 70.4 / 51.0 / 39.0 / Linux / RADV + p021 fix / Linux / RADV, upstream kernels / Linux + flash attn (f16 KV) / Linux + flash attn (q8 KV) / macOS, patched attn kernels / macOS, upstream kernels / FA+q8 16k post-fan / rest pre-fan / Decode at depth - LFM2.5-8B-A1B (f16 KV, -fa 0) / 0 / 37.5 / 75.0 / 112 / 150 / tok/s / 512 / 2k / 4k / 8k / 16k / 32k / 125 / 118 / 103 / 88.2 / 92.0 / 86.9 / 74.3 / 66.1 / 67.1 / 61.1 / 32.2 / 0.54 / Linux / RADV (fix neutral here) / macOS, patched attn kernels / macOS, upstream kernels / Prefill at depth - OLMoE-1B-7B (pp L, -n 0) / 0 / 500 / 1000 / 1500 / 2000 / tok/s / 512 / 2k / 4k / 8k / 16k / 1766 / 1580 / 1405 / 1181 / 615 / 246 / 233 / 217 / Linux / RADV / macOS / Prefill at depth - LFM2.5-8B-A1B (pp L, -n 0) / 0 / 62.5 / 125 / 188 / 250 / tok/s / 512 / 2k / 8k / 16k / 184 / 181 / 171 / 147 / macOS / Peak VRAM at depth - OLMoE-1B-7B (the 8 GiB wall) / 0 / 2.50 / 5.00 / 7.50 / 10.0 / GiB / 512 / 2k / 4k / 8k / 16k / 4.77 / 4.97 / 5.27 / 5.92 / 7.21 / 4.67 / 4.87 / 5.17 / Linux / RADV / macOS / 8176 MiB total / pre-switch rows: ~1.4 GB / desktop VRAM included / same flags (-ngl 99 -fa 0 -b 512 -ub 512 -t 2), except the two flash-attention series (-fa 1, q8 KV also -ctk/-ctv q8_0); decode = llama-bench -p 0 -n 64 -d DEPTH; LFM2.5-8B: r=3 interleaved
+
 Decode at depth. The p021 fix is the gap between the two Linux curves; FA + q8 is the fastest path from 2k up.
 
 ### Event 6 - Flash attention works on RADV and wins at depth
@@ -145,6 +149,8 @@ The card streams at 390 to 392 GB/s in a probe, but decode mat-vecs for the low-
 | on | 106 | 28.8 | 34.8 | 95.6 |
 | change | 2.37x | +37% | +35% | +8% E2E |
 
+> RDNA1 decode kernels - off vs on (tok/s, cooled, one binary) / 0.00 / 30.0 / 60.0 / 90.0 / 120 / tok/s / off / on / Q1_0 (Bonsai 8B) / 2.37x / 44.8 / 106 / Q2_0 (Bonsai 27B) / +37% / 21.0 / 28.8 / Q4_0 (Gemma 4 12B) / +35% / 25.7 / 34.8 / FA split_k (OLMoE 16k) / +8% E2E / 88.2 / 95.6
+
 Decode tok/s, cooled, one binary, env switch only. Q1_0 44.8 to 106.4; Q2_0 21.0 to 28.8; Q4_0 25.7 to 34.75; FA split_k 88.2 to 95.6.
 
 ### Event 9 - FA wide loads and GQA decode tile staging
@@ -178,6 +184,8 @@ Cached decode is bimodal at about 27 or about 11 tok/s. The discriminator is sam
 | re-run (monotonic) | 11.4 | 14.5 | 18.0 | 18.7 | 18.9 |
 | superseded ascending pass | 11.2 | 9.16 |  | 8.76 |  |
 
+> Threads - 35B, tg64, -t on x (solid = re-run, dashed = superseded pass) / 0 / 6.25 / 12.5 / 18.8 / 25.0 / tok/s / 2 / 4 / 7 / 8 / 14 / 11.4 / 14.5 / 18.0 / 18.7 / 18.9 / 11.2 / 9.16 / 8.76 / re-run (monotonic) / superseded ascending pass
+
 Solid: re-run thread curve (monotonic to -t 8). Dashed: the superseded ascending pass that showed an inverted curve.
 
 ### Event 12 - 35B MoE expert cache: pinned host experts
@@ -195,6 +203,8 @@ The cache lost on this bus until the host experts were pinned (--load-mode none)
 | decode tok/s | 17.2 | 22.9 | 26.1 | 27.2 | 27.2 |
 | change | no cache 17.2 |  |  |  | +58% over 0 |
 
+> Expert arena at 128k - Qwen3.6-35B, q4_0 KV, ncm 26, decode tok/s / 0.00 / 10.0 / 20.0 / 30.0 / 40.0 / tok/s / decode tok/s / 0 / no cache 17.2 / 17.2 / 512 / 22.9 / 1024 / 26.1 / 1152 / 27.2 / 1280 / +58% over 0 / 27.2
+
 Expert arena at 128k, q4_0 KV, ncm 26. +58% from 0 to 1280 MiB.
 
 **Hit rate vs arena size - n27, 8k context** (%)
@@ -202,6 +212,8 @@ Expert arena at 128k, q4_0 KV, ncm 26. +58% from 0 to 1280 MiB.
 | series | 512 | 1024 | 1536 | 2048 |
 |---|---|---|---|---|
 | hit % | 53.5 | 67.9 | 76.6 | 79.3 |
+
+> Hit rate vs arena size - n27, 8k context / 0.00 / 25.0 / 50.0 / 75.0 / 100 / % / hit % / 512 / 53.5 / 1024 / 67.9 / 1536 / 76.6 / 2048 / 79.3
 
 Hit rate rises with arena size.
 
@@ -211,6 +223,8 @@ Hit rate rises with arena size.
 |---|---|---|---|---|
 | decode tok/s | 21.8 | 25.0 | 29.6 | 29.3 |
 
+> Decode vs arena size - n27, 8k context (tok/s) / 0.00 / 10.0 / 20.0 / 30.0 / 40.0 / tok/s / decode tok/s / 512 / 21.8 / 1024 / 25.0 / 1536 / 29.6 / 2048 / 29.3
+
 Decode rises with hit rate, then flattens past about 1.5 GiB.
 
 **VRAM wall - filling the last ~100 MiB costs 8-12% decode** (tok/s)
@@ -219,6 +233,8 @@ Decode rises with hit rate, then flattens past about 1.5 GiB.
 |---|---|---|
 | decode tok/s | 26.4 | 23.9 |
 | change | peak <= 8104 MiB | peak = 8167 MiB |
+
+> VRAM wall - filling the last ~100 MiB costs 8-12% decode / 0.00 / 7.50 / 15.0 / 22.5 / 30.0 / tok/s / decode tok/s / peak <= 8104 MiB / peak <= 8104 MiB / 26.4 / peak = 8167 MiB (wall) / peak = 8167 MiB / 23.9
 
 Filling to the wall (8167 MiB) is 8 to 12% slower than leaving about 100 MiB.
 
@@ -244,6 +260,8 @@ At fixed arena 1280 and 16k context, raising -ub from 256 to 512 takes prefill 1
 |---|---|---|---|
 | pp tok/s | 164 | 247 | 340 |
 
+> Prefill vs -ub at fixed arena 1280, 16k (tok/s) / 0.00 / 100 / 200 / 300 / 400 / tok/s / pp tok/s / ub 256 / 164 / ub 512 / 247 / ub 1024 / 340
+
 Prefill doubles with -ub; decode stays flat 26.0 to 27.1.
 
 **Decode vs -ub at fixed arena 1280, 16k (tok/s)** (tok/s)
@@ -251,6 +269,8 @@ Prefill doubles with -ub; decode stays flat 26.0 to 27.1.
 | series | ub 256 | ub 512 | ub 1024 |
 |---|---|---|---|
 | decode tok/s | 26.4 | 26.9 | 26.2 |
+
+> Decode vs -ub at fixed arena 1280, 16k (tok/s) / 0.00 / 10.0 / 20.0 / 30.0 / 40.0 / tok/s / decode tok/s / ub 256 / 26.4 / ub 512 / 26.9 / ub 1024 / 26.2
 
 Decode is essentially unchanged across -ub.
 
@@ -286,6 +306,8 @@ The audit's earlier claim that the dynamic path differed from a byte-identical s
 | LLAMA_DYN_MOE=1 | 25.9 | 11.5 |
 | change | innocent in both arms | 11.5 tok/s only when ub differs |
 
+> Dynamic-MoE trigger - same binary, ctx 16384, arena 1280 / 0.00 / 10.0 / 20.0 / 30.0 / 40.0 / tok/s / static / LLAMA_DYN_MOE=1 / b256 (prefill=decode) / innocent in both arms / 26.4 / 25.9 / b1024 (prefill!=decode) / 11.5 tok/s only when ub differs / 26.8 / 11.5
+
 Static is flat; dynamic collapses only when prefill and decode ubatch differ.
 
 ### Event 18 - IPv6 RPC worker: the transport was IPv4-only
@@ -304,6 +326,8 @@ The node/hub split over RPC needed IPv6 (wired ULA, 0.30 ms, versus 2.4 ms on Wi
 | macOS / MoltenVK | 11.7 | 11.3 |
 | change | 15.6x |  |
 
+> RPC replay prefill - 13,213-token prompt (tok/s) / 0.00 / 62.5 / 125 / 188 / 250 / tok/s / Linux / RADV / macOS / MoltenVK / prefill / 15.6x / 183 / 11.7 / decode / 15.0 / 11.3
+
 RPC split replay, 13,213-token prompt. Prefill is 15.6x.
 
 **RPC replay decode (tok/s)** (tok/s)
@@ -313,6 +337,8 @@ RPC split replay, 13,213-token prompt. Prefill is 15.6x.
 | Linux / RADV | 183 | 15.0 |
 | macOS / MoltenVK | 11.7 | 11.3 |
 | change | 1.4x |  |
+
+> RPC replay decode (tok/s) / 0.00 / 62.5 / 125 / 188 / 250 / tok/s / Linux / RADV / macOS / MoltenVK / prefill / 1.4x / 183 / 11.7 / decode / 15.0 / 11.3
 
 RPC split replay decode. Decode is 1.4x.
 
@@ -334,9 +360,231 @@ The standalone port already matched llama.cpp's bandwidth on its fixtures; this 
 
 `GGML_VK_DISABLE_MMVQ forces float DMMV, the A/B switch for this`
 
-### Event 21 - Open items
+### Event 22 - The clamp is a hardware assertion, and MSR 0x1FC bit 0 is the switch
 
-q4_0 KV perplexity gate at 128k is still open (the +0.14% at 16k is a cross-model proxy). The clamp root cause needs root access. At-depth TTFT for long fills is self-clamped on this adapter. q4_0 KV at 128k for the 35B is unmeasured for quality. IQ2_XXS requant is unstarted.
+The 800 MHz pin that the open items called 'the clamp root cause needs root access' is not the daemon giving in. The daemon was holding a CPU floor of 3.0 GHz and the CPU still fell to 800 MHz, and no software floor can be overridden by software: it is a hardware PROCHOT assertion from outside the CPU. The source is the SMC, whose zone model shares one heatpipe and one power budget across the dGPU and the CPU, so the GPU's heat makes the SMC tell the CPU to slow down. The switch is MSR_POWER_CTL (0x1FC) bit 0, the BD PROCHOT enable bit - the same bit ThrottleStop's 'BD PROCHOT' checkbox toggles, and the t2linux wiki links it as 'disable thermal throttling'. This machine read 0x6c005d, bit 0 set, so the CPU still obeyed the SMC. Clearing the bit wrote all 16 CPUs, all 16 read back as desired, and a 90-minute watch found 0x6c005c on every sample: the EC never re-asserted it, unlike the EC-reasserting platforms the upstream writeups warn about. The A/B is the same prompt at the same 45 W cap with only bit 0 differing, and it is worth more the deeper the prompt gets. At 32k the prefill is GPU-bound and does not care (262.4 tok/s with the bit set, 259.0 with it clear) while the decode goes 20.33 to 21.48 tok/s - 5.7 percent, which is under the 20 percent resolution threshold, so on the decode alone the clamp is not a proven speed difference. The 1 Hz clock sampler does not settle it either: it reads one core's instantaneous frequency and mixes the GPU-bound prefill, where the CPU waits and drops to 800 MHz, with the CPU-bound decode, where it runs at 4 GHz, so the busy-sample median is 2124 MHz in the clamped run and 1300 in the unclamped one, and the clamped run looks better on that statistic only because its GPU-side prefill ran 4 C cooler and the CPU had more of the shared budget. What the A/B does prove is the survival at 64k: with the bit set the prefill died at 104 C having reached 51200 of 63094 tokens, the CPU median 1191 MHz and 45 percent of the busy samples on the 800 MHz floor; with the bit clear the same prompt finished - 210.6 tok/s prefill, 19.2 tok/s decode, 102 C junction, last CPU sample 3899 MHz. The clamp is conditional on the shared pipe saturating, and depth is what saturates it. The consequence is that a fixed dGPU cap - the pattern that produced the pin in the 40 W rows - becomes safe here: the SMC can no longer slam the CPU for objecting to our cap. It is not a licence for the cap, though: a repeat of the 32k run with the bit clear was killed at 101 C with 95 percent of the prefill done, so at 45 W the 32k prefill is on the edge in both clamp states and 35 W remains the depth-safe cap (Event 24). What remains is the CPU's own thermal monitor and PL1, and those should not be disabled.
+
+**Data:** data/ubatch_arena_depth.csv
+
+**Verdict:** Won - the clamp is identified, switchable, and priced: it buys about 5% of decode on the 35B at 32k, which is inside the noise floor and should be read as free rather than as a win, and at 64k it is the difference between finishing the prefill and dying in it. What remains is the CPU's own thermal monitor and PL1, and those should not be disabled.
+
+`MSR 0x1FC bit 0 (BD PROCHOT enable) cleared per CPU - /tmp/opencode/prochot.py off | on`
+
+**Prefill with the clamp set against clear, 45 W (tok/s)** (tok/s)
+
+| series | 32k | 64k |
+|---|---|---|
+| BD PROCHOT on | 262 | 0.00 |
+| BD PROCHOT off | 259 | 211 |
+| change |  | on: killed at 104 C, 81% through |
+
+> Prefill with the clamp set against clear, 45 W (tok/s) / 0.00 / 75.0 / 150 / 225 / 300 / tok/s / BD PROCHOT on / BD PROCHOT off / 32k / 262 / 259 / 64k / on: killed at 104 C, 81% through / 0.00 / 211
+
+Prefill with the clamp set against clear, 45 W. The zero at 64k is the run that was killed at 104 C.
+
+**Decode with the clamp set against clear, 45 W (tok/s)** (tok/s)
+
+| series | 32k | 64k |
+|---|---|---|
+| BD PROCHOT on | 20.3 | 0.00 |
+| BD PROCHOT off | 21.5 | 19.2 |
+| change |  | on: the run died before decoding |
+
+> Decode with the clamp set against clear, 45 W (tok/s) / 0.00 / 6.25 / 12.5 / 18.8 / 25.0 / tok/s / BD PROCHOT on / BD PROCHOT off / 32k / 20.3 / 21.5 / 64k / on: the run died before decoding / 0.00 / 19.2
+
+Decode with the clamp set against clear, 45 W. The clamp costs about 5% of decode at 32k; at 64k there is no clamped run left to compare.
+
+### Event 23 - The ubatch has an arena attached: the grid and its wall
+
+Event 14 measured -ub at a fixed arena 1280 with a 16k context. The grid at 128k context and 45 W shows what that could not: the arena has to shrink as the ubatch grows, because the compute buffer grows with it, and past a boundary the run does not start at all - 'Not enough memory for command submission' at ub 1024 with arena 896 or more, and at every ub 1280 and 1536 row. The working points are ub 512 with arena 896-1024 (245 tok/s prefill, hit 65.8-68.6%), ub 768 with arena 768 (284, 63.6%) and ub 1024 with arena 768 (333, 62.6%) or 640 (336, 59.5%). Prefill is close to linear in the ubatch - 245 to 336 tok/s, 2.25x over ub 256 - and decode is flat within 1.7 tok/s across the whole grid, so the ubatch is a prefill-only lever and the host cache is what pays for it. The best point is ub 1024 with arena 768: the prefill of the 640 row for the decode of the 1024 row. The wall is VRAM, not the ubatch.
+
+**Verdict:** Won - the ubatch grid is mapped and its wall is known. The launch-time decision is -ub 1024 with the arena one step below the wall, which is what Event 16 predicted.
+
+`-b 1024 -ub 1024 --moe-cache-mib 768`
+
+**Prefill vs -ub at the arena that still fits - 2k prompt, 128k ctx, 45 W** (tok/s)
+
+| series | ub 512 / ar 1024 | ub 512 / ar 896 | ub 768 / ar 768 | ub 1024 / ar 768 | ub 1024 / ar 640 |
+|---|---|---|---|---|---|
+| pp tok/s | 245 | 245 | 284 | 333 | 336 |
+
+> Prefill vs -ub at the arena that still fits - 2k prompt, 128k ctx, 45 W / 0.00 / 100 / 200 / 300 / 400 / tok/s / pp tok/s / ub 512 / ar 1024 / 245 / ub 512 / ar 896 / 245 / ub 768 / ar 768 / 284 / ub 1024 / ar 768 / 333 / ub 1024 / ar 640 / 336
+
+Prefill scales with the ubatch, to the point where the arena no longer fits.
+
+**Host-cache hit rate over the same grid (the cost of the bigger ubatch)** (%)
+
+| series | ub 512 / ar 1024 | ub 512 / ar 896 | ub 768 / ar 768 | ub 1024 / ar 768 | ub 1024 / ar 640 |
+|---|---|---|---|---|---|
+| hit % | 68.6 | 65.8 | 63.6 | 62.6 | 59.5 |
+
+> Host-cache hit rate over the same grid (the cost of the bigger ubatch) / 0.00 / 20.0 / 40.0 / 60.0 / 80.0 / % / hit % / ub 512 / ar 1024 / 68.6 / ub 512 / ar 896 / 65.8 / ub 768 / ar 768 / 63.6 / ub 1024 / ar 768 / 62.6 / ub 1024 / ar 640 / 59.5
+
+The host cache pays for it: the hit rate falls as the ubatch grows.
+
+### Event 24 - The depth ladder: what depth actually costs
+
+The same prompt ladder at 35 W with -ub 1024 and arena 640: prefill 336.3, 220.2, 170.8 and 122.4 tok/s at 2k, 32k, 64k and 128k, with decode 23.5, 20.8, 18.3 and 17.3. The junction climbs 80 to 92 C and then flattens - the card is power-capped the whole way, and the 128k prefill is 17.2 minutes of it. Two things degrade with depth and neither of them is the attention: the host-cache hit rate, which wanders 59.5 to 49.8 to 58.5 percent as the same 640 MiB has to cover more of the routed experts, and the decode, which loses 26 percent from 2k to 128k because each token has to find more of its experts on the host. Flash attention keeps the attention pass near-linear, so the prefill curve is the MoE cache, not the context. The same 32k with the recorded configuration (-ub 256, arena 1152) prefilled at 127.4 tok/s, so the ubatch is worth 73 percent at 32k and 125 percent at 2k; at 128k the recorded configuration reaches 107.2 tok/s prefill and 17.9 decode against 122.4 and 17.3 for -ub 1024 / arena 640, which is the trade in one line - the bigger ubatch buys prefill and pays for it in host-cache hit rate, and at 128k the two configurations are within 4 percent of each other on decode.
+
+**Data:** data/ubatch_arena_depth.csv
+
+**Verdict:** Won - the depth ladder is measured end to end, and the ubatch is the launch-time decision that carries the most of it.
+
+`-b 1024 -ub 1024 --moe-cache-mib 640 (and 512 / 768 at 32k and below)`
+
+**Prefill vs prompt depth - 35 W, -ub 1024, arena 640 (tok/s)** (tok/s)
+
+| series | 2k | 32k | 64k | 128k |
+|---|---|---|---|---|
+| pp tok/s | 336 | 220 | 171 | 122 |
+
+> Prefill vs prompt depth - 35 W, -ub 1024, arena 640 (tok/s) / 0.00 / 100 / 200 / 300 / 400 / tok/s / pp tok/s / 2k / 336 / 32k / 220 / 64k / 171 / 128k / 122
+
+Prefill falls with depth - the attention is not what costs.
+
+**Decode vs prompt depth - 35 W, -ub 1024, arena 640 (tok/s)** (tok/s)
+
+| series | 2k | 32k | 64k | 128k |
+|---|---|---|---|---|
+| decode tok/s | 23.5 | 20.8 | 18.3 | 17.3 |
+
+> Decode vs prompt depth - 35 W, -ub 1024, arena 640 (tok/s) / 0.00 / 7.50 / 15.0 / 22.5 / 30.0 / tok/s / decode tok/s / 2k / 23.5 / 32k / 20.8 / 64k / 18.3 / 128k / 17.3
+
+Decode falls with depth: more of each token's experts come from the host.
+
+**Host-cache hit rate vs prompt depth - the cost of depth** (%)
+
+| series | 2k | 32k | 64k | 128k |
+|---|---|---|---|---|
+| hit % | 59.5 | 55.6 | 49.8 | 58.5 |
+
+> Host-cache hit rate vs prompt depth - the cost of depth / 0.00 / 20.0 / 40.0 / 60.0 / 80.0 / % / hit % / 2k / 59.5 / 32k / 55.6 / 64k / 49.8 / 128k / 58.5
+
+The host cache is what depth actually costs.
+
+### Event 25 - The cap ladder: 35, 40 and 45 W, and where each one stops
+
+The 35 W ladder is the one that finishes at every depth. The 40 W ladder is the one that finds the balance: the same configuration (-ub 1024, arena 640, clamp cleared) reaches 251.9 tok/s prefill and 20.4 decode at 32k with a junction peak of 82 C - cooler than the 35 W run at the same depth, because the card never reaches its cap at that length - 195.9 prefill and 18.7 decode at 64k with a 97 C peak, and 135.9 prefill and 18.2 decode at 128k in 15.5 minutes with a 102 C peak. Against 35 W that is 14 percent more prefill at 32k, 15 percent at 64k and 11 percent at 128k, for 5 to 11 degrees more junction; against 45 W it is 3 percent slower at 32k and 19 degrees cooler. At 128k the 40 W run has no margin - 102 C against a 103 C watchdog - and 35 W's 91 C is the only comfortable one, which is the trade in one line. At 45 W the same ladder reaches 259.0 prefill and 21.5 decode at 32k (101 C) and 210.6 prefill and 19.2 decode at 64k (102 C) - and there it stops: the 64k run with the clamp set died at 104 C at 81 percent of the prefill (Event 22), and a repeat of the 32k run with the clamp clear died at 101 C at 95 percent, so 45 W is a two-depth regime at best, and even that only most of the time. The 2k row is the control for the whole ladder: the cap does not bind there, and the three caps read 336.3, 313.3 and 336.6 tok/s, which is run-to-run spread on a six-second prefill rather than a result. The ladder's shape does not change with the cap - prefill falls, decode falls, the host-cache hit rate wanders, attention stays near-linear - so depth is paid for in the MoE cache and in the decode, and the cap decides whether the run finishes at all.
+
+**Data:** data/ubatch_arena_depth.csv
+
+**Verdict:** Won - the cap's depth limit is known, and 40 W is the balance: 35 W for 128k, 40 W for 32k and 64k, 45 W only for 2k and 32k with the clamp cleared and even then it is marginal.
+
+`-b 1024 -ub 1024 --moe-cache-mib 640`
+
+**Caution on the cap itself.** Two things on this box write `power1_cap`: the `t2-zone-power` daemon, which writes it directly, and LACT, the ROCm-era GPU daemon that is also installed and running, which keeps its own confirmed value and reverts any unconfirmed config change after five seconds - to *its* last confirmed value, not to whatever the kernel currently has. A rejected LACT call therefore silently put the cap back to 50 W during the 2026-10-21 session while the daemon still said 40 W. LACT's API is also the no-sudo path to the cap (`set_power_cap` over `/run/lactd.sock`, group-accessible), and it must be *confirmed* (`confirm_pending_config`) or it reverts. Every row in the tables above was taken with the cap verified at the start of the run, but a harness that changes the cap has to own it rather than share it.
+
+**Prefill vs prompt depth - 35 W against 40 W (tok/s)** (tok/s)
+
+| series | 2k | 32k | 64k | 128k |
+|---|---|---|---|---|
+| 35 W | 336 | 220 | 171 | 122 |
+| 40 W | 313 | 252 | 196 | 136 |
+| change | same at 2k: not power-limited |  |  | 40 W: 102 C, no margin |
+
+> Prefill vs prompt depth - 35 W against 40 W (tok/s) / 0.00 / 100 / 200 / 300 / 400 / tok/s / 35 W / 40 W / 2k / same at 2k: not power-limited / 336 / 313 / 32k / 220 / 252 / 64k / 171 / 196 / 128k / 40 W: 102 C, no margin / 122 / 136
+
+35 W against 40 W: the extra 5 W is 11-15% of prefill at every depth, and at 128k it costs 11 degrees of junction.
+
+**Decode vs prompt depth - 35 W against 40 W (tok/s)** (tok/s)
+
+| series | 2k | 32k | 64k | 128k |
+|---|---|---|---|---|
+| 35 W | 23.5 | 20.8 | 18.3 | 17.3 |
+| 40 W | 23.7 | 20.4 | 18.7 | 18.2 |
+| change | same at 2k |  |  |  |
+
+> Decode vs prompt depth - 35 W against 40 W (tok/s) / 0.00 / 7.50 / 15.0 / 22.5 / 30.0 / tok/s / 35 W / 40 W / 2k / same at 2k / 23.5 / 23.7 / 32k / 20.8 / 20.4 / 64k / 18.3 / 18.7 / 128k / 17.3 / 18.2
+
+Decode barely moves with the cap - it is a function of depth, not of watts.
+
+**Prefill vs prompt depth - 40 W against 45 W (tok/s)** (tok/s)
+
+| series | 2k | 32k | 64k |
+|---|---|---|---|
+| 40 W | 313 | 252 | 196 |
+| 45 W | 337 | 259 | 211 |
+| change | same at 2k | 45 W: one run died | 45 W: clamp set, one died |
+
+> Prefill vs prompt depth - 40 W against 45 W (tok/s) / 0.00 / 100 / 200 / 300 / 400 / tok/s / 40 W / 45 W / 2k / same at 2k / 313 / 337 / 32k / 45 W: one run died / 252 / 259 / 64k / 45 W: clamp set, one died / 196 / 211
+
+40 W against 45 W: 45 W buys 3% at 32k and dies at 64k.
+
+### Event 26 - A profiled cap: the load and the prefill are two different problems
+
+The 32k Strata run does not die in the prefill - it dies in the load, and the two have to be separated. At 45 W and at 40 W the junction went 50 -> 103-104 C in 65-68 s while the engine was still copying its 6.19 GiB page-locked expert cache, with the GPU at 44-45 W and the CPU at 4.6 GHz: the shared cooler cannot take the GPU and the host at once, and the junction is the sensor the watchdog watches. Holding the cap at 20 W until the engine reports the session up, then raising it, moves that load to 66-71 C - the profiled runs in the chart, which is a reusable trick for any deep Strata run. The prefill is a different problem: at 40 W the junction climbs 0.42 C/s and reaches 104 C in 55 s, and at 35 W it still reaches 103. **The junction is flat against the cap** - 103, 104 and 103 C at 45, 40 and 35 W - because the card is at its equilibrium whatever the ceiling: Strata's dense-GEMM path lands the hot spot where the cooler cannot take it, where llama.cpp's int8 MMQ path at the same 35 W reads 92 C. The host's contribution is real but second order: one pool worker instead of the default slows the climb 2.7x (0.42 -> 0.16 C/s) without moving the plateau. What does move the plateau is the cap's *floor*, not its ceiling - at 30 W the junction settles at 97-98 C and the 32k prefill runs to completion: 32 366 tokens in 505 s at 64.05 tok/s, then 128 tokens decoded at 14.52 tok/s, the junction peaking at 99 C. What it buys is the reach, not the speed: at 32k Strata's 64 tok/s of prefill is 3.4x behind llama.cpp's 220 at 35 W and its 14.5 tok/s of decode is behind llama.cpp's 20.8 - the deep Strata run is now possible, and it is still the slower engine there. So a dynamic cap in the engine is possible, and the measurements say what it has to be: a governor on the junction that moves the cap's floor (45 -> 40 -> 35 -> 30 W) and the pool's worker count together, with hysteresis, plus the phase profile that holds a low cap through the load. The cap can be written without root, through LACT's socket, so the governor needs no privileged helper of its own.
+
+**Data:** data/cap_climb.csv
+
+**Verdict:** Won - the cap's phase profile and its floor are measured, and the 32k prefill survives at a 30 W floor: 32 366 tokens prefilled at 64.05 tok/s in 505 s, 128 tokens decoded at 14.52 tok/s, the junction peaking at 99 C.
+
+`a 20 W cap through the load, then the working cap - LACT's socket, set_power_cap + confirm_pending_config`
+
+**Strata at 32k: the GPU junction against time, one line per cap** (C)
+
+| series | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 45 | 46 | 47 | 48 | 49 | 50 | 51 | 52 | 53 | 54 | 55 | 56 | 57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 68 | 69 | 70 | 71 | 72 | 73 | 74 | 75 | 76 | 77 | 78 | 79 | 80 | 81 | 82 | 83 | 84 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 30 W, 20 W load | 68.0 | 69.0 | 69.0 | 69.0 | 69.0 | 69.0 | 70.0 | 70.0 | 70.0 | 70.0 | 70.0 | 69.0 | 69.0 | 69.0 | 70.0 | 69.0 | 70.0 | 70.0 | 70.0 | 71.0 | 71.0 | 71.0 | 72.0 | 73.0 | 73.0 | 74.0 | 75.0 | 79.0 | 80.0 | 78.0 | 77.0 | 77.0 | 78.0 | 83.0 | 84.0 | 85.0 | 85.0 | 85.0 | 85.0 | 86.0 | 86.0 | 87.0 | 86.0 | 87.0 | 87.0 | 87.0 | 88.0 | 88.0 | 88.0 | 89.0 | 89.0 | 90.0 | 90.0 | 90.0 | 90.0 | 90.0 | 90.0 | 90.0 | 90.0 | 91.0 | 91.0 | 90.0 | 91.0 | 92.0 | 91.0 | 92.0 | 92.0 | 91.0 | 92.0 | 92.0 | 93.0 | 93.0 | 94.0 | 93.0 | 93.0 | 93.0 | 93.0 | 94.0 | 94.0 | 94.0 | 94.0 | 94.0 | 94.0 | 94.0 | 94.0 | 95.0 | 95.0 | 95.0 | 95.0 | 95.0 | 94.0 | 95.0 | 95.0 |
+| 40 W, 20 W load | 59.0 | 60.0 | 59.0 | 60.0 | 60.0 | 60.0 | 60.0 | 60.0 | 60.0 | 60.0 | 61.0 | 60.0 | 61.0 | 61.0 | 60.0 | 60.0 | 60.0 | 61.0 | 61.0 | 61.0 | 61.0 | 61.0 | 61.0 | 61.0 | 62.0 | 62.0 | 62.0 | 63.0 | 64.0 | 65.0 | 65.0 | 71.0 | 74.0 | 76.0 | 77.0 | 79.0 | 80.0 | 82.0 | 82.0 | 82.0 | 84.0 | 85.0 | 85.0 | 85.0 | 86.0 | 87.0 | 87.0 | 87.0 | 88.0 | 89.0 | 89.0 | 90.0 | 90.0 | 92.0 | 91.0 | 92.0 | 92.0 | 94.0 | 93.0 | 94.0 | 94.0 | 96.0 | 95.0 | 96.0 | 97.0 | 97.0 | 97.0 | 97.0 | 98.0 | 98.0 | 98.0 | 98.0 | 99.0 | 99.0 | 100 | 100 | 100 | 100 | 100 | 101 | 101 | 102 | 102 | 102 | 102 | 102 | 103 | 103 | 103 | 103 | 103 | 103 | 104 |
+| 35 W, 20 W load | 64.0 | 65.0 | 65.0 | 65.0 | 65.0 | 65.0 | 65.0 | 65.0 | 65.0 | 65.0 | 65.0 | 65.0 | 65.0 | 65.0 | 65.0 | 65.0 | 65.0 | 65.0 | 65.0 | 66.0 | 66.0 | 67.0 | 68.0 | 68.0 | 69.0 | 69.0 | 75.0 | 76.0 | 79.0 | 80.0 | 80.0 | 81.0 | 82.0 | 84.0 | 84.0 | 84.0 | 84.0 | 86.0 | 86.0 | 86.0 | 86.0 | 87.0 | 88.0 | 87.0 | 88.0 | 88.0 | 89.0 | 90.0 | 89.0 | 90.0 | 90.0 | 90.0 | 91.0 | 91.0 | 92.0 | 92.0 | 92.0 | 93.0 | 93.0 | 94.0 | 94.0 | 94.0 | 95.0 | 94.0 | 94.0 | 94.0 | 95.0 | 96.0 | 96.0 | 95.0 | 96.0 | 96.0 | 96.0 | 96.0 | 97.0 | 96.0 | 97.0 | 97.0 | 97.0 | 97.0 | 97.0 | 97.0 | 98.0 | 98.0 | 98.0 | 98.0 | 98.0 | 98.0 | 98.0 | 98.0 | 98.0 | 98.0 | 98.0 |
+| 35 W, 4 pool workers | 65.0 | 67.0 | 67.0 | 66.0 | 67.0 | 66.0 | 67.0 | 67.0 | 67.0 | 67.0 | 67.0 | 67.0 | 67.0 | 67.0 | 67.0 | 67.0 | 66.0 | 67.0 | 67.0 | 68.0 | 68.0 | 69.0 | 70.0 | 71.0 | 71.0 | 77.0 | 79.0 | 80.0 | 82.0 | 82.0 | 83.0 | 84.0 | 85.0 | 85.0 | 86.0 | 86.0 | 87.0 | 88.0 | 88.0 | 88.0 | 89.0 | 89.0 | 90.0 | 90.0 | 90.0 | 91.0 | 92.0 | 92.0 | 92.0 | 92.0 | 92.0 | 93.0 | 93.0 | 93.0 | 94.0 | 94.0 | 95.0 | 95.0 | 95.0 | 95.0 | 96.0 | 96.0 | 96.0 | 96.0 | 96.0 | 96.0 | 97.0 | 98.0 | 97.0 | 97.0 | 97.0 | 98.0 | 98.0 | 99.0 | 98.0 | 99.0 | 98.0 | 98.0 | 99.0 | 99.0 | 99.0 | 99.0 | 99.0 | 99.0 | 99.0 | 99.0 | 100 | 100 | 100 | 100 | 100 | 100 | 100 |
+| 35 W, 1 pool worker | 64.0 | 64.0 | 65.0 | 65.0 | 64.0 | 65.0 | 65.0 | 65.0 | 65.0 | 65.0 | 65.0 | 65.0 | 65.0 | 65.0 | 65.0 | 66.0 | 65.0 | 66.0 | 66.0 | 66.0 | 67.0 | 68.0 | 69.0 | 69.0 | 70.0 | 70.0 | 75.0 | 77.0 | 79.0 | 80.0 | 81.0 | 82.0 | 82.0 | 84.0 | 84.0 | 84.0 | 85.0 | 86.0 | 87.0 | 87.0 | 87.0 | 88.0 | 88.0 | 89.0 | 89.0 | 89.0 | 89.0 | 91.0 | 91.0 | 90.0 | 91.0 | 91.0 | 92.0 | 92.0 | 92.0 | 92.0 | 93.0 | 94.0 | 94.0 | 94.0 | 94.0 | 95.0 | 94.0 | 95.0 | 96.0 | 95.0 | 96.0 | 96.0 | 96.0 | 96.0 | 96.0 | 96.0 | 96.0 | 97.0 | 97.0 | 97.0 | 97.0 | 97.0 | 98.0 | 98.0 | 98.0 | 98.0 | 98.0 | 98.0 | 98.0 | 98.0 | 98.0 | 99.0 | 99.0 | 98.0 | 98.0 | 99.0 | 99.0 |
+
+*the 30 W floor settles under the watchdog;|every ceiling above it does not*
+
+> Strata at 32k: the GPU junction against time, one line per cap / 50.0 / 64.0 / 78.0 / 92.0 / 106 / C / 0 / 30 / 60 / 90 / 120 / 150 / 180 / seconds since the engine started / watchdog 103 C / the load ends / 30 W, 20 W load / 40 W, 20 W load / 35 W, 20 W load / 35 W, 4 pool workers / 35 W, 1 pool worker / the 30 W floor settles under the watchdog; / every ceiling above it does not
+
+The junction against time for the profiled 32k runs: the 30 W floor plateaus under the watchdog, and every ceiling above it does not.
+
+> The box's thermal system: one shared heat pipe, one power budget / Radeon Pro 5600M (Navi 12, gfx1012) and the i9-9880H in a T2 Mac. Everything the record measures follows from the drawing. / CPU i9-9880H / 8C/16T, AVX2 only (no AVX-512) / PL1 35 W / PL2 60 W, floor 3.0 GHz / the SMC's CPU step lands here / GPU Radeon Pro 5600M / Navi 12, 40 CU, wave64 RDNA1, 8 GB HBM2 / the cap (power1_cap) is 20-50 W; 40 W now / junction (temp2) is the sensor the watchdog watches / ONE shared copper heat pipe / the CPU's heat and the GPU's heat leave by the same copper / heat / heat / chassis fan 1 / 5452 rpm at full / chassis fan 2 / 5049 rpm at full / the card's own blower / a phantom: fan1 reads 0 rpm / the T2's SMC - the arbiter / smc_plimit_raw: cpu · igpu · mem · idle · dgpu steps / it asks for the GPU to come down before it touches the CPU / the dGPU step, honoured / -> the cap drops, the junction falls / the dGPU step, ignored / -> the cap holds, the junction climbs / junction / temp2 / so the two chassis fans are the only / cooling this machine has / THE CONSTRAINT / One pipe and one power budget, so the GPU's cap and the CPU's clock are the same knob: / a request for the GPU that is not met comes back as a request for the CPU. / That is why the 800 MHz pin was never the daemon giving in, and why the SMC's own dGPU step is the control worth having.
+
+The box as one thermal system: the CPU and the GPU share one copper heat pipe and one power budget, so the SMC's dGPU request and the CPU's clock are the same knob.
+
+### Event 27 - The SMC has its own dGPU request, and nobody was asking it
+
+The Strata work taught this box to be read as one thermal system: the SMC publishes a dGPU power *step*, the daemon translates a step into a cap, and a request that is not honoured eventually becomes a CPU cut. That last link is what the daemon's own fixed mode throws away. t2-zonepower runs with --dgpu-cap-w 40, so it writes the cap once and ignores smc_plimit_raw's dGPU byte for the rest of the session - the SMC can ask for relief and the card does not get it. The daemon logs the request at 4 Hz, so the record can see the gap: during the 128k llama.cpp run the SMC held its **maximum** dGPU step (15 of 16) for 137 s while the cap sat at 40 W, and the run was killed by the 100 C watchdog at 79872 of 126013 tokens - 63% through. **The SMC was asking for exactly the thing that would have saved the run, and the fixed cap was deaf to it. **And the kill was not a thermal failure but a threshold with three numbers on it.** The card's own sysfs gives them: the junction's crit is 105 C (temp2_crit), the edge's is 100 C and the VRAM's is 94 C (temp3_crit), while the record's own watchdog sits at 100 C - deliberately BELOW the SMC's PROCHOT assertion, which the record measured at 104-106 C, so that a long run is stopped cleanly instead of being left to have its CPU pinned at 800 MHz. At the 101 C of the kill the card was running normally, four degrees under its own crit. What the fixed cap actually did was reach the temperature a 40 W cap implies - the junction sat at 99-101 C for half its samples - and then leave the outcome to the watchdog's two-second poll: the record's own 128k row reached 102 C and SURVIVED, because its polls read 100000 mC exactly, which fails the strict '>' test. **So at 40 W the 128k prefill's equilibrium sits on the watchdog's line and whether it finishes is a coin flip** - the record's 102 C row is a warning, not a green light. The SMC-following cap holds the junction at 89 C, nine degrees clear of the watchdog and sixteen under the hardware's crit: a margin, not a lottery.** The transfer is to close that loop from the other side: read the SMC's step, map it to a cap on the same scale the daemon uses (16 steps over the cap's range), and write it through LACT's socket - no root, no systemd change, reversible by stopping the process. Bounded to 30-40 W, it is a governor the SMC drives, and it uses the SMC's own fine step instead of the 5 W manual ladder. The A/B at 128k is the whole finding in two arms: **the fixed cap died at 63%, the SMC-following cap finished the whole prefill** - 126013 tokens in 964.9 s at 130.60 tok/s, then 127 tokens decoded at 17.09 tok/s, the junction peaking at 99 C against the 100 C watchdog, and the SMC's own maximum request never rising past step 9 because the cap relieved the pressure that made it. The cost is the other end of the same trade: with the GPU's request met, the SMC took the heat out of the CPU instead - its cpu_step reached 33 and the applied CPU ceiling fell from 4.8 to 3.0 GHz for 194 s. That is the same mechanism the clamp section already knows, arriving from the other direction: on this box the SMC trades the CPU for the GPU, and which one it takes depends on which one is asking. The 32k depth shows the same law with the sign reversed - the SMC never asks there (step 0 throughout), the card runs at 37-43 W with 1067 MHz of sclk, and the two arms are within 2% of each other, inside the noise floor.
+
+**Data:** engine/linux/llama_smc_ab.sh, engine/linux/smc_ab_report.py, engine/linux/cpu_all_cores.py
+
+**Verdict:** Won - the SMC's dGPU request is a finer and better-aimed control than the 5 W cap ladder, and following it is what makes the 128k prefill finish. The cost is a CPU cut, which the 3.0 GHz floor already bounds.
+
+`engine/linux/smc_cap_follow.py - the SMC's step read from smc_plimit_raw, written as a cap through LACT's socket, bounded by --floor and --ceil`
+
+> The expert cache: the arena sets the hit rate, the profile sets which experts fill it / 32k prompt, Qwen3.6-35B-A3B, 26 cached layers, 8 of 256 experts active per token per layer. / 1. THE ARENA SETS THE HIT RATE / 55.57% / 640 MiB / 62.64% / 768 MiB / 65.82% / 896 MiB / 68.60% / 1024 MiB / 68.77% / 1152 MiB / the ladder's own rows: the hit rate is a function of the / arena, not of the depth and not of the profile. / 2. THE PROFILE'S RANKING HAS TO MATCH THE LIVE ROUTING / no profile / the plain LRU / hit rate 55.57% / uploaded 12754 MiB / the baseline / a foreign profile / Strata's ranking, another trace / hit rate 54.16% / uploaded 13185 MiB / WORSE than the LRU / this workload's own / 3869 pairs, saved from the live run / hit rate 57.66% / uploaded 12285 MiB / the only one that pays - in the cache / The mechanism: protecting a hot expert from a different trace takes a slot away from an expert this prompt does want, / so the protection has to be a SUBSET of the layer's share, never the whole of it. / But the hit rate is NOT the decode's critical path: the upload runs at ~93 MiB/s on a 12 GB/s link, and the CPU's 26 expert layers cost ~53 ms of a 48 ms token.
+
+The expert cache at 32k: the arena's size sets the hit rate, and the profile decides which experts fill those slots - but only a ranking that matches the live routing pays.
+
+### Event 28 - The expert profile: a ranking only pays when it matches the live routing
+
+Strata's expert-profile.bin is a ranking of the 10240 (layer, expert) pairs of the 35B by routing frequency over a whole trace, and llama.cpp's fork can read the same STRP format (--moe-cache-profile). The transfer is real but it does not work the way it looks like it should, and the measurements say why. **The arena's size sets the hit rate** - the ladder's own rows give 55.57% at 640 MiB, 62.64% at 768, 68.60% at 1024 - so the profile's job is only to decide WHICH pairs fill those slots. **And a ranking from a different trace is worse than no ranking at all**: with Strata's profile the hit rate fell to 54.16% and the uploaded traffic rose from 12754 to 13185 MiB, because a protected expert that THIS prompt does not want occupies a slot the prompt would have used. The sweep is monotone downward - 56.34% at no protection, 55.29% at a quarter, 54.16% at a half, 51.22% at two thirds, 50.46% at three quarters - and the reason is structural: the profile's pairs are the whole ranking, so the quota that sizes each layer's share comes out EQUAL to that layer's hot count, leaving no churn pool, and every cold request has to evict a hot expert. **The control that settles it is a profile saved from the live workload**, which is exactly what llama.cpp's own --moe-cache-profile-save writes: 3869 ranked pairs spread over the 26 cached layers the way the traffic actually falls. Replayed at 32k it gives 57.66% against the LRU's 55.57%, with 468 MiB less uploaded - and the hit rate is deterministic, identical across three reps. **At 64k, where the LRU's hit rate is worst (49.77%), the same test gives 51.66% against 49.77% and 366 MiB less uploaded, while the foreign profile falls to 47.75%** - the same sign and a bigger gap, because there is more traffic to protect. **But the speed does not follow the hit rate**: at 32k the decode went 20.80 -> 21.10 tok/s (+1.4%) and at 64k 18.75 -> 18.58 (-0.9%), both inside the noise floor, because the expert cache is NOT on the decode's critical path - 12754 MiB uploaded over a 137 s run is 93 MiB/s on a 12 GB/s link, and the decode's budget is the host's 26 expert layers at 2.05 ms each, about 53 ms against a 48 ms token. The cache decides WHERE the experts come from; the time is set by the host's expert compute. So the profile is a real, repeatable improvement to the cache and a null one to the clock. So the rule generalises: the profile's value grows with the traffic, and a foreign ranking loses more as the traffic grows. So the mechanism Strata invented is sound and the transfer works, with one condition: **the ranking has to be the live routing's.** Two fixes were needed to get there. The engine counts the MTP head as a layer (qwen35moe.nextn_predict_layers = 1, so n_layer_all is 41 for 40 trunk layers), so a 40-layer profile was rejected by a strict equality check - it now accepts a profile that covers fewer layers. And the hot set has to be a SUBSET of each layer's share rather than the whole of it, which is what the sweep measures.
+
+**Data:** engine/linux/patches/moe_cache_profile.patch
+
+**Verdict:** Won, with a condition - a profile saved from the workload itself lifts the hit rate from 55.57% to 57.66% and cuts the uploaded expert traffic by 468 MiB; a profile from another trace makes it worse.
+
+`llama.cpp: --moe-cache-profile / --moe-cache-profile-save (the STRP format Strata writes); engine/linux/prune_expert_profile.py, engine/linux/llama_hot_sweep.sh, engine/linux/llama_profile_self.sh`
+
+### Event 29 - Gemma 4 12B: a dense model on the same card, and a different heat
+
+The 35B is a mixture of experts and the record's speed story is bandwidth; Gemma 4 12B is DENSE, and that changes everything about it. The architecture is 48 layers in a 5:1 local:global pattern - 40 sliding-window layers (a 1024-token window, 8 KV heads of 256) and 8 global layers (32 query heads, 1 KV head of 512) that carry the whole history. The interleaved SWA is what makes 128k possible at all: without it the 40 local layers alone would want 20 GiB of KV. llama.cpp reads the pattern correctly (is_swa_any = 1, n_swa = 1024) and the KV at 131072 comes to 576 MiB for the global layers plus 157.5 MiB for the SWA ones, so **128k fits on the card** - but only just: the model is 6390 MiB and the compute buffer 1009 MiB, so 8132 MiB against 8173 MiB free. The knob that makes it fit is the KV type (q4_0: 567 MiB, q8_0: 1088 MiB) and the ubatch (the compute buffer is what is left over), and the sweep in engine/linux/gemma_fit_sweep.sh puts q4_0 with -ub 768 at 8132 MiB - it fits, with 41 MiB to spare. **The heat is the other story, and it is the Strata story, not the 35B's.** The 35B's problem was the shared cooler: the GPU and the CPU together saturated it. Gemma 4 puts everything on the GPU, so the card alone does it: at a fixed 40 W cap the 32k prefill reached 101 C and was killed by the watchdog in 153 s. **The SMC's dGPU step, which is the control that saved the 35B's 128k run, never fires here** - the follower's log is empty even at 101 C - because the SMC asks for the GPU to come down when the shared pipe is hot, and here the pipe is cool and only the card is hot. What works is the other finding, the cap's FLOOR: at 35 W the junction peaks at 99 C and the 32k prefill completes at 132.11 tok/s; at 30 W it peaks at 88 C and completes at 114.90 tok/s. **The ladder over the depth, at 131072 of context and the cap that each depth survives:** 2k at 35 W 199.11 prefill / 23.00 decode tok/s at 66 C and 35 W; 32k at 35 W 142.06 / 18.90 at 92 C; 64k at 30 W 90.83 / 14.03 at 88 C; and **128k at 30 W 65.02 / 12.60 at 89 C, 124725 tokens prefilled in 1918 s** - so 128k of context on the card, complete. The decode falls from 23.00 to 14.03 tok/s over 2k -> 64k, which is the attention's price, and the prefill from 199 to 91. The card's clock is the tell: 645 MHz at 2k, 649 at 32k, 507 at 64k - the cap is not binding, the work is. **The 16x16x4 matrix shape has a job here, and it is sized.** The 8 global layers carry the whole history: 16 query heads of 512 against 1 KV head of 512, so their QK^T and PV are 2.15 G MACs per layer per token and 17.2 G MACs per token over the 8 of them, against the FFN's 5.7 G and the 40 local layers' 0.34 G. At 128k that attention runs at 64 MACs/byte of arithmetic intensity, four times the card's 15 FLOP/byte balance point, so it is COMPUTE bound, and it is three times the FFN. The QK^T is on the FMA path - flash_attn.comp:330 and :355 call dot_product(), which is a chain of fma()s - and gfx1012's widest matrix shape is 16x16x4, whose tile is exactly 16 queries x 16 keys x 512 dims. So the shape fits. **And then the per-op profile says not to do it.** GGML_VK_PERF_LOGGER on the 32k prefill: the whole chunk is 5726 ms, the attention 1242 ms of it (21.7%), and the FA kernel is already running at 3292 GFLOPS/s on the local layers and 2258 on the global ones - 62% and 43% of the card's 5300 GFLOPS fp32 peak. MFMA's fp16 path could in principle go four times the fp32 issue rate, but a kernel already at 43-62% of the fp32 peak does not have four times the headroom - the realistic ceiling is about twice, on an op that is a fifth of the prefill. So the best case for rewriting the FA kernel's QK^T in 16x16x4 MFMA is about 10% of the prefill at 32k and less at the shallow depths, which is under the 20% threshold this box resolves. **The bigger prize is elsewhere and MFMA cannot have it: the FFN's q4_0 path is 78.5% of the decode (44.9 ms of 57.2 ms) and 17% of the prefill, and it is an INT8 path, where the card has no matrix instructions at all.** The 16x16x4 work is the right idea against the wrong op, and the measurement is what says so. So Gemma 4 needs the cap itself lowered, where the 35B needed the SMC's request honoured - the same two-part law, and the second part is what was needed here. The decode at 2k is 27.67 tok/s, the best this card has produced for any model, and it falls to 17.62 at 32k.
+
+**Verdict:** Won - 128k of Gemma 4 12B fits on the card and runs, and the cap's floor is what makes the depth survivable. The MTP head is a separate 4-layer assistant (gemma4-assistant) that the server can drive.
+
+`engine/linux/gemma_fit_sweep.sh, engine/linux/gemma_phase.sh - the KV type and the ubatch set the VRAM; the cap's floor sets the junction - data/gemma4_12b_ladder.csv`
+
+### Event 30 - The MTP head: a 12% decode win that costs 30% of the prefill
+
+Gemma 4's assistant head is a SEPARATE model - a gemma4-assistant GGUF with 4 prediction layers, its own 1024-wide hidden state, reading the backbone's 3840 - and it is the one that the speculative machinery can drive. It is not in the main model's file: the unsloth repo ships it as MTP/mtp-gemma-4-12b-it-Q8_0.gguf, 443 MiB, and the two together (7950 MiB with the target at 131072) just fit the card. The head can only be driven from the SERVER: it is the only path in this tree that sets ctx_other and the MTP context type (common/speculative.cpp), and the two arms cannot run at the same time because they time-slice the GPU - the first attempt measured 1.23 tok/s for the no-draft arm because the MTP server was still resident. The acceptance is good: 0.57971 at 32k (80 accepted of 138 generated, mean length 2.74) and 0.49191 at 2k (304 of 618, mean 2.48). **The decode gain is real and consistent: 18.60 -> 21.06 tok/s at 32k (+13.2%) and 22.51 -> 25.13 tok/s at 2k (+11.6%) - but the prefill pays for it: 146.20 -> 103.81 tok/s at 32k (-29%) and 201.89 -> 131.04 at 2k (-35%).** The draft's own layers run on every prefill token, and they share the backbone's last layers' KV, so the tax is proportional to the prompt. So the MTP is a DECODE-ONLY win: it pays for a long generation from a short prompt, and it loses badly for a big-prompt batch job - at 32k the 90 s of extra prefill buys half a second of decode. The honest reading of the +12% is that it is below the 20% resolution threshold of this box and needs the interleaved repeats before it is quoted as a result; the prefill tax is far above it and needs no repeats.
+
+**Data:** engine/linux/gemma_mtp_probe.py
+
+**Verdict:** Won, with a condition - the MTP head is worth enabling for chat and not for batch work: +12% on the decode, -30% on the prefill, and the acceptance is 0.49-0.58.
+
+`llama-server --model-draft --spec-type draft-mtp - engine/linux/gemma_mtp_ab.sh runs the two arms one server at a time`
+
+### Event 31 - Open items
+
+q4_0 KV perplexity gate at 128k is still open (the +0.14% at 16k is a cross-model proxy). At-depth TTFT for long fills is self-clamped on this adapter. q4_0 KV at 128k for the 35B is unmeasured for quality. IQ2_XXS requant is unstarted. The clamp is no longer on this list: it is identified (Event 22) and switchable, but the switch is volatile - a reboot restores the SMC's authority over the CPU, and the bit has to be re-cleared after a resume on any platform whose EC rewrites it. The cap's depth limit is known (Event 25): 35 W for 128k, 40 W for 32k and 64k, 45 W only for 2k and 32k with the clamp cleared. The SMC-following cap is measured at 128k (Event 27) but not yet at 32k, 64k or 2k, and not with three reps. The expert profile is measured at 32k, 64k and 128k (Event 28) but only against a profile saved from the SAME prompt, and the speed does not follow the hit rate at any of them. The MTP head is measured on one arm each at 2k and 32k (Event 30): the +12% decode is under the 20% threshold and wants the interleaved repeats; the -30% prefill needs none. Gemma 4's ladder (Event 29) is one run per depth and wants the same. The 16x16x4 MFMA is measured against the FA kernel and comes out not worth doing (Event 29) - but that verdict is for Gemma 4's shape, and the 35B's attention is a different op. Still open: the Strata 32k run at 35 W and 40 W (the 30 W floor works - Event 26), a 40 W versus 45 W pair at 32k with three reps each, and the 55-62 percent host-cache hit rate - which the uncommitted --moe-cache-profile work in the fork would lift, and which is what the depth ladder actually charges for. The dGPU's own blower is still idle (PWM 53, 0 rpm) while the T2's two chassis fans do the cooling at maximum; whether the blower should be used is a question the fan section of the record has not answered, and every number in the ladder was taken without it.
 
 **Verdict:** Pending.
 
@@ -376,6 +624,8 @@ Every chart is inline SVG generated by order_of_events.py from the tables in the
 | macOS / MoltenVK | 17.8 | 39.1 | 10.6 |
 | change | 1.96x faster | 2.72x faster | 2.72x faster |
 
+> Prefill, pp512 (higher is better) / 0 / 500 / 1000 / 1500 / 2000 / tok/s / macOS / MoltenVK / Linux / RADV / 1715 / 244 / OLMoE-1B-7B / 7.0x faster / 1124 / 183 / LFM2.5-8B-A1B / 6.1x faster / 609 / 165 / LFM2.5-24B-A2B / 3.7x faster / 386 / 55.0 / Ornith 1.0 9B / 7.0x faster / Decode, tg128 (higher is better) / 0 / 50.0 / 100 / 150 / 200 / tok/s / macOS / MoltenVK / Linux / RADV / 171 / 121 / OLMoE-1B-7B / 1.41x / 127 / 97.0 / LFM2.5-8B-A1B / 1.31x / 101 / 37.0 / LFM2.5-24B-A2B / 2.72x / 37.0 / 30.0 / Ornith 1.0 9B / 1.23x / Gemma 4 12B QAT / Bonsai 8B / 27B - prefill pp512 / 0 / 100 / 200 / 300 / 400 / tok/s / macOS / MoltenVK / Linux / RADV / 313 / 10.6 / Gemma 4 12B QAT / 29.4x faster / 334 / 16.3 / Bonsai 8B Q1_0 / 20.4x faster / 124 / 4.00 / Ternary Bonsai 27B / 30.9x faster / Gemma 4 12B QAT / Bonsai 8B / 27B - decode tg128 / 0 / 30.0 / 60.0 / 90.0 / 120 / tok/s / macOS / MoltenVK / Linux / RADV / 34.8 / 17.8 / Gemma 4 12B QAT / 1.96x faster / 106 / 39.1 / Bonsai 8B Q1_0 / 2.72x faster / 28.8 / 10.6 / Ternary Bonsai 27B / 2.72x faster / Fedora 44 / RADV vs macOS 26 / MoltenVK - same flags
+
 Linux vs macOS at identical flags. Prefill 3.7 to 31x, decode 1.2 to 2.7x.
 
 **Ornith 1.0 9B (dense) - prefill pp512 by device** (tok/s)
@@ -402,6 +652,8 @@ Linux vs macOS at identical flags. Prefill 3.7 to 31x, decode 1.2 to 2.7x.
 |---|---|---|
 | Linux / RADV | 8.35 | 2.71 |
 
+> Ornith 1.0 9B (dense) - prefill pp512 by device / 0 / 125 / 250 / 375 / 500 / tok/s / 386 / dGPU 5600M / 56.5 / CPU -t 8 / 50.8 / CPU -t 16 (SMT) / 25.6 / iGPU UHD 630 / Ornith 1.0 9B - decode tg128 by device / 0 / 12.5 / 25.0 / 37.5 / 50.0 / tok/s / 37.0 / dGPU 5600M / 4.28 / CPU -t 8 / 2.60 / CPU -t 16 (SMT) / 1.80 / iGPU UHD 630 / Qwen3.6-35B-A3B - expert placement (full GPU offload elsewhere) / 0 / 30.0 / 60.0 / 90.0 / 120 / tok/s / 93.8 / experts -> CPU (--n-cpu-moe 40) / 9.43 / experts -> iGPU / Qwen3.6-35B-A3B - decode tg128 by expert placement / 0 / 2.50 / 5.00 / 7.50 / 10.0 / tok/s / 8.35 / experts -> CPU (--n-cpu-moe 40) / 2.71 / experts -> iGPU / iGPU decode measured 1.4-2.1 tok/s; plotted at 1.8
+
 Device placement. The iGPU is 34x slower than the dGPU on decode.
 
 **Bandwidth ladder - why the cache wins or loses (GB/s)** (GB/s)
@@ -409,6 +661,8 @@ Device placement. The iGPU is 34x slower than the dGPU on decode.
 | series | VRAM read (probe) | GTT read (probe) | pinned upload >=64MiB | pageable upload >=64MiB | pageable 336 KiB | CPU expert compute (35B) | CPU expert compute (GPT-OSS) | CPU RAM read (1 thread) |
 |---|---|---|---|---|---|---|---|---|
 | GB/s | 390 | 6.79 | 6.90 | 4.40 | 1.75 | 4.40 | 21.6 | 22.0 |
+
+> Bandwidth ladder - why the cache wins or loses (GB/s) / 0.00 / 125 / 250 / 375 / 500 / GB/s / GB/s / VRAM read (probe) / 390 / GTT read (probe) / 6.79 / pinned upload >=64MiB / 6.90 / pageable upload >=64MiB / 4.40 / pageable 336 KiB / 1.75 / CPU expert compute (35B) / 4.40 / CPU expert compute (GPT-OSS) / 21.6 / CPU RAM read (1 thread) / 22.0
 
 Bandwidth ladder. Pinned experts at 6.9 GB/s versus pageable at 1.75 GB/s is the whole cache story.
 
@@ -418,6 +672,8 @@ Bandwidth ladder. Pinned experts at 6.9 GB/s versus pageable at 1.75 GB/s is the
 |---|---|---|---|---|
 | decode tok/s | 8.00 | 5.90 | 61.0 | 77.9 |
 
+> MTP speculative decoding - 35B and 4B (decode tok/s) / 0.00 / 25.0 / 50.0 / 75.0 / 100 / tok/s / decode tok/s / 35B base / 8.00 / 35B MTP / 5.90 / 4B base / 61.0 / 4B MTP / 77.9
+
 MTP +28% only when VRAM-resident.
 
 **External draft model - decode tok/s** (tok/s)
@@ -425,6 +681,8 @@ MTP +28% only when VRAM-resident.
 | series | no draft (ncm20) | no draft (ncm30) | draft n-max 2 | draft n-max 4 |
 |---|---|---|---|---|
 | decode tok/s | 10.1 | 6.33 | 4.23 | 4.90 |
+
+> External draft model - decode tok/s / 0.00 / 3.00 / 6.00 / 9.00 / 12.0 / tok/s / decode tok/s / no draft (ncm20) / 10.1 / no draft (ncm30) / 6.33 / draft n-max 2 / 4.23 / draft n-max 4 / 4.90
 
 Speculation: MTP +28% only when VRAM-resident; external draft loses every interleaved pair.
 
@@ -574,6 +832,8 @@ Every change, its switch, and what it did. "Kept" means it is on by default in t
 | MoE expert cache | feature | +58% at 128k (17.2 to 27.2) | kept |
 | MoE cache one-sync | patch | wash (26.11 vs 26.05) | kept (stall avoidance) |
 | -ub 512 for prompts | config | +51% prefill, ~-1% decode | kept |
+| -ub 1024 at the arena below the wall | config | +125% prefill at 2k, +73% at 32k | kept |
+| BD PROCHOT disable (MSR 0x1FC bit 0) | system | CPU 4.0-4.5 GHz at a 99 C junction | kept, volatile |
 | q4_0 KV for capacity | config | +4 to +7% decode at depth | kept (default stays q8_0) |
 | Threads -t 8 | config | 11.43 to 18.70 (+64%) | kept |
 | Runtime-adaptive arena | feature | +2 to 3% only | rejected |
@@ -633,7 +893,9 @@ Every profiler and environment hook named in the kit, with default state.
 ## Open items
 
 - q4_0 KV perplexity gate at 128k for the 35B: still open; the +0.14% at 16k is a cross-model proxy.
-- Root cause of the 800 MHz clamp: needs root, turbostat, rdmsr; adapter of 96 W or more untested.
+- The 800 MHz clamp: closed - it is a BD PROCHOT assertion from the SMC and MSR 0x1FC bit 0 is the switch (Event 22). It stays off this list because the switch is volatile, not because it is unknown: a reboot restores the SMC's authority and the bit has to be cleared again.
+- The dGPU cap's depth limit: 35 W for 128k, 40 W for 32k and 64k, 45 W only for 2k and 32k with the clamp cleared (Event 25). A 40 W against 45 W pair at 32k with three reps each is still unmeasured.
+- The dGPU's own blower is idle (PWM 53, 0 rpm) while the T2's two chassis fans do the cooling at maximum; every number in the ladder was taken that way, and whether the blower should be used is unanswered.
 - At-depth TTFT for long fills: self-clamped on this adapter; needs a bigger adapter or a clamp fix.
 - IQ2_XXS requant of the 35B experts: unstarted; needs about 10 GB freed.
 - Gemma 4 Q4_0 kernel does not meet the 0.1% perplexity gate (KL 0.101 vs 0.156 upstream).

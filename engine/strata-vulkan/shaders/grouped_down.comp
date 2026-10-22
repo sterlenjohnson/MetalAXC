@@ -1,0 +1,101 @@
+// grouped_down.comp - Vulkan/GLSL port of UnbiasedStrata's native_down_kernel (ENTRIES==1, v1)
+// and native_down_multi_kernel (ENTRIES==4, new): one dispatch per batch of up to ENTRIES entries.
+//
+// D_TYPE set at compile time (21 = IQ3_S, 23 = IQ4_XS).  n_ff inputs, n_embd outputs.
+// The host compares ENTRIES==1 vs ENTRIES==4 outputs bitwise.
+
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : enable
+
+#define FLOAT_TYPE float
+#define FLOAT_TYPEV2 vec2
+
+#if D_TYPE == 21
+#define DATA_A_IQ3_S
+#elif D_TYPE == 23
+#define DATA_A_IQ4_XS
+#define KVALUES_IQ4NL_I8
+#endif
+
+#include "types.glsl"
+#if defined(DATA_A_IQ3_S)
+#define iq3s_grid iq3s_grid_const
+#endif
+
+#ifndef ENTRIES
+#define ENTRIES 1
+#endif
+
+int32_t cache_b_qs[8];
+vec2 cache_b_ds;
+
+layout(std430, binding = 0) readonly buffer W  { A_TYPE data_a[]; };
+#if defined(DATA_A_IQ3_S)
+layout(std430, binding = 1) readonly buffer WP { A_TYPE_PACKED16 data_a_packed16[]; };
+#elif defined(DATA_A_IQ4_XS)
+layout(std430, binding = 1) readonly buffer WP { A_TYPE_PACKED32 data_a_packed32[]; };
+#endif
+layout(std430, binding = 2) readonly buffer DS { uint ds[]; };
+layout(std430, binding = 3) readonly buffer QS { uint qsw[]; };
+
+#include "mul_mat_vecq_funcs.glsl"
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 4) readonly buffer DST { int dst[]; };
+layout(std430, binding = 5) writeonly buffer OUT { float outv[]; };
+
+layout(push_constant) uniform PC {
+    uint n_ff;
+    uint n_embd;
+    uint n_entries;       // entries in this batch (<= ENTRIES)
+    uint base_entry;      // global entry index of first entry in batch
+    uint down_base_block; // 256-block index of down_off within expert blob
+    uint d_row_blocks;    // d_row / type_size (256-blocks per output row)
+    uint nb;              // n_ff / 256
+    uint hb;              // n_ff / 32
+} pc;
+
+
+void main() {
+    const uint row = gl_WorkGroupID.x;   // 0 .. n_embd-1
+    if (row >= pc.n_embd) return;
+    init_iq_shmem(gl_WorkGroupSize);
+
+    const uint lane = gl_LocalInvocationID.x;
+    const uint row_first_block = pc.down_base_block + row * pc.d_row_blocks;
+
+    // accumulators for up to ENTRIES entries
+    float acc[ENTRIES];
+    for (uint c = 0u; c < ENTRIES; ++c) acc[c] = 0.0;
+
+    // handle partial batch: only first pc.n_entries are valid
+    for (uint k = lane; k < pc.nb * 8u; k += 32u) {
+        const uint kbx = k / 8u;
+        const uint iqs = k % 8u;
+        const uint w_block = row_first_block + kbx;
+        // load weight dot for each entry, reusing weight block
+        for (uint c = 0u; c < pc.n_entries; ++c) {
+            const uint act_block = (pc.base_entry + c) * pc.hb + kbx * 8u + iqs;
+            cache_b_ds = vec2(unpackHalf2x16(ds[act_block]).x, 0.0);
+            for (uint j = 0u; j < 8u; ++j) cache_b_qs[j] = int(qsw[act_block * 8u + j]);
+            acc[c] += mmvq_dot_product(w_block * 8u + iqs, 0u);
+        }
+    }
+    for (uint c = 0u; c < pc.n_entries; ++c) {
+        acc[c] = subgroupAdd(acc[c]);
+    }
+    if (lane == 0u) {
+        for (uint c = 0u; c < pc.n_entries; ++c) {
+            const uint e = pc.base_entry + c;
+            outv[uint(dst[e]) * pc.n_embd + row] = acc[c];
+        }
+    }
+}

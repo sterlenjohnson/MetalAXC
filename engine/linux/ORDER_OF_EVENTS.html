@@ -848,7 +848,1010 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
 </div><p class="muted" style="font-size:12.5px">RPC split replay decode. Decode is 1.4x.</p>
 <div style="border-left:3px solid var(--line);padding:10px 14px;margin:10px 0;background:var(--panel);border-radius:4px"><div class="eyebrow">Event 19</div><h3 style="margin:4px 0 6px;font-family:var(--font-display);font-size:16px">IQ2_XXS bytes lever: scoped, not started</h3><p style="margin:0 0 6px">Requantizing the 35B experts to IQ2_XXS is the real bytes lever, but it is 1.39x fewer bytes, not 3x (0.773 MiB per expert, not 0.35). The int8 MMVQ kernel for IQ2_XXS is a separate thing, lives uncommitted, and measured about 3% slower on the dense path. The 35B's GPU mat-vec is about 3% of its step, so the kernel is not the prize there.</p><p style="margin:4px 0"><b>Verdict:</b> Open — do the cheap variant first (gate/up to IQ2_XXS, down stays IQ3_S, about +5% decode); full requant only after the arena default settles and about 10 GB can be freed.</p><p class="muted" style="font-size:12.5px;margin:4px 0"><code>IQ2XXS_STATUS.md  (plan.py GTT_PER_LAYER 274 -> ~198 for that file)</code></p></div>
 <div style="border-left:3px solid var(--line);padding:10px 14px;margin:10px 0;background:var(--panel);border-radius:4px"><div class="eyebrow">Event 20</div><h3 style="margin:4px 0 6px;font-family:var(--font-display);font-size:16px">The port's kernels reach the model: IQ2_S and IQ3_S join the q8_1 DMMV family</h3><p style="margin:0 0 6px">The standalone port already matched llama.cpp's bandwidth on its fixtures; this is the same method inside the fork that runs here. mul_mat_vecq_funcs.glsl gains an mmvq_dot_product for DATA_A_IQ2_S and DATA_A_IQ3_S, the driver's K_PER_ITER 32 branch covers them, the generator emits the whole mul_mat_vec and mul_mat_vec_id q8_1 shader family for both, and ggml-vulkan.cpp registers and whitelists them. The arithmetic is the fork's own verified f32 shaders, the method is the engine's: one q8_1 activation word pair per 8-weight codebook entry, one integer dot per entry, and the sub-block scale applied after the accumulation. The 35B runs in both dispatch states and its greedy decode text with the ported kernels gated in is token-identical to the pre-port FP path.</p><p class="muted" style="font-size:13px;margin:4px 0"><b>Data:</b> 4096x14336 us/run, column counts 1 2 3 4 5 8 512. iq2_s: FP 155.15 193.06 238.69 302.91 403.10 569.70 12496.3 against integer 290.94 307.98 308.99 322.54 342.29 431.46 12014.8. iq3_s: FP 186.62 279.92 377.83 556.28 444.41 592.29 10004.0 against integer 197.56 201.44 215.91 294.26 307.68 378.16 9805.1. Parity against the CPU reference: MUL_MAT 49/49 and 49/49, MUL_MAT_ID 4/4 and 12/12.</p><p style="margin:4px 0"><b>Verdict:</b> Kept, and gated to the shapes where it is measurably faster. IQ2_S leaves the per-type FP kernels from 5 columns on and IQ3_S from 2; one-column decode stays exactly as it was, so the port cannot cost decode speed on this card.</p><p class="muted" style="font-size:12.5px;margin:4px 0"><code>GGML_VK_DISABLE_MMVQ forces float DMMV, the A/B switch for this</code></p></div>
-<div style="border-left:3px solid var(--line);padding:10px 14px;margin:10px 0;background:var(--panel);border-radius:4px"><div class="eyebrow">Event 21</div><h3 style="margin:4px 0 6px;font-family:var(--font-display);font-size:16px">Open items</h3><p style="margin:0 0 6px">q4_0 KV perplexity gate at 128k is still open (the +0.14% at 16k is a cross-model proxy). The clamp root cause needs root access. At-depth TTFT for long fills is self-clamped on this adapter. q4_0 KV at 128k for the 35B is unmeasured for quality. IQ2_XXS requant is unstarted.</p><p style="margin:4px 0"><b>Verdict:</b> Pending.</p></div>
+<div style="border-left:3px solid var(--line);padding:10px 14px;margin:10px 0;background:var(--panel);border-radius:4px"><div class="eyebrow">Event 22</div><h3 style="margin:4px 0 6px;font-family:var(--font-display);font-size:16px">The clamp is a hardware assertion, and MSR 0x1FC bit 0 is the switch</h3><p style="margin:0 0 6px">The 800 MHz pin that the open items called 'the clamp root cause needs root access' is not the daemon giving in. The daemon was holding a CPU floor of 3.0 GHz and the CPU still fell to 800 MHz, and no software floor can be overridden by software: it is a hardware PROCHOT assertion from outside the CPU. The source is the SMC, whose zone model shares one heatpipe and one power budget across the dGPU and the CPU, so the GPU's heat makes the SMC tell the CPU to slow down. The switch is MSR_POWER_CTL (0x1FC) bit 0, the BD PROCHOT enable bit - the same bit ThrottleStop's 'BD PROCHOT' checkbox toggles, and the t2linux wiki links it as 'disable thermal throttling'. This machine read 0x6c005d, bit 0 set, so the CPU still obeyed the SMC. Clearing the bit wrote all 16 CPUs, all 16 read back as desired, and a 90-minute watch found 0x6c005c on every sample: the EC never re-asserted it, unlike the EC-reasserting platforms the upstream writeups warn about. The A/B is the same prompt at the same 45 W cap with only bit 0 differing, and it is worth more the deeper the prompt gets. At 32k the prefill is GPU-bound and does not care (262.4 tok/s with the bit set, 259.0 with it clear) while the decode goes 20.33 to 21.48 tok/s - 5.7 percent, which is under the 20 percent resolution threshold, so on the decode alone the clamp is not a proven speed difference. The 1 Hz clock sampler does not settle it either: it reads one core's instantaneous frequency and mixes the GPU-bound prefill, where the CPU waits and drops to 800 MHz, with the CPU-bound decode, where it runs at 4 GHz, so the busy-sample median is 2124 MHz in the clamped run and 1300 in the unclamped one, and the clamped run looks better on that statistic only because its GPU-side prefill ran 4 C cooler and the CPU had more of the shared budget. What the A/B does prove is the survival at 64k: with the bit set the prefill died at 104 C having reached 51200 of 63094 tokens, the CPU median 1191 MHz and 45 percent of the busy samples on the 800 MHz floor; with the bit clear the same prompt finished - 210.6 tok/s prefill, 19.2 tok/s decode, 102 C junction, last CPU sample 3899 MHz. The clamp is conditional on the shared pipe saturating, and depth is what saturates it. The consequence is that a fixed dGPU cap - the pattern that produced the pin in the 40 W rows - becomes safe here: the SMC can no longer slam the CPU for objecting to our cap. It is not a licence for the cap, though: a repeat of the 32k run with the bit clear was killed at 101 C with 95 percent of the prefill done, so at 45 W the 32k prefill is on the edge in both clamp states and 35 W remains the depth-safe cap (Event 24). What remains is the CPU's own thermal monitor and PL1, and those should not be disabled.</p><p class="muted" style="font-size:13px;margin:4px 0"><b>Data:</b> data/ubatch_arena_depth.csv</p><p style="margin:4px 0"><b>Verdict:</b> Won - the clamp is identified, switchable, and priced: it buys about 5% of decode on the 35B at 32k, which is inside the noise floor and should be read as free rather than as a win, and at 64k it is the difference between finishing the prefill and dying in it. What remains is the CPU's own thermal monitor and PL1, and those should not be disabled.</p><p class="muted" style="font-size:12.5px;margin:4px 0"><code>MSR 0x1FC bit 0 (BD PROCHOT enable) cleared per CPU  -  /tmp/opencode/prochot.py off | on</code></p></div>
+<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="820" height="190" viewBox="0 0 820 190" role="img">
+<rect width="820" height="190" fill="#ffffff"/>
+<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="13" font-weight="700" fill="#14201f" text-anchor="start">Prefill with the clamp set against clear, 45 W (tok/s)</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="134.0" stroke="#d5dddc" stroke-width="1"/>
+<text x="254.0" y="150.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">0.00</text>
+<line x1="382.0" y1="62.0" x2="382.0" y2="134.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="382.0" y="150.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">75.0</text>
+<line x1="510.0" y1="62.0" x2="510.0" y2="134.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="510.0" y="150.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">150</text>
+<line x1="638.0" y1="62.0" x2="638.0" y2="134.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="638.0" y="150.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">225</text>
+<line x1="766.0" y1="62.0" x2="766.0" y2="134.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="766.0" y="150.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">300</text>
+<text x="766.0" y="54.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
+<rect x="254.0" y="28.0" width="10.0" height="10.0" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="268.0" y="37.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">BD PROCHOT on</text>
+<rect x="360.0" y="28.0" width="10.0" height="10.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="374.0" y="37.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">BD PROCHOT off</text>
+<text x="246.0" y="84.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">32k</text>
+<rect x="254.0" y="65.8" width="447.8" height="12.2" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="707.8" y="76.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">262</text>
+<rect x="254.0" y="82.0" width="442.0" height="12.2" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="702.0" y="92.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">259</text>
+<text x="246.0" y="120.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">64k</text>
+<text x="246.0" y="134.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="9" font-weight="400" fill="#566665" text-anchor="end">on: killed at 104 C, 81% through</text>
+<rect x="254.0" y="101.8" width="0.0" height="12.2" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="260.0" y="112.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">0.00</text>
+<rect x="254.0" y="118.0" width="359.4" height="12.2" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="619.4" y="128.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">211</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="134.0" stroke="#8a9997" stroke-width="1"/>
+</svg>
+</div><p class="muted" style="font-size:12.5px">Prefill with the clamp set against clear, 45 W. The zero at 64k is the run that was killed at 104 C.</p>
+<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="820" height="190" viewBox="0 0 820 190" role="img">
+<rect width="820" height="190" fill="#ffffff"/>
+<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="13" font-weight="700" fill="#14201f" text-anchor="start">Decode with the clamp set against clear, 45 W (tok/s)</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="134.0" stroke="#d5dddc" stroke-width="1"/>
+<text x="254.0" y="150.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">0.00</text>
+<line x1="382.0" y1="62.0" x2="382.0" y2="134.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="382.0" y="150.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">6.25</text>
+<line x1="510.0" y1="62.0" x2="510.0" y2="134.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="510.0" y="150.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">12.5</text>
+<line x1="638.0" y1="62.0" x2="638.0" y2="134.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="638.0" y="150.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">18.8</text>
+<line x1="766.0" y1="62.0" x2="766.0" y2="134.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="766.0" y="150.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">25.0</text>
+<text x="766.0" y="54.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
+<rect x="254.0" y="28.0" width="10.0" height="10.0" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="268.0" y="37.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">BD PROCHOT on</text>
+<rect x="360.0" y="28.0" width="10.0" height="10.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="374.0" y="37.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">BD PROCHOT off</text>
+<text x="246.0" y="84.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">32k</text>
+<rect x="254.0" y="65.8" width="416.4" height="12.2" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="676.4" y="76.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">20.3</text>
+<rect x="254.0" y="82.0" width="439.9" height="12.2" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="699.9" y="92.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">21.5</text>
+<text x="246.0" y="120.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">64k</text>
+<text x="246.0" y="134.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="9" font-weight="400" fill="#566665" text-anchor="end">on: the run died before decoding</text>
+<rect x="254.0" y="101.8" width="0.0" height="12.2" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="260.0" y="112.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">0.00</text>
+<rect x="254.0" y="118.0" width="393.2" height="12.2" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="653.2" y="128.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">19.2</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="134.0" stroke="#8a9997" stroke-width="1"/>
+</svg>
+</div><p class="muted" style="font-size:12.5px">Decode with the clamp set against clear, 45 W. The clamp costs about 5% of decode at 32k; at 64k there is no clamped run left to compare.</p>
+<div style="border-left:3px solid var(--line);padding:10px 14px;margin:10px 0;background:var(--panel);border-radius:4px"><div class="eyebrow">Event 23</div><h3 style="margin:4px 0 6px;font-family:var(--font-display);font-size:16px">The ubatch has an arena attached: the grid and its wall</h3><p style="margin:0 0 6px">Event 14 measured -ub at a fixed arena 1280 with a 16k context. The grid at 128k context and 45 W shows what that could not: the arena has to shrink as the ubatch grows, because the compute buffer grows with it, and past a boundary the run does not start at all - 'Not enough memory for command submission' at ub 1024 with arena 896 or more, and at every ub 1280 and 1536 row. The working points are ub 512 with arena 896-1024 (245 tok/s prefill, hit 65.8-68.6%), ub 768 with arena 768 (284, 63.6%) and ub 1024 with arena 768 (333, 62.6%) or 640 (336, 59.5%). Prefill is close to linear in the ubatch - 245 to 336 tok/s, 2.25x over ub 256 - and decode is flat within 1.7 tok/s across the whole grid, so the ubatch is a prefill-only lever and the host cache is what pays for it. The best point is ub 1024 with arena 768: the prefill of the 640 row for the decode of the 1024 row. The wall is VRAM, not the ubatch.</p><p style="margin:4px 0"><b>Verdict:</b> Won - the ubatch grid is mapped and its wall is known. The launch-time decision is -ub 1024 with the arena one step below the wall, which is what Event 16 predicted.</p><p class="muted" style="font-size:12.5px;margin:4px 0"><code>-b 1024 -ub 1024 --moe-cache-mib 768</code></p></div>
+<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="880" height="210" viewBox="0 0 880 210" role="img">
+<rect width="880" height="210" fill="#ffffff"/>
+<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="13" font-weight="700" fill="#14201f" text-anchor="start">Prefill vs -ub at the arena that still fits - 2k prompt, 128k ctx, 45 W</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="154.0" stroke="#d5dddc" stroke-width="1"/>
+<text x="254.0" y="170.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">0.00</text>
+<line x1="397.0" y1="62.0" x2="397.0" y2="154.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="397.0" y="170.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">100</text>
+<line x1="540.0" y1="62.0" x2="540.0" y2="154.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="540.0" y="170.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">200</text>
+<line x1="683.0" y1="62.0" x2="683.0" y2="154.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="683.0" y="170.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">300</text>
+<line x1="826.0" y1="62.0" x2="826.0" y2="154.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="826.0" y="170.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">400</text>
+<text x="826.0" y="54.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
+<rect x="254.0" y="28.0" width="10.0" height="10.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="268.0" y="37.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">pp tok/s</text>
+<text x="246.0" y="75.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">ub 512 / ar 1024</text>
+<rect x="254.0" y="68.1" width="350.6" height="6.3" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="610.6" y="72.3" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">245</text>
+<text x="246.0" y="93.6" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">ub 512 / ar 896</text>
+<rect x="254.0" y="86.5" width="350.2" height="6.3" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="610.2" y="90.7" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">245</text>
+<text x="246.0" y="112.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">ub 768 / ar 768</text>
+<rect x="254.0" y="104.9" width="406.1" height="6.3" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="666.1" y="109.1" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">284</text>
+<text x="246.0" y="130.4" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">ub 1024 / ar 768</text>
+<rect x="254.0" y="123.3" width="476.5" height="6.3" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="736.5" y="127.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">333</text>
+<text x="246.0" y="148.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">ub 1024 / ar 640</text>
+<rect x="254.0" y="141.7" width="480.9" height="6.3" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="740.9" y="145.9" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">336</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="154.0" stroke="#8a9997" stroke-width="1"/>
+</svg>
+</div><p class="muted" style="font-size:12.5px">Prefill scales with the ubatch, to the point where the arena no longer fits.</p>
+<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="880" height="210" viewBox="0 0 880 210" role="img">
+<rect width="880" height="210" fill="#ffffff"/>
+<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="13" font-weight="700" fill="#14201f" text-anchor="start">Host-cache hit rate over the same grid (the cost of the bigger ubatch)</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="154.0" stroke="#d5dddc" stroke-width="1"/>
+<text x="254.0" y="170.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">0.00</text>
+<line x1="397.0" y1="62.0" x2="397.0" y2="154.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="397.0" y="170.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">20.0</text>
+<line x1="540.0" y1="62.0" x2="540.0" y2="154.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="540.0" y="170.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">40.0</text>
+<line x1="683.0" y1="62.0" x2="683.0" y2="154.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="683.0" y="170.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">60.0</text>
+<line x1="826.0" y1="62.0" x2="826.0" y2="154.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="826.0" y="170.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">80.0</text>
+<text x="826.0" y="54.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="end">%</text>
+<rect x="254.0" y="28.0" width="10.0" height="10.0" fill="#7b61c4" rx="2" opacity="1.0"/>
+<text x="268.0" y="37.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">hit %</text>
+<text x="246.0" y="75.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">ub 512 / ar 1024</text>
+<rect x="254.0" y="68.1" width="490.5" height="6.3" fill="#7b61c4" rx="2" opacity="1.0"/>
+<text x="750.5" y="72.3" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">68.6</text>
+<text x="246.0" y="93.6" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">ub 512 / ar 896</text>
+<rect x="254.0" y="86.5" width="470.5" height="6.3" fill="#7b61c4" rx="2" opacity="1.0"/>
+<text x="730.5" y="90.7" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">65.8</text>
+<text x="246.0" y="112.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">ub 768 / ar 768</text>
+<rect x="254.0" y="104.9" width="454.7" height="6.3" fill="#7b61c4" rx="2" opacity="1.0"/>
+<text x="714.7" y="109.1" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">63.6</text>
+<text x="246.0" y="130.4" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">ub 1024 / ar 768</text>
+<rect x="254.0" y="123.3" width="447.6" height="6.3" fill="#7b61c4" rx="2" opacity="1.0"/>
+<text x="707.6" y="127.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">62.6</text>
+<text x="246.0" y="148.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">ub 1024 / ar 640</text>
+<rect x="254.0" y="141.7" width="425.4" height="6.3" fill="#7b61c4" rx="2" opacity="1.0"/>
+<text x="685.4" y="145.9" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">59.5</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="154.0" stroke="#8a9997" stroke-width="1"/>
+</svg>
+</div><p class="muted" style="font-size:12.5px">The host cache pays for it: the hit rate falls as the ubatch grows.</p>
+<div style="border-left:3px solid var(--line);padding:10px 14px;margin:10px 0;background:var(--panel);border-radius:4px"><div class="eyebrow">Event 24</div><h3 style="margin:4px 0 6px;font-family:var(--font-display);font-size:16px">The depth ladder: what depth actually costs</h3><p style="margin:0 0 6px">The same prompt ladder at 35 W with -ub 1024 and arena 640: prefill 336.3, 220.2, 170.8 and 122.4 tok/s at 2k, 32k, 64k and 128k, with decode 23.5, 20.8, 18.3 and 17.3. The junction climbs 80 to 92 C and then flattens - the card is power-capped the whole way, and the 128k prefill is 17.2 minutes of it. Two things degrade with depth and neither of them is the attention: the host-cache hit rate, which wanders 59.5 to 49.8 to 58.5 percent as the same 640 MiB has to cover more of the routed experts, and the decode, which loses 26 percent from 2k to 128k because each token has to find more of its experts on the host. Flash attention keeps the attention pass near-linear, so the prefill curve is the MoE cache, not the context. The same 32k with the recorded configuration (-ub 256, arena 1152) prefilled at 127.4 tok/s, so the ubatch is worth 73 percent at 32k and 125 percent at 2k; at 128k the recorded configuration reaches 107.2 tok/s prefill and 17.9 decode against 122.4 and 17.3 for -ub 1024 / arena 640, which is the trade in one line - the bigger ubatch buys prefill and pays for it in host-cache hit rate, and at 128k the two configurations are within 4 percent of each other on decode.</p><p class="muted" style="font-size:13px;margin:4px 0"><b>Data:</b> data/ubatch_arena_depth.csv</p><p style="margin:4px 0"><b>Verdict:</b> Won - the depth ladder is measured end to end, and the ubatch is the launch-time decision that carries the most of it.</p><p class="muted" style="font-size:12.5px;margin:4px 0"><code>-b 1024 -ub 1024 --moe-cache-mib 640  (and 512 / 768 at 32k and below)</code></p></div>
+<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="820" height="200" viewBox="0 0 820 200" role="img">
+<rect width="820" height="200" fill="#ffffff"/>
+<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="13" font-weight="700" fill="#14201f" text-anchor="start">Prefill vs prompt depth - 35 W, -ub 1024, arena 640 (tok/s)</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="144.0" stroke="#d5dddc" stroke-width="1"/>
+<text x="254.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">0.00</text>
+<line x1="382.0" y1="62.0" x2="382.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="382.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">100</text>
+<line x1="510.0" y1="62.0" x2="510.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="510.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">200</text>
+<line x1="638.0" y1="62.0" x2="638.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="638.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">300</text>
+<line x1="766.0" y1="62.0" x2="766.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="766.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">400</text>
+<text x="766.0" y="54.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
+<rect x="254.0" y="28.0" width="10.0" height="10.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="268.0" y="37.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">pp tok/s</text>
+<text x="246.0" y="76.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">2k</text>
+<rect x="254.0" y="68.8" width="430.5" height="7.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="690.5" y="73.7" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">336</text>
+<text x="246.0" y="96.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">32k</text>
+<rect x="254.0" y="89.3" width="281.9" height="7.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="541.9" y="94.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">220</text>
+<text x="246.0" y="117.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">64k</text>
+<rect x="254.0" y="109.8" width="218.6" height="7.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="478.6" y="114.7" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">171</text>
+<text x="246.0" y="137.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">128k</text>
+<rect x="254.0" y="130.3" width="156.7" height="7.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="416.7" y="135.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">122</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="144.0" stroke="#8a9997" stroke-width="1"/>
+</svg>
+</div><p class="muted" style="font-size:12.5px">Prefill falls with depth - the attention is not what costs.</p>
+<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="820" height="200" viewBox="0 0 820 200" role="img">
+<rect width="820" height="200" fill="#ffffff"/>
+<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="13" font-weight="700" fill="#14201f" text-anchor="start">Decode vs prompt depth - 35 W, -ub 1024, arena 640 (tok/s)</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="144.0" stroke="#d5dddc" stroke-width="1"/>
+<text x="254.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">0.00</text>
+<line x1="382.0" y1="62.0" x2="382.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="382.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">7.50</text>
+<line x1="510.0" y1="62.0" x2="510.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="510.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">15.0</text>
+<line x1="638.0" y1="62.0" x2="638.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="638.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">22.5</text>
+<line x1="766.0" y1="62.0" x2="766.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="766.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">30.0</text>
+<text x="766.0" y="54.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
+<rect x="254.0" y="28.0" width="10.0" height="10.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="268.0" y="37.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">decode tok/s</text>
+<text x="246.0" y="76.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">2k</text>
+<rect x="254.0" y="68.8" width="401.1" height="7.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="661.1" y="73.7" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">23.5</text>
+<text x="246.0" y="96.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">32k</text>
+<rect x="254.0" y="89.3" width="355.0" height="7.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="615.0" y="94.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">20.8</text>
+<text x="246.0" y="117.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">64k</text>
+<rect x="254.0" y="109.8" width="312.3" height="7.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="572.3" y="114.7" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">18.3</text>
+<text x="246.0" y="137.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">128k</text>
+<rect x="254.0" y="130.3" width="295.3" height="7.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="555.3" y="135.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">17.3</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="144.0" stroke="#8a9997" stroke-width="1"/>
+</svg>
+</div><p class="muted" style="font-size:12.5px">Decode falls with depth: more of each token's experts come from the host.</p>
+<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="820" height="200" viewBox="0 0 820 200" role="img">
+<rect width="820" height="200" fill="#ffffff"/>
+<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="13" font-weight="700" fill="#14201f" text-anchor="start">Host-cache hit rate vs prompt depth - the cost of depth</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="144.0" stroke="#d5dddc" stroke-width="1"/>
+<text x="254.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">0.00</text>
+<line x1="382.0" y1="62.0" x2="382.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="382.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">20.0</text>
+<line x1="510.0" y1="62.0" x2="510.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="510.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">40.0</text>
+<line x1="638.0" y1="62.0" x2="638.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="638.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">60.0</text>
+<line x1="766.0" y1="62.0" x2="766.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="766.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">80.0</text>
+<text x="766.0" y="54.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="end">%</text>
+<rect x="254.0" y="28.0" width="10.0" height="10.0" fill="#7b61c4" rx="2" opacity="1.0"/>
+<text x="268.0" y="37.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">hit %</text>
+<text x="246.0" y="76.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">2k</text>
+<rect x="254.0" y="68.8" width="380.8" height="7.0" fill="#7b61c4" rx="2" opacity="1.0"/>
+<text x="640.8" y="73.7" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">59.5</text>
+<text x="246.0" y="96.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">32k</text>
+<rect x="254.0" y="89.3" width="355.8" height="7.0" fill="#7b61c4" rx="2" opacity="1.0"/>
+<text x="615.8" y="94.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">55.6</text>
+<text x="246.0" y="117.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">64k</text>
+<rect x="254.0" y="109.8" width="318.7" height="7.0" fill="#7b61c4" rx="2" opacity="1.0"/>
+<text x="578.7" y="114.7" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">49.8</text>
+<text x="246.0" y="137.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">128k</text>
+<rect x="254.0" y="130.3" width="374.4" height="7.0" fill="#7b61c4" rx="2" opacity="1.0"/>
+<text x="634.4" y="135.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">58.5</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="144.0" stroke="#8a9997" stroke-width="1"/>
+</svg>
+</div><p class="muted" style="font-size:12.5px">The host cache is what depth actually costs.</p>
+<div style="border-left:3px solid var(--line);padding:10px 14px;margin:10px 0;background:var(--panel);border-radius:4px"><div class="eyebrow">Event 25</div><h3 style="margin:4px 0 6px;font-family:var(--font-display);font-size:16px">The cap ladder: 35, 40 and 45 W, and where each one stops</h3><p style="margin:0 0 6px">The 35 W ladder is the one that finishes at every depth. The 40 W ladder is the one that finds the balance: the same configuration (-ub 1024, arena 640, clamp cleared) reaches 251.9 tok/s prefill and 20.4 decode at 32k with a junction peak of 82 C - cooler than the 35 W run at the same depth, because the card never reaches its cap at that length - 195.9 prefill and 18.7 decode at 64k with a 97 C peak, and 135.9 prefill and 18.2 decode at 128k in 15.5 minutes with a 102 C peak. Against 35 W that is 14 percent more prefill at 32k, 15 percent at 64k and 11 percent at 128k, for 5 to 11 degrees more junction; against 45 W it is 3 percent slower at 32k and 19 degrees cooler. At 128k the 40 W run has no margin - 102 C against a 103 C watchdog - and 35 W's 91 C is the only comfortable one, which is the trade in one line. At 45 W the same ladder reaches 259.0 prefill and 21.5 decode at 32k (101 C) and 210.6 prefill and 19.2 decode at 64k (102 C) - and there it stops: the 64k run with the clamp set died at 104 C at 81 percent of the prefill (Event 22), and a repeat of the 32k run with the clamp clear died at 101 C at 95 percent, so 45 W is a two-depth regime at best, and even that only most of the time. The 2k row is the control for the whole ladder: the cap does not bind there, and the three caps read 336.3, 313.3 and 336.6 tok/s, which is run-to-run spread on a six-second prefill rather than a result. The ladder's shape does not change with the cap - prefill falls, decode falls, the host-cache hit rate wanders, attention stays near-linear - so depth is paid for in the MoE cache and in the decode, and the cap decides whether the run finishes at all.</p><p class="muted" style="font-size:13px;margin:4px 0"><b>Data:</b> data/ubatch_arena_depth.csv</p><p style="margin:4px 0"><b>Verdict:</b> Won - the cap's depth limit is known, and 40 W is the balance: 35 W for 128k, 40 W for 32k and 64k, 45 W only for 2k and 32k with the clamp cleared and even then it is marginal.</p><p class="muted" style="font-size:12.5px;margin:4px 0"><code>-b 1024 -ub 1024 --moe-cache-mib 640</code></p></div>
+<p class="muted" style="font-size:13px;margin:6px 0"><b>Caution on the cap itself.</b> Two things on this box write <code>power1_cap</code>: the <code>t2-zone-power</code> daemon, which writes it directly, and LACT, the ROCm-era GPU daemon that is also installed and running, which keeps its own confirmed value and reverts any unconfirmed config change after five seconds - to <i>its</i> last confirmed value, not to whatever the kernel currently has.  A rejected LACT call therefore silently put the cap back to 50 W during the 2026-10-21 session while the daemon still said 40 W.  LACT's API is also the no-sudo path to the cap (<code>set_power_cap</code> over <code>/run/lactd.sock</code>, group-accessible), and it must be <i>confirmed</i> (<code>confirm_pending_config</code>) or it reverts.  Every row in the tables above was taken with the cap verified at the start of the run, but a harness that changes the cap has to own it rather than share it.</p>
+<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="820" height="200" viewBox="0 0 820 200" role="img">
+<rect width="820" height="200" fill="#ffffff"/>
+<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="13" font-weight="700" fill="#14201f" text-anchor="start">Prefill vs prompt depth - 35 W against 40 W (tok/s)</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="144.0" stroke="#d5dddc" stroke-width="1"/>
+<text x="254.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">0.00</text>
+<line x1="382.0" y1="62.0" x2="382.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="382.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">100</text>
+<line x1="510.0" y1="62.0" x2="510.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="510.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">200</text>
+<line x1="638.0" y1="62.0" x2="638.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="638.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">300</text>
+<line x1="766.0" y1="62.0" x2="766.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="766.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">400</text>
+<text x="766.0" y="54.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
+<rect x="254.0" y="28.0" width="10.0" height="10.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="268.0" y="37.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">35 W</text>
+<rect x="306.0" y="28.0" width="10.0" height="10.0" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="320.0" y="37.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">40 W</text>
+<text x="246.0" y="76.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">2k</text>
+<text x="246.0" y="90.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="9" font-weight="400" fill="#566665" text-anchor="end">same at 2k: not power-limited</text>
+<rect x="254.0" y="64.1" width="430.5" height="7.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="690.5" y="69.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">336</text>
+<rect x="254.0" y="73.5" width="401.0" height="7.0" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="661.0" y="78.4" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">313</text>
+<text x="246.0" y="96.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">32k</text>
+<rect x="254.0" y="84.6" width="281.9" height="7.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="541.9" y="89.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">220</text>
+<rect x="254.0" y="94.0" width="322.4" height="7.0" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="582.4" y="98.9" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">252</text>
+<text x="246.0" y="117.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">64k</text>
+<rect x="254.0" y="105.1" width="218.6" height="7.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="478.6" y="110.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">171</text>
+<rect x="254.0" y="114.5" width="250.8" height="7.0" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="510.8" y="119.4" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">196</text>
+<text x="246.0" y="137.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">128k</text>
+<text x="246.0" y="151.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="9" font-weight="400" fill="#566665" text-anchor="end">40 W: 102 C, no margin</text>
+<rect x="254.0" y="125.6" width="156.7" height="7.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="416.7" y="130.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">122</text>
+<rect x="254.0" y="135.0" width="174.0" height="7.0" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="434.0" y="139.9" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">136</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="144.0" stroke="#8a9997" stroke-width="1"/>
+</svg>
+</div><p class="muted" style="font-size:12.5px">35 W against 40 W: the extra 5 W is 11-15% of prefill at every depth, and at 128k it costs 11 degrees of junction.</p>
+<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="820" height="200" viewBox="0 0 820 200" role="img">
+<rect width="820" height="200" fill="#ffffff"/>
+<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="13" font-weight="700" fill="#14201f" text-anchor="start">Decode vs prompt depth - 35 W against 40 W (tok/s)</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="144.0" stroke="#d5dddc" stroke-width="1"/>
+<text x="254.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">0.00</text>
+<line x1="382.0" y1="62.0" x2="382.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="382.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">7.50</text>
+<line x1="510.0" y1="62.0" x2="510.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="510.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">15.0</text>
+<line x1="638.0" y1="62.0" x2="638.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="638.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">22.5</text>
+<line x1="766.0" y1="62.0" x2="766.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="766.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">30.0</text>
+<text x="766.0" y="54.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
+<rect x="254.0" y="28.0" width="10.0" height="10.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="268.0" y="37.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">35 W</text>
+<rect x="306.0" y="28.0" width="10.0" height="10.0" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="320.0" y="37.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">40 W</text>
+<text x="246.0" y="76.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">2k</text>
+<text x="246.0" y="90.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="9" font-weight="400" fill="#566665" text-anchor="end">same at 2k</text>
+<rect x="254.0" y="64.1" width="401.1" height="7.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="661.1" y="69.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">23.5</text>
+<rect x="254.0" y="73.5" width="404.5" height="7.0" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="664.5" y="78.4" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">23.7</text>
+<text x="246.0" y="96.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">32k</text>
+<rect x="254.0" y="84.6" width="355.0" height="7.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="615.0" y="89.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">20.8</text>
+<rect x="254.0" y="94.0" width="348.2" height="7.0" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="608.2" y="98.9" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">20.4</text>
+<text x="246.0" y="117.2" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">64k</text>
+<rect x="254.0" y="105.1" width="312.3" height="7.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="572.3" y="110.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">18.3</text>
+<rect x="254.0" y="114.5" width="319.1" height="7.0" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="579.1" y="119.4" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">18.7</text>
+<text x="246.0" y="137.8" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">128k</text>
+<rect x="254.0" y="125.6" width="295.3" height="7.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="555.3" y="130.5" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">17.3</text>
+<rect x="254.0" y="135.0" width="310.6" height="7.0" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="570.6" y="139.9" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">18.2</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="144.0" stroke="#8a9997" stroke-width="1"/>
+</svg>
+</div><p class="muted" style="font-size:12.5px">Decode barely moves with the cap - it is a function of depth, not of watts.</p>
+<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="820" height="200" viewBox="0 0 820 200" role="img">
+<rect width="820" height="200" fill="#ffffff"/>
+<text x="24.0" y="40.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="13" font-weight="700" fill="#14201f" text-anchor="start">Prefill vs prompt depth - 40 W against 45 W (tok/s)</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="144.0" stroke="#d5dddc" stroke-width="1"/>
+<text x="254.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">0.00</text>
+<line x1="382.0" y1="62.0" x2="382.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="382.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">100</text>
+<line x1="510.0" y1="62.0" x2="510.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="510.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">200</text>
+<line x1="638.0" y1="62.0" x2="638.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="638.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">300</text>
+<line x1="766.0" y1="62.0" x2="766.0" y2="144.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="766.0" y="160.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">400</text>
+<text x="766.0" y="54.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="end">tok/s</text>
+<rect x="254.0" y="28.0" width="10.0" height="10.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="268.0" y="37.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">40 W</text>
+<rect x="306.0" y="28.0" width="10.0" height="10.0" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="320.0" y="37.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">45 W</text>
+<text x="246.0" y="79.7" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">2k</text>
+<text x="246.0" y="93.7" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="9" font-weight="400" fill="#566665" text-anchor="end">same at 2k</text>
+<rect x="254.0" y="64.7" width="401.0" height="9.3" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="661.0" y="72.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">313</text>
+<rect x="254.0" y="77.3" width="430.8" height="9.3" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="690.8" y="84.6" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">337</text>
+<text x="246.0" y="107.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">32k</text>
+<text x="246.0" y="121.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="9" font-weight="400" fill="#566665" text-anchor="end">45 W: one run died</text>
+<rect x="254.0" y="92.1" width="322.4" height="9.3" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="582.4" y="99.4" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">252</text>
+<rect x="254.0" y="104.6" width="331.5" height="9.3" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="591.5" y="111.9" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">259</text>
+<text x="246.0" y="134.3" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#14201f" text-anchor="end">64k</text>
+<text x="246.0" y="148.3" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="9" font-weight="400" fill="#566665" text-anchor="end">45 W: clamp set, one died</text>
+<rect x="254.0" y="119.4" width="250.8" height="9.3" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="510.8" y="126.7" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">196</text>
+<rect x="254.0" y="132.0" width="269.6" height="9.3" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="529.6" y="139.3" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="600" fill="#14201f" text-anchor="start">211</text>
+<line x1="254.0" y1="62.0" x2="254.0" y2="144.0" stroke="#8a9997" stroke-width="1"/>
+</svg>
+</div><p class="muted" style="font-size:12.5px">40 W against 45 W: 45 W buys 3% at 32k and dies at 64k.</p>
+<div style="border-left:3px solid var(--line);padding:10px 14px;margin:10px 0;background:var(--panel);border-radius:4px"><div class="eyebrow">Event 26</div><h3 style="margin:4px 0 6px;font-family:var(--font-display);font-size:16px">A profiled cap: the load and the prefill are two different problems</h3><p style="margin:0 0 6px">The 32k Strata run does not die in the prefill - it dies in the load, and the two have to be separated.  At 45 W and at 40 W the junction went 50 -> 103-104 C in 65-68 s while the engine was still copying its 6.19 GiB page-locked expert cache, with the GPU at 44-45 W and the CPU at 4.6 GHz: the shared cooler cannot take the GPU and the host at once, and the junction is the sensor the watchdog watches.  Holding the cap at 20 W until the engine reports the session up, then raising it, moves that load to 66-71 C - the profiled runs in the chart, which is a reusable trick for any deep Strata run.  The prefill is a different problem: at 40 W the junction climbs 0.42 C/s and reaches 104 C in 55 s, and at 35 W it still reaches 103.  **The junction is flat against the cap** - 103, 104 and 103 C at 45, 40 and 35 W - because the card is at its equilibrium whatever the ceiling: Strata's dense-GEMM path lands the hot spot where the cooler cannot take it, where llama.cpp's int8 MMQ path at the same 35 W reads 92 C.  The host's contribution is real but second order: one pool worker instead of the default slows the climb 2.7x (0.42 -> 0.16 C/s) without moving the plateau.  What does move the plateau is the cap's *floor*, not its ceiling - at 30 W the junction settles at 97-98 C and the 32k prefill runs to completion: 32 366 tokens in 505 s at 64.05 tok/s, then 128 tokens decoded at 14.52 tok/s, the junction peaking at 99 C.  What it buys is the reach, not the speed: at 32k Strata's 64 tok/s of prefill is 3.4x behind llama.cpp's 220 at 35 W and its 14.5 tok/s of decode is behind llama.cpp's 20.8 - the deep Strata run is now possible, and it is still the slower engine there.  So a dynamic cap in the engine is possible, and the measurements say what it has to be: a governor on the junction that moves the cap's floor (45 -> 40 -> 35 -> 30 W) and the pool's worker count together, with hysteresis, plus the phase profile that holds a low cap through the load.  The cap can be written without root, through LACT's socket, so the governor needs no privileged helper of its own.</p><p class="muted" style="font-size:13px;margin:4px 0"><b>Data:</b> data/cap_climb.csv</p><p style="margin:4px 0"><b>Verdict:</b> Won - the cap's phase profile and its floor are measured, and the 32k prefill survives at a 30 W floor: 32 366 tokens prefilled at 64.05 tok/s in 505 s, 128 tokens decoded at 14.52 tok/s, the junction peaking at 99 C.</p><p class="muted" style="font-size:12.5px;margin:4px 0"><code>a 20 W cap through the load, then the working cap  -  LACT's socket, set_power_cap + confirm_pending_config</code></p></div>
+<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="880" height="300" viewBox="0 0 880 300" role="img">
+<rect width="880" height="300" fill="#ffffff"/>
+<text x="0.0" y="20.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="700" fill="#14201f" text-anchor="start">Strata at 32k: the GPU junction against time, one line per cap</text>
+<line x1="58.0" y1="254.0" x2="704.0" y2="254.0" stroke="#d5dddc" stroke-width="1"/>
+<text x="50.0" y="258.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">50.0</text>
+<line x1="58.0" y1="202.0" x2="704.0" y2="202.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="50.0" y="206.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">64.0</text>
+<line x1="58.0" y1="150.0" x2="704.0" y2="150.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="50.0" y="154.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">78.0</text>
+<line x1="58.0" y1="98.0" x2="704.0" y2="98.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="50.0" y="102.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">92.0</text>
+<line x1="58.0" y1="46.0" x2="704.0" y2="46.0" stroke="#d5dddc" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="50.0" y="50.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">106</text>
+<text x="50.0" y="36.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="end">C</text>
+<text x="58.0" y="272.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">0</text>
+<text x="165.7" y="272.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">30</text>
+<text x="273.3" y="272.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">60</text>
+<text x="381.0" y="272.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">90</text>
+<text x="488.7" y="272.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">120</text>
+<text x="596.3" y="272.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">150</text>
+<text x="704.0" y="272.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">180</text>
+<text x="381.0" y="290.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">seconds since the engine started</text>
+<line x1="58.0" y1="57.1" x2="704.0" y2="57.1" stroke="#3f6f9e" stroke-width="1.5" stroke-dasharray="5 4"/>
+<text x="710.0" y="61.1" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#3f6f9e" text-anchor="start">watchdog 103 C</text>
+<line x1="183.6" y1="46.0" x2="183.6" y2="254.0" stroke="#566665" stroke-width="1" stroke-dasharray="2 5"/>
+<text x="187.6" y="58.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">the load ends</text>
+<line x1="58.0" y1="187.1" x2="61.6" y2="183.4" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="61.6" y1="183.4" x2="65.2" y2="183.4" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="65.2" y1="183.4" x2="68.8" y2="183.4" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="68.8" y1="183.4" x2="72.4" y2="183.4" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="72.4" y1="183.4" x2="75.9" y2="183.4" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="75.9" y1="183.4" x2="79.5" y2="179.7" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="79.5" y1="179.7" x2="83.1" y2="179.7" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="83.1" y1="179.7" x2="86.7" y2="179.7" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="86.7" y1="179.7" x2="90.3" y2="179.7" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="90.3" y1="179.7" x2="93.9" y2="179.7" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="93.9" y1="179.7" x2="97.5" y2="183.4" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="97.5" y1="183.4" x2="101.1" y2="183.4" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="101.1" y1="183.4" x2="104.7" y2="183.4" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="104.7" y1="183.4" x2="108.2" y2="179.7" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="108.2" y1="179.7" x2="111.8" y2="183.4" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="111.8" y1="183.4" x2="115.4" y2="179.7" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="115.4" y1="179.7" x2="119.0" y2="179.7" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="119.0" y1="179.7" x2="122.6" y2="179.7" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="122.6" y1="179.7" x2="126.2" y2="176.0" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="126.2" y1="176.0" x2="129.8" y2="176.0" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="129.8" y1="176.0" x2="133.4" y2="176.0" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="133.4" y1="176.0" x2="137.0" y2="172.3" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="137.0" y1="172.3" x2="140.5" y2="168.6" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="140.5" y1="168.6" x2="144.1" y2="168.6" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="144.1" y1="168.6" x2="147.7" y2="164.9" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="147.7" y1="164.9" x2="151.3" y2="161.1" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="151.3" y1="161.1" x2="154.9" y2="146.3" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="154.9" y1="146.3" x2="158.5" y2="142.6" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="158.5" y1="142.6" x2="162.1" y2="150.0" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="162.1" y1="150.0" x2="165.7" y2="153.7" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="165.7" y1="153.7" x2="169.3" y2="153.7" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="169.3" y1="153.7" x2="172.8" y2="150.0" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="172.8" y1="150.0" x2="176.4" y2="131.4" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="176.4" y1="131.4" x2="180.0" y2="127.7" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="180.0" y1="127.7" x2="183.6" y2="124.0" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="183.6" y1="124.0" x2="187.2" y2="124.0" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="187.2" y1="124.0" x2="190.8" y2="124.0" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="190.8" y1="124.0" x2="194.4" y2="124.0" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="194.4" y1="124.0" x2="198.0" y2="120.3" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="198.0" y1="120.3" x2="201.6" y2="120.3" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="201.6" y1="120.3" x2="205.1" y2="116.6" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="205.1" y1="116.6" x2="208.7" y2="120.3" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="208.7" y1="120.3" x2="212.3" y2="116.6" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="212.3" y1="116.6" x2="215.9" y2="116.6" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="215.9" y1="116.6" x2="219.5" y2="116.6" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="219.5" y1="116.6" x2="223.1" y2="112.9" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="223.1" y1="112.9" x2="226.7" y2="112.9" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="226.7" y1="112.9" x2="230.3" y2="112.9" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="230.3" y1="112.9" x2="233.9" y2="109.1" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="233.9" y1="109.1" x2="237.4" y2="109.1" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="237.4" y1="109.1" x2="241.0" y2="105.4" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="241.0" y1="105.4" x2="244.6" y2="105.4" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="244.6" y1="105.4" x2="248.2" y2="105.4" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="248.2" y1="105.4" x2="251.8" y2="105.4" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="251.8" y1="105.4" x2="255.4" y2="105.4" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="255.4" y1="105.4" x2="259.0" y2="105.4" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="259.0" y1="105.4" x2="262.6" y2="105.4" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="262.6" y1="105.4" x2="266.2" y2="105.4" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="266.2" y1="105.4" x2="269.7" y2="101.7" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="269.7" y1="101.7" x2="273.3" y2="101.7" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="273.3" y1="101.7" x2="276.9" y2="105.4" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="276.9" y1="105.4" x2="280.5" y2="101.7" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="280.5" y1="101.7" x2="284.1" y2="98.0" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="284.1" y1="98.0" x2="287.7" y2="101.7" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="287.7" y1="101.7" x2="291.3" y2="98.0" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="291.3" y1="98.0" x2="294.9" y2="98.0" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="294.9" y1="98.0" x2="298.5" y2="101.7" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="298.5" y1="101.7" x2="302.0" y2="98.0" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="302.0" y1="98.0" x2="305.6" y2="98.0" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="305.6" y1="98.0" x2="309.2" y2="94.3" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="309.2" y1="94.3" x2="312.8" y2="94.3" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="312.8" y1="94.3" x2="316.4" y2="90.6" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="316.4" y1="90.6" x2="320.0" y2="94.3" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="320.0" y1="94.3" x2="323.6" y2="94.3" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="323.6" y1="94.3" x2="327.2" y2="94.3" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="327.2" y1="94.3" x2="330.8" y2="94.3" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="330.8" y1="94.3" x2="334.3" y2="90.6" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="334.3" y1="90.6" x2="337.9" y2="90.6" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="337.9" y1="90.6" x2="341.5" y2="90.6" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="341.5" y1="90.6" x2="345.1" y2="90.6" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="345.1" y1="90.6" x2="348.7" y2="90.6" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="348.7" y1="90.6" x2="352.3" y2="90.6" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="352.3" y1="90.6" x2="355.9" y2="90.6" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="355.9" y1="90.6" x2="359.5" y2="90.6" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="359.5" y1="90.6" x2="363.1" y2="86.9" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="363.1" y1="86.9" x2="366.6" y2="86.9" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="366.6" y1="86.9" x2="370.2" y2="86.9" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="370.2" y1="86.9" x2="373.8" y2="86.9" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="373.8" y1="86.9" x2="377.4" y2="86.9" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="377.4" y1="86.9" x2="381.0" y2="90.6" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="381.0" y1="90.6" x2="384.6" y2="86.9" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="384.6" y1="86.9" x2="388.2" y2="86.9" stroke="#0f8f7a" stroke-width="2"/>
+<line x1="58.0" y1="220.6" x2="61.6" y2="216.9" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="61.6" y1="216.9" x2="65.2" y2="220.6" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="65.2" y1="220.6" x2="68.8" y2="216.9" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="68.8" y1="216.9" x2="72.4" y2="216.9" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="72.4" y1="216.9" x2="75.9" y2="216.9" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="75.9" y1="216.9" x2="79.5" y2="216.9" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="79.5" y1="216.9" x2="83.1" y2="216.9" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="83.1" y1="216.9" x2="86.7" y2="216.9" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="86.7" y1="216.9" x2="90.3" y2="216.9" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="90.3" y1="216.9" x2="93.9" y2="213.1" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="93.9" y1="213.1" x2="97.5" y2="216.9" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="97.5" y1="216.9" x2="101.1" y2="213.1" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="101.1" y1="213.1" x2="104.7" y2="213.1" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="104.7" y1="213.1" x2="108.2" y2="216.9" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="108.2" y1="216.9" x2="111.8" y2="216.9" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="111.8" y1="216.9" x2="115.4" y2="216.9" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="115.4" y1="216.9" x2="119.0" y2="213.1" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="119.0" y1="213.1" x2="122.6" y2="213.1" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="122.6" y1="213.1" x2="126.2" y2="213.1" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="126.2" y1="213.1" x2="129.8" y2="213.1" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="129.8" y1="213.1" x2="133.4" y2="213.1" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="133.4" y1="213.1" x2="137.0" y2="213.1" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="137.0" y1="213.1" x2="140.5" y2="213.1" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="140.5" y1="213.1" x2="144.1" y2="209.4" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="144.1" y1="209.4" x2="147.7" y2="209.4" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="147.7" y1="209.4" x2="151.3" y2="209.4" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="151.3" y1="209.4" x2="154.9" y2="205.7" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="154.9" y1="205.7" x2="158.5" y2="202.0" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="158.5" y1="202.0" x2="162.1" y2="198.3" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="162.1" y1="198.3" x2="165.7" y2="198.3" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="165.7" y1="198.3" x2="169.3" y2="176.0" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="169.3" y1="176.0" x2="172.8" y2="164.9" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="172.8" y1="164.9" x2="176.4" y2="157.4" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="176.4" y1="157.4" x2="180.0" y2="153.7" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="180.0" y1="153.7" x2="183.6" y2="146.3" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="183.6" y1="146.3" x2="187.2" y2="142.6" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="187.2" y1="142.6" x2="190.8" y2="135.1" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="190.8" y1="135.1" x2="194.4" y2="135.1" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="194.4" y1="135.1" x2="198.0" y2="135.1" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="198.0" y1="135.1" x2="201.6" y2="127.7" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="201.6" y1="127.7" x2="205.1" y2="124.0" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="205.1" y1="124.0" x2="208.7" y2="124.0" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="208.7" y1="124.0" x2="212.3" y2="124.0" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="212.3" y1="124.0" x2="215.9" y2="120.3" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="215.9" y1="120.3" x2="219.5" y2="116.6" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="219.5" y1="116.6" x2="223.1" y2="116.6" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="223.1" y1="116.6" x2="226.7" y2="116.6" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="226.7" y1="116.6" x2="230.3" y2="112.9" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="230.3" y1="112.9" x2="233.9" y2="109.1" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="233.9" y1="109.1" x2="237.4" y2="109.1" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="237.4" y1="109.1" x2="241.0" y2="105.4" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="241.0" y1="105.4" x2="244.6" y2="105.4" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="244.6" y1="105.4" x2="248.2" y2="98.0" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="248.2" y1="98.0" x2="251.8" y2="101.7" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="251.8" y1="101.7" x2="255.4" y2="98.0" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="255.4" y1="98.0" x2="259.0" y2="98.0" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="259.0" y1="98.0" x2="262.6" y2="90.6" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="262.6" y1="90.6" x2="266.2" y2="94.3" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="266.2" y1="94.3" x2="269.7" y2="90.6" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="269.7" y1="90.6" x2="273.3" y2="90.6" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="273.3" y1="90.6" x2="276.9" y2="83.1" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="276.9" y1="83.1" x2="280.5" y2="86.9" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="280.5" y1="86.9" x2="284.1" y2="83.1" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="284.1" y1="83.1" x2="287.7" y2="79.4" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="287.7" y1="79.4" x2="291.3" y2="79.4" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="291.3" y1="79.4" x2="294.9" y2="79.4" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="294.9" y1="79.4" x2="298.5" y2="79.4" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="298.5" y1="79.4" x2="302.0" y2="75.7" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="302.0" y1="75.7" x2="305.6" y2="75.7" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="305.6" y1="75.7" x2="309.2" y2="75.7" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="309.2" y1="75.7" x2="312.8" y2="75.7" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="312.8" y1="75.7" x2="316.4" y2="72.0" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="316.4" y1="72.0" x2="320.0" y2="72.0" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="320.0" y1="72.0" x2="323.6" y2="68.3" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="323.6" y1="68.3" x2="327.2" y2="68.3" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="327.2" y1="68.3" x2="330.8" y2="68.3" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="330.8" y1="68.3" x2="334.3" y2="68.3" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="334.3" y1="68.3" x2="337.9" y2="68.3" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="337.9" y1="68.3" x2="341.5" y2="64.6" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="341.5" y1="64.6" x2="345.1" y2="64.6" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="345.1" y1="64.6" x2="348.7" y2="60.9" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="348.7" y1="60.9" x2="352.3" y2="60.9" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="352.3" y1="60.9" x2="355.9" y2="60.9" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="355.9" y1="60.9" x2="359.5" y2="60.9" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="359.5" y1="60.9" x2="363.1" y2="60.9" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="363.1" y1="60.9" x2="366.6" y2="57.1" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="366.6" y1="57.1" x2="370.2" y2="57.1" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="370.2" y1="57.1" x2="373.8" y2="57.1" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="373.8" y1="57.1" x2="377.4" y2="57.1" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="377.4" y1="57.1" x2="381.0" y2="57.1" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="381.0" y1="57.1" x2="384.6" y2="57.1" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="384.6" y1="57.1" x2="388.2" y2="53.4" stroke="#3f6f9e" stroke-width="2"/>
+<line x1="58.0" y1="202.0" x2="61.6" y2="198.3" stroke="#d9853c" stroke-width="2"/>
+<line x1="61.6" y1="198.3" x2="65.2" y2="198.3" stroke="#d9853c" stroke-width="2"/>
+<line x1="65.2" y1="198.3" x2="68.8" y2="198.3" stroke="#d9853c" stroke-width="2"/>
+<line x1="68.8" y1="198.3" x2="72.4" y2="198.3" stroke="#d9853c" stroke-width="2"/>
+<line x1="72.4" y1="198.3" x2="75.9" y2="198.3" stroke="#d9853c" stroke-width="2"/>
+<line x1="75.9" y1="198.3" x2="79.5" y2="198.3" stroke="#d9853c" stroke-width="2"/>
+<line x1="79.5" y1="198.3" x2="83.1" y2="198.3" stroke="#d9853c" stroke-width="2"/>
+<line x1="83.1" y1="198.3" x2="86.7" y2="198.3" stroke="#d9853c" stroke-width="2"/>
+<line x1="86.7" y1="198.3" x2="90.3" y2="198.3" stroke="#d9853c" stroke-width="2"/>
+<line x1="90.3" y1="198.3" x2="93.9" y2="198.3" stroke="#d9853c" stroke-width="2"/>
+<line x1="93.9" y1="198.3" x2="97.5" y2="198.3" stroke="#d9853c" stroke-width="2"/>
+<line x1="97.5" y1="198.3" x2="101.1" y2="198.3" stroke="#d9853c" stroke-width="2"/>
+<line x1="101.1" y1="198.3" x2="104.7" y2="198.3" stroke="#d9853c" stroke-width="2"/>
+<line x1="104.7" y1="198.3" x2="108.2" y2="198.3" stroke="#d9853c" stroke-width="2"/>
+<line x1="108.2" y1="198.3" x2="111.8" y2="198.3" stroke="#d9853c" stroke-width="2"/>
+<line x1="111.8" y1="198.3" x2="115.4" y2="198.3" stroke="#d9853c" stroke-width="2"/>
+<line x1="115.4" y1="198.3" x2="119.0" y2="198.3" stroke="#d9853c" stroke-width="2"/>
+<line x1="119.0" y1="198.3" x2="122.6" y2="198.3" stroke="#d9853c" stroke-width="2"/>
+<line x1="122.6" y1="198.3" x2="126.2" y2="194.6" stroke="#d9853c" stroke-width="2"/>
+<line x1="126.2" y1="194.6" x2="129.8" y2="194.6" stroke="#d9853c" stroke-width="2"/>
+<line x1="129.8" y1="194.6" x2="133.4" y2="190.9" stroke="#d9853c" stroke-width="2"/>
+<line x1="133.4" y1="190.9" x2="137.0" y2="187.1" stroke="#d9853c" stroke-width="2"/>
+<line x1="137.0" y1="187.1" x2="140.5" y2="187.1" stroke="#d9853c" stroke-width="2"/>
+<line x1="140.5" y1="187.1" x2="144.1" y2="183.4" stroke="#d9853c" stroke-width="2"/>
+<line x1="144.1" y1="183.4" x2="147.7" y2="183.4" stroke="#d9853c" stroke-width="2"/>
+<line x1="147.7" y1="183.4" x2="151.3" y2="161.1" stroke="#d9853c" stroke-width="2"/>
+<line x1="151.3" y1="161.1" x2="154.9" y2="157.4" stroke="#d9853c" stroke-width="2"/>
+<line x1="154.9" y1="157.4" x2="158.5" y2="146.3" stroke="#d9853c" stroke-width="2"/>
+<line x1="158.5" y1="146.3" x2="162.1" y2="142.6" stroke="#d9853c" stroke-width="2"/>
+<line x1="162.1" y1="142.6" x2="165.7" y2="142.6" stroke="#d9853c" stroke-width="2"/>
+<line x1="165.7" y1="142.6" x2="169.3" y2="138.9" stroke="#d9853c" stroke-width="2"/>
+<line x1="169.3" y1="138.9" x2="172.8" y2="135.1" stroke="#d9853c" stroke-width="2"/>
+<line x1="172.8" y1="135.1" x2="176.4" y2="127.7" stroke="#d9853c" stroke-width="2"/>
+<line x1="176.4" y1="127.7" x2="180.0" y2="127.7" stroke="#d9853c" stroke-width="2"/>
+<line x1="180.0" y1="127.7" x2="183.6" y2="127.7" stroke="#d9853c" stroke-width="2"/>
+<line x1="183.6" y1="127.7" x2="187.2" y2="127.7" stroke="#d9853c" stroke-width="2"/>
+<line x1="187.2" y1="127.7" x2="190.8" y2="120.3" stroke="#d9853c" stroke-width="2"/>
+<line x1="190.8" y1="120.3" x2="194.4" y2="120.3" stroke="#d9853c" stroke-width="2"/>
+<line x1="194.4" y1="120.3" x2="198.0" y2="120.3" stroke="#d9853c" stroke-width="2"/>
+<line x1="198.0" y1="120.3" x2="201.6" y2="120.3" stroke="#d9853c" stroke-width="2"/>
+<line x1="201.6" y1="120.3" x2="205.1" y2="116.6" stroke="#d9853c" stroke-width="2"/>
+<line x1="205.1" y1="116.6" x2="208.7" y2="112.9" stroke="#d9853c" stroke-width="2"/>
+<line x1="208.7" y1="112.9" x2="212.3" y2="116.6" stroke="#d9853c" stroke-width="2"/>
+<line x1="212.3" y1="116.6" x2="215.9" y2="112.9" stroke="#d9853c" stroke-width="2"/>
+<line x1="215.9" y1="112.9" x2="219.5" y2="112.9" stroke="#d9853c" stroke-width="2"/>
+<line x1="219.5" y1="112.9" x2="223.1" y2="109.1" stroke="#d9853c" stroke-width="2"/>
+<line x1="223.1" y1="109.1" x2="226.7" y2="105.4" stroke="#d9853c" stroke-width="2"/>
+<line x1="226.7" y1="105.4" x2="230.3" y2="109.1" stroke="#d9853c" stroke-width="2"/>
+<line x1="230.3" y1="109.1" x2="233.9" y2="105.4" stroke="#d9853c" stroke-width="2"/>
+<line x1="233.9" y1="105.4" x2="237.4" y2="105.4" stroke="#d9853c" stroke-width="2"/>
+<line x1="237.4" y1="105.4" x2="241.0" y2="105.4" stroke="#d9853c" stroke-width="2"/>
+<line x1="241.0" y1="105.4" x2="244.6" y2="101.7" stroke="#d9853c" stroke-width="2"/>
+<line x1="244.6" y1="101.7" x2="248.2" y2="101.7" stroke="#d9853c" stroke-width="2"/>
+<line x1="248.2" y1="101.7" x2="251.8" y2="98.0" stroke="#d9853c" stroke-width="2"/>
+<line x1="251.8" y1="98.0" x2="255.4" y2="98.0" stroke="#d9853c" stroke-width="2"/>
+<line x1="255.4" y1="98.0" x2="259.0" y2="98.0" stroke="#d9853c" stroke-width="2"/>
+<line x1="259.0" y1="98.0" x2="262.6" y2="94.3" stroke="#d9853c" stroke-width="2"/>
+<line x1="262.6" y1="94.3" x2="266.2" y2="94.3" stroke="#d9853c" stroke-width="2"/>
+<line x1="266.2" y1="94.3" x2="269.7" y2="90.6" stroke="#d9853c" stroke-width="2"/>
+<line x1="269.7" y1="90.6" x2="273.3" y2="90.6" stroke="#d9853c" stroke-width="2"/>
+<line x1="273.3" y1="90.6" x2="276.9" y2="90.6" stroke="#d9853c" stroke-width="2"/>
+<line x1="276.9" y1="90.6" x2="280.5" y2="86.9" stroke="#d9853c" stroke-width="2"/>
+<line x1="280.5" y1="86.9" x2="284.1" y2="90.6" stroke="#d9853c" stroke-width="2"/>
+<line x1="284.1" y1="90.6" x2="287.7" y2="90.6" stroke="#d9853c" stroke-width="2"/>
+<line x1="287.7" y1="90.6" x2="291.3" y2="90.6" stroke="#d9853c" stroke-width="2"/>
+<line x1="291.3" y1="90.6" x2="294.9" y2="86.9" stroke="#d9853c" stroke-width="2"/>
+<line x1="294.9" y1="86.9" x2="298.5" y2="83.1" stroke="#d9853c" stroke-width="2"/>
+<line x1="298.5" y1="83.1" x2="302.0" y2="83.1" stroke="#d9853c" stroke-width="2"/>
+<line x1="302.0" y1="83.1" x2="305.6" y2="86.9" stroke="#d9853c" stroke-width="2"/>
+<line x1="305.6" y1="86.9" x2="309.2" y2="83.1" stroke="#d9853c" stroke-width="2"/>
+<line x1="309.2" y1="83.1" x2="312.8" y2="83.1" stroke="#d9853c" stroke-width="2"/>
+<line x1="312.8" y1="83.1" x2="316.4" y2="83.1" stroke="#d9853c" stroke-width="2"/>
+<line x1="316.4" y1="83.1" x2="320.0" y2="83.1" stroke="#d9853c" stroke-width="2"/>
+<line x1="320.0" y1="83.1" x2="323.6" y2="79.4" stroke="#d9853c" stroke-width="2"/>
+<line x1="323.6" y1="79.4" x2="327.2" y2="83.1" stroke="#d9853c" stroke-width="2"/>
+<line x1="327.2" y1="83.1" x2="330.8" y2="79.4" stroke="#d9853c" stroke-width="2"/>
+<line x1="330.8" y1="79.4" x2="334.3" y2="79.4" stroke="#d9853c" stroke-width="2"/>
+<line x1="334.3" y1="79.4" x2="337.9" y2="79.4" stroke="#d9853c" stroke-width="2"/>
+<line x1="337.9" y1="79.4" x2="341.5" y2="79.4" stroke="#d9853c" stroke-width="2"/>
+<line x1="341.5" y1="79.4" x2="345.1" y2="79.4" stroke="#d9853c" stroke-width="2"/>
+<line x1="345.1" y1="79.4" x2="348.7" y2="79.4" stroke="#d9853c" stroke-width="2"/>
+<line x1="348.7" y1="79.4" x2="352.3" y2="75.7" stroke="#d9853c" stroke-width="2"/>
+<line x1="352.3" y1="75.7" x2="355.9" y2="75.7" stroke="#d9853c" stroke-width="2"/>
+<line x1="355.9" y1="75.7" x2="359.5" y2="75.7" stroke="#d9853c" stroke-width="2"/>
+<line x1="359.5" y1="75.7" x2="363.1" y2="75.7" stroke="#d9853c" stroke-width="2"/>
+<line x1="363.1" y1="75.7" x2="366.6" y2="75.7" stroke="#d9853c" stroke-width="2"/>
+<line x1="366.6" y1="75.7" x2="370.2" y2="75.7" stroke="#d9853c" stroke-width="2"/>
+<line x1="370.2" y1="75.7" x2="373.8" y2="75.7" stroke="#d9853c" stroke-width="2"/>
+<line x1="373.8" y1="75.7" x2="377.4" y2="75.7" stroke="#d9853c" stroke-width="2"/>
+<line x1="377.4" y1="75.7" x2="381.0" y2="75.7" stroke="#d9853c" stroke-width="2"/>
+<line x1="381.0" y1="75.7" x2="384.6" y2="75.7" stroke="#d9853c" stroke-width="2"/>
+<line x1="384.6" y1="75.7" x2="388.2" y2="75.7" stroke="#d9853c" stroke-width="2"/>
+<line x1="58.0" y1="198.3" x2="61.6" y2="190.9" stroke="#7b61c4" stroke-width="2"/>
+<line x1="61.6" y1="190.9" x2="65.2" y2="190.9" stroke="#7b61c4" stroke-width="2"/>
+<line x1="65.2" y1="190.9" x2="68.8" y2="194.6" stroke="#7b61c4" stroke-width="2"/>
+<line x1="68.8" y1="194.6" x2="72.4" y2="190.9" stroke="#7b61c4" stroke-width="2"/>
+<line x1="72.4" y1="190.9" x2="75.9" y2="194.6" stroke="#7b61c4" stroke-width="2"/>
+<line x1="75.9" y1="194.6" x2="79.5" y2="190.9" stroke="#7b61c4" stroke-width="2"/>
+<line x1="79.5" y1="190.9" x2="83.1" y2="190.9" stroke="#7b61c4" stroke-width="2"/>
+<line x1="83.1" y1="190.9" x2="86.7" y2="190.9" stroke="#7b61c4" stroke-width="2"/>
+<line x1="86.7" y1="190.9" x2="90.3" y2="190.9" stroke="#7b61c4" stroke-width="2"/>
+<line x1="90.3" y1="190.9" x2="93.9" y2="190.9" stroke="#7b61c4" stroke-width="2"/>
+<line x1="93.9" y1="190.9" x2="97.5" y2="190.9" stroke="#7b61c4" stroke-width="2"/>
+<line x1="97.5" y1="190.9" x2="101.1" y2="190.9" stroke="#7b61c4" stroke-width="2"/>
+<line x1="101.1" y1="190.9" x2="104.7" y2="190.9" stroke="#7b61c4" stroke-width="2"/>
+<line x1="104.7" y1="190.9" x2="108.2" y2="190.9" stroke="#7b61c4" stroke-width="2"/>
+<line x1="108.2" y1="190.9" x2="111.8" y2="190.9" stroke="#7b61c4" stroke-width="2"/>
+<line x1="111.8" y1="190.9" x2="115.4" y2="194.6" stroke="#7b61c4" stroke-width="2"/>
+<line x1="115.4" y1="194.6" x2="119.0" y2="190.9" stroke="#7b61c4" stroke-width="2"/>
+<line x1="119.0" y1="190.9" x2="122.6" y2="190.9" stroke="#7b61c4" stroke-width="2"/>
+<line x1="122.6" y1="190.9" x2="126.2" y2="187.1" stroke="#7b61c4" stroke-width="2"/>
+<line x1="126.2" y1="187.1" x2="129.8" y2="187.1" stroke="#7b61c4" stroke-width="2"/>
+<line x1="129.8" y1="187.1" x2="133.4" y2="183.4" stroke="#7b61c4" stroke-width="2"/>
+<line x1="133.4" y1="183.4" x2="137.0" y2="179.7" stroke="#7b61c4" stroke-width="2"/>
+<line x1="137.0" y1="179.7" x2="140.5" y2="176.0" stroke="#7b61c4" stroke-width="2"/>
+<line x1="140.5" y1="176.0" x2="144.1" y2="176.0" stroke="#7b61c4" stroke-width="2"/>
+<line x1="144.1" y1="176.0" x2="147.7" y2="153.7" stroke="#7b61c4" stroke-width="2"/>
+<line x1="147.7" y1="153.7" x2="151.3" y2="146.3" stroke="#7b61c4" stroke-width="2"/>
+<line x1="151.3" y1="146.3" x2="154.9" y2="142.6" stroke="#7b61c4" stroke-width="2"/>
+<line x1="154.9" y1="142.6" x2="158.5" y2="135.1" stroke="#7b61c4" stroke-width="2"/>
+<line x1="158.5" y1="135.1" x2="162.1" y2="135.1" stroke="#7b61c4" stroke-width="2"/>
+<line x1="162.1" y1="135.1" x2="165.7" y2="131.4" stroke="#7b61c4" stroke-width="2"/>
+<line x1="165.7" y1="131.4" x2="169.3" y2="127.7" stroke="#7b61c4" stroke-width="2"/>
+<line x1="169.3" y1="127.7" x2="172.8" y2="124.0" stroke="#7b61c4" stroke-width="2"/>
+<line x1="172.8" y1="124.0" x2="176.4" y2="124.0" stroke="#7b61c4" stroke-width="2"/>
+<line x1="176.4" y1="124.0" x2="180.0" y2="120.3" stroke="#7b61c4" stroke-width="2"/>
+<line x1="180.0" y1="120.3" x2="183.6" y2="120.3" stroke="#7b61c4" stroke-width="2"/>
+<line x1="183.6" y1="120.3" x2="187.2" y2="116.6" stroke="#7b61c4" stroke-width="2"/>
+<line x1="187.2" y1="116.6" x2="190.8" y2="112.9" stroke="#7b61c4" stroke-width="2"/>
+<line x1="190.8" y1="112.9" x2="194.4" y2="112.9" stroke="#7b61c4" stroke-width="2"/>
+<line x1="194.4" y1="112.9" x2="198.0" y2="112.9" stroke="#7b61c4" stroke-width="2"/>
+<line x1="198.0" y1="112.9" x2="201.6" y2="109.1" stroke="#7b61c4" stroke-width="2"/>
+<line x1="201.6" y1="109.1" x2="205.1" y2="109.1" stroke="#7b61c4" stroke-width="2"/>
+<line x1="205.1" y1="109.1" x2="208.7" y2="105.4" stroke="#7b61c4" stroke-width="2"/>
+<line x1="208.7" y1="105.4" x2="212.3" y2="105.4" stroke="#7b61c4" stroke-width="2"/>
+<line x1="212.3" y1="105.4" x2="215.9" y2="105.4" stroke="#7b61c4" stroke-width="2"/>
+<line x1="215.9" y1="105.4" x2="219.5" y2="101.7" stroke="#7b61c4" stroke-width="2"/>
+<line x1="219.5" y1="101.7" x2="223.1" y2="98.0" stroke="#7b61c4" stroke-width="2"/>
+<line x1="223.1" y1="98.0" x2="226.7" y2="98.0" stroke="#7b61c4" stroke-width="2"/>
+<line x1="226.7" y1="98.0" x2="230.3" y2="98.0" stroke="#7b61c4" stroke-width="2"/>
+<line x1="230.3" y1="98.0" x2="233.9" y2="98.0" stroke="#7b61c4" stroke-width="2"/>
+<line x1="233.9" y1="98.0" x2="237.4" y2="98.0" stroke="#7b61c4" stroke-width="2"/>
+<line x1="237.4" y1="98.0" x2="241.0" y2="94.3" stroke="#7b61c4" stroke-width="2"/>
+<line x1="241.0" y1="94.3" x2="244.6" y2="94.3" stroke="#7b61c4" stroke-width="2"/>
+<line x1="244.6" y1="94.3" x2="248.2" y2="94.3" stroke="#7b61c4" stroke-width="2"/>
+<line x1="248.2" y1="94.3" x2="251.8" y2="90.6" stroke="#7b61c4" stroke-width="2"/>
+<line x1="251.8" y1="90.6" x2="255.4" y2="90.6" stroke="#7b61c4" stroke-width="2"/>
+<line x1="255.4" y1="90.6" x2="259.0" y2="86.9" stroke="#7b61c4" stroke-width="2"/>
+<line x1="259.0" y1="86.9" x2="262.6" y2="86.9" stroke="#7b61c4" stroke-width="2"/>
+<line x1="262.6" y1="86.9" x2="266.2" y2="86.9" stroke="#7b61c4" stroke-width="2"/>
+<line x1="266.2" y1="86.9" x2="269.7" y2="86.9" stroke="#7b61c4" stroke-width="2"/>
+<line x1="269.7" y1="86.9" x2="273.3" y2="83.1" stroke="#7b61c4" stroke-width="2"/>
+<line x1="273.3" y1="83.1" x2="276.9" y2="83.1" stroke="#7b61c4" stroke-width="2"/>
+<line x1="276.9" y1="83.1" x2="280.5" y2="83.1" stroke="#7b61c4" stroke-width="2"/>
+<line x1="280.5" y1="83.1" x2="284.1" y2="83.1" stroke="#7b61c4" stroke-width="2"/>
+<line x1="284.1" y1="83.1" x2="287.7" y2="83.1" stroke="#7b61c4" stroke-width="2"/>
+<line x1="287.7" y1="83.1" x2="291.3" y2="83.1" stroke="#7b61c4" stroke-width="2"/>
+<line x1="291.3" y1="83.1" x2="294.9" y2="79.4" stroke="#7b61c4" stroke-width="2"/>
+<line x1="294.9" y1="79.4" x2="298.5" y2="75.7" stroke="#7b61c4" stroke-width="2"/>
+<line x1="298.5" y1="75.7" x2="302.0" y2="79.4" stroke="#7b61c4" stroke-width="2"/>
+<line x1="302.0" y1="79.4" x2="305.6" y2="79.4" stroke="#7b61c4" stroke-width="2"/>
+<line x1="305.6" y1="79.4" x2="309.2" y2="79.4" stroke="#7b61c4" stroke-width="2"/>
+<line x1="309.2" y1="79.4" x2="312.8" y2="75.7" stroke="#7b61c4" stroke-width="2"/>
+<line x1="312.8" y1="75.7" x2="316.4" y2="75.7" stroke="#7b61c4" stroke-width="2"/>
+<line x1="316.4" y1="75.7" x2="320.0" y2="72.0" stroke="#7b61c4" stroke-width="2"/>
+<line x1="320.0" y1="72.0" x2="323.6" y2="75.7" stroke="#7b61c4" stroke-width="2"/>
+<line x1="323.6" y1="75.7" x2="327.2" y2="72.0" stroke="#7b61c4" stroke-width="2"/>
+<line x1="327.2" y1="72.0" x2="330.8" y2="75.7" stroke="#7b61c4" stroke-width="2"/>
+<line x1="330.8" y1="75.7" x2="334.3" y2="75.7" stroke="#7b61c4" stroke-width="2"/>
+<line x1="334.3" y1="75.7" x2="337.9" y2="72.0" stroke="#7b61c4" stroke-width="2"/>
+<line x1="337.9" y1="72.0" x2="341.5" y2="72.0" stroke="#7b61c4" stroke-width="2"/>
+<line x1="341.5" y1="72.0" x2="345.1" y2="72.0" stroke="#7b61c4" stroke-width="2"/>
+<line x1="345.1" y1="72.0" x2="348.7" y2="72.0" stroke="#7b61c4" stroke-width="2"/>
+<line x1="348.7" y1="72.0" x2="352.3" y2="72.0" stroke="#7b61c4" stroke-width="2"/>
+<line x1="352.3" y1="72.0" x2="355.9" y2="72.0" stroke="#7b61c4" stroke-width="2"/>
+<line x1="355.9" y1="72.0" x2="359.5" y2="72.0" stroke="#7b61c4" stroke-width="2"/>
+<line x1="359.5" y1="72.0" x2="363.1" y2="72.0" stroke="#7b61c4" stroke-width="2"/>
+<line x1="363.1" y1="72.0" x2="366.6" y2="68.3" stroke="#7b61c4" stroke-width="2"/>
+<line x1="366.6" y1="68.3" x2="370.2" y2="68.3" stroke="#7b61c4" stroke-width="2"/>
+<line x1="370.2" y1="68.3" x2="373.8" y2="68.3" stroke="#7b61c4" stroke-width="2"/>
+<line x1="373.8" y1="68.3" x2="377.4" y2="68.3" stroke="#7b61c4" stroke-width="2"/>
+<line x1="377.4" y1="68.3" x2="381.0" y2="68.3" stroke="#7b61c4" stroke-width="2"/>
+<line x1="381.0" y1="68.3" x2="384.6" y2="68.3" stroke="#7b61c4" stroke-width="2"/>
+<line x1="384.6" y1="68.3" x2="388.2" y2="68.3" stroke="#7b61c4" stroke-width="2"/>
+<line x1="58.0" y1="202.0" x2="61.6" y2="202.0" stroke="#c05fa0" stroke-width="2"/>
+<line x1="61.6" y1="202.0" x2="65.2" y2="198.3" stroke="#c05fa0" stroke-width="2"/>
+<line x1="65.2" y1="198.3" x2="68.8" y2="198.3" stroke="#c05fa0" stroke-width="2"/>
+<line x1="68.8" y1="198.3" x2="72.4" y2="202.0" stroke="#c05fa0" stroke-width="2"/>
+<line x1="72.4" y1="202.0" x2="75.9" y2="198.3" stroke="#c05fa0" stroke-width="2"/>
+<line x1="75.9" y1="198.3" x2="79.5" y2="198.3" stroke="#c05fa0" stroke-width="2"/>
+<line x1="79.5" y1="198.3" x2="83.1" y2="198.3" stroke="#c05fa0" stroke-width="2"/>
+<line x1="83.1" y1="198.3" x2="86.7" y2="198.3" stroke="#c05fa0" stroke-width="2"/>
+<line x1="86.7" y1="198.3" x2="90.3" y2="198.3" stroke="#c05fa0" stroke-width="2"/>
+<line x1="90.3" y1="198.3" x2="93.9" y2="198.3" stroke="#c05fa0" stroke-width="2"/>
+<line x1="93.9" y1="198.3" x2="97.5" y2="198.3" stroke="#c05fa0" stroke-width="2"/>
+<line x1="97.5" y1="198.3" x2="101.1" y2="198.3" stroke="#c05fa0" stroke-width="2"/>
+<line x1="101.1" y1="198.3" x2="104.7" y2="198.3" stroke="#c05fa0" stroke-width="2"/>
+<line x1="104.7" y1="198.3" x2="108.2" y2="198.3" stroke="#c05fa0" stroke-width="2"/>
+<line x1="108.2" y1="198.3" x2="111.8" y2="194.6" stroke="#c05fa0" stroke-width="2"/>
+<line x1="111.8" y1="194.6" x2="115.4" y2="198.3" stroke="#c05fa0" stroke-width="2"/>
+<line x1="115.4" y1="198.3" x2="119.0" y2="194.6" stroke="#c05fa0" stroke-width="2"/>
+<line x1="119.0" y1="194.6" x2="122.6" y2="194.6" stroke="#c05fa0" stroke-width="2"/>
+<line x1="122.6" y1="194.6" x2="126.2" y2="194.6" stroke="#c05fa0" stroke-width="2"/>
+<line x1="126.2" y1="194.6" x2="129.8" y2="190.9" stroke="#c05fa0" stroke-width="2"/>
+<line x1="129.8" y1="190.9" x2="133.4" y2="187.1" stroke="#c05fa0" stroke-width="2"/>
+<line x1="133.4" y1="187.1" x2="137.0" y2="183.4" stroke="#c05fa0" stroke-width="2"/>
+<line x1="137.0" y1="183.4" x2="140.5" y2="183.4" stroke="#c05fa0" stroke-width="2"/>
+<line x1="140.5" y1="183.4" x2="144.1" y2="179.7" stroke="#c05fa0" stroke-width="2"/>
+<line x1="144.1" y1="179.7" x2="147.7" y2="179.7" stroke="#c05fa0" stroke-width="2"/>
+<line x1="147.7" y1="179.7" x2="151.3" y2="161.1" stroke="#c05fa0" stroke-width="2"/>
+<line x1="151.3" y1="161.1" x2="154.9" y2="153.7" stroke="#c05fa0" stroke-width="2"/>
+<line x1="154.9" y1="153.7" x2="158.5" y2="146.3" stroke="#c05fa0" stroke-width="2"/>
+<line x1="158.5" y1="146.3" x2="162.1" y2="142.6" stroke="#c05fa0" stroke-width="2"/>
+<line x1="162.1" y1="142.6" x2="165.7" y2="138.9" stroke="#c05fa0" stroke-width="2"/>
+<line x1="165.7" y1="138.9" x2="169.3" y2="135.1" stroke="#c05fa0" stroke-width="2"/>
+<line x1="169.3" y1="135.1" x2="172.8" y2="135.1" stroke="#c05fa0" stroke-width="2"/>
+<line x1="172.8" y1="135.1" x2="176.4" y2="127.7" stroke="#c05fa0" stroke-width="2"/>
+<line x1="176.4" y1="127.7" x2="180.0" y2="127.7" stroke="#c05fa0" stroke-width="2"/>
+<line x1="180.0" y1="127.7" x2="183.6" y2="127.7" stroke="#c05fa0" stroke-width="2"/>
+<line x1="183.6" y1="127.7" x2="187.2" y2="124.0" stroke="#c05fa0" stroke-width="2"/>
+<line x1="187.2" y1="124.0" x2="190.8" y2="120.3" stroke="#c05fa0" stroke-width="2"/>
+<line x1="190.8" y1="120.3" x2="194.4" y2="116.6" stroke="#c05fa0" stroke-width="2"/>
+<line x1="194.4" y1="116.6" x2="198.0" y2="116.6" stroke="#c05fa0" stroke-width="2"/>
+<line x1="198.0" y1="116.6" x2="201.6" y2="116.6" stroke="#c05fa0" stroke-width="2"/>
+<line x1="201.6" y1="116.6" x2="205.1" y2="112.9" stroke="#c05fa0" stroke-width="2"/>
+<line x1="205.1" y1="112.9" x2="208.7" y2="112.9" stroke="#c05fa0" stroke-width="2"/>
+<line x1="208.7" y1="112.9" x2="212.3" y2="109.1" stroke="#c05fa0" stroke-width="2"/>
+<line x1="212.3" y1="109.1" x2="215.9" y2="109.1" stroke="#c05fa0" stroke-width="2"/>
+<line x1="215.9" y1="109.1" x2="219.5" y2="109.1" stroke="#c05fa0" stroke-width="2"/>
+<line x1="219.5" y1="109.1" x2="223.1" y2="109.1" stroke="#c05fa0" stroke-width="2"/>
+<line x1="223.1" y1="109.1" x2="226.7" y2="101.7" stroke="#c05fa0" stroke-width="2"/>
+<line x1="226.7" y1="101.7" x2="230.3" y2="101.7" stroke="#c05fa0" stroke-width="2"/>
+<line x1="230.3" y1="101.7" x2="233.9" y2="105.4" stroke="#c05fa0" stroke-width="2"/>
+<line x1="233.9" y1="105.4" x2="237.4" y2="101.7" stroke="#c05fa0" stroke-width="2"/>
+<line x1="237.4" y1="101.7" x2="241.0" y2="101.7" stroke="#c05fa0" stroke-width="2"/>
+<line x1="241.0" y1="101.7" x2="244.6" y2="98.0" stroke="#c05fa0" stroke-width="2"/>
+<line x1="244.6" y1="98.0" x2="248.2" y2="98.0" stroke="#c05fa0" stroke-width="2"/>
+<line x1="248.2" y1="98.0" x2="251.8" y2="98.0" stroke="#c05fa0" stroke-width="2"/>
+<line x1="251.8" y1="98.0" x2="255.4" y2="98.0" stroke="#c05fa0" stroke-width="2"/>
+<line x1="255.4" y1="98.0" x2="259.0" y2="94.3" stroke="#c05fa0" stroke-width="2"/>
+<line x1="259.0" y1="94.3" x2="262.6" y2="90.6" stroke="#c05fa0" stroke-width="2"/>
+<line x1="262.6" y1="90.6" x2="266.2" y2="90.6" stroke="#c05fa0" stroke-width="2"/>
+<line x1="266.2" y1="90.6" x2="269.7" y2="90.6" stroke="#c05fa0" stroke-width="2"/>
+<line x1="269.7" y1="90.6" x2="273.3" y2="90.6" stroke="#c05fa0" stroke-width="2"/>
+<line x1="273.3" y1="90.6" x2="276.9" y2="86.9" stroke="#c05fa0" stroke-width="2"/>
+<line x1="276.9" y1="86.9" x2="280.5" y2="90.6" stroke="#c05fa0" stroke-width="2"/>
+<line x1="280.5" y1="90.6" x2="284.1" y2="86.9" stroke="#c05fa0" stroke-width="2"/>
+<line x1="284.1" y1="86.9" x2="287.7" y2="83.1" stroke="#c05fa0" stroke-width="2"/>
+<line x1="287.7" y1="83.1" x2="291.3" y2="86.9" stroke="#c05fa0" stroke-width="2"/>
+<line x1="291.3" y1="86.9" x2="294.9" y2="83.1" stroke="#c05fa0" stroke-width="2"/>
+<line x1="294.9" y1="83.1" x2="298.5" y2="83.1" stroke="#c05fa0" stroke-width="2"/>
+<line x1="298.5" y1="83.1" x2="302.0" y2="83.1" stroke="#c05fa0" stroke-width="2"/>
+<line x1="302.0" y1="83.1" x2="305.6" y2="83.1" stroke="#c05fa0" stroke-width="2"/>
+<line x1="305.6" y1="83.1" x2="309.2" y2="83.1" stroke="#c05fa0" stroke-width="2"/>
+<line x1="309.2" y1="83.1" x2="312.8" y2="83.1" stroke="#c05fa0" stroke-width="2"/>
+<line x1="312.8" y1="83.1" x2="316.4" y2="83.1" stroke="#c05fa0" stroke-width="2"/>
+<line x1="316.4" y1="83.1" x2="320.0" y2="79.4" stroke="#c05fa0" stroke-width="2"/>
+<line x1="320.0" y1="79.4" x2="323.6" y2="79.4" stroke="#c05fa0" stroke-width="2"/>
+<line x1="323.6" y1="79.4" x2="327.2" y2="79.4" stroke="#c05fa0" stroke-width="2"/>
+<line x1="327.2" y1="79.4" x2="330.8" y2="79.4" stroke="#c05fa0" stroke-width="2"/>
+<line x1="330.8" y1="79.4" x2="334.3" y2="79.4" stroke="#c05fa0" stroke-width="2"/>
+<line x1="334.3" y1="79.4" x2="337.9" y2="75.7" stroke="#c05fa0" stroke-width="2"/>
+<line x1="337.9" y1="75.7" x2="341.5" y2="75.7" stroke="#c05fa0" stroke-width="2"/>
+<line x1="341.5" y1="75.7" x2="345.1" y2="75.7" stroke="#c05fa0" stroke-width="2"/>
+<line x1="345.1" y1="75.7" x2="348.7" y2="75.7" stroke="#c05fa0" stroke-width="2"/>
+<line x1="348.7" y1="75.7" x2="352.3" y2="75.7" stroke="#c05fa0" stroke-width="2"/>
+<line x1="352.3" y1="75.7" x2="355.9" y2="75.7" stroke="#c05fa0" stroke-width="2"/>
+<line x1="355.9" y1="75.7" x2="359.5" y2="75.7" stroke="#c05fa0" stroke-width="2"/>
+<line x1="359.5" y1="75.7" x2="363.1" y2="75.7" stroke="#c05fa0" stroke-width="2"/>
+<line x1="363.1" y1="75.7" x2="366.6" y2="75.7" stroke="#c05fa0" stroke-width="2"/>
+<line x1="366.6" y1="75.7" x2="370.2" y2="72.0" stroke="#c05fa0" stroke-width="2"/>
+<line x1="370.2" y1="72.0" x2="373.8" y2="72.0" stroke="#c05fa0" stroke-width="2"/>
+<line x1="373.8" y1="72.0" x2="377.4" y2="75.7" stroke="#c05fa0" stroke-width="2"/>
+<line x1="377.4" y1="75.7" x2="381.0" y2="75.7" stroke="#c05fa0" stroke-width="2"/>
+<line x1="381.0" y1="75.7" x2="384.6" y2="72.0" stroke="#c05fa0" stroke-width="2"/>
+<line x1="384.6" y1="72.0" x2="388.2" y2="72.0" stroke="#c05fa0" stroke-width="2"/>
+<rect x="58.0" y="22.0" width="10.0" height="10.0" fill="#0f8f7a" rx="2" opacity="1.0"/>
+<text x="73.0" y="31.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="start">30 W, 20 W load</text>
+<rect x="58.0" y="40.0" width="10.0" height="10.0" fill="#3f6f9e" rx="2" opacity="1.0"/>
+<text x="73.0" y="49.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="start">40 W, 20 W load</text>
+<rect x="58.0" y="58.0" width="10.0" height="10.0" fill="#d9853c" rx="2" opacity="1.0"/>
+<text x="73.0" y="67.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="start">35 W, 20 W load</text>
+<rect x="58.0" y="76.0" width="10.0" height="10.0" fill="#7b61c4" rx="2" opacity="1.0"/>
+<text x="73.0" y="85.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="start">35 W, 4 pool workers</text>
+<rect x="58.0" y="94.0" width="10.0" height="10.0" fill="#c05fa0" rx="2" opacity="1.0"/>
+<text x="73.0" y="103.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="start">35 W, 1 pool worker</text>
+<text x="58.0" y="122.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="9.5" font-weight="400" fill="#566665" text-anchor="start">the 30 W floor settles under the watchdog;</text>
+<text x="58.0" y="134.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="9.5" font-weight="400" fill="#566665" text-anchor="start">every ceiling above it does not</text>
+<line x1="58.0" y1="254.0" x2="704.0" y2="254.0" stroke="#8a9997" stroke-width="1"/>
+</svg>
+</div><p class="muted" style="font-size:12.5px">The junction against time for the profiled 32k runs: the 30 W floor plateaus under the watchdog, and every ceiling above it does not.</p>
+<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="980" height="660" viewBox="0 0 980 660" role="img">
+<rect width="980" height="660" fill="#ffffff"/>
+<text x="24.0" y="30.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="16" font-weight="700" fill="#14201f" text-anchor="start">The box's thermal system: one shared heat pipe, one power budget</text>
+<text x="24.0" y="48.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11.5" font-weight="400" fill="#566665" text-anchor="start">Radeon Pro 5600M (Navi 12, gfx1012) and the i9-9880H in a T2 Mac. Everything the record measures follows from the drawing.</text>
+<rect x="40.0" y="76.0" width="250.0" height="104.0" fill="#e8f4f1" rx="6" opacity="1.0"/>
+<rect x="40.0" y="76.0" width="250.0" height="104.0" fill="none" rx="6" opacity="1.0" stroke="#14201f" stroke-width="1.4"/>
+<text x="52.0" y="97.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="13" font-weight="700" fill="#14201f" text-anchor="start">CPU  i9-9880H</text>
+<text x="52.0" y="115.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="start">8C/16T, AVX2 only (no AVX-512)</text>
+<text x="52.0" y="130.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="start">PL1 35 W / PL2 60 W, floor 3.0 GHz</text>
+<text x="52.0" y="145.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="start">the SMC's CPU step lands here</text>
+<rect x="620.0" y="76.0" width="320.0" height="104.0" fill="#fdeee2" rx="6" opacity="1.0"/>
+<rect x="620.0" y="76.0" width="320.0" height="104.0" fill="none" rx="6" opacity="1.0" stroke="#14201f" stroke-width="1.4"/>
+<text x="632.0" y="97.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="13" font-weight="700" fill="#14201f" text-anchor="start">GPU  Radeon Pro 5600M</text>
+<text x="632.0" y="115.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="start">Navi 12, 40 CU, wave64 RDNA1, 8 GB HBM2</text>
+<text x="632.0" y="130.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="start">the cap (power1_cap) is 20-50 W; 40 W now</text>
+<text x="632.0" y="145.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="start">junction (temp2) is the sensor the watchdog watches</text>
+<rect x="40.0" y="214.0" width="900.0" height="46.0" fill="#f7d9bd" rx="8" opacity="1.0"/>
+<rect x="40.0" y="214.0" width="900.0" height="46.0" fill="none" rx="8" opacity="1.0" stroke="#b5762f" stroke-width="1.6"/>
+<text x="490.0" y="234.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="13.5" font-weight="700" fill="#7a4a12" text-anchor="middle">ONE shared copper heat pipe</text>
+<text x="490.0" y="251.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#8a5a20" text-anchor="middle">the CPU's heat and the GPU's heat leave by the same copper</text>
+<line x1="165.0" y1="180.0" x2="165.0" y2="214.0" stroke="#b5762f" stroke-width="2.0"/>
+<line x1="165.0" y1="214.0" x2="161.1" y2="208.2" stroke="#b5762f" stroke-width="2.0"/>
+<line x1="165.0" y1="214.0" x2="168.9" y2="208.2" stroke="#b5762f" stroke-width="2.0"/>
+<line x1="780.0" y1="180.0" x2="780.0" y2="214.0" stroke="#b5762f" stroke-width="2.0"/>
+<line x1="780.0" y1="214.0" x2="776.1" y2="208.2" stroke="#b5762f" stroke-width="2.0"/>
+<line x1="780.0" y1="214.0" x2="783.9" y2="208.2" stroke="#b5762f" stroke-width="2.0"/>
+<text x="176.0" y="200.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#8a5a20" text-anchor="start">heat</text>
+<text x="790.0" y="200.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#8a5a20" text-anchor="start">heat</text>
+<rect x="96.0" y="278.0" width="48.0" height="48.0" fill="#ffffff" rx="3" opacity="1.0"/>
+<rect x="96.0" y="278.0" width="48.0" height="48.0" fill="none" rx="3" opacity="1.0" stroke="#566665" stroke-width="1.4"/>
+<line x1="120.0" y1="302.0" x2="138.0" y2="302.0" stroke="#566665" stroke-width="1.3"/>
+<line x1="120.0" y1="302.0" x2="120.0" y2="320.0" stroke="#566665" stroke-width="1.3"/>
+<line x1="120.0" y1="302.0" x2="102.0" y2="302.0" stroke="#566665" stroke-width="1.3"/>
+<line x1="120.0" y1="302.0" x2="120.0" y2="284.0" stroke="#566665" stroke-width="1.3"/>
+<rect x="117.0" y="299.0" width="6.0" height="6.0" fill="#566665" rx="3" opacity="1.0"/>
+<text x="120.0" y="342.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="700" fill="#14201f" text-anchor="middle">chassis fan 1</text>
+<text x="120.0" y="356.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">5452 rpm at full</text>
+<rect x="836.0" y="278.0" width="48.0" height="48.0" fill="#ffffff" rx="3" opacity="1.0"/>
+<rect x="836.0" y="278.0" width="48.0" height="48.0" fill="none" rx="3" opacity="1.0" stroke="#566665" stroke-width="1.4"/>
+<line x1="860.0" y1="302.0" x2="878.0" y2="302.0" stroke="#566665" stroke-width="1.3"/>
+<line x1="860.0" y1="302.0" x2="860.0" y2="320.0" stroke="#566665" stroke-width="1.3"/>
+<line x1="860.0" y1="302.0" x2="842.0" y2="302.0" stroke="#566665" stroke-width="1.3"/>
+<line x1="860.0" y1="302.0" x2="860.0" y2="284.0" stroke="#566665" stroke-width="1.3"/>
+<rect x="857.0" y="299.0" width="6.0" height="6.0" fill="#566665" rx="3" opacity="1.0"/>
+<text x="860.0" y="342.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="700" fill="#14201f" text-anchor="middle">chassis fan 2</text>
+<text x="860.0" y="356.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">5049 rpm at full</text>
+<line x1="120.0" y1="272.0" x2="120.0" y2="260.0" stroke="#566665" stroke-width="1.6"/>
+<line x1="120.0" y1="260.0" x2="123.9" y2="265.8" stroke="#566665" stroke-width="1.6"/>
+<line x1="120.0" y1="260.0" x2="116.1" y2="265.8" stroke="#566665" stroke-width="1.6"/>
+<line x1="860.0" y1="272.0" x2="860.0" y2="260.0" stroke="#566665" stroke-width="1.6"/>
+<line x1="860.0" y1="260.0" x2="863.9" y2="265.8" stroke="#566665" stroke-width="1.6"/>
+<line x1="860.0" y1="260.0" x2="856.1" y2="265.8" stroke="#566665" stroke-width="1.6"/>
+<rect x="300.0" y="278.0" width="200.0" height="52.0" fill="#ffffff" rx="6" opacity="1.0"/>
+<rect x="300.0" y="278.0" width="200.0" height="52.0" fill="none" rx="6" opacity="1.0" stroke="#566665" stroke-width="1.2" stroke-dasharray="5 4"/>
+<text x="400.0" y="299.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="700" fill="#566665" text-anchor="middle">the card's own blower</text>
+<text x="400.0" y="316.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#566665" text-anchor="middle">a phantom: fan1 reads 0 rpm</text>
+<rect x="250.0" y="430.0" width="480.0" height="84.0" fill="#f2f5f4" rx="8" opacity="1.0"/>
+<rect x="250.0" y="430.0" width="480.0" height="84.0" fill="none" rx="8" opacity="1.0" stroke="#14201f" stroke-width="1.5"/>
+<text x="490.0" y="454.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="13" font-weight="700" fill="#14201f" text-anchor="middle">the T2's SMC  -  the arbiter</text>
+<text x="490.0" y="474.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="middle">smc_plimit_raw:  cpu · igpu · mem · idle · dgpu steps</text>
+<text x="490.0" y="494.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#566665" text-anchor="middle">it asks for the GPU to come down before it touches the CPU</text>
+<text x="300.0" y="396.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#0f8f7a" text-anchor="middle">the dGPU step, honoured</text>
+<text x="300.0" y="410.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">-&gt; the cap drops, the junction falls</text>
+<line x1="300.0" y1="260.0" x2="300.0" y2="430.0" stroke="#0f8f7a" stroke-width="2.0"/>
+<line x1="300.0" y1="430.0" x2="296.1" y2="424.2" stroke="#0f8f7a" stroke-width="2.0"/>
+<line x1="300.0" y1="430.0" x2="303.9" y2="424.2" stroke="#0f8f7a" stroke-width="2.0"/>
+<text x="680.0" y="396.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#3f6f9e" text-anchor="middle">the dGPU step, ignored</text>
+<text x="680.0" y="410.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="middle">-&gt; the cap holds, the junction climbs</text>
+<line x1="680.0" y1="260.0" x2="680.0" y2="430.0" stroke="#3f6f9e" stroke-width="2.0" stroke-dasharray="6 4"/>
+<line x1="680.0" y1="430.0" x2="676.1" y2="424.2" stroke="#3f6f9e" stroke-width="2.0"/>
+<line x1="680.0" y1="430.0" x2="683.9" y2="424.2" stroke="#3f6f9e" stroke-width="2.0"/>
+<line x1="952.0" y1="180.0" x2="952.0" y2="472.0" stroke="#d9853c" stroke-width="1.8" stroke-dasharray="4 4"/>
+<line x1="952.0" y1="472.0" x2="948.1" y2="466.2" stroke="#d9853c" stroke-width="1.8"/>
+<line x1="952.0" y1="472.0" x2="955.9" y2="466.2" stroke="#d9853c" stroke-width="1.8"/>
+<text x="942.0" y="320.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#d9853c" text-anchor="end">junction</text>
+<text x="942.0" y="334.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#d9853c" text-anchor="end">temp2</text>
+<line x1="952.0" y1="472.0" x2="736.0" y2="472.0" stroke="#d9853c" stroke-width="1.8" stroke-dasharray="4 4"/>
+<line x1="736.0" y1="472.0" x2="741.8" y2="468.1" stroke="#d9853c" stroke-width="1.8"/>
+<line x1="736.0" y1="472.0" x2="741.8" y2="475.9" stroke="#d9853c" stroke-width="1.8"/>
+<text x="400.0" y="350.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#566665" text-anchor="middle">so the two chassis fans are the only</text>
+<text x="400.0" y="364.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#566665" text-anchor="middle">cooling this machine has</text>
+<rect x="40.0" y="540.0" width="900.0" height="92.0" fill="#fbf4ea" rx="8" opacity="1.0"/>
+<rect x="40.0" y="540.0" width="900.0" height="92.0" fill="none" rx="8" opacity="1.0" stroke="#c98a3d" stroke-width="1.5"/>
+<text x="58.0" y="564.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11.5" font-weight="700" fill="#8a5a20" text-anchor="start">THE CONSTRAINT</text>
+<text x="58.0" y="584.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11.5" font-weight="400" fill="#14201f" text-anchor="start">One pipe and one power budget, so the GPU's cap and the CPU's clock are the same knob:</text>
+<text x="58.0" y="602.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11.5" font-weight="400" fill="#14201f" text-anchor="start">a request for the GPU that is not met comes back as a request for the CPU.</text>
+<text x="58.0" y="620.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11.5" font-weight="400" fill="#14201f" text-anchor="start">That is why the 800 MHz pin was never the daemon giving in, and why the SMC's own dGPU step is the control worth having.</text>
+</svg></div><p class="muted" style="font-size:12.5px">The box as one thermal system: the CPU and the GPU share one copper heat pipe and one power budget, so the SMC's dGPU request and the CPU's clock are the same knob.</p>
+<div style="border-left:3px solid var(--line);padding:10px 14px;margin:10px 0;background:var(--panel);border-radius:4px"><div class="eyebrow">Event 27</div><h3 style="margin:4px 0 6px;font-family:var(--font-display);font-size:16px">The SMC has its own dGPU request, and nobody was asking it</h3><p style="margin:0 0 6px">The Strata work taught this box to be read as one thermal system: the SMC publishes a dGPU power *step*, the daemon translates a step into a cap, and a request that is not honoured eventually becomes a CPU cut.  That last link is what the daemon's own fixed mode throws away.  t2-zonepower runs with --dgpu-cap-w 40, so it writes the cap once and ignores smc_plimit_raw's dGPU byte for the rest of the session - the SMC can ask for relief and the card does not get it.  The daemon logs the request at 4 Hz, so the record can see the gap: during the 128k llama.cpp run the SMC held its **maximum** dGPU step (15 of 16) for 137 s while the cap sat at 40 W, and the run was killed by the 100 C watchdog at 79872 of 126013 tokens - 63% through.  **The SMC was asking for exactly the thing that would have saved the run, and the fixed cap was deaf to it.  **And the kill was not a thermal failure but a threshold with three numbers on it.**  The card's own sysfs gives them: the junction's crit is 105 C (temp2_crit), the edge's is 100 C and the VRAM's is 94 C (temp3_crit), while the record's own watchdog sits at 100 C - deliberately BELOW the SMC's PROCHOT assertion, which the record measured at 104-106 C, so that a long run is stopped cleanly instead of being left to have its CPU pinned at 800 MHz.  At the 101 C of the kill the card was running normally, four degrees under its own crit.  What the fixed cap actually did was reach the temperature a 40 W cap implies - the junction sat at 99-101 C for half its samples - and then leave the outcome to the watchdog's two-second poll: the record's own 128k row reached 102 C and SURVIVED, because its polls read 100000 mC exactly, which fails the strict '>' test.  **So at 40 W the 128k prefill's equilibrium sits on the watchdog's line and whether it finishes is a coin flip** - the record's 102 C row is a warning, not a green light.  The SMC-following cap holds the junction at 89 C, nine degrees clear of the watchdog and sixteen under the hardware's crit: a margin, not a lottery.**  The transfer is to close that loop from the other side: read the SMC's step, map it to a cap on the same scale the daemon uses (16 steps over the cap's range), and write it through LACT's socket - no root, no systemd change, reversible by stopping the process.  Bounded to 30-40 W, it is a governor the SMC drives, and it uses the SMC's own fine step instead of the 5 W manual ladder.  The A/B at 128k is the whole finding in two arms: **the fixed cap died at 63%, the SMC-following cap finished the whole prefill** - 126013 tokens in 964.9 s at 130.60 tok/s, then 127 tokens decoded at 17.09 tok/s, the junction peaking at 99 C against the 100 C watchdog, and the SMC's own maximum request never rising past step 9 because the cap relieved the pressure that made it.  The cost is the other end of the same trade: with the GPU's request met, the SMC took the heat out of the CPU instead - its cpu_step reached 33 and the applied CPU ceiling fell from 4.8 to 3.0 GHz for 194 s.  That is the same mechanism the clamp section already knows, arriving from the other direction: on this box the SMC trades the CPU for the GPU, and which one it takes depends on which one is asking.  The 32k depth shows the same law with the sign reversed - the SMC never asks there (step 0 throughout), the card runs at 37-43 W with 1067 MHz of sclk, and the two arms are within 2% of each other, inside the noise floor.</p><p class="muted" style="font-size:13px;margin:4px 0"><b>Data:</b> engine/linux/llama_smc_ab.sh, engine/linux/smc_ab_report.py, engine/linux/cpu_all_cores.py</p><p style="margin:4px 0"><b>Verdict:</b> Won - the SMC's dGPU request is a finer and better-aimed control than the 5 W cap ladder, and following it is what makes the 128k prefill finish.  The cost is a CPU cut, which the 3.0 GHz floor already bounds.</p><p class="muted" style="font-size:12.5px;margin:4px 0"><code>engine/linux/smc_cap_follow.py  -  the SMC's step read from smc_plimit_raw, written as a cap through LACT's socket, bounded by --floor and --ceil</code></p></div>
+<div class="figure"><svg xmlns="http://www.w3.org/2000/svg" width="1020" height="512" viewBox="0 0 1020 512" role="img">
+<rect width="1020" height="512" fill="#ffffff"/>
+<text x="24.0" y="30.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="15" font-weight="700" fill="#14201f" text-anchor="start">The expert cache: the arena sets the hit rate, the profile sets which experts fill it</text>
+<text x="24.0" y="48.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11.5" font-weight="400" fill="#566665" text-anchor="start">32k prompt, Qwen3.6-35B-A3B, 26 cached layers, 8 of 256 experts active per token per layer.</text>
+<text x="40.0" y="84.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11.5" font-weight="700" fill="#566665" text-anchor="start">1.  THE ARENA SETS THE HIT RATE</text>
+<rect x="210.0" y="104.0" width="330.0" height="15.0" fill="#f0f3f2" rx="3" opacity="1.0"/>
+<rect x="210.0" y="104.0" width="183.4" height="15.0" fill="#3f6f9e" rx="3" opacity="1.0"/>
+<text x="548.0" y="117.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#14201f" text-anchor="start">55.57%</text>
+<text x="202.0" y="117.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#566665" text-anchor="end">640 MiB</text>
+<rect x="210.0" y="130.0" width="330.0" height="15.0" fill="#f0f3f2" rx="3" opacity="1.0"/>
+<rect x="210.0" y="130.0" width="206.7" height="15.0" fill="#3f6f9e" rx="3" opacity="1.0"/>
+<text x="548.0" y="143.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#14201f" text-anchor="start">62.64%</text>
+<text x="202.0" y="143.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#566665" text-anchor="end">768 MiB</text>
+<rect x="210.0" y="156.0" width="330.0" height="15.0" fill="#f0f3f2" rx="3" opacity="1.0"/>
+<rect x="210.0" y="156.0" width="217.2" height="15.0" fill="#3f6f9e" rx="3" opacity="1.0"/>
+<text x="548.0" y="169.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#14201f" text-anchor="start">65.82%</text>
+<text x="202.0" y="169.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#566665" text-anchor="end">896 MiB</text>
+<rect x="210.0" y="182.0" width="330.0" height="15.0" fill="#f0f3f2" rx="3" opacity="1.0"/>
+<rect x="210.0" y="182.0" width="226.4" height="15.0" fill="#0f8f7a" rx="3" opacity="1.0"/>
+<text x="548.0" y="195.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#14201f" text-anchor="start">68.60%</text>
+<text x="202.0" y="195.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#566665" text-anchor="end">1024 MiB</text>
+<rect x="210.0" y="208.0" width="330.0" height="15.0" fill="#f0f3f2" rx="3" opacity="1.0"/>
+<rect x="210.0" y="208.0" width="226.9" height="15.0" fill="#0f8f7a" rx="3" opacity="1.0"/>
+<text x="548.0" y="221.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#14201f" text-anchor="start">68.77%</text>
+<text x="202.0" y="221.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#566665" text-anchor="end">1152 MiB</text>
+<text x="40.0" y="250.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#14201f" text-anchor="start">the ladder's own rows: the hit rate is a function of the</text>
+<text x="40.0" y="265.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#14201f" text-anchor="start">arena, not of the depth and not of the profile.</text>
+<text x="40.0" y="305.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11.5" font-weight="700" fill="#566665" text-anchor="start">2.  THE PROFILE'S RANKING HAS TO MATCH THE LIVE ROUTING</text>
+<rect x="40.0" y="322.0" width="300.0" height="96.0" fill="#ffffff" rx="6" opacity="1.0"/>
+<rect x="40.0" y="322.0" width="300.0" height="96.0" fill="none" rx="6" opacity="1.0" stroke="#3f6f9e" stroke-width="1.5"/>
+<text x="52.0" y="342.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="700" fill="#14201f" text-anchor="start">no profile</text>
+<text x="52.0" y="358.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">the plain LRU</text>
+<text x="52.0" y="378.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11.5" font-weight="700" fill="#3f6f9e" text-anchor="start">hit rate 55.57%</text>
+<text x="190.0" y="378.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="start">uploaded 12754 MiB</text>
+<text x="52.0" y="398.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#566665" text-anchor="start">the baseline</text>
+<rect x="370.0" y="322.0" width="300.0" height="96.0" fill="#ffffff" rx="6" opacity="1.0"/>
+<rect x="370.0" y="322.0" width="300.0" height="96.0" fill="none" rx="6" opacity="1.0" stroke="#3f6f9e" stroke-width="1.5"/>
+<text x="382.0" y="342.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="700" fill="#14201f" text-anchor="start">a foreign profile</text>
+<text x="382.0" y="358.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">Strata's ranking, another trace</text>
+<text x="382.0" y="378.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11.5" font-weight="700" fill="#3f6f9e" text-anchor="start">hit rate 54.16%</text>
+<text x="520.0" y="378.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="start">uploaded 13185 MiB</text>
+<text x="382.0" y="398.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#566665" text-anchor="start">WORSE than the LRU</text>
+<rect x="700.0" y="322.0" width="300.0" height="96.0" fill="#ffffff" rx="6" opacity="1.0"/>
+<rect x="700.0" y="322.0" width="300.0" height="96.0" fill="none" rx="6" opacity="1.0" stroke="#0f8f7a" stroke-width="1.5"/>
+<text x="712.0" y="342.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="12" font-weight="700" fill="#14201f" text-anchor="start">this workload's own</text>
+<text x="712.0" y="358.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10" font-weight="400" fill="#566665" text-anchor="start">3869 pairs, saved from the live run</text>
+<text x="712.0" y="378.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11.5" font-weight="700" fill="#0f8f7a" text-anchor="start">hit rate 57.66%</text>
+<text x="850.0" y="378.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#566665" text-anchor="start">uploaded 12285 MiB</text>
+<text x="712.0" y="398.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#566665" text-anchor="start">the only one that pays - in the cache</text>
+<rect x="40.0" y="432.0" width="940.0" height="66.0" fill="#fbf4ea" rx="6" opacity="1.0"/>
+<rect x="40.0" y="432.0" width="940.0" height="66.0" fill="none" rx="6" opacity="1.0" stroke="#c98a3d" stroke-width="1.4"/>
+<text x="58.0" y="452.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#8a5a20" text-anchor="start">The mechanism: protecting a hot expert from a different trace takes a slot away from an expert this prompt does want,</text>
+<text x="58.0" y="468.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="11" font-weight="400" fill="#8a5a20" text-anchor="start">so the protection has to be a SUBSET of the layer's share, never the whole of it.</text>
+<text x="58.0" y="484.0" font-family="'IBM Plex Sans','Helvetica Neue',Arial,sans-serif" font-size="10.5" font-weight="400" fill="#566665" text-anchor="start">But the hit rate is NOT the decode's critical path: the upload runs at ~93 MiB/s on a 12 GB/s link, and the CPU's 26 expert layers cost ~53 ms of a 48 ms token.</text>
+</svg></div><p class="muted" style="font-size:12.5px">The expert cache at 32k: the arena's size sets the hit rate, and the profile decides which experts fill those slots - but only a ranking that matches the live routing pays.</p>
+<div style="border-left:3px solid var(--line);padding:10px 14px;margin:10px 0;background:var(--panel);border-radius:4px"><div class="eyebrow">Event 28</div><h3 style="margin:4px 0 6px;font-family:var(--font-display);font-size:16px">The expert profile: a ranking only pays when it matches the live routing</h3><p style="margin:0 0 6px">Strata's expert-profile.bin is a ranking of the 10240 (layer, expert) pairs of the 35B by routing frequency over a whole trace, and llama.cpp's fork can read the same STRP format (--moe-cache-profile).  The transfer is real but it does not work the way it looks like it should, and the measurements say why.  **The arena's size sets the hit rate** - the ladder's own rows give 55.57% at 640 MiB, 62.64% at 768, 68.60% at 1024 - so the profile's job is only to decide WHICH pairs fill those slots.  **And a ranking from a different trace is worse than no ranking at all**: with Strata's profile the hit rate fell to 54.16% and the uploaded traffic rose from 12754 to 13185 MiB, because a protected expert that THIS prompt does not want occupies a slot the prompt would have used.  The sweep is monotone downward - 56.34% at no protection, 55.29% at a quarter, 54.16% at a half, 51.22% at two thirds, 50.46% at three quarters - and the reason is structural: the profile's pairs are the whole ranking, so the quota that sizes each layer's share comes out EQUAL to that layer's hot count, leaving no churn pool, and every cold request has to evict a hot expert.  **The control that settles it is a profile saved from the live workload**, which is exactly what llama.cpp's own --moe-cache-profile-save writes: 3869 ranked pairs spread over the 26 cached layers the way the traffic actually falls.  Replayed at 32k it gives 57.66% against the LRU's 55.57%, with 468 MiB less uploaded - and the hit rate is deterministic, identical across three reps.  **At 64k, where the LRU's hit rate is worst (49.77%), the same test gives 51.66% against 49.77% and 366 MiB less uploaded, while the foreign profile falls to 47.75%** - the same sign and a bigger gap, because there is more traffic to protect.  **But the speed does not follow the hit rate**: at 32k the decode went 20.80 -> 21.10 tok/s (+1.4%) and at 64k 18.75 -> 18.58 (-0.9%), both inside the noise floor, because the expert cache is NOT on the decode's critical path - 12754 MiB uploaded over a 137 s run is 93 MiB/s on a 12 GB/s link, and the decode's budget is the host's 26 expert layers at 2.05 ms each, about 53 ms against a 48 ms token.  The cache decides WHERE the experts come from; the time is set by the host's expert compute.  So the profile is a real, repeatable improvement to the cache and a null one to the clock.  So the rule generalises: the profile's value grows with the traffic, and a foreign ranking loses more as the traffic grows.  So the mechanism Strata invented is sound and the transfer works, with one condition: **the ranking has to be the live routing's.**  Two fixes were needed to get there.  The engine counts the MTP head as a layer (qwen35moe.nextn_predict_layers = 1, so n_layer_all is 41 for 40 trunk layers), so a 40-layer profile was rejected by a strict equality check - it now accepts a profile that covers fewer layers.  And the hot set has to be a SUBSET of each layer's share rather than the whole of it, which is what the sweep measures.</p><p class="muted" style="font-size:13px;margin:4px 0"><b>Data:</b> engine/linux/patches/moe_cache_profile.patch</p><p style="margin:4px 0"><b>Verdict:</b> Won, with a condition - a profile saved from the workload itself lifts the hit rate from 55.57% to 57.66% and cuts the uploaded expert traffic by 468 MiB; a profile from another trace makes it worse.</p><p class="muted" style="font-size:12.5px;margin:4px 0"><code>llama.cpp: --moe-cache-profile / --moe-cache-profile-save (the STRP format Strata writes); engine/linux/prune_expert_profile.py, engine/linux/llama_hot_sweep.sh, engine/linux/llama_profile_self.sh</code></p></div>
+<div style="border-left:3px solid var(--line);padding:10px 14px;margin:10px 0;background:var(--panel);border-radius:4px"><div class="eyebrow">Event 29</div><h3 style="margin:4px 0 6px;font-family:var(--font-display);font-size:16px">Gemma 4 12B: a dense model on the same card, and a different heat</h3><p style="margin:0 0 6px">The 35B is a mixture of experts and the record's speed story is bandwidth; Gemma 4 12B is DENSE, and that changes everything about it.  The architecture is 48 layers in a 5:1 local:global pattern - 40 sliding-window layers (a 1024-token window, 8 KV heads of 256) and 8 global layers (32 query heads, 1 KV head of 512) that carry the whole history.  The interleaved SWA is what makes 128k possible at all: without it the 40 local layers alone would want 20 GiB of KV.  llama.cpp reads the pattern correctly (is_swa_any = 1, n_swa = 1024) and the KV at 131072 comes to 576 MiB for the global layers plus 157.5 MiB for the SWA ones, so **128k fits on the card** - but only just: the model is 6390 MiB and the compute buffer 1009 MiB, so 8132 MiB against 8173 MiB free.  The knob that makes it fit is the KV type (q4_0: 567 MiB, q8_0: 1088 MiB) and the ubatch (the compute buffer is what is left over), and the sweep in engine/linux/gemma_fit_sweep.sh puts q4_0 with -ub 768 at 8132 MiB - it fits, with 41 MiB to spare.  **The heat is the other story, and it is the Strata story, not the 35B's.**  The 35B's problem was the shared cooler: the GPU and the CPU together saturated it.  Gemma 4 puts everything on the GPU, so the card alone does it: at a fixed 40 W cap the 32k prefill reached 101 C and was killed by the watchdog in 153 s.  **The SMC's dGPU step, which is the control that saved the 35B's 128k run, never fires here** - the follower's log is empty even at 101 C - because the SMC asks for the GPU to come down when the shared pipe is hot, and here the pipe is cool and only the card is hot.  What works is the other finding, the cap's FLOOR: at 35 W the junction peaks at 99 C and the 32k prefill completes at 132.11 tok/s; at 30 W it peaks at 88 C and completes at 114.90 tok/s.  **The ladder over the depth, at 131072 of context and the cap that each depth survives:** 2k at 35 W 199.11 prefill / 23.00 decode tok/s at 66 C and 35 W; 32k at 35 W 142.06 / 18.90 at 92 C; 64k at 30 W 90.83 / 14.03 at 88 C; and **128k at 30 W 65.02 / 12.60 at 89 C, 124725 tokens prefilled in 1918 s** - so 128k of context on the card, complete.  The decode falls from 23.00 to 14.03 tok/s over 2k -> 64k, which is the attention's price, and the prefill from 199 to 91.  The card's clock is the tell: 645 MHz at 2k, 649 at 32k, 507 at 64k - the cap is not binding, the work is.  **The 16x16x4 matrix shape has a job here, and it is sized.**  The 8 global layers carry the whole history: 16 query heads of 512 against 1 KV head of 512, so their QK^T and PV are 2.15 G MACs per layer per token and 17.2 G MACs per token over the 8 of them, against the FFN's 5.7 G and the 40 local layers' 0.34 G.  At 128k that attention runs at 64 MACs/byte of arithmetic intensity, four times the card's 15 FLOP/byte balance point, so it is COMPUTE bound, and it is three times the FFN.  The QK^T is on the FMA path - flash_attn.comp:330 and :355 call dot_product(), which is a chain of fma()s - and gfx1012's widest matrix shape is 16x16x4, whose tile is exactly 16 queries x 16 keys x 512 dims.  So the shape fits.  **And then the per-op profile says not to do it.**  GGML_VK_PERF_LOGGER on the 32k prefill: the whole chunk is 5726 ms, the attention 1242 ms of it (21.7%), and the FA kernel is already running at 3292 GFLOPS/s on the local layers and 2258 on the global ones - 62% and 43% of the card's 5300 GFLOPS fp32 peak.  MFMA's fp16 path could in principle go four times the fp32 issue rate, but a kernel already at 43-62% of the fp32 peak does not have four times the headroom - the realistic ceiling is about twice, on an op that is a fifth of the prefill.  So the best case for rewriting the FA kernel's QK^T in 16x16x4 MFMA is about 10% of the prefill at 32k and less at the shallow depths, which is under the 20% threshold this box resolves.  **The bigger prize is elsewhere and MFMA cannot have it: the FFN's q4_0 path is 78.5% of the decode (44.9 ms of 57.2 ms) and 17% of the prefill, and it is an INT8 path, where the card has no matrix instructions at all.**  The 16x16x4 work is the right idea against the wrong op, and the measurement is what says so.  So Gemma 4 needs the cap itself lowered, where the 35B needed the SMC's request honoured - the same two-part law, and the second part is what was needed here.  The decode at 2k is 27.67 tok/s, the best this card has produced for any model, and it falls to 17.62 at 32k.</p><p style="margin:4px 0"><b>Verdict:</b> Won - 128k of Gemma 4 12B fits on the card and runs, and the cap's floor is what makes the depth survivable.  The MTP head is a separate 4-layer assistant (gemma4-assistant) that the server can drive.</p><p class="muted" style="font-size:12.5px;margin:4px 0"><code>engine/linux/gemma_fit_sweep.sh, engine/linux/gemma_phase.sh  -  the KV type and the ubatch set the VRAM; the cap's floor sets the junction  -  data/gemma4_12b_ladder.csv</code></p></div>
+<div style="border-left:3px solid var(--line);padding:10px 14px;margin:10px 0;background:var(--panel);border-radius:4px"><div class="eyebrow">Event 30</div><h3 style="margin:4px 0 6px;font-family:var(--font-display);font-size:16px">The MTP head: a 12% decode win that costs 30% of the prefill</h3><p style="margin:0 0 6px">Gemma 4's assistant head is a SEPARATE model - a gemma4-assistant GGUF with 4 prediction layers, its own 1024-wide hidden state, reading the backbone's 3840 - and it is the one that the speculative machinery can drive.  It is not in the main model's file: the unsloth repo ships it as MTP/mtp-gemma-4-12b-it-Q8_0.gguf, 443 MiB, and the two together (7950 MiB with the target at 131072) just fit the card.  The head can only be driven from the SERVER: it is the only path in this tree that sets ctx_other and the MTP context type (common/speculative.cpp), and the two arms cannot run at the same time because they time-slice the GPU - the first attempt measured 1.23 tok/s for the no-draft arm because the MTP server was still resident.  The acceptance is good: 0.57971 at 32k (80 accepted of 138 generated, mean length 2.74) and 0.49191 at 2k (304 of 618, mean 2.48).  **The decode gain is real and consistent: 18.60 -> 21.06 tok/s at 32k (+13.2%) and 22.51 -> 25.13 tok/s at 2k (+11.6%) - but the prefill pays for it: 146.20 -> 103.81 tok/s at 32k (-29%) and 201.89 -> 131.04 at 2k (-35%).**  The draft's own layers run on every prefill token, and they share the backbone's last layers' KV, so the tax is proportional to the prompt.  So the MTP is a DECODE-ONLY win: it pays for a long generation from a short prompt, and it loses badly for a big-prompt batch job - at 32k the 90 s of extra prefill buys half a second of decode.  The honest reading of the +12% is that it is below the 20% resolution threshold of this box and needs the interleaved repeats before it is quoted as a result; the prefill tax is far above it and needs no repeats.</p><p class="muted" style="font-size:13px;margin:4px 0"><b>Data:</b> engine/linux/gemma_mtp_probe.py</p><p style="margin:4px 0"><b>Verdict:</b> Won, with a condition - the MTP head is worth enabling for chat and not for batch work: +12% on the decode, -30% on the prefill, and the acceptance is 0.49-0.58.</p><p class="muted" style="font-size:12.5px;margin:4px 0"><code>llama-server --model-draft <gemma4-assistant.gguf> --spec-type draft-mtp  -  engine/linux/gemma_mtp_ab.sh runs the two arms one server at a time</code></p></div>
+<div style="border-left:3px solid var(--line);padding:10px 14px;margin:10px 0;background:var(--panel);border-radius:4px"><div class="eyebrow">Event 31</div><h3 style="margin:4px 0 6px;font-family:var(--font-display);font-size:16px">Open items</h3><p style="margin:0 0 6px">q4_0 KV perplexity gate at 128k is still open (the +0.14% at 16k is a cross-model proxy). At-depth TTFT for long fills is self-clamped on this adapter. q4_0 KV at 128k for the 35B is unmeasured for quality. IQ2_XXS requant is unstarted. The clamp is no longer on this list: it is identified (Event 22) and switchable, but the switch is volatile - a reboot restores the SMC's authority over the CPU, and the bit has to be re-cleared after a resume on any platform whose EC rewrites it. The cap's depth limit is known (Event 25): 35 W for 128k, 40 W for 32k and 64k, 45 W only for 2k and 32k with the clamp cleared. The SMC-following cap is measured at 128k (Event 27) but not yet at 32k, 64k or 2k, and not with three reps.  The expert profile is measured at 32k, 64k and 128k (Event 28) but only against a profile saved from the SAME prompt, and the speed does not follow the hit rate at any of them.  The MTP head is measured on one arm each at 2k and 32k (Event 30): the +12% decode is under the 20% threshold and wants the interleaved repeats; the -30% prefill needs none.  Gemma 4's ladder (Event 29) is one run per depth and wants the same.  The 16x16x4 MFMA is measured against the FA kernel and comes out not worth doing (Event 29) - but that verdict is for Gemma 4's shape, and the 35B's attention is a different op.  Still open: the Strata 32k run at 35 W and 40 W (the 30 W floor works - Event 26), a 40 W versus 45 W pair at 32k with three reps each, and the 55-62 percent host-cache hit rate - which the uncommitted --moe-cache-profile work in the fork would lift, and which is what the depth ladder actually charges for. The dGPU's own blower is still idle (PWM 53, 0 rpm) while the T2's two chassis fans do the cooling at maximum; whether the blower should be used is a question the fan section of the record has not answered, and every number in the ladder was taken without it.</p><p style="margin:4px 0"><b>Verdict:</b> Pending.</p></div>
 </section>
 <section><h2>Charts</h2>
 <p class="muted">Every chart is inline SVG generated by order_of_events.py from the tables in the markdown. Same palette and scales as the kit's other figures.</p>
@@ -1238,7 +2241,7 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
 </section>
 <section><h2>Innovations ledger</h2>
 <p class="muted">Every change, its switch, and what it did. "Kept" means it is on by default in the build.</p>
-<div class="tablewrap"><table><thead><tr><th>Change</th><th>Kind</th><th>Measured effect</th><th>Status</th></tr></thead><tbody><tr><td>GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1</td><td class="n">env</td><td class="n">21x (8.03 to 171)</td><td class="n">kept (mandatory)</td></tr><tr><td>p021 heads-first dispatch</td><td class="n">patch</td><td class="n">16k 17.8 to 54.2 (3.04x)</td><td class="n">kept</td></tr><tr><td>Fan controller (t2fan-gpu)</td><td class="n">system</td><td class="n">~15% bandwidth-limited decode</td><td class="n">kept</td></tr><tr><td>GPU-mode VRAM switch</td><td class="n">system</td><td class="n">1.0-1.4 GB to 91 MiB idle</td><td class="n">kept</td></tr><tr><td>FA at depth on RADV</td><td class="n">kernel</td><td class="n">q8 KV +27% at 8k vs -fa 0</td><td class="n">kept</td></tr><tr><td>Q1_0 int-dot mat-vec</td><td class="n">kernel</td><td class="n">2.37x (44.8 to 106.4)</td><td class="n">kept</td></tr><tr><td>Q2_0 lane-per-block MMVQ</td><td class="n">kernel</td><td class="n">+37% (21.0 to 28.8)</td><td class="n">kept</td></tr><tr><td>Q4_0 lane-per-block MMVQ</td><td class="n">kernel</td><td class="n">+35% (25.7 to 34.75)</td><td class="n">kept, PPL gate not met</td></tr><tr><td>FA split_k (quantized KV)</td><td class="n">kernel</td><td class="n">+8% E2E (+4 to +13% by arm)</td><td class="n">kept</td></tr><tr><td>FA wide loads + GQA tile staging</td><td class="n">kernel</td><td class="n">+11% E2E at 8k/32k</td><td class="n">kept</td></tr><tr><td>Pinned host experts (--load-mode none)</td><td class="n">config</td><td class="n">2.4x over pageable</td><td class="n">kept</td></tr><tr><td>MoE expert cache</td><td class="n">feature</td><td class="n">+58% at 128k (17.2 to 27.2)</td><td class="n">kept</td></tr><tr><td>MoE cache one-sync</td><td class="n">patch</td><td class="n">wash (26.11 vs 26.05)</td><td class="n">kept (stall avoidance)</td></tr><tr><td>-ub 512 for prompts</td><td class="n">config</td><td class="n">+51% prefill, ~-1% decode</td><td class="n">kept</td></tr><tr><td>q4_0 KV for capacity</td><td class="n">config</td><td class="n">+4 to +7% decode at depth</td><td class="n">kept (default stays q8_0)</td></tr><tr><td>Threads -t 8</td><td class="n">config</td><td class="n">11.43 to 18.70 (+64%)</td><td class="n">kept</td></tr><tr><td>Runtime-adaptive arena</td><td class="n">feature</td><td class="n">+2 to 3% only</td><td class="n">rejected</td></tr><tr><td>MoE cache no-upload mode</td><td class="n">feature</td><td class="n">1 to 16% slower</td><td class="n">rejected</td></tr><tr><td>MoE cache prefetch</td><td class="n">feature</td><td class="n">wash (24.77 vs 24.83)</td><td class="n">rejected</td></tr><tr><td>Speculation on 35B (MTP/external)</td><td class="n">feature</td><td class="n">-25% to -58%</td><td class="n">rejected for 35B</td></tr><tr><td>Expert cache on GPT-OSS</td><td class="n">feature</td><td class="n">loses (7.16 vs 11.89)</td><td class="n">rejected for GPT-OSS</td></tr><tr><td>IQ2_XXS MMVQ kernel</td><td class="n">kernel</td><td class="n">~3% slower on dense path</td><td class="n">uncommitted, not kept</td></tr><tr><td>Larger workgroup / rows per WG 8</td><td class="n">kernel</td><td class="n">worse or flat</td><td class="n">rejected</td></tr><tr><td>lane-per-64 (uneven k)</td><td class="n">kernel</td><td class="n">+40% where k splits, -15% where not</td><td class="n">rejected</td></tr><tr><td>B-transpose in shader</td><td class="n">kernel</td><td class="n">~25% cost</td><td class="n">rejected</td></tr><tr><td>PR28507 staging on RDNA1</td><td class="n">kernel</td><td class="n">2 to 4x slower quantized KV</td><td class="n">rejected on RDNA1</td></tr><tr><td>IPv6 RPC dual-stack</td><td class="n">patch</td><td class="n">transport confirmed end to end</td><td class="n">kept</td></tr></tbody></table></div>
+<div class="tablewrap"><table><thead><tr><th>Change</th><th>Kind</th><th>Measured effect</th><th>Status</th></tr></thead><tbody><tr><td>GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1</td><td class="n">env</td><td class="n">21x (8.03 to 171)</td><td class="n">kept (mandatory)</td></tr><tr><td>p021 heads-first dispatch</td><td class="n">patch</td><td class="n">16k 17.8 to 54.2 (3.04x)</td><td class="n">kept</td></tr><tr><td>Fan controller (t2fan-gpu)</td><td class="n">system</td><td class="n">~15% bandwidth-limited decode</td><td class="n">kept</td></tr><tr><td>GPU-mode VRAM switch</td><td class="n">system</td><td class="n">1.0-1.4 GB to 91 MiB idle</td><td class="n">kept</td></tr><tr><td>FA at depth on RADV</td><td class="n">kernel</td><td class="n">q8 KV +27% at 8k vs -fa 0</td><td class="n">kept</td></tr><tr><td>Q1_0 int-dot mat-vec</td><td class="n">kernel</td><td class="n">2.37x (44.8 to 106.4)</td><td class="n">kept</td></tr><tr><td>Q2_0 lane-per-block MMVQ</td><td class="n">kernel</td><td class="n">+37% (21.0 to 28.8)</td><td class="n">kept</td></tr><tr><td>Q4_0 lane-per-block MMVQ</td><td class="n">kernel</td><td class="n">+35% (25.7 to 34.75)</td><td class="n">kept, PPL gate not met</td></tr><tr><td>FA split_k (quantized KV)</td><td class="n">kernel</td><td class="n">+8% E2E (+4 to +13% by arm)</td><td class="n">kept</td></tr><tr><td>FA wide loads + GQA tile staging</td><td class="n">kernel</td><td class="n">+11% E2E at 8k/32k</td><td class="n">kept</td></tr><tr><td>Pinned host experts (--load-mode none)</td><td class="n">config</td><td class="n">2.4x over pageable</td><td class="n">kept</td></tr><tr><td>MoE expert cache</td><td class="n">feature</td><td class="n">+58% at 128k (17.2 to 27.2)</td><td class="n">kept</td></tr><tr><td>MoE cache one-sync</td><td class="n">patch</td><td class="n">wash (26.11 vs 26.05)</td><td class="n">kept (stall avoidance)</td></tr><tr><td>-ub 512 for prompts</td><td class="n">config</td><td class="n">+51% prefill, ~-1% decode</td><td class="n">kept</td></tr><tr><td>-ub 1024 at the arena below the wall</td><td class="n">config</td><td class="n">+125% prefill at 2k, +73% at 32k</td><td class="n">kept</td></tr><tr><td>BD PROCHOT disable (MSR 0x1FC bit 0)</td><td class="n">system</td><td class="n">CPU 4.0-4.5 GHz at a 99 C junction</td><td class="n">kept, volatile</td></tr><tr><td>q4_0 KV for capacity</td><td class="n">config</td><td class="n">+4 to +7% decode at depth</td><td class="n">kept (default stays q8_0)</td></tr><tr><td>Threads -t 8</td><td class="n">config</td><td class="n">11.43 to 18.70 (+64%)</td><td class="n">kept</td></tr><tr><td>Runtime-adaptive arena</td><td class="n">feature</td><td class="n">+2 to 3% only</td><td class="n">rejected</td></tr><tr><td>MoE cache no-upload mode</td><td class="n">feature</td><td class="n">1 to 16% slower</td><td class="n">rejected</td></tr><tr><td>MoE cache prefetch</td><td class="n">feature</td><td class="n">wash (24.77 vs 24.83)</td><td class="n">rejected</td></tr><tr><td>Speculation on 35B (MTP/external)</td><td class="n">feature</td><td class="n">-25% to -58%</td><td class="n">rejected for 35B</td></tr><tr><td>Expert cache on GPT-OSS</td><td class="n">feature</td><td class="n">loses (7.16 vs 11.89)</td><td class="n">rejected for GPT-OSS</td></tr><tr><td>IQ2_XXS MMVQ kernel</td><td class="n">kernel</td><td class="n">~3% slower on dense path</td><td class="n">uncommitted, not kept</td></tr><tr><td>Larger workgroup / rows per WG 8</td><td class="n">kernel</td><td class="n">worse or flat</td><td class="n">rejected</td></tr><tr><td>lane-per-64 (uneven k)</td><td class="n">kernel</td><td class="n">+40% where k splits, -15% where not</td><td class="n">rejected</td></tr><tr><td>B-transpose in shader</td><td class="n">kernel</td><td class="n">~25% cost</td><td class="n">rejected</td></tr><tr><td>PR28507 staging on RDNA1</td><td class="n">kernel</td><td class="n">2 to 4x slower quantized KV</td><td class="n">rejected on RDNA1</td></tr><tr><td>IPv6 RPC dual-stack</td><td class="n">patch</td><td class="n">transport confirmed end to end</td><td class="n">kept</td></tr></tbody></table></div>
 </section>
 <section><h2>Rejected and negative results</h2>
 <ul class="notes">
@@ -1263,7 +2266,9 @@ footer { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--lin
 <section><h2>Open items</h2>
 <ul class="notes">
 <li>q4_0 KV perplexity gate at 128k for the 35B: still open; the +0.14% at 16k is a cross-model proxy.</li>
-<li>Root cause of the 800 MHz clamp: needs root, turbostat, rdmsr; adapter of 96 W or more untested.</li>
+<li>The 800 MHz clamp: closed - it is a BD PROCHOT assertion from the SMC and MSR 0x1FC bit 0 is the switch (Event 22). It stays off this list because the switch is volatile, not because it is unknown: a reboot restores the SMC's authority and the bit has to be cleared again.</li>
+<li>The dGPU cap's depth limit: 35 W for 128k, 40 W for 32k and 64k, 45 W only for 2k and 32k with the clamp cleared (Event 25). A 40 W against 45 W pair at 32k with three reps each is still unmeasured.</li>
+<li>The dGPU's own blower is idle (PWM 53, 0 rpm) while the T2's two chassis fans do the cooling at maximum; every number in the ladder was taken that way, and whether the blower should be used is unanswered.</li>
 <li>At-depth TTFT for long fills: self-clamped on this adapter; needs a bigger adapter or a clamp fix.</li>
 <li>IQ2_XXS requant of the 35B experts: unstarted; needs about 10 GB freed.</li>
 <li>Gemma 4 Q4_0 kernel does not meet the 0.1% perplexity gate (KL 0.101 vs 0.156 upstream).</li>

@@ -1,0 +1,71 @@
+// swiglu_q8_1.comp - SwiGLU(gate,up) then q8_1 quantize, per entry, over n_ff values.
+
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer GATE { float gate[]; };
+layout(std430, binding = 1) readonly buffer UP   { float up[]; };
+layout(std430, binding = 2) writeonly buffer QS  { int8_t qs[]; };
+layout(std430, binding = 3) writeonly buffer DS  { uint ds[]; };
+
+layout(push_constant) uniform PC {
+    uint n_ff;
+    uint n_entries;
+    uint base_entry;
+} pc;
+
+const float kHalfMax = 65504.0;
+
+float q8_1_finite(const float v) {
+    return abs(v) > kHalfMax ? (v < 0.0 ? -kHalfMax : kHalfMax) : v;
+}
+
+uint f16_bits_rne(const float v) {
+    const uint b = floatBitsToUint(v);
+    const uint sign = (b >> 16u) & 0x8000u;
+    int exp = int((b >> 23u) & 0xffu) - 127 + 15;
+    const uint man = b & 0x7fffffu;
+    if (exp <= 0) return sign;
+    if (exp >= 31) return sign | 0x7c00u;
+    uint m = man >> 13u;
+    const uint rem = man & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (m & 1u) != 0u)) {
+        m += 1u;
+        if (m == 0x400u) { m = 0u; if (++exp >= 31) return sign | 0x7c00u; }
+    }
+    return sign | (uint(exp) << 10u) | m;
+}
+
+int q8_1_quant(const float xi, const float d, const float amax) {
+    if (amax == 0.0) return 0;
+    const float q = round(xi / d);
+    const float c = q > 127.0 ? 127.0 : (q < -127.0 ? -127.0 : q);
+    return int(c);
+}
+
+void main() {
+    const uint gid = gl_WorkGroupID.x;
+    const uint entry = gid / (pc.n_ff / 32u);
+    const uint blk = gid % (pc.n_ff / 32u);
+    if (entry >= pc.n_entries) return;
+
+    const uint lane = gl_LocalInvocationID.x;
+    const uint base = (pc.base_entry + entry) * pc.n_ff + blk * 32u + lane;
+    const float g = gate[base];
+    const float h = (g / (1.0 + exp(-g))) * up[base];
+
+    const float amax = subgroupMax(abs(h));
+    const float sum = subgroupAdd(h);
+    const float d = q8_1_finite(amax / 127.0);
+
+    qs[base] = int8_t(q8_1_quant(h, d, amax));
+    if (lane == 0u) {
+        const uint block_idx = (pc.base_entry + entry) * (pc.n_ff / 32u) + blk;
+        ds[block_idx] = f16_bits_rne(q8_1_finite(d)) | (f16_bits_rne(q8_1_finite(sum)) << 16u);
+    }
+}

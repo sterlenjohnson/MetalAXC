@@ -17,3 +17,8 @@ app/models/
 
 # Python bytecode from the generator scripts.
 __pycache__/
+
+# The CUDA -> HIP/Vulkan translation guide is a working reference for the
+# Strata port, not part of the record: it changes with the port and its
+# sources live on the web.
+engine/strata-hip/CUDA_TRANSLATION_GUIDE.md

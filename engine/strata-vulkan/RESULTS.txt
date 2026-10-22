@@ -366,3 +366,98 @@ model): prompt 5.5 t/s and 5.5 t/s on the 1-token prompt; 49.0 t/s and 51.1 t/s 
 prompt, i.e. TTFT about 6.3-6.5 s for 320 tokens; generation 6.4 and 6.7 t/s.  Single runs here swing
 1.5-1.7x, so these are not evidence about the kernels; they are recorded because they are the only
 pp/decode/TTFT readings taken with the ported kernels in the binary.
+
+## Step 4: the card-derived expert arena (`--vram-arena auto`)
+
+This is the planner slice of `engine/CUDA_TO_VULKAN_RESEARCH.md` option B, not the full engine port:
+the fork's MoE cache already had the placement seam, but its size was a hand-picked
+`--moe-cache-mib`, disconnected from the card, the context and the KV type.  The change makes the
+arena a result of the same budget the measurements in `engine/linux/telemetry/plan.py` calibrated.
+
+Implemented in `~/llama.cpp` (uncommitted, alongside the IQ2_S/IQ3_S work):
+
+  common/common.h          moe_cache_auto, vram_arena_margin_mib
+  common/arg.cpp           --vram-arena auto|N, --vram-arena-margin-mib N
+  common/common.cpp        resolves auto after the model is placed, before the context is created
+  src/llama-moe-cache.cpp  logs the chosen budget, slots, cached layers and host-expert bytes
+
+The rule, at context creation:
+
+    arena = free_after_model - (compute_margin + KV_estimate + 128 MiB wall margin)
+    KV_estimate = n_ctx * (half_kib(K) + half_kib(V)) / 1024 MiB
+    half_kib(f16) = 10.65, q8_0 = 5.325, q4_0 = 2.80   (the plan.py K+V constants, split in two)
+
+`free_after_model` is `ggml_backend_dev_memory` on the GPU devices after the weights are placed; the
+KV term is added because the KV cache is allocated after this point and `sched_reserve()` has not run
+yet.  `--vram-arena N` is the explicit form (same as `--moe-cache-mib N`), and
+`--vram-arena-margin-mib` moves the non-KV reserve (default 768; the 128 MiB wall margin is always
+added).  Explicit flags still win.
+
+Plans on the 5600M (RADV NAVI12, 8176 MiB), 35B IQ3_XXS, `-ngl 99 -ncmoe 26 -ctk q4_0 -ctv q4_0`:
+
+| context | free after model | KV estimate | arena | slots | cached layers |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2,048 | 2,596 MiB | 11 MiB | **1,689 MiB** | 1,577 | 26 |
+| 131,072 | 2,596 MiB | 717 MiB | **983 MiB** | 917 | 26 |
+
+Both load and run on this card; 128k is the check that the KV term is real, because a fixed 1,024 MiB
+margin would have left 1,572 MiB of arena at 128k and put the load over the wall.
+
+A/B, same prompt and flags, `-c 2048 -n 64 --temp 0`, three runs each:
+
+| arena | run 1 | run 2 | run 3 | mean | hit rate | uploaded |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| auto 1,689 MiB | 11.81 | 12.68 | 12.93 | **12.47 tok/s** | **70.36%** | **4,831 MiB** |
+| 1,024 MiB | 11.27 | 12.01 | 11.43 | 11.57 tok/s | 59.67% | 6,574 MiB |
+
+Every pair has the auto arena faster, and the mechanism is the hit rate and the bytes: +10.7 points
+and 26% fewer upload bytes for the same 64 tokens.  The speed delta is +7.8% on the means, which is
+inside this box's documented 1.5-1.7x single-run swing and inside the active decode clamp (~12 tok/s
+here against the 27 tok/s unclamped figure in `engine/linux/DECODE_CLIFF.md`), so the reliable
+evidence is the hit rate and the upload bytes, not the tok/s difference.  An unclamped run is still
+needed to price the planner.
+
+pp / TTFT / decode, same flags, one 410-token prompt and 128 generated tokens, `-c 4096`,
+`-b 512 -ub 512`, two runs each (TTFT is the prompt-eval wall time with the model already loaded):
+
+| arena | run | pp tok/s | TTFT | decode tok/s |
+| --- | --- | ---: | ---: | ---: |
+| auto 1,678 MiB | 1 | 72.74 | 5.64 s | 8.64 |
+| auto 1,678 MiB | 2 | 122.98 | 3.33 s | 13.15 |
+| 1,024 MiB | 1 | 72.17 | 5.68 s | 8.88 |
+| 1,024 MiB | 2 | 76.10 | 5.39 s | 10.38 |
+
+The spread is the platform clamp, not the arena: three of the four runs sit at 72-76 pp and 8.6-10.4
+decode, while one auto run took the fast mode at 123 pp / 13.2 decode.  Two runs cannot separate the
+arena's effect from that mode; the hit-rate and upload figures above can, because the same greedy
+64-token sequence is deterministic.
+
+Worker-count sweep, same 410-token prompt, `--vram-arena auto`, two runs per count:
+
+| workers | pp tok/s | TTFT | decode tok/s |
+| ---: | ---: | ---: | ---: |
+| 2 | 105.10 / 106.99 (mean 106.05) | 3.87 s | 12.80 / 13.33 (mean 13.07) |
+| 4 | 102.40 / 125.58 (mean 113.99) | 3.63 s | 12.07 / 13.71 (mean 12.89) |
+| 6 | 104.08 / 119.05 (mean 111.57) | 3.69 s | 12.67 / 12.49 (mean 12.58) |
+| 8 | 86.77 / 117.35 (mean 102.06) | 4.11 s | 12.05 / 12.26 (mean 12.16) |
+
+Each run's log confirms the pool size (`llama threadpool init, n_threads = N`).  There is no monotonic
+gain from 2 to 8: 2 is the most stable and has the best decode mean, 4 has the best pp mean on one fast
+run, 8 is not better on either.  The CPU pool is not the bottleneck while the expert cache is doing the
+work, which is consistent with the design's finding that the GPU cache path (6.9 GB/s) beats CPU expert
+compute (3.7 GB/s).  `-t 2` / `--pool-workers 2` is the setting the handoff used.
+
+`--pool-workers N` is also wired, as the engine's name for the CPU backend's thread pool: it sets
+`-t` and `-tb`, which is what executes the host-resident experts.  It is not the Strata prefetch pool
+(that one overlaps the next layer's router readback and is still open).
+
+Not in this slice: profile-ranked per-layer quotas (the cache still splits one LRU bank across the
+26 host layers), a hit-rate-first replacement policy, `--n-cpu-moe` chosen from the GTT budget, and
+the CPU pool that overlaps the per-layer router readback.  Those are the rest of option B, in that
+order.
+
+# grouped_parity (Vulkan port of native_grouped_parity): IQ2_S/IQ3_S and IQ3_S/IQ4_XS at 2048 x 512,
+# new (batched) down kernel vs v1 (per-entry) bitwise, multiple group plans, base 0 and 7:
+#   IQ22/IQ21  2048 x 512: 0 failures, 323584 floats written, bitwise equal
+#   IQ21/IQ23  2048 x 512: 0 failures, 323584 floats written, bitwise equal
+# exit code 0.

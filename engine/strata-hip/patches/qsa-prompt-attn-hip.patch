@@ -1,0 +1,373 @@
+The RDNA1 (gfx1012/gfx1011) port of the Q4_0 prompt attention.
+
+The CUDA prompt attention scores with mma.sync m16n8k16 and stages the K and V chunk with cp.async; RDNA1
+has neither, so on this card the dispatcher refused it and the engine fell back to the decode attention
+kernel over the whole prompt (213.8 s of a 493 s prefill at 32k, 43% of the prompt pass, quadratic in the
+prompt length).  This patch adds a HIP kernel for the Q4_0 mode: the CUDA kernel's structure - one block
+per (query, KV head), the K and V chunk staged in shared memory with coalesced 16-byte loads, the K row
+reused across the query heads, the streaming softmax - with the scores computed by scalar FMAs and one
+reduction per cell, using the tree's own PR #540 12-head reduce-scattered trick (16 shuffles instead of
+12 x 5, and each head's total bit for bit warp_sum's).
+
+It is correct (the parity harness passes: 2.29e-05 against the FP64 reference, 2.57e-05 against the
+decode kernel, 3.3e-06 of the output scale) and it is still slower than the fallback it replaces on this
+card: 413.8 ms against 316.4 ms per chunk (dense q4_0, 8192 cells, 1024 queries), 110.4 against 85.5
+sparse, 53.7 against 43.6 at 1500 cells.  Without the 12-head reduction it was 475.6 / 129.2 / 61.1 ms.
+**It is therefore opt-in** (STRATA_HIP_PROMPT_ATTN=1) and the engine's default is unchanged.
+
+Why it cannot win: the decode kernel does the same 96 FMAs per cell per lane, so a scalar port cannot beat
+it on the arithmetic - it can only match it, and the shared-memory staging is a net cost on top (the
+fallback's 8-byte gathers are served by the L1).  The matrix path would be the only way past it, and
+RDNA1 does not have the 16x16x16 shape the CUDA kernel uses: the assembler rejects
+v_mfma_f32_16x16x16_f16 for gfx1012 with "instruction not supported on this GPU", the widest shape this
+card has is 16x16x4 f16, and this Clang has no gfx10 WMMA builtin at all.  The full analysis, with the
+measurements, is in RESULTS.txt.
+
+Apply:  cd <the tree> && patch -p1 < this.patch
+--- /dev/null	2026-10-20 10:14:49.156504915 -0500
++++ b/src/kernels/cuda/qsa_prompt_attn_hip.cu
+@@ -0,0 +1,301 @@
++// src/kernels/cuda/qsa_prompt_attn_hip.cu - the Q4_0 prompt attention for RDNA1 (HIP).
++//
++// Why this file exists.  The CUDA prompt attention (qsa_prompt_attn.cu) computes the scores with
++// mma.sync m16n8k16 and stages the K and V chunks with cp.async.  RDNA1 has neither: no mma.sync, no
++// cp.async, and no int8 matrix core.  The HIP branch of the dispatcher therefore only accepted the RDNA4
++// WMMA kernel (gfx1200/gfx1201) and refused everything else, so on this card (gfx1012) the engine fell back
++// to `qsa_decode_attn_batch` over the whole prompt: one 8-byte gather per lane per cell (32 separate
++// transactions per warp instruction) and a five-shuffle reduction per (cell, head), with no reuse of the
++// K row between the query heads.  At 32k that fallback's attention was 213.8 s of a 493 s prefill - 43% of
++// the prompt pass, quadratic in the prompt length - and it is the reason the engine cannot do 64k.
++//
++// What this kernel does.  It keeps the CUDA kernel's shape - one block per (query, KV head), the K and V
++// chunk staged in shared memory with coalesced 16-byte loads, the K row reused across the query heads, the
++// streaming (online) softmax - and computes the scores with scalar FMAs and one 5-shuffle reduction per
++// (cell, head).  RDNA1's wavefront is 64 lanes, so a "warp" here is an aligned 32-lane group; the xor
++// pattern 16/8/4/2/1 never crosses such a boundary, so the reduction stays inside its group even when the
++// two halves of a hardware wave run different loop iterations.
++//
++// Numerics.  The K codes enter exactly as int8 (code - 8) and their fp16 scale (one per 32 values) is
++// applied in FP32 to the lane's partial dot before the reduction; the q stays in FP32; the score is scaled
++// by log2(e)/sqrt(head_dim) and the softmax is exp2, exactly as the CUDA kernel does it.  The result is
++// therefore within the summation-order tolerance of the decode kernel that `qsa_prompt_attn_parity` checks
++// against its FP64 reference - not bitwise equal, which the parity test allows.
++//
++// The KV mode is Q4_0 (mode 4, `--kv q4_0`): the mode this machine runs.  The other KV modes are not
++// ported here; they keep the existing behaviour (the decode kernel).
++#include "strata/kernels/qsa_prompt_attn.hpp"
++#include "strata/kernels/kv_q4.hpp"
++
++#include <cuda_fp16.h>
++#include <cuda_runtime.h>
++
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++
++namespace strata::kernels {
++namespace {
++
++constexpr int HD = 256;             // head_dim
++constexpr int QK = QK4_0;           // 32 values per q4_0 block
++constexpr int NBLK = HD / QK;       // 8 blocks per row
++constexpr int CH = 32;              // cells per chunk
++constexpr int THREADS = 256;        // 8 groups of 32 lanes
++constexpr int GROUPS = THREADS / 32;
++constexpr int KROW = HD + 4;        // 260: the pad keeps the 8-byte lane reads off a single bank
++constexpr int VROW = HD + 4;
++
++__device__ __forceinline__ float warp_sum(float v) {
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
++    return v;
++}
++
++__device__ __forceinline__ float warp_max(float v) {
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
++    return v;
++}
++
++// The heads a lane ends up holding after the reduce-scattered reduction below: the tree's own PR #540
++// trick, which reduces G heads with log2(G) + 1 shuffle levels instead of G x 5 separate reductions.  The
++// score phase is the whole cost of this kernel - with 12 heads it is 60 shuffles against 96 FMAs - so
++// this is the difference between a port that loses and one that wins.
++template <int G>
++__device__ __forceinline__ int head_of_lane(int lane) {
++    if constexpr (G == 12) return ((lane >> 4) & 1) * 8 + ((lane >> 3) & 1) * 4 + ((lane >> 2) & 1) * 2 + ((lane >> 1) & 1);
++    else return ((lane >> 4) & 1) * 4 + ((lane >> 3) & 1) * 2 + ((lane >> 2) & 1);
++}
++
++// The reduction: every lane holds the partial of every head (`part`), and after the reduction the lanes
++// hold the totals of the heads head_of_lane() says - each head's total bit for bit warp_sum's, because
++// every level adds the same two operands at every level and the float add commutes.
++template <int G>
++__device__ __forceinline__ float reduce_heads(const float* part, int lane) {
++    if constexpr (G == 12) {
++        float r8[8];
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            const bool hi = (lane & 16) != 0;
++            r8[i] = (hi ? part[i + 8] : part[i]) + __shfl_xor_sync(0xffffffffu, hi ? part[i] : part[i + 8], 16);
++        }
++        float r4[4];
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const bool hi = (lane & 8) != 0;
++            r4[i] = (hi ? r8[i + 4] : r8[i]) + __shfl_xor_sync(0xffffffffu, hi ? r8[i] : r8[i + 4], 8);
++        }
++        float r2[2];
++#pragma unroll
++        for (int i = 0; i < 2; ++i) {
++            const bool hi = (lane & 4) != 0;
++            r2[i] = (hi ? r4[i + 2] : r4[i]) + __shfl_xor_sync(0xffffffffu, hi ? r4[i] : r4[i + 2], 4);
++        }
++        const bool hi2 = (lane & 2) != 0;
++        const float r1 = (hi2 ? r2[1] : r2[0]) + __shfl_xor_sync(0xffffffffu, hi2 ? r2[0] : r2[1], 2);
++        return r1 + __shfl_xor_sync(0xffffffffu, r1, 1);
++    } else {
++        float r4[4];
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const bool hi = (lane & 16) != 0;
++            r4[i] = (hi ? part[i + 4] : part[i]) + __shfl_xor_sync(0xffffffffu, hi ? part[i] : part[i + 4], 16);
++        }
++        float r2[2];
++#pragma unroll
++        for (int i = 0; i < 2; ++i) {
++            const bool hi = (lane & 8) != 0;
++            r2[i] = (hi ? r4[i + 2] : r4[i]) + __shfl_xor_sync(0xffffffffu, hi ? r4[i] : r4[i + 2], 8);
++        }
++        const bool hi4 = (lane & 4) != 0;
++        const float r1 = (hi4 ? r2[1] : r2[0]) + __shfl_xor_sync(0xffffffffu, hi4 ? r2[0] : r2[1], 4);
++        return r1 + __shfl_xor_sync(0xffffffffu, r1, 2);
++    }
++}
++
++template <int G>
++struct SmemHip {
++    float sq[G][HD];          // the query rows of this KV head
++    int8_t sk[CH][KROW];      // the chunk's K codes (code - 8)
++    int8_t sv[CH][VROW];      // the chunk's V codes (code - 8)
++    float sks[CH][NBLK];      // the K scale of each cell's block
++    float svs[CH][NBLK];      // the V scale of each cell's block
++    float sp[G][CH + 1];      // the scores, then the probabilities
++    long long srow[CH];       // the pool row of each cell
++    float srun_m[G], srun_l[G], sfac[G];
++};
++
++template <int G>
++__global__ void __launch_bounds__(THREADS) prompt_attn_hip_kernel(const float* __restrict__ q, QsaAttnPools p,
++                                                                  const int32_t* __restrict__ ids,
++                                                                  const int32_t* __restrict__ steps, int n_kv_heads,
++                                                                  int page_size, float* __restrict__ attn, int cap) {
++    __shared__ SmemHip<G> S;
++    const int qi = blockIdx.x, kvh = blockIdx.y;
++    const int n_head = n_kv_heads * G;
++    q += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
++    attn += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
++    if (ids != nullptr) ids += (size_t) qi * cap;
++    const int n = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
++    const int t = threadIdx.x, lane = t & 31, grp = t >> 5;
++    const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
++
++    for (int i = t; i < G * HD; i += THREADS) S.sq[i / HD][i % HD] = q[i];
++    if (t < G) { S.srun_m[t] = -INFINITY; S.srun_l[t] = 0.0f; }
++
++    float acc[G];
++#pragma unroll
++    for (int h = 0; h < G; ++h) acc[h] = 0.0f;
++
++    for (int c0 = 0; c0 < n; c0 += CH) {
++        const int nh = min(CH, n - c0);
++        __syncthreads();
++        // the pool row of each cell: a page the KV streaming could not make resident keeps page -1 and its
++        // cells are masked (the score -inf, the weight 0) instead of being read from before the pool
++        if (t < CH) {
++            long long r = -1;
++            if (t < nh) {
++                const int cell = ids != nullptr ? ids[c0 + t] : c0 + t;   // null ids: the identity (dense)
++                const long long page = (long long) p.page_table[cell / page_size];
++                if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
++            }
++            S.srow[t] = r;
++        }
++        __syncthreads();
++        // the gather: the chunk's K and V rows into shared, 16 bytes at a time, coalesced
++        {
++            constexpr int BYTES = NBLK * (int) sizeof(block_q4_0);
++            for (int i = t; i < 2 * CH * NBLK; i += THREADS) {
++                const int kv = i / (CH * NBLK), rem = i % (CH * NBLK), c = rem / NBLK, b = rem % NBLK;
++                const long long r = S.srow[c];
++                if (r >= 0) {
++                    const block_q4_0* blk = reinterpret_cast<const block_q4_0*>((kv == 0 ? p.k_q4 : p.v_q4) + r * BYTES) + b;
++                    const float d = __half2float(__ushort_as_half(__ldg(&blk->d)));
++                    const uint16_t* q16 = reinterpret_cast<const uint16_t*>(blk->qs);
++                    uint32_t w[4];
++#pragma unroll
++                    for (int j = 0; j < 4; ++j)
++                        w[j] = (uint32_t) __ldg(q16 + 2 * j) | ((uint32_t) __ldg(q16 + 2 * j + 1) << 16);
++                    // per byte: the low nibble minus 8 is the element j, the high one minus 8 the element j + 16
++                    const uint4 lo = make_uint4(__vsub4(w[0] & 0x0F0F0F0Fu, 0x08080808u),
++                                                __vsub4(w[1] & 0x0F0F0F0Fu, 0x08080808u),
++                                                __vsub4(w[2] & 0x0F0F0F0Fu, 0x08080808u),
++                                                __vsub4(w[3] & 0x0F0F0F0Fu, 0x08080808u));
++                    const uint4 hi = make_uint4(__vsub4((w[0] >> 4) & 0x0F0F0F0Fu, 0x08080808u),
++                                                __vsub4((w[1] >> 4) & 0x0F0F0F0Fu, 0x08080808u),
++                                                __vsub4((w[2] >> 4) & 0x0F0F0F0Fu, 0x08080808u),
++                                                __vsub4((w[3] >> 4) & 0x0F0F0F0Fu, 0x08080808u));
++                    int8_t* dst = kv == 0 ? &S.sk[c][b * QK] : &S.sv[c][b * QK];
++                    reinterpret_cast<uint4*>(dst)[0] = lo;
++                    reinterpret_cast<uint4*>(dst)[1] = hi;
++                    (kv == 0 ? S.sks : S.svs)[c][b] = d;
++                } else {
++                    (kv == 0 ? S.sks : S.svs)[c][b] = 0.0f;
++                }
++            }
++        }
++        __syncthreads();
++        // the scores: the group grp takes the cells grp, grp + 8, ...; the lane holds 8 of the 256 dims, and
++        // those 8 dims are inside one 32-value block, so the lane's scale is the block's
++        for (int c = grp; c < CH; c += GROUPS) {
++            if (c >= nh || S.srow[c] < 0) {
++                if constexpr (G >= 8) {
++                    const int hh = head_of_lane<G>(lane);
++                    if (hh < G) S.sp[hh][c] = -INFINITY;
++                } else if (lane < G) S.sp[lane][c] = -INFINITY;
++                continue;
++            }
++            const int d0 = lane * 8;
++            int8_t k8[8];
++            *reinterpret_cast<uint2*>(k8) = *reinterpret_cast<const uint2*>(&S.sk[c][d0]);
++            const float ks = S.sks[c][lane >> 2];
++            float part[G];
++#pragma unroll
++            for (int h = 0; h < G; ++h) {
++                const float4 qa = *reinterpret_cast<const float4*>(&S.sq[h][d0]);
++                const float4 qb = *reinterpret_cast<const float4*>(&S.sq[h][d0 + 4]);
++                const float s = (float) k8[0] * qa.x + (float) k8[1] * qa.y + (float) k8[2] * qa.z + (float) k8[3] * qa.w +
++                                (float) k8[4] * qb.x + (float) k8[5] * qb.y + (float) k8[6] * qb.z + (float) k8[7] * qb.w;
++                part[h] = s * ks;
++            }
++            if constexpr (G >= 8) {
++                // one reduction for all the heads: 16 shuffles instead of 12 x 5
++                const float total = reduce_heads<G>(part, lane);
++                const int hh = head_of_lane<G>(lane);
++                if (hh < G) S.sp[hh][c] = total * scale_log2;
++            } else {
++#pragma unroll
++                for (int h = 0; h < G; ++h) {
++                    const float s = warp_sum(part[h]);
++                    if (lane == 0) S.sp[h][c] = s * scale_log2;
++                }
++            }
++        }
++        __syncthreads();
++        // the softmax: the group grp takes the heads grp, grp + 8, ...; the lane takes the cell lane
++        for (int h = grp; h < G; h += GROUPS) {
++            const float a = S.sp[h][lane];
++            const float mc = warp_max(a);
++            const float mr = S.srun_m[h];
++            const float m = fmaxf(mr, mc);
++            const float f = mr == -INFINITY ? 0.0f : exp2f(mr - m);
++            const float ea = (lane < nh && S.srow[lane] >= 0) ? exp2f(a - m) : 0.0f;
++            S.sp[h][lane] = ea;
++            const float l = warp_sum(ea);
++            if (lane == 0) { S.srun_m[h] = m; S.srun_l[h] = fmaf(S.srun_l[h], f, l); S.sfac[h] = f; }
++        }
++        __syncthreads();
++        // the values: the thread t owns the dimension t, for all the heads
++#pragma unroll
++        for (int h = 0; h < G; ++h) acc[h] *= S.sfac[h];
++        for (int c = 0; c < nh; ++c) {
++            if (S.srow[c] < 0) continue;   // masked above, the weight 0
++            const float v = (float) S.sv[c][t] * S.svs[c][t / QK];
++#pragma unroll
++            for (int h = 0; h < G; ++h) acc[h] = fmaf(S.sp[h][c], v, acc[h]);
++        }
++    }
++    __syncthreads();
++#pragma unroll
++    for (int h = 0; h < G; ++h) {
++        const float l = S.srun_l[h];
++        const float inv = l > 0.0f ? 1.0f / l : 0.0f;
++        attn[(size_t) h * HD + t] = acc[h] * inv;
++    }
++}
++
++template <int G>
++bool launch_hip(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
++                const QsaShapes& s, float* attn, int64_t n_q, hipStream_t st) {
++    for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
++        const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
++        prompt_attn_hip_kernel<G><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, 0, st>>>(
++            q + q0 * s.n_head * HD, pools, ids != nullptr ? ids + q0 * cap : nullptr, steps + q0 * kStepCount,
++            (int) s.n_head_kv, (int) s.page_size, attn + q0 * s.n_head * HD, (int) cap);
++    }
++    const hipError_t e = hipGetLastError();
++    if (e != hipSuccess) {
++        std::fprintf(stderr, "qsa_prompt_attn_hip_batch: %s\n", hipGetErrorString(e));
++        std::exit(1);
++    }
++    return true;
++}
++
++}  // namespace
++
++// The Q4_0 prompt attention on RDNA1.  Returns false when the shape is not the one this kernel serves
++// (head_dim 256, a Q4_0 K and V pool, a page table and a selection), so the caller falls back.
++bool qsa_prompt_attn_hip_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
++                               int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
++    if (n_q <= 0) return true;
++    if (pools.k_q4 == nullptr || pools.v_q4 == nullptr) return false;
++    if (s.head_dim != HD || cap <= 0 || steps == nullptr || pools.page_table == nullptr) return false;
++    const int G = qsa_attn_group(s, nullptr, 0);
++    if (G == 2) return launch_hip<2>(q, pools, ids, steps, cap, s, attn, n_q, (hipStream_t) stream);
++    if (G == 8) return launch_hip<8>(q, pools, ids, steps, cap, s, attn, n_q, (hipStream_t) stream);
++    if (G == 12) return launch_hip<12>(q, pools, ids, steps, cap, s, attn, n_q, (hipStream_t) stream);
++    return false;
++}
++
++}  // namespace strata::kernels
+--- a/src/kernels/cuda/qsa_prompt_attn.cu
++++ b/src/kernels/cuda/qsa_prompt_attn.cu
+@@ -1420,6 +1420,16 @@
+         pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv &&
+         cap > 0 && steps && pools.page_table && hip_wmma_usable())
+         return launch_wmma<G>(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream);
++    // RDNA1 has no mma.sync and no cp.async, so the Q4_0 mode has no tensor-core kernel: the HIP port
++    // (qsa_prompt_attn_hip.cu) stages the K and V chunk in shared memory and scores it with scalar FMAs.
++    // It is correct but 1.5x SLOWER than the decode kernel it replaces on this card (the shuffle count in
++    // the score phase is two thirds of it), so it is opt-in: STRATA_HIP_PROMPT_ATTN=1.
++    static const bool hip_prompt_attn = [] {
++        const char* v = std::getenv("STRATA_HIP_PROMPT_ATTN");
++        return v != nullptr && v[0] == '1';
++    }();
++    if (hip_prompt_attn && pools.k_q4 != nullptr && pools.v_q4 != nullptr)
++        return qsa_prompt_attn_hip_batch(q, pools, ids, steps, cap, s, attn, n_q, (void*) stream);
+     return false;
+ #endif
+     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !steps || !pools.page_table)
+--- a/include/strata/kernels/qsa_prompt_attn.hpp
++++ b/include/strata/kernels/qsa_prompt_attn.hpp
+@@ -29,4 +29,11 @@
+ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream);
+ 
++
++/// The Q4_0 prompt attention on RDNA1 (HIP): the same computation as the CUDA kernel above, with the K and V
++/// chunk staged in shared memory and the scores computed with scalar FMAs instead of mma.sync.  Returns false
++/// when the shape is not the one it serves (head_dim 256, a Q4_0 pool), so the caller falls back.
++bool qsa_prompt_attn_hip_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
++                                int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream);
++
+ }  // namespace strata::kernels
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -358,6 +358,7 @@
+                           src/kernels/cuda/cvec.cu
+                           src/kernels/cuda/qsa_decode_attn.cu
+                           src/kernels/cuda/qsa_prompt_attn.cu
++                          src/kernels/cuda/qsa_prompt_attn_hip.cu
+                           src/kernels/cuda/fused_gdn.cu
+                           src/kernels/cuda/dequant_bf16.cu
+                           src/kernels/cuda/qsa_select.cu
