@@ -17,6 +17,13 @@
 #   gemma_mtp_reps.sh [reps] [prompt] [n_predict] [cap_w]
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
+source "$HERE/gpu_sysfs.sh"
+find_amd_gpu || { echo "no AMD GPU"; exit 1; }
+# MANDATORY: without this the model lands in host-visible memory and the
+# measurement is of the GTT path, not the card - 4x to 20x slower, and the
+# numbers look like a plausible but wrong result.
+export GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1
+export GGML_VK_VISIBLE_DEVICES="$(amd_vulkan_index)"
 REPS=${1:-3}
 PROMPT=${2:-$HOME/lin_work/arena_ctx/prompts/p2000.txt}
 NP=${3:-512}
@@ -51,6 +58,17 @@ start_server() {
 
 set_cap "$CAP_W"
 echo "== the interleaved MTP A/B: $REPS reps, $(basename "$PROMPT"), $NP tokens, ${CAP_W} W"
+
+# the model must be in VRAM, not in host-visible memory: if it is in GTT the
+# whole measurement is of the wrong path, so check it before the first arm
+start_server $PORT_A
+if [ "$(cat /sys/class/drm/card2/device/mem_info_vram_used)" -lt 4000000000 ]; then
+    echo "!! the model is not in VRAM (only $(( $(cat /sys/class/drm/card2/device/mem_info_vram_used)/1024/1024 )) MiB held) - the numbers would be the GTT path"
+    stop_servers
+    exit 1
+fi
+echo "   the model is on the card: $(( $(cat /sys/class/drm/card2/device/mem_info_vram_used)/1024/1024 )) MiB of VRAM"
+stop_servers
 
 for rep in $(seq 1 "$REPS"); do
     for arm in A B; do
