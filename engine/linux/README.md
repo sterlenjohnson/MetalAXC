@@ -89,6 +89,13 @@ done
 - **Always export `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1`** ([why](#memory-placement)).
 - **Builds:** scripts read `LLAMA_BUILD` (default `~/llama.cpp/build-vulkan`); the 35B long-context work
   uses `~/llama.cpp-ctx`.
+- **Where the fork lives.** `~/llama.cpp`, branch **`vk-rdna1`** (ten commits on upstream master, one per
+  feature, the same series as `patches/`). Its gitea remote points at `git.sterl.xyz/Sterl/llama.cpp`,
+  **which no longer exists** — the API lists `Sterl/intel-mac-llama` (this kit) and not the fork, and
+  the server refuses to create a repository from the stored token. So the fork's commits are currently
+  only in the local clone, and **`patches/` is the durable copy**: re-apply the series to a fresh
+  upstream and the tree is byte-identical to the branch. Re-create the gitea repository (or point the
+  fork's `origin` somewhere else) before the next session.
 - **Device selection comes from llama.cpp, not vulkaninfo.** `gpu_sysfs.sh` sets `GGML_VK_VISIBLE_DEVICES`
   from `llama-bench --list-devices` (ggml says `Vulkan0`, vulkaninfo `GPU1`); vulkaninfo's index silently
   benches the iGPU at ~0.5 tok/s. If a run looks slow, check the `ggml_vulkan: 0 = ...` banner.
