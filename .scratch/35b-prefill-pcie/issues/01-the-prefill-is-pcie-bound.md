@@ -59,10 +59,28 @@ So the fast rate is reachable on this box and the prefill is not getting it. The
   a 7.1 GiB host-visible allocation is well past the 1 GiB BAR, which is where the driver may stop
   treating it as device-addressable.
 
-The PCIe byte accounting (`LLAMA_PCIE_STATS=1`, in the kit's
-`moe-no-pcie-decode.patch`) answers this in one run: it counts the bytes by source, so a doubled
-or staged transfer shows up as a number that does not match the 7.1 GiB the routing implies.
-**That is the next measurement, and it needs the instrument ported onto the consolidated branch.**
+The PCIe byte accounting (`LLAMA_PCIE_STATS=1`) answers this in one run: it counts the bytes by
+source, so a doubled or staged transfer shows up as a number that does not match the routing.
+
+**Answered, 2026-10-22 (Event 37).**  The instrument is ported onto the consolidated branch and the
+three candidates above are all *wrong*:
+
+- the bytes are right: **11.6 GiB of experts per 2001-token prompt** (5.9 MiB/token), in 2964 and
+  2451 transfers of ~2 MiB each - and *less* than the 14.2 GiB the routing implies, because a
+  1024-token ubatch does not touch every one of the 256 experts of every layer.  So the copy is not
+  split badly and it is not doubled.
+- the staging fallback is not being taken (the source is the pinned `Vulkan_Host` buffer, and the
+  transfers are ~2 MiB each, which is the granularity the record's probe measured at 6.9 GB/s).
+- **the rate is the finding**: the copy callback takes 4.50 s for those 11.6 GiB, an effective
+  **2.63 GB/s**, while the GPU's own compute is 1.48 s.  The DMA is 1.76 s, so **2.74 s of the copy
+  phase is stall** - and the stall is `llama_context::sched_copy_experts`: *"without pipeline
+  parallelism the scheduler calls back before it synchronizes the backend, do it here as it did"*,
+  a full `ggml_backend_synchronize` per layer.  **The uploads and the compute are serialized.**
+
+So the lever is not the copy's shape but the *scheduling*: **upstream's pipeline-parallel copy
+path**, which the context enables only when `cparams.moe_cache_size == 0` (*"not supported by the
+MoE cache"*) - and the 35B needs the cache.  With the uploads overlapped with the compute, the
+prefill's floor is the DMA (1.76 s) against the 6.31 s it takes now: **1138 tok/s against 317**.
 
 ## The other levers, in the order they are worth trying
 
