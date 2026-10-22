@@ -1,0 +1,13 @@
+phase,call,tokens,tag,direction,bytes_total,transfers_total,kiB_per_token,transfers_per_token
+prompt,1,1024,experts (large batch),h2d,6045733120,2964,5900.9,2.89
+prompt,1,1024,graph inputs,h2d,10805248,10,10.6,0.01
+prompt,1,1024,activations,h2d,16777216,2,16.4,0.00
+prompt,1,1024,expert ids readback,d2h,27237120,26,26.6,0.03
+prompt,1,1024,other,d2h,993280,1,0.97,0.00
+prompt,2,977,experts (large batch),h2d,12423610240,5415,12147.3,5.54
+prompt,2,977,graph inputs,h2d,23128258,20,22.6,0.02
+prompt,2,977,activations,h2d,31258176,4,32.0,0.00
+prompt,2,977,expert ids readback,d2h,53200896,52,53.2,0.05
+prompt,total,2001,experts (large batch),h2d,12135442432,,6064.6,2.71
+prompt,total,2001,all h2d,h2d,12199946944,,5949.0,
+prompt,total,2001,all d2h,d2h,52428800,,0.026,
