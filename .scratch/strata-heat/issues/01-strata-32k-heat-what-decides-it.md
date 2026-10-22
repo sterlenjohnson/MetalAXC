@@ -29,9 +29,10 @@ with Strata's own `tools/strata_tokenizer.py` (32367 ids).
 
 | arm | load | prefill | decode | prefill tok/s | decode tok/s | junction peak | outcome |
 |---|---:|---:|---:|---:|---:|---:|---|
-| fixed 30 W | 20 W | 30 W | 30 W | **65.1** | — | 99 C | the decode was killed at 100 C |
+| fixed 30 W | 20 W | 30 W | 30 W | 65.1 | — | 99 C | the decode was killed at 100 C |
 | fixed 20 W | 20 W | 20 W | 20 W | 38.9 | 8.73 | **89 C** | completed |
 | SMC-following | 20 W | SMC (floor 30, ceiling 45) | SMC | — | — | 100 C | killed in 49 s |
+| **20/30/25** | 20 W | 30 W | **25 W** | **65.8** | **11.15** | **93 C** | **completed** |
 
 ## What the arms say
 
@@ -56,8 +57,14 @@ with Strata's own `tools/strata_tokenizer.py` (32367 ids).
 
 `strata_phase.sh <tag> <prompt> <load_w> <prefill_w> <decode_w> <ctx> <tokens>`
 
-The open question is the decode's cap: 25 W is the obvious candidate (the prefill's plateau is
-97-99 C at 30 W, and the decode needs the margin), and the arm is running.
+**The answer is a third phase, not a lower floor.**  The prefill's plateau is 97-99 C at 30 W and
+the watchdog is at 100 C, and the decode draws more power per token than the prefill does, so the
+two cannot share a cap.  With the decode at 25 W the whole 32k run completes: 32366 tokens
+prefilled at 65.8 tok/s (the record's 64.05), 128 tokens decoded at 11.15 tok/s, and the junction
+peaking at **93 C** — seven degrees of margin where the 30 W run had none and the watchdog killed
+it a degree over.  The decode's 11.15 against the record's 14.52 is the price of the margin.
+
+So the recipe is **20 W through the load, 30 W for the prefill, 25 W for the decode**.
 
 ## Constraints
 

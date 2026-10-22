@@ -1,0 +1,57 @@
+# Upstream watch
+
+What the upstreams have that this box can use, and what is already in the fork. Written
+2026-10-21, against upstream `llama.cpp` `c7fc50941` and `Niko1221/Strata` at engine 0.1.47.
+
+## llama.cpp
+
+Upstream was **106 commits ahead** of the pin the fork used (`2a667032d`), and the fork is now on
+top of it (branch `vk-rdna1`, ten commits, one per feature — see [`patches/README.md`](patches/README.md)).
+
+| what | commit | what it means here |
+|---|---|---|
+| **the MoE cache's SLRU** | `33d6135cb` (Evan Huus, 2026-10-19) | upstream replaced the LRU with a 50/50 probation/protected cache. This is the same structural problem the fork's expert profile was built to answer — a profile's whole ranking as the hot set leaves a layer no churn pool. **Merged**, with the profile riding on it as a refinement of *which* slot is evicted (Event 33). |
+| **the MoE down projection's per-expert-token amax** | `8baabd53b` (gg, 2026-10-21) | replaces the global amax rescaling with a per-expert-token factor (a POOL_1D max over the intermediate dimension). An accuracy change on the MoE path, and one more glue op per expert-token. **Merged**; measured inside the noise on the 35B (Event 33). |
+| **d2t placed by its set_rows use** | `eb182d85c` (Aman Gupta) | keeps a device-to-host tensor on the GPU. Relevant to the expert path in principle; nothing measured here. |
+| **the MoE router's determinism in the tests** | `7879491cf` (gg) | the router's selection is now independent of the backend's noise. **This matters for the record**: the expert-profile measurements are routing measurements, and a router that flips under numerical noise makes a hit-rate comparison a coin toss. |
+| **faster MMVQ for the low-bit types** | `2744e48d1` (Aman Gupta) | CUDA, but the *idea* is portable and is exactly the shape of the Vulkan IQ kernel's problem: "low bit types load few weight bytes per thread, a second row per block shares the q8_1 loads and adds memory parallelism". The fork's own "rows per workgroup" experiment rejected rows=8; rows=2 for the low-bit types at ncols=1 is a different thing and is the next thing to try on the Vulkan side. |
+| **grouped-experts top-k fusion** | `f2f667b02` | CUDA, MoE. Worth reading for the shape, not directly portable. |
+| the upstream Vulkan backend itself | — | **quiet**: two commits since 2026-08-01. The fork's Vulkan work (the p021 fix, the RDNA1 kernels, the FA wide loads and the GQA staging, the ported IQ int8 mat-vecs) is *ahead* of upstream, not behind it. That is a maintenance liability, not a gap: the kit's patch series is what keeps it portable. |
+
+Upstream's own guidance that this box contradicts: the MoE cache's `--moe-cache-mib` and the
+expert profile are upstream features now, so the fork's version of the cache is a *fork of an
+upstream feature*, and every upstream change to `src/llama-moe-cache.cpp` is a merge to make.
+
+## Niko1221/Strata
+
+The local tree (`~/strata-work/UnbiasedStrata-main`) is the **UnbiasedStrata** fork, pinned to
+upstream engine **0.1.39** (`6f32ec070f23ced9f50e704d854d775da52591ab`). Upstream is at engine
+**0.1.47**, so the tree is eight engine versions behind.
+
+| what | why it matters here |
+|---|---|
+| **the trellis expert kernels** (the int8 codebook staged in shared memory, the 8-lane rows) | the IQ2_S/IQ3_S path on the Vulkan side is the 35B's decode's cost, and this is the same optimisation on the other side. Portable in idea: the codebook is 4-8 KB, it belongs in shared memory, and the row staging is what makes the "two rows per block" trick work. |
+| **the gfx906 (HIP wave64) build is fixed again** | the T2's 5600M is gfx1012, but the fix is in the same HIP source list, and "gfx906 (HIP wave64) builds again" is the closest thing upstream has to a wave64 RDNA1 build. |
+| **the HIP first-window verify hang** (the PLE flag raised before the first launch of each window graph) | a first-window hang on gfx1151; the same shape of bug would bite on this card, and the fix is small. |
+| **the HIP queue priming stands aside when `GPU_MAX_HW_QUEUES` is 1 or 2** and **"open two GPU queues instead of five at start"** | the queue count is a knob this box has never touched; the upstream change says five is not always better. |
+| **the per-NUMA-node task slices in the CPU expert pool** (`--pool-cores`) | the CPU pool is what the 35B's prefill leans on when the experts are on the host, and the pool's placement is unmeasured here. |
+| **the io prefetch and the decode gate for the expert packs** | the pack path's prefetch, which the record's own "prefetch into the cache: a wash" verdict was about on the llama.cpp side. |
+| the hipBLASLt tuning tables | the tables exist for gfx1151 only; the 5600M (gfx1012) has none, and the *mechanism* (a per-arch solution table) is what a ROCm-less card would want. |
+| **Qwen3.8-Flash-Next and the "Gyro" trellis types** | the model family, not the card. |
+
+**The Strata engine is not the better engine here** — the record's A/B at the same caps is a draw
+decided by heat and by MoE placement — so the upstream Strata work matters to this box as
+*kernels and as fixes*, not as an engine to adopt.
+
+## What the upstreams do not have
+
+- **The hardware's own answers.** The junction plateau (flat against the cap), the phantom
+  blower, the SMC's dGPU step being silent in a Strata prefill, the 800 MHz clamp's source: all of
+  it is this machine, and none of it is upstream's business.
+- **A trellis kernel for the CPU that is not scalar**: upstream's x86 IQ2_S/IQ3_S path exists and
+  is 4-7x over the scalar one, but it runs at 2.6-3.6 GB/s, six to ten times below the CPU's own
+  DRAM read rate ([`iq_trellis_bench.c`](iq_trellis_bench.c)).
+- **A PCIe accounting instrument for the 35B's prefill**: the one in the kit
+  ([`patches/moe-no-pcie-decode.patch`](patches/moe-no-pcie-decode.patch), `LLAMA_PCIE_STATS=1`)
+  was written for the llama.cpp fork before the merge and does not apply on top of the current
+  series.

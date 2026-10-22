@@ -2,3 +2,4 @@ arm,load_cap_w,prefill_cap_w,decode_cap_w,prefill_tok_s,decode_tok_s,jct_peak_c,
 fixed30,20,30,30,65.1,,99,32366,497511,"the prefill finished; the decode was killed by the 100 C watchdog"
 fixed20,20,20,20,38.9,8.73,89,32366,832913,completed
 smcfollow,20,SMC,SMC,,,100,,,"killed 49 s in: the SMC's dGPU step never left 0, so the follower sat at its 45 W ceiling"
+recipe20-30-25,20,30,25,65.8,11.15,93,32366,491730,"completed: the whole 32k run, with 7 C of margin under the watchdog"
