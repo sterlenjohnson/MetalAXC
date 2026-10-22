@@ -10,7 +10,7 @@ Apply them in order to a clean checkout:
 git clone https://github.com/ggml-org/llama.cpp ~/llama.cpp
 git -C ~/llama.cpp checkout c7fc50941
 cd ~/llama.cpp
-for p in /path/to/engine/linux/patches/0*.patch /path/to/engine/linux/patches/10-*.patch; do
+for p in /path/to/engine/linux/patches/[0-9][0-9]-*.patch; do
     git apply "$p" || echo "FAILED: $p"
 done
 ```
@@ -30,6 +30,7 @@ The result is byte-identical to the branch: that is checked, not asserted (the p
 | 08 | one blocking wait per cached layer instead of three | `LLAMA_MOE_CACHE_SYNC_LEGACY` |
 | 09 | the per-slot host profiler, the plan cache, the submit divider, the fast greedy | `GGML_HOST_PROF` / `GGML_VK_PLAN_CACHE` / `GGML_VK_SUBMIT_DIV` / `LLAMA_GREEDY_FAST` |
 | 10 | the host profiler's prompt-phase report (the prefill's split against the clock) | (part of `GGML_HOST_PROF`) |
+| 11 | the rows one integer mat-vec workgroup computes | `GGML_VK_MMVQ_ROWS=N` (measured: a null on this card) |
 
 ## The two that are not applied
 
