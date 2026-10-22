@@ -46,14 +46,14 @@ so only effects above ~10% are quoted as real.
 
 ```bash
 cd engine/linux
-# llama.cpp: clone, pin, and apply the one engine patch BEFORE building (git apply fails if already applied)
+# llama.cpp: clone, pin, and apply the patch series BEFORE building (git apply fails if already applied)
 git clone https://github.com/ggml-org/llama.cpp ~/llama.cpp     # skip if it exists
-git -C ~/llama.cpp checkout 2a667032dc788c3a071d538e0b572e45a3f12731   # LLAMA_REF
-git -C ~/llama.cpp apply "$PWD/patches/p021-heads-first.patch"
-# optional, the measured ladder: kernels -> test shapes -> FA wide loads -> GQA tile staging
-for p in rdna1-decode-kernels rdna1-test-backend-ops-perf-shapes rdna1-fa-wide-loads fa-gqa-decode; do
-  git -C ~/llama.cpp apply "$PWD/patches/$p.patch"
+git -C ~/llama.cpp checkout c7fc50941   # LLAMA_REF (upstream master, 2026-10-21)
+for p in "$PWD"/patches/[0-9][0-9]-*.patch; do
+  git -C ~/llama.cpp apply "$p" || echo "FAILED: $p"
 done
+# the series is ten patches, in order, and the result is byte-identical to the branch
+# vk-rdna1 - see patches/README.md
 ./setup_fedora.sh          # deps, builds into ~/llama.cpp/build-vulkan (Vulkan), prints kernel/Mesa/devices and the amdgpu sysfs files it can see
 ./fetch_models_linux.sh    # ~24 GB into ~/models (same models as the macOS runs) + wikitext
 ./ppl_check.sh             # correctness gate: perplexity must match macOS within 1.5%
@@ -61,25 +61,31 @@ done
 ./power_cap_sweep.sh       # decode speed against the amdgpu power cap (asks for sudo; restores the cap on exit)
 ```
 
-- **Patches.** `p021-heads-first.patch` is the context-crash fix (runtime off switch
-  `GGML_VK_DISABLE_P021_MR=1`; skip it to reproduce upstream). The RDNA1 kernels are
-  [`patches/rdna1-decode-kernels.patch`](patches/rdna1-decode-kernels.patch), applied after it (test
-  shapes: `patches/rdna1-test-backend-ops-perf-shapes.patch`). On top of those come the two RDNA1 FA
-  rungs, in order: [`patches/rdna1-fa-wide-loads.patch`](patches/rdna1-fa-wide-loads.patch) (wide
-  quantized K/V loads, `row_split 1` for GQA-4, `D_split 4`; off switches
-  `GGML_VK_DISABLE_FA_WIDE`/`_RS1`/`_DS4`) and
-  [`patches/fa-gqa-decode.patch`](patches/fa-gqa-decode.patch) (each K/V tile staged once per workgroup,
-  lazy O rescale; `GGML_VK_DISABLE_FA_GQA=1` reverts it) — both measured in
-  [`LONG_CONTEXT.md`](LONG_CONTEXT.md) §5. `LLAMA_REF=<sha> ./setup_fedora.sh` pins a commit; record the
-  one you used. [`patches/host-overhead.patch`](patches/host-overhead.patch) is instrumentation only and
-  off by default: `GGML_HOST_PROF` (per-slot host wall time), `GGML_VK_PLAN_CACHE` (reuse a split's
-  fusion/flops decisions, keyed by cgraph uid), `GGML_VK_SUBMIT_DIV`, `LLAMA_GREEDY_FAST`. The 35B
-  MoE-cache experiments are separate:
-  [`patches/moe-cache-one-sync.patch`](patches/moe-cache-one-sync.patch) (kept, one blocking wait per cached
-  layer) and [`patches/moe-no-pcie-decode.patch`](patches/moe-no-pcie-decode.patch) (experimental no-upload
-  mode) — both measured in [`MOE_CACHE_REVIEW.md`](MOE_CACHE_REVIEW.md) §9. The cross-machine RPC
-  worker is a separate patch, [`patches/rpc-ipv6-dualstack.patch`](patches/rpc-ipv6-dualstack.patch)
-  (dual-stack TCP transport; [RPC worker over IPv6](#rpc-worker-over-ipv6)).
+- **Patches.** The whole of the fork's kept work is **one patch series of ten**, in
+  [`patches/`](patches/README.md), and it is the portable form of the branch `vk-rdna1` in
+  `~/llama.cpp`: the same ten commits, in the same order, and the patched tree is byte-identical to
+  the branch. The series is the p021 heads-first fix (the context-crash fix, runtime off switch
+  `GGML_VK_DISABLE_P021_MR=1`), the RDNA1 decode kernels (Q1_0 int-dot mat-vec, the lane-per-block
+  Q2_0/Q4_0 MMVQ, FA split_k; `GGML_VK_DISABLE_Q1_0_MMVQ`/`_Q2_0_MMVQ_T`/`_Q4_0_MMVQ_T`/`_FA_QSPLIT`),
+  the backend-ops perf shapes, the ported IQ2_S/IQ3_S int8 mat-vecs (`GGML_VK_DISABLE_MMVQ`), the MoE
+  cache's expert profile (`--moe-cache-profile`/`--moe-cache-profile-save`, `GGML_MOE_HOT_FRACTION`),
+  the dual-stack RPC, the FA wide loads and the GQA tile staging with the hot set capped below the
+  quota (`GGML_VK_DISABLE_FA_WIDE`/`_RS1`/`_DS4`/`_FA_GQA`), the MoE cache's one-sync
+  (`LLAMA_MOE_CACHE_SYNC_LEGACY=1` reverts it) and the host-overhead instrumentation
+  (`GGML_HOST_PROF`, `GGML_VK_PLAN_CACHE`, `GGML_VK_SUBMIT_DIV`, `LLAMA_GREEDY_FAST`; off by
+  default). The two that are *not* applied are in the same directory and say so: the rejected IQ2_XXS
+  MMVQ prototype and the no-upload mode, which carries the **PCIe byte accounting**
+  (`LLAMA_PCIE_STATS=1`) the 35B's prefill wants. `LLAMA_REF=<sha> ./setup_fedora.sh` pins a commit;
+  record the one you used.
+- **The 35B's prefill is PCIe-bound and its decode is GPU-bound** ([ORDER_OF_EVENTS](ORDER_OF_EVENTS.md)
+  Event 34): the prefill's 72% is the expert upload and its 0.1% is the CPU's own compute, so the
+  lever is the upload's rate or the expert bytes, and the ubatch lever is closed by VRAM.
+  `iq_trellis_bench.c` measures the CPU's trellis kernels on their own (the decode's bottleneck
+  *without* the cache, and a trap for anyone who calls a vec_dot without `ggml_cpu_init()`).
+- **The Strata heat profile is a script**, [`strata_phase.sh`](strata_phase.sh): a 20 W cap through the
+  load, the working floor for the prefill, and a lower one for the decode, with the junction tap and
+  the record's own 100 C watchdog. The SMC's own dGPU request is *not* a control for a Strata run
+  (its step stays at 0; see Event 35).
 - **Always export `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1`** ([why](#memory-placement)).
 - **Builds:** scripts read `LLAMA_BUILD` (default `~/llama.cpp/build-vulkan`); the 35B long-context work
   uses `~/llama.cpp-ctx`.

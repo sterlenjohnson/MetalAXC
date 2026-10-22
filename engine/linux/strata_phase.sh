@@ -27,7 +27,7 @@
 #   where the pipe stays cool and the SMC never asks).
 #
 # USAGE
-#   strata_phase.sh <tag> <prompt-tokens> [load_cap_w] [work_cap_w] [ctx] [tokens]
+#   strata_phase.sh <tag> <prompt-tokens> [load_cap_w] [work_cap_w] [decode_cap_w] [ctx] [tokens]
 #
 #   prompt-tokens is a comma-separated token id list, as the engine wants it.
 #
@@ -46,9 +46,10 @@ else
     TOKENS_LABEL="${TOKENS:0:32}..."
 fi
 LOAD_CAP=${3:-20}          # W, through the load
-WORK_CAP=${4:-30}          # W, for the prefill and the decode
-CTX=${5:-4096}
-NEW=${6:-128}
+WORK_CAP=${4:-30}          # W, for the prefill
+DEC_CAP=${5:-$WORK_CAP}    # W, for the decode (the prefill's plateau leaves no margin)
+CTX=${6:-4096}
+NEW=${7:-128}
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 STRATA=${STRATA:-$HOME/strata-work/strata-build/strata}
@@ -121,7 +122,7 @@ sp=$!
 wp=$!
 
 cool_to
-echo "== $TAG  load cap ${LOAD_CAP} W  work cap ${WORK_CAP} W  ctx $CTX  tokens $NEW  prompt $TOKENS_LABEL"
+echo "== $TAG  load cap ${LOAD_CAP} W  work cap ${WORK_CAP} W  decode cap ${DEC_CAP} W  ctx $CTX  tokens $NEW  prompt $TOKENS_LABEL"
 set_cap "$LOAD_CAP"
 
 START=$(date +%s)
@@ -136,31 +137,34 @@ START=$(date +%s)
     > "$LOG" 2>&1 &
 bp=$!
 
-# ---- the phase switch: the cap rises when the engine says the load is done
-# (the follower is started from a subshell, so it is killed by the parent at the
-# end - a subshell cannot wait for the parent's child)
-( while kill -0 $bp 2>/dev/null; do
-    if grep -aq "cache complement ready" "$LOG" 2>/dev/null; then
+# ---- the phase switch, in the parent: the cap rises when the engine says the load is done
+# (a subshell cannot wait for the parent's child, and a follower started from one dies with it)
+fp=""
+phase=load
+while kill -0 $bp 2>/dev/null; do
+    if [ "$phase" = "load" ] && grep -aq "cache complement ready" "$LOG" 2>/dev/null; then
         if [ "$SMC_FOLLOW" = "1" ]; then
             echo "   load done at $(( $(date +%s) - START ))s - the SMC follows from here"
-            python3 "$HERE/smc_cap_follow.py" --watch --floor "$WORK_CAP" --ceil 45 >> "$LOG" 2>&1 &
-            echo $! > /tmp/opencode/strata-$TAG.follower
+            python3 -u "$HERE/smc_cap_follow.py" --watch --floor "$WORK_CAP" --ceil 45 >> "$LOG" 2>&1 &
+            fp=$!
         else
             echo "   load done at $(( $(date +%s) - START ))s - the cap rises to ${WORK_CAP} W"
             set_cap "$WORK_CAP"
         fi
-        break
+        phase=prefill
+    elif [ "$phase" = "prefill" ] && grep -aq "strata generate: prefill .* tokens in .* chunks" "$LOG" 2>/dev/null; then
+        if [ "$DEC_CAP" != "$WORK_CAP" ]; then
+            echo "   prefill done at $(( $(date +%s) - START ))s - the cap drops to ${DEC_CAP} W for the decode"
+            set_cap "$DEC_CAP"
+        fi
+        phase=decode
     fi
     sleep 1
-  done ) 2>/dev/null &
-tp=$!
+done
 
 wait $bp; rc=$?
-kill $wp 2>/dev/null; kill $sp 2>/dev/null; kill $tp 2>/dev/null
-if [ -f /tmp/opencode/strata-$TAG.follower ]; then
-    kill "$(cat /tmp/opencode/strata-$TAG.follower)" 2>/dev/null
-    rm -f /tmp/opencode/strata-$TAG.follower
-fi
+kill $wp 2>/dev/null; kill $sp 2>/dev/null
+[ -n "$fp" ] && kill "$fp" 2>/dev/null
 pkill -f "smc_cap_follow.py" 2>/dev/null
 wait 2>/dev/null
 
