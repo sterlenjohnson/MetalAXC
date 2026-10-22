@@ -32,6 +32,7 @@ The result is byte-identical to the branch: that is checked, not asserted (the p
 | 10 | the host profiler's prompt-phase report (the prefill's split against the clock) | (part of `GGML_HOST_PROF`) |
 | 11 | the rows one integer mat-vec workgroup computes | `GGML_VK_MMVQ_ROWS=N` (measured: a null on this card) |
 | 12 | the PCIe traffic accounting, by source | `LLAMA_PCIE_STATS=1` (off by default) |
+| 13 | the pipeline-parallel path is a dead end on this VRAM budget | (a measurement, no flag) |
 
 ## The two that are not applied
 

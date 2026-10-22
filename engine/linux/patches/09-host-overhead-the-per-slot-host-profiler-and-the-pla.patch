@@ -1,7 +1,7 @@
 From 755ae983fcac59d22f4109ad0daf2ed992380916 Mon Sep 17 00:00:00 2001
 From: Sterlen <sterlenjohnson6@gmail.com>
 Date: Wed, 21 Oct 2026 22:36:23 -0500
-Subject: [PATCH 09/12] host-overhead: the per-slot host profiler and the plan
+Subject: [PATCH 09/13] host-overhead: the per-slot host profiler and the plan
  cache, back in the tree
 
 The kit's patch (e39907ea) was never in a branch: GGML_HOST_PROF (per-slot

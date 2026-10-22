@@ -1,7 +1,7 @@
 From 32add35c6443f216f151340141b96e0a9e45018d Mon Sep 17 00:00:00 2001
 From: Sterlen <sterlenjohnson6@gmail.com>
 Date: Wed, 21 Oct 2026 22:38:16 -0500
-Subject: [PATCH 04/12] vulkan: the IQ2_S/IQ3_S int8 mat-vec kernels, ported
+Subject: [PATCH 04/13] vulkan: the IQ2_S/IQ3_S int8 mat-vec kernels, ported
 
 The trellis types had no integer mat-vec, so the 35B's expert matmuls ran
 at a third to a half of the int8 rate.  This adds the q8_1 dot product for

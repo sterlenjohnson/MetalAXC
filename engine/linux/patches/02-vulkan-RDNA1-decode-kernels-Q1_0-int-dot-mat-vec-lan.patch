@@ -1,7 +1,7 @@
 From c5894bcabf4354a722f657947e5465b0d929cfd7 Mon Sep 17 00:00:00 2001
 From: Sterlen <sterlenjohnson6@gmail.com>
 Date: Fri, 16 Oct 2026 19:36:35 -0500
-Subject: [PATCH 02/12] vulkan: RDNA1 decode kernels: Q1_0 int-dot mat-vec,
+Subject: [PATCH 02/13] vulkan: RDNA1 decode kernels: Q1_0 int-dot mat-vec,
  lane-per-block Q2_0/Q4_0 MMVQ, FA split_k for quantized KV
 
 - Q1_0: new integer-dot mat-vec (mul_mat_vecq_q1_0.comp) against a bit-plane-ordered

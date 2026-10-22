@@ -1,7 +1,7 @@
 From 42914dc7fe9ffd1eece63406d7d65bb906277861 Mon Sep 17 00:00:00 2001
 From: Sterlen <sterlenjohnson6@gmail.com>
 Date: Fri, 16 Oct 2026 19:36:35 -0500
-Subject: [PATCH 03/12] tests: RDNA1 decode mat-vec and FA decode perf shapes
+Subject: [PATCH 03/13] tests: RDNA1 decode mat-vec and FA decode perf shapes
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_016g4XaUjLxNNtG3FVfA3tsE

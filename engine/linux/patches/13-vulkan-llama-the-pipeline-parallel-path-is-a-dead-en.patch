@@ -1,0 +1,92 @@
+From d51927a2f28498571a053f9525817beae5e3e044 Mon Sep 17 00:00:00 2001
+From: Sterlen <sterlenjohnson6@gmail.com>
+Date: Thu, 22 Oct 2026 10:30:54 -0500
+Subject: [PATCH 13/13] vulkan, llama: the pipeline-parallel path is a dead end
+ on this VRAM budget
+
+The prefill's 4.42 s is the per-layer ggml_backend_synchronize in
+llama_context::sched_copy_experts (the moe_cb_sync hook: 4422 ms over 156
+calls, 28 ms each; the copies themselves issue in 7 ms).  The sync is
+required because the copies reuse the compute buffer: with the buffer reused
+across layers, the upload of layer N+1 would overwrite layer N's experts
+while the compute still reads them.
+
+The candidate fix is upstream's pipeline-parallel copy path, which replaces
+the per-layer full sync with a GPU-side event wait.  It is gated on
+model.n_devices() > 1 (we have one), !has_tensor_overrides() (we have
+overrides from --n-cpu-moe) and cparams.moe_cache_size == 0 (we need the
+cache).  Forcing it on allocates 29.8 GiB of compute buffer against 8 GiB of
+VRAM and the OOM killer takes the process - the path is not applicable to
+this box.
+
+So the lever for the prefill is not the scheduling: it is the placement
+sweep (--n-cpu-moe 21 or 15, 30-45 % decode and fewer layers to copy) and
+the IQ2_XXS requant (1.39x fewer bytes), which is now available as a
+published UD-IQ2_XXS build.
+
+The moe_cb_sync / moe_cb_ids / moe_cb_issue profiler slots are kept (they
+split the moe_copy_cb phase for future diagnosis).
+
+Co-Authored-By: opencode <opencode@local>
+---
+ ggml/include/ggml-hp.h | 1 +
+ ggml/src/ggml.c        | 2 +-
+ src/llama-context.cpp  | 3 +++
+ 3 files changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/include/ggml-hp.h b/ggml/include/ggml-hp.h
+index 3db04618f..b3da1fb6c 100644
+--- a/ggml/include/ggml-hp.h
++++ b/ggml/include/ggml-hp.h
+@@ -16,6 +16,7 @@ enum {
+     GGML_HP_VK_FENCE, GGML_HP_LOGITS, GGML_HP_CPU_COMPUTE, GGML_HP_SAMPLE, GGML_HP_SCHED_PREV_SYNC,
+     GGML_HP_MOE_IDS, GGML_HP_VK_BUILD, GGML_HP_VK_GET, GGML_HP_VK_SET, GGML_HP_LLAMA_SYNC, GGML_HP_SPLITS,
+     GGML_HP_VK_SUBMIT, GGML_HP_POOL_WAKE, GGML_HP_SUBMIT_AFTER,
++    GGML_HP_MOE_CB_SYNC, GGML_HP_MOE_CB_IDS, GGML_HP_MOE_CB_ISSUE,
+ };
+ #define GGML_HP(slot) ggml_hp_scope ggml_hp_scope_##slot(slot)
+ #endif
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 421b29fe6..0f8dbf552 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -592,7 +592,7 @@ static const char * ggml_hp_names[GGML_HP_SLOTS] = {
+     "decode", "process_ubatch", "build+alloc", "set_inputs", "graph_compute", "sched_copy_input", "moe_copy_cb",
+     "moe_plan", "vk_graph_compute", "vk_synchronize", "vk_fence_wait", "logits_extract", "cpu_graph_compute",
+     "sample", "sched_prev_sync", "moe_ids_get+sync", "vk_build_graph", "vk_tensor_get_async", "vk_tensor_set_async",
+-    "llama_synchronize", "sched_compute_splits", "vk_flops_per_node", "vk_fusion_chain", "vk_submit_after", "slot24", "slot25", "slot26",
++    "llama_synchronize", "sched_compute_splits", "vk_flops_per_node", "vk_fusion_chain", "vk_submit_after", "moe_cb_sync", "moe_cb_ids", "moe_cb_issue",
+     "slot27", "slot28", "slot29", "slot30", "slot31"
+ };
+ 
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 75e7df261..dddd5a2b4 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2903,6 +2903,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+ 
+     // without pipeline parallelism the scheduler calls back before it synchronizes the backend, do it here as it did
+     if (!lctx->cparams.pipeline_parallel) {
++        GGML_HP(GGML_HP_MOE_CB_SYNC);
+         ggml_backend_synchronize(backend);
+     }
+ 
+@@ -2918,6 +2919,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+     const int pcie_prev = ggml_backend_pcie_set_tag(GGML_PCIE_EXPERT_LARGE);
+ 
+     if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
++        GGML_HP(GGML_HP_MOE_CB_IDS);
+         st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
+         ggml_backend_pcie_set_tag(GGML_PCIE_IDS);
+         ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
+@@ -2937,6 +2939,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+     }
+ 
+     // group consecutive experts and copy them together
++    GGML_HP(GGML_HP_MOE_CB_ISSUE);
+     for (int64_t first = 0; first < n_expert; ) {
+         if (!st.used[first]) {
+             first++;
+-- 
+2.55.0
+
