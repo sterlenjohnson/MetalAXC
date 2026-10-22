@@ -1,0 +1,166 @@
+From c8859e9330cd9f4d4cc87099246c36c9eefadccf Mon Sep 17 00:00:00 2001
+From: Sterlen <sterlenjohnson6@gmail.com>
+Date: Fri, 16 Oct 2026 14:11:57 -0500
+Subject: [PATCH 01/10] vulkan: p021 heads-first dispatch order
+ (GGML_VK_DISABLE_P021_MR to revert)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  |  2 ++
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |  7 +++++
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 30 ++++++++++++++++---
+ .../vulkan-shaders/mul_mat_vec_p021.comp      | 20 +++++++++++--
+ 4 files changed, 52 insertions(+), 7 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index fdce443a1..f3574903a 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -39,6 +39,8 @@ struct vk_mat_vec_p021_push_constants {
+     uint32_t b_offset;
+     uint32_t d_offset;
+     uint32_t fusion_flags;
++    // 0 = upstream grid {1, rows, channels}; 1 = heads-first grid {1, channels, rows}
++    uint32_t swap_yz;
+ };
+ 
+ struct vk_mat_vec_nc_push_constants {
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 00d20e843..f6110923a 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1009,6 +1009,13 @@ struct vk_device_struct {
+     bool disable_host_visible_vidmem;
+     bool allow_sysmem_fallback;
+     bool disable_graph_optimize;
++    // T2/RDNA1 decode-attention fix: run the non-FA p021 score product with the
++    // channel/head dimension fastest-varying instead of the row (key) dimension.
++    // Upstream dispatches {1, rows, channels}; consecutive workgroups then read
++    // 256 B each with a stride of nchannels*ncols*2 bytes (~4 KB here), sweeping
++    // the cache once per head. With channels fastest-varying the same reads are
++    // contiguous. Set GGML_VK_DISABLE_P021_MR to restore the upstream order.
++    bool disable_p021_mr;
+ 
+     std::unique_ptr<vk_memory_logger> memory_logger;
+ 
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index e603cbcb1..a6a93ab65 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4030,6 +4030,9 @@ vk_device ggml_vk_get_device(size_t idx) {
+         const char* GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM = getenv("GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM");
+         device->disable_host_visible_vidmem = GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM != nullptr;
+ 
++        const char* GGML_VK_DISABLE_P021_MR = getenv("GGML_VK_DISABLE_P021_MR");
++        device->disable_p021_mr = GGML_VK_DISABLE_P021_MR != nullptr;
++
+         const char* GGML_VK_ALLOW_SYSMEM_FALLBACK = getenv("GGML_VK_ALLOW_SYSMEM_FALLBACK");
+         device->allow_sysmem_fallback = GGML_VK_ALLOW_SYSMEM_FALLBACK != nullptr;
+ 
+@@ -7009,9 +7012,18 @@ static void ggml_vk_mul_mat_vec_p021_f16_f32(ggml_backend_vk_context * ctx, vk_c
+ 
+     // compute
+ 
++    // Heads-first dispatch. Upstream launches {1, rows, channels}, so consecutive
++    // workgroups differ in the row (key/position) index; each reads BLOCK_SIZE*2
++    // bytes with a stride of nchannels*ncols*2 bytes and the L2 is swept once per
++    // head. Making the channel dimension fastest-varying turns those reads into
++    // contiguous ones. This is pure re-indexing (identical arithmetic), it only
++    // changes which workgroup visits what first. GGML_VK_DISABLE_P021_MR restores
++    // the upstream order for A/B.
++    const bool heads_first = !ctx->device->disable_p021_mr;
++
+     vk_mat_vec_p021_push_constants pc = {
+         (uint32_t)ne00, (uint32_t)ne01, (uint32_t)ne02, (uint32_t)ne12,
+-        0, 0, fusion_flags
++        0, 0, fusion_flags, heads_first ? 1u : 0u
+     };
+ 
+     init_pushconst_tensor_offsets(ctx, pc, src0, src1, nullptr, nullptr, cgraph->nodes[node_idx + ctx->num_additional_fused_ops]);
+@@ -7022,6 +7034,10 @@ static void ggml_vk_mul_mat_vec_p021_f16_f32(ggml_backend_vk_context * ctx, vk_c
+         workgroups_z /= gqa_ratio;
+     }
+ 
++    const std::array<uint32_t, 3> grid = heads_first
++        ? std::array<uint32_t, 3>{ 1, workgroups_z, (uint32_t)ne01 }
++        : std::array<uint32_t, 3>{ 1, (uint32_t)ne01, workgroups_z };
++
+     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+         {
+             d_Qx,
+@@ -7029,7 +7045,7 @@ static void ggml_vk_mul_mat_vec_p021_f16_f32(ggml_backend_vk_context * ctx, vk_c
+             d_D,
+             d_F0,
+             d_F1,
+-        }, pc, { 1, (uint32_t)ne01, workgroups_z });
++        }, pc, grid);
+ }
+ 
+ static void ggml_vk_mul_mat_vec_nc_f16_f32(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+@@ -7334,8 +7350,14 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
+         src1->nb[1] <= src1->nb[3] &&
+         src0->ne[3] == 1 &&
+         src1->ne[3] == 1 &&
+-        src0->ne[1] <= ctx->device->properties.limits.maxComputeWorkGroupCount[1] &&
+-        src1->ne[2] <= ctx->device->properties.limits.maxComputeWorkGroupCount[2]) {
++        // The workgroup grid axes depend on the dispatch order used by
++        // ggml_vk_mul_mat_vec_p021_f16_f32 (upstream {1, rows, channels} vs
++        // heads-first {1, channels, rows}), so the limit checks swap with it.
++        (ctx->device->disable_p021_mr
++            ? (src0->ne[1] <= ctx->device->properties.limits.maxComputeWorkGroupCount[1] &&
++               src1->ne[2] <= ctx->device->properties.limits.maxComputeWorkGroupCount[2])
++            : (src0->ne[2] <= ctx->device->properties.limits.maxComputeWorkGroupCount[1] &&
++               src0->ne[1] <= ctx->device->properties.limits.maxComputeWorkGroupCount[2]))) {
+         ggml_vk_mul_mat_vec_p021_f16_f32(ctx, subctx, cgraph, node_idx);
+     } else if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && !ggml_is_contiguous(src0) && !ggml_is_transposed(src1) && dst->ne[1] == 1 &&
+                !ggml_is_permuted(src0) && !ggml_is_permuted(src1) &&
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_p021.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_p021.comp
+index 32628c6e9..9ff27d2b4 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_p021.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_p021.comp
+@@ -25,6 +25,7 @@ layout (push_constant) uniform parameter
+     uint b_offset;
+     uint d_offset;
+     uint fusion_flags;
++    uint swap_yz;
+ } p;
+ 
+ #if !USE_SUBGROUP_ADD
+@@ -33,7 +34,20 @@ shared FLOAT_TYPE tmp[8][BLOCK_SIZE];
+ 
+ void main() {
+     const uint tid = gl_LocalInvocationID.x;
+-    const uint row_x = gl_GlobalInvocationID.y;
++
++    // Upstream dispatches workgroups as {1, rows, channels}, so consecutive workgroups
++    // differ in row_x and each reads BLOCK_SIZE*2 bytes a whole channel stride apart ->
++    // the cache is swept once per head and decode collapses with context depth.
++    // With swap_yz the grid is {1, channels, rows} and consecutive workgroups read
++    // contiguous memory instead. Same work per workgroup, different visit order.
++    uint row_x, cid;
++    if (p.swap_yz != 0) {
++        row_x = gl_GlobalInvocationID.z;
++        cid   = gl_GlobalInvocationID.y;
++    } else {
++        row_x = gl_GlobalInvocationID.y;
++        cid   = gl_GlobalInvocationID.z;
++    }
+ 
+     uint channel, channel_x;
+ 
+@@ -42,10 +56,10 @@ void main() {
+     // rows in the B matrix are [channel, channel+gqa_ratio).
+     // When gpa_ratio is 1, each invocation does one row.
+     if (gqa_ratio > 1) {
+-        channel_x = gl_GlobalInvocationID.z;
++        channel_x = cid;
+         channel = channel_x * gqa_ratio;
+     } else {
+-        channel = gl_GlobalInvocationID.z;
++        channel = cid;
+         channel_x = channel / (p.nchannels_y / p.nchannels_x);;
+     }
+ 
+-- 
+2.55.0
+

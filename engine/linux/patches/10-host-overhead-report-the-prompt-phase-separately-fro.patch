@@ -1,0 +1,89 @@
+From ce042f67d5423877fea65fbe08d9a0915811d737 Mon Sep 17 00:00:00 2001
+From: Sterlen <sterlenjohnson6@gmail.com>
+Date: Wed, 21 Oct 2026 22:34:39 -0500
+Subject: [PATCH 10/10] host-overhead: report the prompt phase separately from
+ the decode
+
+The profiler was only active for single-token batches, so the prompt phase
+was invisible.  It now runs over the whole session and prints a phase
+report when a multi-token batch ends, with the counters restarting there,
+so the prefill's split (the GPU's time against the host's) is measurable.
+
+Co-Authored-By: opencode <opencode@local>
+---
+ ggml/include/ggml.h   |  1 +
+ ggml/src/ggml.c       | 19 +++++++++++++++++++
+ src/llama-context.cpp |  8 +++++++-
+ 3 files changed, 27 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index fffa9e142..eea571820 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -750,6 +750,7 @@ extern "C" {
+     GGML_API int64_t ggml_hp_now(void);
+     GGML_API void    ggml_hp_add(int slot, int64_t t0_ns);
+     GGML_API void    ggml_hp_report(void);
++    GGML_API void    ggml_hp_report_phase(const char * label);
+     GGML_API int64_t ggml_cycles(void);
+     GGML_API int64_t ggml_cycles_per_ms(void);
+ 
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 8133f8dd8..421b29fe6 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -641,6 +641,25 @@ void ggml_hp_report(void) {
+     }
+ }
+ 
++void ggml_hp_report_phase(const char * label) {
++    if (!ggml_hp_on() || ggml_hp_n[0] == 0) {
++        return;
++    }
++    const double nt = (double) ggml_hp_n[0];
++    fprintf(stderr, "ggml_hp: %s (n=%.0f batches), inclusive ms and calls/batch\n", label, nt);
++    for (int i = 0; i < GGML_HP_SLOTS; i++) {
++        if (ggml_hp_n[i] == 0) {
++            continue;
++        }
++        fprintf(stderr, "ggml_hp: %-22s %8.3f ms/batch  %7.1f calls/batch\n", ggml_hp_names[i], ggml_hp_ns[i]/1e6/nt, ggml_hp_n[i]/nt);
++    }
++    // the next phase starts from zero
++    for (int i = 0; i < GGML_HP_SLOTS; i++) {
++        ggml_hp_ns[i] = 0;
++        ggml_hp_n[i]  = 0;
++    }
++}
++
+ int64_t ggml_cycles(void) {
+     return clock();
+ }
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 58bf91d93..f5bc1e9fc 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1846,7 +1846,9 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
+ }
+ 
+ int llama_context::decode(const llama_batch_ext & batch_inp) {
+-    ggml_hp_active(batch_inp.tokens.size() == 1);
++    // the profiler covers the prompt phase as well as the decode: a phase report
++    // is printed when a multi-token batch ends, and the counters restart there
++    ggml_hp_active(true);
+     GGML_HP(GGML_HP_DECODE);
+     if (!memory) {
+         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
+@@ -2246,6 +2248,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     // wait for the computation to finish (automatically done when obtaining the model output)
+     //synchronize();
+ 
++    if (batch_inp.tokens.size() > 1) {
++        ggml_hp_report_phase("prompt phase");
++    }
++
+     return 0;
+ }
+ 
+-- 
+2.55.0
+

@@ -1,0 +1,631 @@
+From 755ae983fcac59d22f4109ad0daf2ed992380916 Mon Sep 17 00:00:00 2001
+From: Sterlen <sterlenjohnson6@gmail.com>
+Date: Wed, 21 Oct 2026 22:36:23 -0500
+Subject: [PATCH 09/10] host-overhead: the per-slot host profiler and the plan
+ cache, back in the tree
+
+The kit's patch (e39907ea) was never in a branch: GGML_HOST_PROF (per-slot
+host wall time), GGML_VK_PLAN_CACHE, GGML_VK_SUBMIT_DIV and
+LLAMA_GREEDY_FAST are instrumentation only, off by default, and they are
+what separates the GPU's time from the host's on a run whose wall clock
+does not add up.
+
+Co-Authored-By: opencode <opencode@local>
+---
+ common/sampling.cpp                      | 90 +++++++++++++++++++++++-
+ ggml/include/ggml-hp.h                   | 21 ++++++
+ ggml/include/ggml.h                      |  7 ++
+ ggml/src/ggml-backend.cpp                |  6 ++
+ ggml/src/ggml-cpu/ggml-cpu.cpp           |  2 +
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h | 17 +++++
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp     | 69 ++++++++++++++++--
+ ggml/src/ggml.c                          | 58 +++++++++++++++
+ src/llama-context.cpp                    | 14 +++-
+ src/llama-moe-cache.cpp                  | 15 ++--
+ 10 files changed, 289 insertions(+), 10 deletions(-)
+ create mode 100644 ggml/include/ggml-hp.h
+
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 564fa9c4d..02ad2d10b 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -1,3 +1,4 @@
++#include "ggml-hp.h"
+ #include "sampling.h"
+ 
+ #include "common.h"
+@@ -125,6 +126,13 @@ struct common_sampler {
+     // for rejection sampling; independent of the draft, or the target distribution is not preserved
+     std::mt19937 rng;
+ 
++    // LLAMA_GREEDY_FAST=1: the chain is equivalent to an argmax over the logits (greedy, no penalties, no grammar,
++    // only non-positive logit biases), so common_sampler_sample takes the argmax directly instead of building a
++    // llama_token_data per vocab entry and running top-k/top-p/min-p/temperature on it
++    bool greedy_fast = false;
++    // tokens with a (negative) logit bias: the fast path defers to the chain if the argmax is one of them
++    std::vector<llama_token> biased;
++
+     void reset() {
+         prev.clear();
+ 
+@@ -431,6 +439,57 @@ struct common_sampler * common_sampler_init(
+         params.backend_sampling = false;
+     }
+ 
++    std::vector<llama_token> gsmpl_biased;
++    bool greedy_fast = false;
++    {
++        const char * e = getenv("LLAMA_GREEDY_FAST");
++        const bool env_on = e && atoi(e) != 0;
++        bool eligible = env_on && params.mirostat == 0 && !grmr && !rbudget && params.n_probs == 0 && !params.backend_sampling &&
++            !params.samplers.empty() &&
++            ((params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f) ||
++             (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1));
++        for (const auto & cnstr : params.samplers) {
++            switch (cnstr) {
++                case COMMON_SAMPLER_TYPE_PENALTIES:
++                    eligible = eligible && (params.penalty_last_n == 0 ||
++                        (params.penalty_repeat == 1.0f && params.penalty_freq == 0.0f && params.penalty_present == 0.0f));
++                    break;
++                case COMMON_SAMPLER_TYPE_DRY:
++                    eligible = eligible && (params.dry_multiplier == 0.0f || params.dry_base < 1.0f || params.dry_penalty_last_n == 0);
++                    break;
++                case COMMON_SAMPLER_TYPE_XTC:
++                    eligible = eligible && params.xtc_probability <= 0.0f;
++                    break;
++                case COMMON_SAMPLER_TYPE_TYPICAL_P:
++                    eligible = eligible && params.typ_p >= 1.0f;
++                    break;
++                case COMMON_SAMPLER_TYPE_INFILL:
++                case COMMON_SAMPLER_TYPE_ADAPTIVE_P:
++                    eligible = false;
++                    break;
++                default:
++                    break;
++            }
++        }
++        std::vector<llama_token> biased;
++        {
++            for (const auto & b : params.logit_bias) {
++                eligible = eligible && b.bias <= 0.0f;
++                biased.push_back(b.token);
++            }
++            int32_t n_suppress = 0;
++            const llama_token * suppress = llama_vocab_get_suppress_tokens(vocab, &n_suppress);
++            for (int32_t i = 0; i < n_suppress; ++i) {
++                biased.push_back(suppress[i]);
++            }
++        }
++        greedy_fast = eligible;
++        if (greedy_fast) {
++            LOG_INF("%s: LLAMA_GREEDY_FAST: sampling is an argmax over the logits\n", __func__);
++        }
++        gsmpl_biased = std::move(biased);
++    }
++
+     auto * result = new common_sampler {
+         /* .params  = */ params,
+         /* .grmr    = */ grmr,
+@@ -441,6 +500,8 @@ struct common_sampler * common_sampler_init(
+         /* .cur_p   = */ {},
+         // mix it, the chain and the draft are seeded from this one too
+         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
++        /* .greedy_fast = */ greedy_fast,
++        /* .biased  = */ std::move(gsmpl_biased),
+     };
+ 
+     return result;
+@@ -604,7 +665,11 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
+ }
+ 
+ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
+-    llama_synchronize(ctx);
++    {
++        GGML_HP(GGML_HP_LLAMA_SYNC);
++        llama_synchronize(ctx);
++    }
++    GGML_HP(GGML_HP_SAMPLE);
+ 
+     // start measuring sampling time after the llama_context synchronization in order to not measure any ongoing async operations
+     const auto tm = gsmpl->tm();
+@@ -616,6 +681,29 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+     auto & chain = gsmpl->chain;
+     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+ 
++    if (gsmpl->greedy_fast && llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
++        llama_get_sampled_probs_ith(ctx, idx) == nullptr && llama_get_sampled_logits_ith(ctx, idx) == nullptr) {
++        const float * logits = llama_get_logits_ith(ctx, idx);
++        GGML_ASSERT(logits != nullptr);
++        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
++
++        // the first index of the maximum, like the greedy sampler on the candidates in token order
++        int best = 0;
++        float best_logit = logits[0];
++        for (int i = 1; i < n_vocab; ++i) {
++            if (logits[i] > best_logit) {
++                best_logit = logits[i];
++                best = i;
++            }
++        }
++        if (std::find(gsmpl->biased.begin(), gsmpl->biased.end(), best) == gsmpl->biased.end()) {
++            // keep the candidates of the last sample consistent with the chain's result: the single token
++            gsmpl->cur.assign(1, llama_token_data{ best, best_logit, 1.0f });
++            cur_p = { gsmpl->cur.data(), 1, 0, true };
++            return best;
++        }
++    }
++
+     gsmpl->set_logits(ctx, idx);
+ 
+     // Check if a backend sampler has already sampled a token in which case we
+diff --git a/ggml/include/ggml-hp.h b/ggml/include/ggml-hp.h
+new file mode 100644
+index 000000000..3db04618f
+--- /dev/null
++++ b/ggml/include/ggml-hp.h
+@@ -0,0 +1,21 @@
++#pragma once
++// RAII scope for the host-overhead profiler (GGML_HOST_PROF=1), see ggml_hp_* in ggml.h
++#include "ggml.h"
++#ifdef __cplusplus
++struct ggml_hp_scope {
++    int     slot;
++    int64_t t0;
++    explicit ggml_hp_scope(int s) : slot(s), t0(ggml_hp_now()) {}
++    ~ggml_hp_scope() { ggml_hp_add(slot, t0); }
++    ggml_hp_scope(const ggml_hp_scope &) = delete;
++    ggml_hp_scope & operator=(const ggml_hp_scope &) = delete;
++};
++enum {
++    GGML_HP_DECODE = 0, GGML_HP_PROCESS_UBATCH, GGML_HP_BUILD, GGML_HP_SET_INPUTS, GGML_HP_GRAPH_COMPUTE,
++    GGML_HP_SCHED_COPY_INPUT, GGML_HP_MOE_CB, GGML_HP_MOE_PLAN, GGML_HP_VK_GRAPH_COMPUTE, GGML_HP_VK_SYNC,
++    GGML_HP_VK_FENCE, GGML_HP_LOGITS, GGML_HP_CPU_COMPUTE, GGML_HP_SAMPLE, GGML_HP_SCHED_PREV_SYNC,
++    GGML_HP_MOE_IDS, GGML_HP_VK_BUILD, GGML_HP_VK_GET, GGML_HP_VK_SET, GGML_HP_LLAMA_SYNC, GGML_HP_SPLITS,
++    GGML_HP_VK_SUBMIT, GGML_HP_POOL_WAKE, GGML_HP_SUBMIT_AFTER,
++};
++#define GGML_HP(slot) ggml_hp_scope ggml_hp_scope_##slot(slot)
++#endif
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 3c2e6734b..fffa9e142 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -743,6 +743,13 @@ extern "C" {
+     GGML_API void    ggml_time_init(void); // call this once at the beginning of the program
+     GGML_API int64_t ggml_time_ms(void);
+     GGML_API int64_t ggml_time_us(void);
++
++    // host-overhead profiler (GGML_HOST_PROF=1): per-slot accumulated wall time, reported by ggml_hp_report
++    GGML_API bool    ggml_hp_on(void);
++    GGML_API void    ggml_hp_active(bool active);
++    GGML_API int64_t ggml_hp_now(void);
++    GGML_API void    ggml_hp_add(int slot, int64_t t0_ns);
++    GGML_API void    ggml_hp_report(void);
+     GGML_API int64_t ggml_cycles(void);
+     GGML_API int64_t ggml_cycles_per_ms(void);
+ 
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 0f521bccb..c58424d62 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "ggml-backend.h"
+ #include "ggml-backend-impl.h"
++#include "ggml-hp.h"
+ #include "ggml-alloc.h"
+ #include "ggml-impl.h"
+ 
+@@ -403,6 +404,7 @@ size_t ggml_backend_get_max_size(ggml_backend_t backend) {
+ }
+ 
+ void ggml_backend_tensor_set_async(ggml_backend_t backend, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
++    GGML_HP(GGML_HP_VK_SET);
+     GGML_ASSERT(backend);
+     GGML_ASSERT(tensor);
+     GGML_ASSERT(tensor->data != NULL && "tensor not allocated");
+@@ -417,6 +419,7 @@ void ggml_backend_tensor_set_async(ggml_backend_t backend, struct ggml_tensor *
+ }
+ 
+ void ggml_backend_tensor_get_async(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
++    GGML_HP(GGML_HP_VK_GET);
+     GGML_ASSERT(backend);
+     GGML_ASSERT(tensor);
+     GGML_ASSERT(tensor->data != NULL && "tensor not allocated");
+@@ -1821,6 +1824,7 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
+ }
+ 
+ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
++    GGML_HP(GGML_HP_SCHED_COPY_INPUT);
+     const int split_backend_id = split->backend_id;
+     ggml_backend_t split_backend = sched->backends[split_backend_id];
+     ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
+@@ -1877,6 +1881,7 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+ 
+ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
+     GGML_ASSERT(sched);
++    GGML_HP(GGML_HP_SPLITS);
+     struct ggml_backend_sched_split * splits = sched->splits;
+ 
+     int prev_backend_id = -1;
+@@ -1889,6 +1894,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         // ensure the previous split's async work has completed before we start
+         // this split, the allocator may have reused buffer regions across splits
+         if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
++            GGML_HP(GGML_HP_SCHED_PREV_SYNC);
+             if (sched->events[prev_backend_id][sched->cur_copy] != NULL) {
+                 ggml_backend_event_synchronize(sched->events[prev_backend_id][sched->cur_copy]);
+             } else {
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index 81ff5d79f..fc13007ae 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -1,5 +1,6 @@
+ #include "ggml-backend.h"
+ #include "ggml-backend-impl.h"
++#include "ggml-hp.h"
+ #include "ggml-cpu.h"
+ #include "repack.h"
+ #include "traits.h"
+@@ -168,6 +169,7 @@ static enum ggml_status ggml_backend_cpu_graph_plan_compute(ggml_backend_t backe
+ }
+ 
+ static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
++    GGML_HP(GGML_HP_CPU_COMPUTE);
+     struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
+ 
+     struct ggml_cplan cplan = ggml_graph_plan(cgraph, cpu_ctx->n_threads, cpu_ctx->threadpool);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index b703133d3..6a101d9e1 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1308,6 +1308,23 @@ struct ggml_backend_vk_context {
+     vk_command_pool compute_cmd_pool;
+     vk_command_pool transfer_cmd_pool;
+ 
++    // GGML_VK_PLAN_CACHE: per-node fusion decisions and flops of a scheduler split, keyed by cgraph->uid.
++    // A uid names one split of one scheduled graph, so while the graph is reused (every decoded token) the
++    // decisions are the same as the ones that were computed for the first token.
++    struct vk_node_plan {
++        bool valid {};
++        int32_t n_extra {};
++        int32_t write_mask {};
++        topk_moe_mode topk_mode {};
++        rms_norm_mode rms_mode {};
++        bool topk_scale {};
++        bool topk_qsa {};
++        bool hc_post_gate {};
++        const char * fusion_string {};
++        uint64_t flops {};
++    };
++    std::unordered_map<uint64_t, std::vector<vk_node_plan>> node_plans;
++
+     // number of additional consecutive nodes that are being fused with the
+     // node currently being processed
+     int num_additional_fused_ops {};
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index f29d0e663..1f5f4cbc1 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1,3 +1,4 @@
++#include "ggml-hp.h"
+ #include "ggml-vulkan-common.h"
+ 
+ static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
+@@ -337,6 +338,7 @@ static VkDeviceSize ggml_vk_get_max_buffer_range(const ggml_backend_vk_context *
+ }
+ 
+ void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
++    GGML_HP(GGML_HP_VK_FENCE);
+     // Use waitForFences while most of the graph executes. Hopefully the CPU can sleep
+     // during this wait.
+     if (ctx->almost_ready_fence_pending) {
+@@ -13727,6 +13729,7 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
+ }
+ 
+ static void ggml_backend_vk_synchronize(ggml_backend_t backend) {
++    GGML_HP(GGML_HP_VK_SYNC);
+     VK_LOG_DEBUG("ggml_backend_vk_synchronize()");
+     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+ 
+@@ -14477,6 +14480,7 @@ static int32_t find_first_set(uint32_t x) {
+ }
+ 
+ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
++    GGML_HP(GGML_HP_VK_GRAPH_COMPUTE);
+     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
+     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+ 
+@@ -14572,7 +14576,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+             flops_cap = 2'000'000'000ULL * ctx->device->shader_core_count;
+         }
+     }
+-    uint64_t flops_per_submit = std::min(flops_cap, ctx->last_total_flops / 40u);
++    // GGML_VK_SUBMIT_DIV: a graph is submitted in about this many batches (default 40); 0 disables the flop-based flush
++    static const uint32_t submit_div = [] { const char * e = getenv("GGML_VK_SUBMIT_DIV"); return e ? (uint32_t) std::stoul(e) : 40u; }();
++    uint64_t flops_per_submit = submit_div == 0 ? 0 : std::min(flops_cap, ctx->last_total_flops / submit_div);
+ 
+     auto const submit_after = [&](int start, int end) {
+         if (ctx->device->serialize_submissions) {
+@@ -14604,13 +14610,29 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         submit_count++;
+     };
+ 
++    // GGML_VK_PLAN_CACHE: 0 off (default), 1 reuse the fusion decisions of the previous run of this split, 2 also recompute and check them
++    static const int plan_mode = [] { const char * e = getenv("GGML_VK_PLAN_CACHE"); return e ? atoi(e) : 0; }();
++    std::vector<ggml_backend_vk_context::vk_node_plan> * plan_vec = nullptr;
++    if (plan_mode != 0 && cgraph->uid != 0 && !ctx->device->disable_fusion) {
++        if (ctx->node_plans.size() >= 512) {
++            ctx->node_plans.clear();
++        }
++        plan_vec = &ctx->node_plans[cgraph->uid];
++        if ((int) plan_vec->size() != cgraph->n_nodes) {
++            plan_vec->assign(cgraph->n_nodes, {});
++        }
++    }
++
+     for (int i = 0; i < cgraph->n_nodes; i++) {
+         if (first_node_in_batch) {
+             submit_node_idx = i;
+         }
++        ggml_backend_vk_context::vk_node_plan * plan = plan_vec ? &(*plan_vec)[i] : nullptr;
++        const bool plan_have = plan && plan->valid;
+ 
+         {
+-            auto node_flops = ggml_vk_get_node_flops(cgraph->nodes[i]);
++            GGML_HP(GGML_HP_VK_SUBMIT);
++            const uint64_t node_flops = plan_have ? plan->flops : ggml_vk_get_node_flops(cgraph->nodes[i]);
+             total_flops += node_flops;
+ 
+             // Flush the current batch before recording a node that would push it over the flop threshold
+@@ -14627,6 +14649,18 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+             batch_flops += node_flops;
+         }
+ 
++        const char *fusion_string {};
++        const bool plan_use = plan_have && plan_mode == 1;
++        if (plan_use) {
++            ctx->num_additional_fused_ops = plan->n_extra;
++            ctx->fused_ops_write_mask = plan->write_mask;
++            ctx->fused_topk_moe_mode = plan->topk_mode;
++            ctx->fused_topk_moe_scale = plan->topk_scale;
++            ctx->fused_topk_qsa = plan->topk_qsa;
++            ctx->fused_hc_post_gate = plan->hc_post_gate;
++            ctx->fused_rms_norm_mode = plan->rms_mode;
++            fusion_string = plan->fusion_string;
++        } else {
+         // op_srcs_fused_elementwise indicates whether an op's srcs all contribute to
+         // the fused result in an elementwise-way. This affects whether the memory for
+         // the src is allowed to overlap the memory for the destination.
+@@ -14638,8 +14672,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         ctx->fused_topk_qsa = false;
+         ctx->fused_hc_post_gate = false;
+         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
+-        const char *fusion_string {};
+         if (!ctx->device->disable_fusion) {
++            GGML_HP(GGML_HP_POOL_WAKE);
+             uint32_t num_adds = ggml_vk_fuse_multi_add(ctx, cgraph, i);
+             if (num_adds) {
+                 ctx->num_additional_fused_ops = num_adds - 1;
+@@ -14884,6 +14918,28 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+             }
+         }
+ 
++        if (plan && !ctx->device->disable_fusion) {
++            if (plan_have) {
++                GGML_ASSERT(plan->n_extra == ctx->num_additional_fused_ops && plan->write_mask == ctx->fused_ops_write_mask &&
++                            plan->topk_mode == ctx->fused_topk_moe_mode && plan->topk_scale == ctx->fused_topk_moe_scale &&
++                            plan->topk_qsa == ctx->fused_topk_qsa && plan->hc_post_gate == ctx->fused_hc_post_gate &&
++                            plan->rms_mode == ctx->fused_rms_norm_mode && plan->fusion_string == fusion_string &&
++                            "GGML_VK_PLAN_CACHE=2: the cached fusion decision differs from the computed one");
++            } else {
++                plan->n_extra = ctx->num_additional_fused_ops;
++                plan->write_mask = ctx->fused_ops_write_mask;
++                plan->topk_mode = ctx->fused_topk_moe_mode;
++                plan->topk_scale = ctx->fused_topk_moe_scale;
++                plan->topk_qsa = ctx->fused_topk_qsa;
++                plan->hc_post_gate = ctx->fused_hc_post_gate;
++                plan->rms_mode = ctx->fused_rms_norm_mode;
++                plan->fusion_string = fusion_string;
++                plan->flops = ggml_vk_get_node_flops(cgraph->nodes[i]);
++                plan->valid = true;
++            }
++        }
++        } // !plan_use
++
+         // Signal the almost_ready fence when the graph is mostly complete (< 20% remaining)
+         bool almost_ready = (cgraph->n_nodes - i) < cgraph->n_nodes / 5;
+         bool submit = (submitted_nodes >= ctx->device->max_nodes_per_submit) ||
+@@ -14891,7 +14947,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                       (i + ctx->num_additional_fused_ops >= last_node) ||
+                       (almost_ready && !ctx->almost_ready_fence_pending);
+ 
+-        bool enqueued = ggml_vk_build_graph(ctx, cgraph, i, cgraph->nodes[submit_node_idx], submit_node_idx, i + ctx->num_additional_fused_ops >= last_node, almost_ready, submit);
++        bool enqueued;
++        {
++            GGML_HP(GGML_HP_VK_BUILD);
++            enqueued = ggml_vk_build_graph(ctx, cgraph, i, cgraph->nodes[submit_node_idx], submit_node_idx, i + ctx->num_additional_fused_ops >= last_node, almost_ready, submit);
++        }
+ 
+         if (vk_perf_logger_enabled && enqueued) {
+             compute_ctx = ggml_vk_get_compute_ctx(ctx);
+@@ -14919,6 +14979,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         }
+ 
+         if (submit && enqueued) {
++            GGML_HP(GGML_HP_SUBMIT_AFTER);
+             submit_after(submit_node_idx, i + (int)ctx->num_additional_fused_ops);
+         }
+         i += ctx->num_additional_fused_ops;
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 004970db0..8133f8dd8 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -583,6 +583,64 @@ int64_t ggml_time_us(void) {
+ }
+ #endif
+ 
++#define GGML_HP_SLOTS 32
++static int  ggml_hp_enabled = -1;
++static bool ggml_hp_act = false;
++static int64_t ggml_hp_ns[GGML_HP_SLOTS];
++static int64_t ggml_hp_n[GGML_HP_SLOTS];
++static const char * ggml_hp_names[GGML_HP_SLOTS] = {
++    "decode", "process_ubatch", "build+alloc", "set_inputs", "graph_compute", "sched_copy_input", "moe_copy_cb",
++    "moe_plan", "vk_graph_compute", "vk_synchronize", "vk_fence_wait", "logits_extract", "cpu_graph_compute",
++    "sample", "sched_prev_sync", "moe_ids_get+sync", "vk_build_graph", "vk_tensor_get_async", "vk_tensor_set_async",
++    "llama_synchronize", "sched_compute_splits", "vk_flops_per_node", "vk_fusion_chain", "vk_submit_after", "slot24", "slot25", "slot26",
++    "slot27", "slot28", "slot29", "slot30", "slot31"
++};
++
++bool ggml_hp_on(void) {
++    if (ggml_hp_enabled < 0) {
++        const char * e = getenv("GGML_HOST_PROF");
++        ggml_hp_enabled = (e && atoi(e) != 0) ? 1 : 0;
++    }
++    return ggml_hp_enabled == 1;
++}
++
++void ggml_hp_active(bool active) {
++    ggml_hp_act = active;
++}
++
++int64_t ggml_hp_now(void) {
++    if (!ggml_hp_act || !ggml_hp_on()) {
++        return -1;
++    }
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (int64_t) ts.tv_sec*1000000000LL + ts.tv_nsec;
++}
++
++void ggml_hp_add(int slot, int64_t t0_ns) {
++    if (t0_ns < 0) {
++        return;
++    }
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    ggml_hp_ns[slot] += (int64_t) ts.tv_sec*1000000000LL + ts.tv_nsec - t0_ns;
++    ggml_hp_n[slot]++;
++}
++
++void ggml_hp_report(void) {
++    if (!ggml_hp_on() || ggml_hp_n[0] == 0) {
++        return;
++    }
++    const double nt = (double) ggml_hp_n[0];
++    fprintf(stderr, "ggml_hp: per decoded token (n=%.0f), inclusive ms and calls/token\n", nt);
++    for (int i = 0; i < GGML_HP_SLOTS; i++) {
++        if (ggml_hp_n[i] == 0) {
++            continue;
++        }
++        fprintf(stderr, "ggml_hp: %-22s %8.3f ms/tok  %7.1f calls/tok\n", ggml_hp_names[i], ggml_hp_ns[i]/1e6/nt, ggml_hp_n[i]/nt);
++    }
++}
++
+ int64_t ggml_cycles(void) {
+     return clock();
+ }
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index ccd349daf..58bf91d93 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1,3 +1,4 @@
++#include "ggml-hp.h"
+ #include "llama-context.h"
+ 
+ #include "ggml.h"
+@@ -585,6 +586,7 @@ llama_context::llama_context(
+ }
+ 
+ llama_context::~llama_context() {
++    ggml_hp_report();
+     // wait for any pending asynchronous copies into the output buffers before they are freed
+     synchronize();
+ 
+@@ -1523,6 +1525,7 @@ bool llama_context::set_adapter_cvec(
+ }
+ 
+ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
++    GGML_HP(GGML_HP_PROCESS_UBATCH);
+     if (mctx && !mctx->apply()) {
+         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
+         ret = GGML_STATUS_FAILED;
+@@ -1548,6 +1551,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+ 
+         n_reused++;
+     } else {
++        GGML_HP(GGML_HP_BUILD);
+         gf_res_prev_active = nullptr;
+         res->reset();
+ 
+@@ -1580,12 +1584,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         //const auto t_start_us = ggml_time_us();
+ 
+         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
++        GGML_HP(GGML_HP_SET_INPUTS);
+         res->set_inputs(&ubatch);
+ 
+         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+     }
+ 
+-    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
++    ggml_status status;
++    {
++        GGML_HP(GGML_HP_GRAPH_COMPUTE);
++        status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
++    }
+     if (status != GGML_STATUS_SUCCESS) {
+         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+         ret = status;
+@@ -1837,6 +1846,8 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
+ }
+ 
+ int llama_context::decode(const llama_batch_ext & batch_inp) {
++    ggml_hp_active(batch_inp.tokens.size() == 1);
++    GGML_HP(GGML_HP_DECODE);
+     if (!memory) {
+         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
+         return encode(batch_inp);
+@@ -2778,6 +2789,7 @@ ggml_status llama_context::graph_compute(
+ }
+ 
+ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
++    GGML_HP(GGML_HP_MOE_CB);
+     auto * lctx = static_cast<llama_context *>(user_data);
+ 
+     // the slot maps of the MoE cache
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 5f836664f..dc28a2f90 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -1,3 +1,4 @@
++#include "ggml-hp.h"
+ #include "llama-moe-cache.h"
+ 
+ #include "llama-impl.h"
+@@ -927,12 +928,18 @@ struct llama_moe_cache::impl {
+             ids.resize(n_ids);
+             ids_data = ids.data();
+         }
+-        ggml_backend_tensor_get_async(backend, sel, ids_data, 0, ggml_nbytes(sel));
+-        ggml_backend_synchronize(backend);
++        {
++            GGML_HP(GGML_HP_MOE_IDS);
++            ggml_backend_tensor_get_async(backend, sel, ids_data, 0, ggml_nbytes(sel));
++            ggml_backend_synchronize(backend);
++        }
+ 
+         size_t n_hit = 0;
+-        if (!g.slru.plan(il, ids_data, n_ids, fills, n_hit)) {
+-            GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
++        {
++            GGML_HP(GGML_HP_MOE_PLAN);
++            if (!g.slru.plan(il, ids_data, n_ids, fills, n_hit)) {
++                GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
++            }
+         }
+         // profile capture: count distinct selected experts for this layer
+         if (il >= 0 && il < n_layers && expert_counts.size() == (size_t)n_layers * n_expert) {
+-- 
+2.55.0
+

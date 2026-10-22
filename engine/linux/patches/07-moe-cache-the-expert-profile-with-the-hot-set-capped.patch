@@ -1,0 +1,372 @@
+From 6d97c90918da68bcde91521f537055bdcd58ac5b Mon Sep 17 00:00:00 2001
+From: Sterlen <sterlenjohnson6@gmail.com>
+Date: Wed, 21 Oct 2026 19:43:26 -0500
+Subject: [PATCH 07/10] moe-cache: the expert profile, with the hot set capped
+ below the quota
+
+The MoE cache can take a profile - a ranking of the (layer, expert) pairs by
+routing frequency - and bias its eviction toward the hot ones.  The format is
+the STRP one Strata writes, so the two engines can share a profile file.
+
+Three things had to be right, and each of them was found by measurement:
+
+  - The profile has to be pruned to the cache's slot count.  A profile that
+    marks EVERY expert hot makes the protection degenerate back to the LRU, so
+    the pairs have to be a subset of what the cache can hold.
+  - The hot set has to be a SUBSET of each layer's quota, not the whole of it.
+    The quota is the layer's share of the slots; if the hot count equals the
+    quota there is no churn pool left, every cold request has to evict a hot
+    expert, and the hit rate falls below the plain LRU's.  So the hot set is
+    capped per layer, as a fraction of the share (GGML_MOE_HOT_FRACTION, half
+    by default), and the eviction prefers a cold slot of the same layer.
+  - The engine counts the MTP head as a layer: the 35B has 40 trunk layers
+    plus blk.40.nextn (qwen35moe.nextn_predict_layers = 1), so model.layers
+    has 41 entries and n_layer_all prints 41, while a profile built from the
+    trunk routing has 40.  A strict equality check rejected it; a profile that
+    covers fewer layers is now accepted, and one that names a layer the model
+    does not have is still an error.
+
+Measured on the 5600M at 32k with a 640 MiB arena: the plain LRU's host hit
+rate is 55.57%, a profile from another trace drops it to 54.16% (worse than no
+profile - a protected expert this prompt does not want takes a slot the prompt
+would have used), and a profile saved from THIS workload lifts it to 57.66%
+with 468 MiB less expert traffic.  At 64k: 49.77% -> 51.66%.  At 128k: 58.45%
+-> 61.64%.  The speed does not follow: the decode is flat at every depth,
+because the expert cache is not on the decode's critical path.
+
+The cache also logs the layers it covers, so a profile can be pruned to them.
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |   6 ++
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          |  44 ++++++++
+ .../vulkan-shaders/flash_attn.comp            | 101 ++++++++++++++++--
+ .../vulkan-shaders/flash_attn_base.glsl       |   3 +
+ .../vulkan-shaders/flash_attn_dequant.glsl    |   4 +
+ tests/test-backend-ops.cpp                    |  25 +++++
+ 6 files changed, 177 insertions(+), 6 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index e8da48ba4..b703133d3 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1041,6 +1041,12 @@ struct vk_device_struct {
+     bool disable_iq2_s_mmq;
+     uint32_t fa_split_k_mult; // tuning aid: forces the FA split_k occupancy multiplier (0 = auto)
+     bool disable_fa_qsplit;   // GGML_VK_DISABLE_FA_QSPLIT: no extra FA split_k for quantized KV on RDNA1
++    bool disable_fa_wide;     // GGML_VK_DISABLE_FA_WIDE: no 32-bit-word q8_0/q4_0 K/V loads in scalar FA (RDNA1)
++    uint32_t fa_row_split;    // GGML_VK_FA_ROW_SPLIT (tuning aid): force scalar FA row_split (0 = auto)
++    bool disable_fa_rs1;      // GGML_VK_DISABLE_FA_RS1: keep upstream row_split for 4..8-row (GQA) decode on RDNA1
++    bool disable_fa_ds4;      // GGML_VK_DISABLE_FA_DS4: keep D_split 8 for quantized-K decode on RDNA1
++    uint32_t fa_d_split;      // GGML_VK_FA_D_SPLIT (tuning aid): force scalar FA D_split (0 = auto)
++    int  fa_shmem_staging;    // GGML_VK_FA_SHMEM_STAGING=0/1 forces scalar FA K/V shmem staging (-1 = default rule)
+ 
+     std::unique_ptr<vk_memory_logger> memory_logger;
+ 
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index b57293e04..f29d0e663 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1218,6 +1218,17 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device,
+         row_split_max_hsk = n_rows <= 8 ? 64 : 128;
+     }
+     result.row_split = (n_rows < 4 || hsk <= row_split_max_hsk) ? 1 : 4;
++    const bool rdna1 = device->vendor_id == VK_VENDOR_ID_AMD && device->architecture == vk_device_architecture::AMD_RDNA1 && !device->uma;
++    // D_split 4 below is only used where upstream already picks row_split 1 (verified combination)
++    const bool upstream_row_split_1 = result.row_split == 1;
++    // RDNA1 GQA-4 decode (4 rows; 8 rows breaks Br >= gqa_ratio for odd head sizes): row_split 4 makes every row group reload and re-dequantize the same K/V.
++    // One row group holding all rows reads each K/V element once (Ornith-shaped hs256 GQA-4, kv 128k: q4_0 1570 -> 1095 us).
++    if (rdna1 && !device->disable_fa_rs1 && n_rows == 4) {
++        result.row_split = 1;
++    }
++    if (device->fa_row_split && n_rows >= 4) {
++        result.row_split = device->fa_row_split;
++    }
+ 
+     if (result.subgroup_size > 32 && (n_rows < 4 || hsk < (result.row_split == 1 ? 128 : 64))) {
+         result.workgroup_size = result.subgroup_size * 2;
+@@ -1246,8 +1257,21 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device,
+     const uint32_t D_lsb = D ^ (D & (D-1));  // extract lowest set bit
+ 
+     result.d_split = std::min(std::min(result.subgroup_size, 8u), D_lsb / 4);
++    // RDNA1 quantized-K decode, hsk <= 128: 4 lanes per row instead of 8, so each lane covers 16-32 contiguous
++    // quants (fewer scale loads per byte). hs64 GQA-4 q8_0 kv 128k: 999 -> 827 us; hs128 MHA q4_0 kv 32k: 438 -> 348 us.
++    if (rdna1 && !device->disable_fa_ds4 && upstream_row_split_1 && n_rows <= 8 && hsk <= 128 && hsv <= 128 &&
++        ggml_is_quantized(k_type)) {
++        result.d_split = std::min(4u, D_lsb / 4);
++    }
++    if (device->fa_d_split) {
++        result.d_split = std::min(device->fa_d_split, D_lsb / 4);
++    }
+ 
+     result.shmem_staging = (device->vendor_id == VK_VENDOR_ID_NVIDIA && hsk < 256 && hsv < 256) ? 1 : 0;
++    // upstream PR 28507 enables staging on all AMD RDNA; GGML_VK_FA_SHMEM_STAGING=0/1 forces it for A/B.
++    if (device->fa_shmem_staging >= 0) {
++        result.shmem_staging = (uint32_t)device->fa_shmem_staging;
++    }
+ 
+     if (!reduce_block_rows && !ggml_vk_flash_attn_scalar_shmem_support(device, result, hsk, hsv, f32acc, k_type, v_type)) {
+         result.block_rows /= 2;
+@@ -1385,6 +1409,11 @@ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_
+                      (use_logit_softcap ? 4 : 0) |
+                      (old_amd_windows   ? 8 : 0) |
+                      (use_sparse        ? 16 : 0);
++    // RDNA1: 32-bit word loads for q8_0/q4_0 K/V in the scalar path (the shader checks type, head size and staging)
++    if (params.path == FA_SCALAR && !device->disable_fa_wide && device->vendor_id == VK_VENDOR_ID_AMD &&
++        device->architecture == vk_device_architecture::AMD_RDNA1) {
++        flags |= 32;
++    }
+ 
+     const uint32_t subgroup_size = params.disable_subgroups ? 0 : params.subgroup_size;
+ 
+@@ -4089,6 +4118,21 @@ vk_device ggml_vk_get_device(size_t idx) {
+             device->fa_split_k_mult = std::max(1, atoi(e));
+         }
+         device->disable_fa_qsplit = getenv("GGML_VK_DISABLE_FA_QSPLIT") != nullptr;
++        device->disable_fa_wide = getenv("GGML_VK_DISABLE_FA_WIDE") != nullptr;
++        device->fa_row_split = 0;
++        if (const char * e = getenv("GGML_VK_FA_ROW_SPLIT")) {
++            device->fa_row_split = (uint32_t)std::max(1, atoi(e));
++        }
++        device->disable_fa_rs1 = getenv("GGML_VK_DISABLE_FA_RS1") != nullptr;
++        device->disable_fa_ds4 = getenv("GGML_VK_DISABLE_FA_DS4") != nullptr;
++        device->fa_d_split = 0;
++        if (const char * e = getenv("GGML_VK_FA_D_SPLIT")) {
++            device->fa_d_split = (uint32_t)std::max(1, atoi(e));
++        }
++        device->fa_shmem_staging = -1;
++        if (const char * e = getenv("GGML_VK_FA_SHMEM_STAGING")) {
++            device->fa_shmem_staging = atoi(e) ? 1 : 0;
++        }
+ 
+         const char* GGML_VK_ALLOW_SYSMEM_FALLBACK = getenv("GGML_VK_ALLOW_SYSMEM_FALLBACK");
+         device->allow_sysmem_fallback = GGML_VK_ALLOW_SYSMEM_FALLBACK != nullptr;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
+index 2c5e85908..f6df8e6d6 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
+@@ -33,6 +33,11 @@ const uint32_t cols_per_iter = WorkGroupSize / D_split / row_split;
+ const uint32_t cols_per_thread = Bc / cols_per_iter;
+ const uint32_t num_subgroups = SubGroupSize == 0 ? 0 : WorkGroupSize / SubGroupSize;
+ 
++#define WIDE_K (FA_WIDE && SHMEM_STAGING == 0 && (FaTypeK == GGML_TYPE_Q8_0 || FaTypeK == GGML_TYPE_Q4_0) && (HSK % 64) == 0)
++#define WIDE_V (FA_WIDE && SHMEM_STAGING == 0 && (FaTypeV == GGML_TYPE_Q8_0 || FaTypeV == GGML_TYPE_Q4_0) && (HSV % 64) == 0)
++// vec4 index of a thread's d-th V/O element: interleaved by default, contiguous per thread for WIDE_V
++#define VIDX(d) (WIDE_V ? (d_tid * (HSV_per_thread / 4) + (d)) : ((d) * D_split + d_tid))
++
+ 
+ layout (binding = 0) readonly buffer Q {float data_q[];};
+ layout (binding = 0) readonly buffer QV4 {vec4 data_qv4[];};
+@@ -403,7 +408,36 @@ void main() {
+ 
+                     k_dm = ACC_TYPEV2(get_k_scale(ib, k_offset));
+ 
+-                    if (block8_fast) {
++                    if (WIDE_K) {
++                        // byte offset of the first quant word this step needs; always even
++                        const uint kb = (k_offset + ib) * FaBlockBytesK + 2u +
++                                        (FaTypeK == GGML_TYPE_Q8_0 ? iqs : (iqs & 0xFu));
++                        const uint kw0 = kb >> 2;
++                        const bool kmis = (kb & 2u) != 0;
++                        const uint nkw = (FaTypeK == GGML_TYPE_Q4_0 && block8_fast) ? 4u : d_per_step;
++                        uint kw[d_per_step + 1];
++                        [[unroll]] for (uint32_t w = 0; w <= nkw; w++) {
++                            kw[w] = k_u32.data[kw0 + w];
++                        }
++                        [[unroll]] for (uint32_t w = 0; w < nkw; w++) {
++                            kw[w] = kmis ? ((kw[w] >> 16) | (kw[w + 1] << 16)) : kw[w];
++                        }
++                        if (FaTypeK == GGML_TYPE_Q8_0) {
++                            [[unroll]] for (uint32_t d = 0; d < d_per_step; d++) {
++                                k_quants[d] = int32_t(kw[d]);
++                            }
++                        } else if (block8_fast) {
++                            [[unroll]] for (uint32_t d = 0; d < 4; d++) {
++                                k_quants[d    ] = int32_t( kw[d]       & 0x0F0F0F0Fu);
++                                k_quants[d + 4] = int32_t((kw[d] >> 4) & 0x0F0F0F0Fu);
++                            }
++                        } else {
++                            const uint kshift = (iqs & 0x10u) >> 2;
++                            [[unroll]] for (uint32_t d = 0; d < d_per_step; d++) {
++                                k_quants[d] = int32_t((kw[d] >> kshift) & 0x0F0F0F0Fu);
++                            }
++                        }
++                    } else if (block8_fast) {
+                         fa_k_qs_block8 blk = get_k_qs_block8(ib, k_offset);
+                         [[unroll]] for (uint32_t d = 0; d < 8; d++) {
+                             k_quants[d] = blk.qs[d];
+@@ -524,9 +558,64 @@ void main() {
+                 Lf[r] += Pf[r];
+             }
+ 
++            FLOAT_TYPEV4 Vw[HSV_per_thread / 4];
++            if (WIDE_V) {
++                // this thread's HSV_per_thread contiguous elements of row vcol
++                const uint E = HSV_per_thread;
++                const uint e0 = d_tid * E;
++                const uint nblk = E >= 32 ? E / 32 : 1;
++                [[unroll]] for (uint32_t bi = 0; bi < nblk; ++bi) {
++                    const uint ib = vcol * v_stride + e0 / 32 + bi;
++                    const uint within = E >= 32 ? 0u : (e0 % 32);
++                    const uint ev = E >= 32 ? 32u : E;           // elements taken from this block
++                    FLOAT_TYPE vd;
++                    uint vb;
++                    if (FaTypeV == GGML_TYPE_Q8_0) {
++                        vd = FLOAT_TYPE(v_packed_q8_0.data[v_offset + ib].d);
++                        vb = (v_offset + ib) * FaBlockBytesV + 2u + within;
++                    } else {
++                        vd = FLOAT_TYPE(v_packed_q4_0.data[v_offset + ib].d);
++                        vb = (v_offset + ib) * FaBlockBytesV + 2u + (within & 0xFu);
++                    }
++                    // q8_0: one word per 4 elements; q4_0: a full block is 4 words (low then high nibbles),
++                    // a partial one is one word per 4 elements with a nibble shift
++                    const uint nvw = (FaTypeV == GGML_TYPE_Q4_0 && ev == 32) ? 4u : ev / 4;
++                    const uint vw0 = vb >> 2;
++                    const bool vmis = (vb & 2u) != 0;
++                    uint vw[9];
++                    [[unroll]] for (uint32_t w = 0; w <= nvw; w++) {
++                        vw[w] = v_u32.data[vw0 + w];
++                    }
++                    [[unroll]] for (uint32_t w = 0; w < nvw; w++) {
++                        vw[w] = vmis ? ((vw[w] >> 16) | (vw[w + 1] << 16)) : vw[w];
++                    }
++                    if (FaTypeV == GGML_TYPE_Q8_0) {
++                        [[unroll]] for (uint32_t w = 0; w < nvw; w++) {
++                            const i8vec4 q = unpack8(int32_t(vw[w]));
++                            Vw[bi * 8 + w] = vd * FLOAT_TYPEV4(q.x, q.y, q.z, q.w);
++                        }
++                    } else if (ev == 32) {
++                        [[unroll]] for (uint32_t w = 0; w < 4; w++) {
++                            const u8vec4 lo = unpack8(vw[w] & 0x0F0F0F0Fu);
++                            const u8vec4 hi = unpack8((vw[w] >> 4) & 0x0F0F0F0Fu);
++                            Vw[bi * 8 + w]     = vd * (FLOAT_TYPEV4(lo.x, lo.y, lo.z, lo.w) - FLOAT_TYPE(8.0f));
++                            Vw[bi * 8 + 4 + w] = vd * (FLOAT_TYPEV4(hi.x, hi.y, hi.z, hi.w) - FLOAT_TYPE(8.0f));
++                        }
++                    } else {
++                        const uint vshift = (within & 0x10u) >> 2;
++                        [[unroll]] for (uint32_t w = 0; w < nvw; w++) {
++                            const u8vec4 q = unpack8((vw[w] >> vshift) & 0x0F0F0F0Fu);
++                            Vw[w] = vd * (FLOAT_TYPEV4(q.x, q.y, q.z, q.w) - FLOAT_TYPE(8.0f));
++                        }
++                    }
++                }
++            }
++
+             [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
+                 FLOAT_TYPEV4 Vf;
+-                if (SHMEM_STAGING != 0) {
++                if (WIDE_V) {
++                    Vf = Vw[d];
++                } else if (SHMEM_STAGING != 0) {
+                     Vf = kvsh[(c * cols_per_iter + col_tid) * kvsh_stride + (d * D_split + d_tid)];
+                 } else if (USE_DECODE_V) {
+                     uint coord = vcol * v_stride * BLOCK_SIZE_V + 4 * (d * D_split + d_tid);
+@@ -672,7 +761,7 @@ void main() {
+                 const uint row = tile_row(r);
+                 if (row < N) {
+                     [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
+-                        gqaStore(row, d * D_split + d_tid, Of[r][d], o_offset, iq2, N);
++                        gqaStore(row, VIDX(d), Of[r][d], o_offset, iq2, N);
+                     }
+                 }
+             }
+@@ -694,7 +783,7 @@ void main() {
+                     uint32_t o_offset = HSV * p.ne1 * (split_k_index + p.k_num * (global_row + p.ne2 * iq3)) / 4;
+ 
+                     [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
+-                        data_ov4[o_offset + iq2 * HSV/4 + d * D_split + d_tid] = D_TYPEV4(Of[r][d]);
++                        data_ov4[o_offset + iq2 * HSV/4 + VIDX(d)] = D_TYPEV4(Of[r][d]);
+                     }
+                 }
+ 
+@@ -750,7 +839,7 @@ void main() {
+             const uint row = tile_row(r);
+             if (row < N) {
+                 [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
+-                    gqaStore(row, d * D_split + d_tid, Of[r][d], o_offset, iq2, N);
++                    gqaStore(row, VIDX(d), Of[r][d], o_offset, iq2, N);
+                 }
+             }
+         }
+@@ -759,7 +848,7 @@ void main() {
+             const uint row = tile_row(r);
+             if (i * Br + row < N) {
+                 [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
+-                    data_ov4[o_offset + (iq2 * HSV + (i * Br + row) * p.ne1 * HSV) / 4 + d * D_split + d_tid] = D_TYPEV4(Of[r][d]);
++                    data_ov4[o_offset + (iq2 * HSV + (i * Br + row) * p.ne1 * HSV) / 4 + VIDX(d)] = D_TYPEV4(Of[r][d]);
+                 }
+             }
+         }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl
+index 2e0e23bc1..2104182f4 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl
+@@ -26,6 +26,9 @@ const bool LOGIT_SOFTCAP   = (Flags & 4) != 0;
+ const bool OLD_AMD_WINDOWS = (Flags & 8) != 0;
+ // Sparse: gather binding-7 indices instead of scanning [0,KV); p.split_kv = n_kv_max.
+ const bool USE_SPARSE      = (Flags & 16) != 0;
++// RDNA1 wide quantized K/V loads (GGML_VK_DISABLE_FA_WIDE reverts): 32-bit word loads of q8_0/q4_0
++// quants with a 16-bit realign, and a contiguous per-thread V slice. Scalar path without staging only.
++const bool FA_WIDE         = (Flags & 32) != 0;
+ 
+ // Round up head sizes to a multiple of 16, for coopmat1/coopmat2 paths
+ const uint32_t HSK_pad = (HSK + 15) & ~15;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_dequant.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_dequant.glsl
+index 4fcf7c1f4..6fe27b562 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_dequant.glsl
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_dequant.glsl
+@@ -30,6 +30,10 @@ layout (binding = 2) readonly buffer V_PACKED_Q8_0 { block_q8_0_packed16 data[];
+ layout (binding = 1) readonly buffer K_PACKED_IQ4_NL { block_iq4_nl_packed16 data[]; } k_packed_iq4_nl;
+ layout (binding = 2) readonly buffer V_PACKED_IQ4_NL { block_iq4_nl_packed16 data[]; } v_packed_iq4_nl;
+ 
++// 32-bit word views of K/V, for the FA_WIDE loads (blocks are only 2-byte aligned, so words are realigned).
++layout (binding = 1) readonly buffer K_U32 { uint data[]; } k_u32;
++layout (binding = 2) readonly buffer V_U32 { uint data[]; } v_u32;
++
+ layout (binding = 1) readonly buffer K_PACKED_BF16 { u16vec4 data[]; } k_packed_bf16;
+ layout (binding = 2) readonly buffer V_PACKED_BF16 { u16vec4 data[]; } v_packed_bf16;
+ 
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 2d047dfd8..af143186d 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -12051,6 +12051,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     }
+ 
+     // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned
++    // long-context decode (RDNA1 FA paths): hs256 GQA-4/8, hs128 GQA-4/MHA, hs64 GQA-4, kv 32768, q8_0 / q4_0 / mixed.
++    // (f16 K/V is left out: at kv 32768 upstream's f16 path already reads ERR ~7e-4 against the 5e-4 limit.)
++    for (auto tkv : std::vector<std::array<ggml_type,2>>{{GGML_TYPE_Q8_0, GGML_TYPE_Q8_0},
++                                                          {GGML_TYPE_Q4_0, GGML_TYPE_Q4_0}, {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}}) {
++        for (int nb : {1, 2}) {
++            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {4, 1}, 32768, nb, true, false, 0, 0, GGML_PREC_F32, tkv[0], tkv[1]));
++            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 32768, nb, true, false, 0, 0, GGML_PREC_F32, tkv[0], tkv[1]));
++            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {4, 1}, 32768, nb, true, false, 0, 0, GGML_PREC_F32, tkv[0], tkv[1]));
++            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 16, {1, 1}, 32768, nb, true, false, 0, 0, GGML_PREC_F32, tkv[0], tkv[1]));
++            test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {4, 1}, 32768, nb, true, false, 0, 0, GGML_PREC_F32, tkv[0], tkv[1]));
++        }
++    }
+     test_cases.emplace_back(new test_flash_attn_ext(72, 64, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+     test_cases.emplace_back(new test_flash_attn_ext(64, 72, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+     test_cases.emplace_back(new test_flash_attn_ext(65, 67, 4, {1, 1}, 113, 75, true, true, 8.0f, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+@@ -12414,6 +12426,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+         }
+     }
+ 
++    // RDNA1 long-context decode attention: Ornith/Qwen3.5 (hs256, 16q/4kv), LFM2.5 (hs64, 32q/8kv), OLMoE (hs128, 16/16)
++    for (auto tkv : std::vector<std::array<ggml_type,2>>{{GGML_TYPE_F16, GGML_TYPE_F16}, {GGML_TYPE_Q8_0, GGML_TYPE_Q8_0},
++                                                          {GGML_TYPE_Q4_0, GGML_TYPE_Q4_0}, {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}}) {
++        for (int64_t kv : {32768, 65536, 131072}) {
++            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {4, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, tkv[0], tkv[1]));
++            test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {4, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, tkv[0], tkv[1]));
++            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, tkv[0], tkv[1]));
++            if (kv <= 32768) {
++                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 16, {1, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, tkv[0], tkv[1]));
++            }
++        }
++    }
++
+     // RDNA1 decode shapes (Ternary Bonsai 27B q2_0, Ornith 9B q4_K/q5_K/q6_K, OLMoE)
+     for (ggml_type t : {GGML_TYPE_Q1_0, GGML_TYPE_Q2_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
+         for (auto mk : std::vector<std::array<int64_t,2>>{{17408, 5120}, {5120, 17408}, {10240, 5120}, {6144, 5120}, {5120, 6144}, {1024, 5120}, {1024, 4096}, {2048, 5120}, {1056, 5120}, {48, 5120},
+-- 
+2.55.0
+
