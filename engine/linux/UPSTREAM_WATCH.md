@@ -43,6 +43,22 @@ upstream engine **0.1.39** (`6f32ec070f23ced9f50e704d854d775da52591ab`). Upstrea
 decided by heat and by MoE placement — so the upstream Strata work matters to this box as
 *kernels and as fixes*, not as an engine to adopt.
 
+## UnbiasedStrata 0.1.39 vs upstream 0.1.47
+
+The full comparison is in [`../strata-hip/UPSTREAM_0.1.47.md`](../strata-hip/UPSTREAM_0.1.47.md). The
+short version: upstream has the **elastic (adaptive) K/V cache** (`--kv-grow`, with the HIP
+virtual-memory path added on 2026-10-18 so it could run on AMD at all — *"until then every AMD card
+printed --kv-grow is off"*), and **this card qualifies**: `hipDeviceAttributeVirtualMemoryManagementSupported`
+= 1, measured with [`../strata-hip/vmm_probe.cpp`](../strata-hip/vmm_probe.cpp). The local tree is
+eight engine versions behind and has neither, along with nine new expert-path knobs (including
+`STRATA_PCIE_BALANCE`, which picks each layer's PCIe count from measured costs).
+
+The fork's half is still not upstream: the **RDNA1 Q4_0 prompt attention** (upstream's HIP branch
+still only accepts the RDNA4 WMMA kernel, so on this card the engine falls back to the quadratic
+batch decode attention — 43 % of the 32k prefill) and the Q2_K/Q3_K int8 dots. The two halves are
+complementary; a re-pin is the way to get both, and it is affordable because the fork's delta over
+upstream is three source changes plus four patches.
+
 ## What the upstreams do not have
 
 - **The hardware's own answers.** The junction plateau (flat against the cap), the phantom
