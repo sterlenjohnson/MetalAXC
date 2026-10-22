@@ -168,6 +168,13 @@ kill $wp 2>/dev/null; kill $sp 2>/dev/null
 pkill -f "smc_cap_follow.py" 2>/dev/null
 wait 2>/dev/null
 
+# leave the card as we found it: the cap is shared with t2-zonepower, and a run that ends
+# on 25 W makes the next measurement look like a slow card (it cost one A/B here)
+if [ "${RESTORE_CAP:-40}" != "none" ]; then
+    echo "   restoring the cap to ${RESTORE_CAP} W"
+    set_cap "$RESTORE_CAP"
+fi
+
 echo "-- rc=$rc  (the log: $LOG, the telemetry: $SMP)"
 grep -aE "strata generate: prefill|decode .* tokens in|experts streamed" "$LOG" | tail -4
 

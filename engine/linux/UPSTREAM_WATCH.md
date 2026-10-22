@@ -43,6 +43,36 @@ upstream engine **0.1.39** (`6f32ec070f23ced9f50e704d854d775da52591ab`). Upstrea
 decided by heat and by MoE placement — so the upstream Strata work matters to this box as
 *kernels and as fixes*, not as an engine to adopt.
 
+## The 0.1.47 re-pin: the spike's answer
+
+The full account is in [`../strata-hip/REPIN_0.1.47.md`](../strata-hip/REPIN_0.1.47.md). In short:
+
+- **0.1.47 builds for gfx1012** on this box's community ROCm 7.1.1, with one fix (the two
+  `__shared__ alignas(16) int4` sites that upstream's own #778 macro handles for the u32 case but
+  missed for int4 - upstream's bug, one line each).
+- **But the 35B cannot use 0.1.47**: upstream moved the Qwen3.6 family to a new engine path
+  (`src/qwen35/`, the `strata-q36` binary) behind an *unconditional* family switch, and that path's
+  native expert kernels take **Q5_K/Q6_K downs** (upstream's comment names the 35B) while this
+  box's model is the trellis build (**IQ2_S gate/up, IQ3_S down**) - the engine refuses to start.
+  A K-quant build of the 35B is ~1.8x the expert bytes on a PCIe-bound prefill and 11 GiB of
+  pinned experts on a 16 GiB box; the trellis down in the grouped expert kernels is upstream's work,
+  not ours.
+- **The window is `818845ea`** (the commit just before the family switch, same day): it still runs
+  the 35B on the general path **and already has the elastic K/V**. With the HIP VMM commit
+  (`3980a5ce`, cherry-picks cleanly) it builds here with zero errors.
+- **The elastic K/V's honest value here**: upstream's AMD numbers are +2.3 % of decode and "the
+  engine starts at a --max-context it otherwise cannot" (on an R9700). The mechanism is the kit's
+  own adaptive-KV idea, which the record already priced at +2-3 % and rejected as runtime
+  machinery; and the 35B's 128k case is VRAM-bound here whatever the order. The card *qualifies*
+  (VMM supported = 1) - it is the engine's version that was behind.
+- **The one upstream idea that pays on this box is on the llama.cpp side, and it is a null**:
+  upstream's `STRATA_B6_MMVQ_ROWS` is the rows-per-workgroup lever the fork's Vulkan backend
+  already parameterises, and on the 35B's decode rows 1/2/4 read 19.12/19.68, 18.96/19.26 and
+  18.47/19.34 tok/s - inside the noise.
+
+**So: the tree stays, the elastic K/V is backported into it, and the RDNA1 attention stays where it
+applies** (the general path, which is the path this box uses).
+
 ## UnbiasedStrata 0.1.39 vs upstream 0.1.47
 
 The full comparison is in [`../strata-hip/UPSTREAM_0.1.47.md`](../strata-hip/UPSTREAM_0.1.47.md). The

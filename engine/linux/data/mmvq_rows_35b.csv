@@ -1,0 +1,13 @@
+arm,rep,phase,metric,value,note
+rows1,1,prefill,tok/s,315.26,"GGML_VK_MMVQ_ROWS=1, 40 W cap, 16k ctx, arena 640, n26, q4_0 KV, FA on"
+rows1,1,decode,tok/s,22.73,"GGML_VK_MMVQ_ROWS=1, 40 W cap, 16k ctx, arena 640, n26, q4_0 KV, FA on"
+rows1,2,prefill,tok/s,314.30,"GGML_VK_MMVQ_ROWS=1, 40 W cap, 16k ctx, arena 640, n26, q4_0 KV, FA on"
+rows1,2,decode,tok/s,22.09,"GGML_VK_MMVQ_ROWS=1, 40 W cap, 16k ctx, arena 640, n26, q4_0 KV, FA on"
+rows2,1,prefill,tok/s,315.82,"GGML_VK_MMVQ_ROWS=2, 40 W cap, 16k ctx, arena 640, n26, q4_0 KV, FA on"
+rows2,1,decode,tok/s,22.70,"GGML_VK_MMVQ_ROWS=2, 40 W cap, 16k ctx, arena 640, n26, q4_0 KV, FA on"
+rows2,2,prefill,tok/s,313.82,"GGML_VK_MMVQ_ROWS=2, 40 W cap, 16k ctx, arena 640, n26, q4_0 KV, FA on"
+rows2,2,decode,tok/s,23.16,"GGML_VK_MMVQ_ROWS=2, 40 W cap, 16k ctx, arena 640, n26, q4_0 KV, FA on"
+rows4,1,prefill,tok/s,313.93,"GGML_VK_MMVQ_ROWS=4, 40 W cap, 16k ctx, arena 640, n26, q4_0 KV, FA on"
+rows4,1,decode,tok/s,23.00,"GGML_VK_MMVQ_ROWS=4, 40 W cap, 16k ctx, arena 640, n26, q4_0 KV, FA on"
+rows4,2,prefill,tok/s,313.59,"GGML_VK_MMVQ_ROWS=4, 40 W cap, 16k ctx, arena 640, n26, q4_0 KV, FA on"
+rows4,2,decode,tok/s,23.70,"GGML_VK_MMVQ_ROWS=4, 40 W cap, 16k ctx, arena 640, n26, q4_0 KV, FA on"
