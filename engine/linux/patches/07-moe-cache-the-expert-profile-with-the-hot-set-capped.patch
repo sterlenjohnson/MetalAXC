@@ -1,7 +1,7 @@
 From 6d97c90918da68bcde91521f537055bdcd58ac5b Mon Sep 17 00:00:00 2001
 From: Sterlen <sterlenjohnson6@gmail.com>
 Date: Wed, 21 Oct 2026 19:43:26 -0500
-Subject: [PATCH 07/11] moe-cache: the expert profile, with the hot set capped
+Subject: [PATCH 07/12] moe-cache: the expert profile, with the hot set capped
  below the quota
 
 The MoE cache can take a profile - a ranking of the (layer, expert) pairs by

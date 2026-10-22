@@ -31,6 +31,7 @@ The result is byte-identical to the branch: that is checked, not asserted (the p
 | 09 | the per-slot host profiler, the plan cache, the submit divider, the fast greedy | `GGML_HOST_PROF` / `GGML_VK_PLAN_CACHE` / `GGML_VK_SUBMIT_DIV` / `LLAMA_GREEDY_FAST` |
 | 10 | the host profiler's prompt-phase report (the prefill's split against the clock) | (part of `GGML_HOST_PROF`) |
 | 11 | the rows one integer mat-vec workgroup computes | `GGML_VK_MMVQ_ROWS=N` (measured: a null on this card) |
+| 12 | the PCIe traffic accounting, by source | `LLAMA_PCIE_STATS=1` (off by default) |
 
 ## The two that are not applied
 

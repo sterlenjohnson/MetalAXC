@@ -1,7 +1,7 @@
 From c8859e9330cd9f4d4cc87099246c36c9eefadccf Mon Sep 17 00:00:00 2001
 From: Sterlen <sterlenjohnson6@gmail.com>
 Date: Fri, 16 Oct 2026 14:11:57 -0500
-Subject: [PATCH 01/11] vulkan: p021 heads-first dispatch order
+Subject: [PATCH 01/12] vulkan: p021 heads-first dispatch order
  (GGML_VK_DISABLE_P021_MR to revert)
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

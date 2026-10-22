@@ -1,7 +1,7 @@
 From 8ba2db43e5923c04f59211c34d31fc231badfbbf Mon Sep 17 00:00:00 2001
 From: Sterlen <sterlenjohnson6@gmail.com>
 Date: Wed, 21 Oct 2026 22:38:16 -0500
-Subject: [PATCH 05/11] moe-cache: an expert profile, and the MTP head's layer
+Subject: [PATCH 05/12] moe-cache: an expert profile, and the MTP head's layer
  count
 
 The expert cache's LRU decides which experts to evict, and the profile

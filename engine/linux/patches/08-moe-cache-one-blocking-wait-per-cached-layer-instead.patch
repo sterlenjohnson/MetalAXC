@@ -1,7 +1,7 @@
 From 7a20e84c71ad72f7861f9d9070ba453c29fb23de Mon Sep 17 00:00:00 2001
 From: Sterlen <sterlenjohnson6@gmail.com>
 Date: Wed, 21 Oct 2026 22:36:07 -0500
-Subject: [PATCH 08/11] moe-cache: one blocking wait per cached layer instead
+Subject: [PATCH 08/12] moe-cache: one blocking wait per cached layer instead
  of three
 
 The kept change from the kit's patch (b9429882), which was never in a

@@ -1,7 +1,7 @@
 From ce042f67d5423877fea65fbe08d9a0915811d737 Mon Sep 17 00:00:00 2001
 From: Sterlen <sterlenjohnson6@gmail.com>
 Date: Wed, 21 Oct 2026 22:34:39 -0500
-Subject: [PATCH 10/11] host-overhead: report the prompt phase separately from
+Subject: [PATCH 10/12] host-overhead: report the prompt phase separately from
  the decode
 
 The profiler was only active for single-token batches, so the prompt phase

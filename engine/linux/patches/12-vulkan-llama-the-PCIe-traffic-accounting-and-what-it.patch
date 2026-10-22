@@ -1,0 +1,483 @@
+From ca0f6c3516acc95ba02d553ef2fbce828327a889 Mon Sep 17 00:00:00 2001
+From: Sterlen <sterlenjohnson6@gmail.com>
+Date: Thu, 22 Oct 2026 09:47:17 -0500
+Subject: [PATCH 12/12] vulkan, llama: the PCIe traffic accounting, and what it
+ says about the prefill
+
+The 35B's prefill is PCIe-bound: 72% of it is the expert upload and 0.1% is
+the CPU's own compute (Event 34).  This counts every transfer between host
+memory and a device buffer, by kind, so the traffic can be attributed:
+
+  llama_pcie: prompt    : 2001 tokens in 2 calls, per token: h2d 5.949 MiB, d2h 0.026 MiB
+  llama_pcie: prompt    :   experts (large batch)    h2d 6064.6 KiB/token  2.71 transfers/token
+  llama_pcie: prompt    :   activations              h2d    16.0 KiB/token
+  llama_pcie: prompt    :   graph inputs             h2d    11.3 KiB/token
+  llama_pcie: prompt    :   expert ids readback      d2h    26.0 KiB/token
+
+The bytes are right: 11.6 GiB of experts for a 2001-token prompt, which is
+less than the 14.2 GiB the routing implies (a 1024-token ubatch does not
+touch every one of the 256 experts of every layer), in 2964 and 2451
+transfers of about 2 MiB each - the "consecutive experts in consecutive
+slots" grouping, at a good granularity.
+
+**The rate is the finding.**  The copies take 4.50 s for 11.6 GiB, an
+effective 2.63 GB/s against a 6.9 GB/s pinned ceiling, and the GPU's own
+compute is only 1.48 s.  So 2.7 s of the copy phase is stall, and the
+reason is in llama_context::sched_copy_experts: "without pipeline
+parallelism the scheduler calls back before it synchronizes the backend,
+do it here as it did" - a full ggml_backend_synchronize per layer, so the
+upload of layer N+1 only starts after the compute of layer N has finished.
+The uploads and the compute are fully serialized.
+
+The way out is upstream's pipeline-parallel copy path, which is disabled
+whenever the MoE cache is on ("cparams.moe_cache_size == 0; not supported
+by the MoE cache") - and the 35B needs the cache.  So: make the pipeline
+path work with the cache.
+
+The counters are off by default (GGML_PCIE_STATS=1 or LLAMA_PCIE_STATS=1).
+
+Co-Authored-By: opencode <opencode@local>
+---
+ ggml/include/ggml-backend.h |  22 ++++++++
+ ggml/src/ggml-backend.cpp   | 100 +++++++++++++++++++++++++++++++++++-
+ src/llama-context.cpp       |  94 +++++++++++++++++++++++++++++++++
+ src/llama-context.h         |  11 ++++
+ src/llama-moe-cache.cpp     |   4 ++
+ 5 files changed, 230 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+index 7a65d8121..28adbcb05 100644
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -450,6 +450,28 @@ extern "C" {
+     // Compare the output of two backends
+     GGML_API bool ggml_backend_compare_graph_backend(ggml_backend_t backend1, ggml_backend_t backend2, struct ggml_cgraph * graph, ggml_backend_eval_callback callback, void * user_data, struct ggml_tensor const * const * test_nodes, size_t num_test_nodes);
+ 
++    // PCIe traffic accounting (GGML_PCIE_STATS=1 or LLAMA_PCIE_STATS=1)
++    // every tensor set/get whose tensor lives in a non-host buffer, and every scheduler copy between a host and a
++    // non-host buffer, is counted under the tag of the calling thread
++    enum ggml_backend_pcie_tag {
++        GGML_PCIE_OTHER = 0,     // untagged transfers
++        GGML_PCIE_INPUT,         // graph inputs (tokens, positions, masks), scheduler copies
++        GGML_PCIE_ACT,           // activations copied between splits (scheduler)
++        GGML_PCIE_WEIGHT,        // host weights copied by the scheduler without a callback
++        GGML_PCIE_EXPERT_LARGE,  // experts uploaded for large batches (copy callback)
++        GGML_PCIE_EXPERT_CACHE,  // experts uploaded into the MoE cache
++        GGML_PCIE_IDS,           // selected expert ids read back by the MoE cache
++        GGML_PCIE_SLOT_MAP,      // MoE cache slot maps
++        GGML_PCIE_OUTPUT,        // logits / embeddings read back by the context
++        GGML_PCIE_N_TAGS,
++    };
++    GGML_API bool         ggml_backend_pcie_stats_enabled(void);
++    GGML_API int          ggml_backend_pcie_set_tag(int tag); // returns the previous tag of the calling thread
++    GGML_API void         ggml_backend_pcie_add(int tag, bool h2d, size_t bytes);
++    // bytes[tag*2 + 0] = host to device, bytes[tag*2 + 1] = device to host, same for counts
++    GGML_API void         ggml_backend_pcie_get(uint64_t * bytes, uint64_t * counts);
++    GGML_API const char * ggml_backend_pcie_tag_name(int tag);
++
+     // Tensor initialization
+     GGML_API enum ggml_status ggml_backend_tensor_alloc(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, void * addr);
+     GGML_API enum ggml_status ggml_backend_view_init(struct ggml_tensor * tensor);
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index c58424d62..b2f6c0ed3 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -21,6 +21,8 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <algorithm>
++#include <atomic>
++#include <cinttypes>
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -399,6 +401,69 @@ size_t ggml_backend_get_alignment(ggml_backend_t backend) {
+     return ggml_backend_buft_get_alignment(ggml_backend_get_default_buffer_type(backend));
+ }
+ 
++// PCIe accounting
++//
++// Every transfer between host memory and a device buffer is counted under the tag of the calling
++// thread, so a run can be split into "the experts went up" and "the activations went up".  The
++// question this answers on the 5600M: the 35B's prefill moves 14.2 GiB of experts over a 6.9 GB/s
++// link and it only achieves 3.2 GB/s - this says which copy is the slow one.
++
++static bool ggml_backend_pcie_init_enabled() {
++    const char * a = getenv("GGML_PCIE_STATS");
++    const char * b = getenv("LLAMA_PCIE_STATS");
++    return (a && atoi(a) != 0) || (b && atoi(b) != 0);
++}
++
++static const bool g_pcie_enabled = ggml_backend_pcie_init_enabled();
++static std::atomic<uint64_t> g_pcie_bytes [GGML_PCIE_N_TAGS*2];
++static std::atomic<uint64_t> g_pcie_counts[GGML_PCIE_N_TAGS*2];
++static thread_local int g_pcie_tag = GGML_PCIE_OTHER;
++
++bool ggml_backend_pcie_stats_enabled(void) {
++    return g_pcie_enabled;
++}
++
++int ggml_backend_pcie_set_tag(int tag) {
++    const int prev = g_pcie_tag;
++    g_pcie_tag = tag;
++    return prev;
++}
++
++void ggml_backend_pcie_add(int tag, bool h2d, size_t bytes) {
++    if (!g_pcie_enabled || bytes == 0) {
++        return;
++    }
++    GGML_ASSERT(tag >= 0 && tag < GGML_PCIE_N_TAGS);
++    g_pcie_bytes [tag*2 + (h2d ? 0 : 1)].fetch_add(bytes, std::memory_order_relaxed);
++    g_pcie_counts[tag*2 + (h2d ? 0 : 1)].fetch_add(1,     std::memory_order_relaxed);
++}
++
++void ggml_backend_pcie_get(uint64_t * bytes, uint64_t * counts) {
++    for (int i = 0; i < GGML_PCIE_N_TAGS*2; i++) {
++        if (bytes)  { bytes[i]  = g_pcie_bytes[i].load(std::memory_order_relaxed); }
++        if (counts) { counts[i] = g_pcie_counts[i].load(std::memory_order_relaxed); }
++    }
++}
++
++const char * ggml_backend_pcie_tag_name(int tag) {
++    static const char * names[GGML_PCIE_N_TAGS] = {
++        "other", "graph inputs", "activations", "host weights", "experts (large batch)", "experts (MoE cache)",
++        "expert ids readback", "slot maps", "logits/embd readback",
++    };
++    return tag >= 0 && tag < GGML_PCIE_N_TAGS ? names[tag] : "?";
++}
++
++// a transfer to or from a tensor crosses PCIe if the tensor is not in host memory
++static inline void ggml_backend_pcie_count_tensor(const struct ggml_tensor * tensor, bool h2d, size_t size) {
++    if (!g_pcie_enabled) {
++        return;
++    }
++    ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
++    if (buf != NULL && !ggml_backend_buffer_is_host(buf)) {
++        ggml_backend_pcie_add(g_pcie_tag, h2d, size);
++    }
++}
++
+ size_t ggml_backend_get_max_size(ggml_backend_t backend) {
+     return ggml_backend_buft_get_max_size(ggml_backend_get_default_buffer_type(backend));
+ }
+@@ -414,6 +479,7 @@ void ggml_backend_tensor_set_async(ggml_backend_t backend, struct ggml_tensor *
+         ggml_backend_synchronize(backend);
+         ggml_backend_tensor_set(tensor, data, offset, size);
+     } else {
++        ggml_backend_pcie_count_tensor(tensor, true, size);
+         backend->iface.set_tensor_async(backend, tensor, data, offset, size);
+     }
+ }
+@@ -429,6 +495,7 @@ void ggml_backend_tensor_get_async(ggml_backend_t backend, const struct ggml_ten
+         ggml_backend_synchronize(backend);
+         ggml_backend_tensor_get(tensor, data, offset, size);
+     } else {
++        ggml_backend_pcie_count_tensor(tensor, false, size);
+         backend->iface.get_tensor_async(backend, tensor, data, offset, size);
+     }
+ }
+@@ -451,6 +518,7 @@ void ggml_backend_tensor_set_2d_async(ggml_backend_t backend, struct ggml_tensor
+ 
+     GGML_ASSERT(tensor->data != NULL && "tensor not allocated");
+     GGML_ASSERT(offset + (n_copies-1)*stride_tensor + size <= ggml_nbytes(tensor) && "tensor write out of bounds");
++    ggml_backend_pcie_count_tensor(tensor, true, size*n_copies);
+     backend->iface.set_tensor_2d_async(backend, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
+ }
+ 
+@@ -472,6 +540,7 @@ void ggml_backend_tensor_get_2d_async(ggml_backend_t backend, const struct ggml_
+ 
+     GGML_ASSERT(tensor->data != NULL && "tensor not allocated");
+     GGML_ASSERT(offset + (n_copies-1)*stride_tensor + size <= ggml_nbytes(tensor) && "tensor read out of bounds");
++    ggml_backend_pcie_count_tensor(tensor, false, size*n_copies);
+     backend->iface.get_tensor_2d_async(backend, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
+ }
+ 
+@@ -487,6 +556,7 @@ void ggml_backend_tensor_set(struct ggml_tensor * tensor, const void * data, siz
+     GGML_ASSERT(tensor->data != NULL && "tensor not allocated");
+     GGML_ASSERT(offset + size <= ggml_nbytes(tensor) && "tensor write out of bounds");
+ 
++    ggml_backend_pcie_count_tensor(tensor, true, size);
+     buf->iface.set_tensor(buf, tensor, data, offset, size);
+ }
+ 
+@@ -502,6 +572,7 @@ void ggml_backend_tensor_get(const struct ggml_tensor * tensor, void * data, siz
+     GGML_ASSERT(tensor->data != NULL && "tensor not allocated");
+     GGML_ASSERT(offset + size <= ggml_nbytes(tensor) && "tensor read out of bounds");
+ 
++    ggml_backend_pcie_count_tensor(tensor, false, size);
+     buf->iface.get_tensor(buf, tensor, data, offset, size);
+ }
+ 
+@@ -524,6 +595,7 @@ void ggml_backend_tensor_set_2d(struct ggml_tensor * tensor, const void * data,
+     GGML_ASSERT(tensor->data != NULL && "tensor not allocated");
+     GGML_ASSERT(offset + (n_copies-1)*stride_tensor + size <= ggml_nbytes(tensor) && "tensor write out of bounds");
+ 
++    ggml_backend_pcie_count_tensor(tensor, true, size*n_copies);
+     buf->iface.set_tensor_2d(buf, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
+ }
+ 
+@@ -546,6 +618,7 @@ void ggml_backend_tensor_get_2d(const struct ggml_tensor * tensor, void * data,
+     GGML_ASSERT(tensor->data != NULL && "tensor not allocated");
+     GGML_ASSERT(offset + (n_copies-1)*stride_tensor + size <= ggml_nbytes(tensor) && "tensor read out of bounds");
+ 
++    ggml_backend_pcie_count_tensor(tensor, false, size*n_copies);
+     buf->iface.get_tensor_2d(buf, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
+ }
+ 
+@@ -1823,7 +1896,22 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
+         ggml_backend_buffer_is_host(t->buffer);
+ }
+ 
++static void ggml_backend_sched_copy_input_impl(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input);
++
++// the copies of the scheduler are counted by kind: graph inputs, host weights, activations
+ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
++    int tag = GGML_PCIE_ACT;
++    if (input->flags & GGML_TENSOR_FLAG_INPUT) {
++        tag = GGML_PCIE_INPUT;
++    } else if (ggml_backend_sched_is_host_weight(input)) {
++        tag = GGML_PCIE_WEIGHT;
++    }
++    const int prev = ggml_backend_pcie_set_tag(tag);
++    ggml_backend_sched_copy_input_impl(sched, split, input);
++    ggml_backend_pcie_set_tag(prev);
++}
++
++static void ggml_backend_sched_copy_input_impl(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
+     GGML_HP(GGML_HP_SCHED_COPY_INPUT);
+     const int split_backend_id = split->backend_id;
+     ggml_backend_t split_backend = sched->backends[split_backend_id];
+@@ -1868,7 +1956,17 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+ 
+     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
+     // TODO: add public function to facilitate this, since applications do not have direct access to the backend interface
+-    if (!split_backend->iface.cpy_tensor_async || !split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
++    if (split_backend->iface.cpy_tensor_async && split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
++        if (ggml_backend_pcie_stats_enabled()) {
++            ggml_backend_buffer_t bs = input->view_src ? input->view_src->buffer : input->buffer;
++            ggml_backend_buffer_t bd = input_cpy->view_src ? input_cpy->view_src->buffer : input_cpy->buffer;
++            const bool hs = bs == NULL || ggml_backend_buffer_is_host(bs);
++            const bool hd = bd == NULL || ggml_backend_buffer_is_host(bd);
++            if (hs != hd) {
++                ggml_backend_pcie_add(g_pcie_tag, hs, ggml_nbytes(input));
++            }
++        }
++    } else {
+         ggml_backend_synchronize(input_backend);
+         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index f5bc1e9fc..75e7df261 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -587,6 +587,9 @@ llama_context::llama_context(
+ 
+ llama_context::~llama_context() {
+     ggml_hp_report();
++    if (ggml_backend_pcie_stats_enabled()) {
++        pcie_print();
++    }
+     // wait for any pending asynchronous copies into the output buffers before they are freed
+     synchronize();
+ 
+@@ -610,6 +613,35 @@ llama_context::~llama_context() {
+     ggml_opt_free(opt_ctx);
+ }
+ 
++void llama_context::pcie_print() const {
++    auto print = [](const char * name, const pcie_phase & ph) {
++        if (ph.n_tokens == 0) {
++            return;
++        }
++        uint64_t tot_h2d = 0;
++        uint64_t tot_d2h = 0;
++        for (int t = 0; t < GGML_PCIE_N_TAGS; ++t) {
++            tot_h2d += ph.bytes[t*2 + 0];
++            tot_d2h += ph.bytes[t*2 + 1];
++        }
++        fprintf(stderr, "llama_pcie: %s: %" PRIu64 " tokens in %" PRIu64 " calls, per token: h2d %.3f MiB, d2h %.3f MiB, total %.3f MiB\n",
++            name, ph.n_tokens, ph.n_calls, tot_h2d/1048576.0/ph.n_tokens, tot_d2h/1048576.0/ph.n_tokens, (tot_h2d + tot_d2h)/1048576.0/ph.n_tokens);
++        for (int t = 0; t < GGML_PCIE_N_TAGS; ++t) {
++            for (int d = 0; d < 2; ++d) {
++                const uint64_t b = ph.bytes[t*2 + d];
++                const uint64_t c = ph.counts[t*2 + d];
++                if (c == 0) {
++                    continue;
++                }
++                fprintf(stderr, "llama_pcie: %s:   %-24s %s %12.1f KiB/token %9.2f transfers/token\n",
++                    name, ggml_backend_pcie_tag_name(t), d == 0 ? "h2d" : "d2h", b/1024.0/ph.n_tokens, (double) c/ph.n_tokens);
++            }
++        }
++    };
++    print("prompt    ", pcie_pp);
++    print("generation", pcie_tg);
++}
++
+ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs) {
+     const char * func = __func__;
+     auto resolve = [&](const llm_fused_op_probe & probe, bool & enabled) {
+@@ -1585,7 +1617,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+ 
+         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
+         GGML_HP(GGML_HP_SET_INPUTS);
++        const int pcie_prev = ggml_backend_pcie_set_tag(GGML_PCIE_INPUT);
+         res->set_inputs(&ubatch);
++        ggml_backend_pcie_set_tag(pcie_prev);
+ 
+         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+     }
+@@ -1691,6 +1725,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
+     auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn() : nullptr;
+ 
+     // extract logits
++    const int pcie_out_prev = ggml_backend_pcie_set_tag(GGML_PCIE_OUTPUT);
+     if (logits.data && t_logits) {
+         ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+         GGML_ASSERT(backend_res != nullptr);
+@@ -1763,6 +1798,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
+         GGML_ASSERT(n_tokens*n_embd <= (int64_t) embd_nextn.size);
+         ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn.data, 0, n_tokens*n_embd*sizeof(float));
+     }
++    ggml_backend_pcie_set_tag(pcie_out_prev);
+ 
+     // TODO: hacky solution
+     if (model.arch == LLM_ARCH_T5 && t_embd) {
+@@ -1915,6 +1951,57 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     const uint32_t n_tokens_all  = balloc->get_n_tokens();
+     const uint32_t n_outputs_all = balloc->get_n_outputs();
+ 
++    // PCIe traffic of this call, attributed when it returns
++    struct pcie_guard {
++        llama_context * ctx;
++        uint32_t n_tokens;
++        uint64_t bytes [GGML_PCIE_N_TAGS*2];
++        uint64_t counts[GGML_PCIE_N_TAGS*2];
++        pcie_guard(llama_context * ctx, uint32_t n_tokens) : ctx(ctx), n_tokens(n_tokens) {
++            if (ggml_backend_pcie_stats_enabled()) {
++                ggml_backend_pcie_get(bytes, counts);
++            }
++        }
++        ~pcie_guard() {
++            if (!ggml_backend_pcie_stats_enabled()) {
++                return;
++            }
++            uint64_t b[GGML_PCIE_N_TAGS*2];
++            uint64_t c[GGML_PCIE_N_TAGS*2];
++            ggml_backend_pcie_get(b, c);
++            auto & ph = n_tokens > 1 ? ctx->pcie_pp : ctx->pcie_tg;
++            uint64_t tot_h2d = 0;
++            uint64_t tot_d2h = 0;
++            for (int i = 0; i < GGML_PCIE_N_TAGS*2; ++i) {
++                ph.bytes[i]  += b[i] - bytes[i];
++                ph.counts[i] += c[i] - counts[i];
++                tot_h2d += (i % 2 == 0) ? (b[i] - bytes[i]) : 0;
++                tot_d2h += (i % 2 == 1) ? (b[i] - bytes[i]) : 0;
++            }
++            ph.n_tokens += n_tokens;
++            ph.n_calls++;
++            // one line per call: the tools that never free the context still show the traffic
++            // (a direct write: the tools filter LLAMA_LOG_INFO at the default verbosity)
++            if (ph.n_calls <= 8 || n_tokens > 1) {
++                fprintf(stderr, "llama_pcie: %s call %llu: %u tokens, h2d %.3f MiB, d2h %.3f MiB\n",
++                    n_tokens > 1 ? "prompt" : "decode", (unsigned long long) ph.n_calls, n_tokens,
++                    tot_h2d/1048576.0, tot_d2h/1048576.0);
++                for (int t = 0; t < GGML_PCIE_N_TAGS; ++t) {
++                    for (int d = 0; d < 2; ++d) {
++                        const uint64_t bb = ph.bytes[t*2 + d];
++                        const uint64_t cc = ph.counts[t*2 + d];
++                        if (cc == 0) {
++                            continue;
++                        }
++                        fprintf(stderr, "llama_pcie:   %-24s %s %12.1f KiB/call %9.2f transfers/call\n",
++                            ggml_backend_pcie_tag_name(t), d == 0 ? "h2d" : "d2h",
++                            (double) bb/1024.0, (double) cc);
++                    }
++                }
++            }
++        }
++    } pcie_g(this, n_tokens_all);
++
+     if (output_all) {
+         // require that all tokens are output
+         if (n_outputs_all != n_tokens_all) {
+@@ -2827,10 +2914,15 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+     const int64_t n_expert    = src->ne[2];
+     const size_t  expert_size = src->nb[2];
+ 
++    // the experts a large batch needs are uploaded whole: that is the prefill's PCIe traffic
++    const int pcie_prev = ggml_backend_pcie_set_tag(GGML_PCIE_EXPERT_LARGE);
++
+     if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
+         st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
++        ggml_backend_pcie_set_tag(GGML_PCIE_IDS);
+         ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
+         ggml_backend_synchronize(backend);
++        ggml_backend_pcie_set_tag(GGML_PCIE_EXPERT_LARGE);
+ 
+         st.used.assign(n_expert, false);
+         for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
+@@ -2881,6 +2973,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+         first = last + 1;
+     }
+ 
++    ggml_backend_pcie_set_tag(pcie_prev);
++
+     return true;
+ }
+ 
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 6938fb103..3d90c78ff 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -387,6 +387,17 @@ private:
+ 
+     copy_experts_info copy_experts;
+ 
++    // PCIe traffic per decode call (LLAMA_PCIE_STATS=1), split into prompt (more than one token) and generation calls
++    struct pcie_phase {
++        uint64_t bytes [GGML_PCIE_N_TAGS*2] = {};
++        uint64_t counts[GGML_PCIE_N_TAGS*2] = {};
++        uint64_t n_tokens = 0;
++        uint64_t n_calls  = 0;
++    };
++    pcie_phase pcie_pp;
++    pcie_phase pcie_tg;
++    void pcie_print() const;
++
+     // graph reallocations during inference where the backend assignments did not change, split by whether the
+     // graph size is the same as the previously scheduled one (unexpected) or different
+     int32_t n_reallocs_same = 0;
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index dc28a2f90..e366c8db7 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -928,6 +928,7 @@ struct llama_moe_cache::impl {
+             ids.resize(n_ids);
+             ids_data = ids.data();
+         }
++        const int pcie_prev = ggml_backend_pcie_set_tag(GGML_PCIE_IDS);
+         {
+             GGML_HP(GGML_HP_MOE_IDS);
+             ggml_backend_tensor_get_async(backend, sel, ids_data, 0, ggml_nbytes(sel));
+@@ -966,6 +967,7 @@ struct llama_moe_cache::impl {
+                     n++;
+                 }
+                 ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + fills[i].expert*expert_size, fills[i].slot*expert_size, n*expert_size);
++                ggml_backend_pcie_set_tag(GGML_PCIE_EXPERT_CACHE);
+                 bytes += n*expert_size;
+                 i += n;
+             }
+@@ -978,7 +980,9 @@ struct llama_moe_cache::impl {
+ 
+         // the next copy synchronizes the backend before it changes the slot map again
+         // the backend reads a pinned slot map when the copy executes (Vulkan stages and synchronizes a pageable one here)
++        ggml_backend_pcie_set_tag(GGML_PCIE_SLOT_MAP);
+         ggml_backend_tensor_set_async(backend, dst, src->data, 0, ggml_nbytes(src));
++        ggml_backend_pcie_set_tag(pcie_prev);
+ 
+         return true;
+     }
+-- 
+2.55.0
+
