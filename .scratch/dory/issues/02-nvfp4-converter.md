@@ -55,7 +55,18 @@ here) dequantizes away. Fixed in the main tree commit `0ccec60f7`:
 
 ## What remains open on NVFP4
 
-- Speed is still Q5_K_M's (the generic software LUT dequant; `fp4: 0`): NVFP4
-  needs a lane-per-block kernel in the Q4_0 mold (Event 8) before the format
-  can compete on this card, if ever.
+- **The speed lever is priced and closed as a null (Event 51, main tree
+  `0f900eb90`).** The lane-per-block kernel in the Q4_0 mold was built
+  (`mul_mat_vecq_nvfp4t.comp`: lane owns a 64-weight block = two q8_1 B blocks,
+  B registers reused across rows; e2m1 dots in fp against the doubled
+  `kvalues_mxfp4`, 0.5 folded into the UE4M3 sub-scales). It measures **slower**:
+  Dory 2k ON 293.51-291.52 / 23.45-23.28 vs OFF 300.18-301.17 / 24.10-23.93
+  (~-2.5% prefill, -2.7% decode), and with it enabled 10 of 28 nvfp4 mat-vec
+  shapes sit over the 0.05% op threshold while MXFP4's MMVQ path passes 71/71.
+  Dory's decode is bandwidth-bound, so the Event 8 shape win does not transfer.
+  The kernel stays in the tree opt-in behind `GGML_VK_ENABLE_NVFP4_MMVQ_T`,
+  default off.
+- Speed stays Q5_K_M-rate (the generic software LUT dequant, `fp4: 0`); Q4_0's
+  39.3 decode stays out of reach, and no kernel-shape answer is left on this
+  card.
 - MXFP8 has no ggml type at all — out of scope until one exists.
