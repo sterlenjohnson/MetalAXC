@@ -1,0 +1,2 @@
+rep,arm,depth,cap_w,kv,ub,prompt_tokens,prefill_tps,decode_tps,jct_peak_c,mem_peak_c,vram_peak_mib,cpu_mhz_decode,rc,note
+1,l2ll,32k,38,f16,1024,33175,154.36,20.33,98.0,85.0,5160,1409,0,
