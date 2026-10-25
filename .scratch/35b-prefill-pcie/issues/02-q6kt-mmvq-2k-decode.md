@@ -59,6 +59,13 @@ trap (plain was armed); the corrected interleaved rows: plain 23.12/22.89, kt
 split sign), prefill 328-331 identical in both arms, mem peaks 73-78 C, watts 39-43,
 all rc 0, notes ok, greedy text byte-identical (md5 bcb3079...).
 
+Same A/B at 32k (p31000, Event 53's protocol band): plain 21.02/20.49, kt 21.57/20.54
+(averages 21.06 vs 20.76, +1.4% again inside the floor), prefill 244-246 in both arms,
+mem peaks 98-99 C, watts 43, greedy byte-identical (md5 5c471ddd) - the null is robust
+across depth.  Collateral gates: MUL_MAT flag-unset 3/3 backends (shipped path
+untouched); MUL_MAT_ID armed and flag-unset fail the identical pair (mxfp4 + q4_0 on
+the n_mats=32 shapes - Event 47's pre-existing flake, flag-independent).
+
 The lane-per-block pattern that paid +35% on Q4_0 does not transfer to Q6_K here:
 three consecutive kernel knobs on the 51.9% q6_K share (rows - Event 36; piped loop -
 Event 47; lane-per-block quantized-Y dots - this) all measure flat at the token

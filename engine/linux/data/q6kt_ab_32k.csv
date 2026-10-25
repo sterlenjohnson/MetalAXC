@@ -1,0 +1,6 @@
+rep,arm,kt_env,prefill_tok_s,decode_tok_s,mem_peak_c,watts_peak_w,rc,note
+1,plain,0,245.57,21.02,98.0,43.0,0,ok
+1,kt,1,244.16,21.57,98.0,43.0,0,ok
+2,kt,1,243.81,20.54,99.0,43.0,0,ok
+2,plain,0,243.77,20.49,99.0,43.0,0,ok
+greedy md5 plain=5c471ddcd3d7353fd43a6e920e6efeee  - kt=5c471ddcd3d7353fd43a6e920e6efeee  - SAME

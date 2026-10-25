@@ -23,6 +23,7 @@ P=$HOME/lin_work/arena_ctx
 UB=${UB:-1024}
 AR=${AR:-640}
 REPS=${REPS:-2}
+PROMPT=${PROMPT:-p2000.txt}
 JCT_MAX=${JCT_MAX:-100}
 CSV=${CSV:-$HERE/data/q6kt_ab_2k.csv}
 [ -s "$CSV" ] || echo "rep,arm,kt_env,prefill_tok_s,decode_tok_s,mem_peak_c,watts_peak_w,rc,note" > "$CSV"
@@ -49,12 +50,12 @@ run_one() {
   if [ -n "$kt" ]; then
     GGML_VK_ENABLE_Q6K_MMVQ_T=1 timeout 1800 "$BIN" -m "$M" -ngl 99 -fa 1 -ctk q4_0 -ctv q4_0 -c 131072 -n 128 \
       --temp 0 --ignore-eos -t 8 -b "$UB" -ub "$UB" --n-cpu-moe 26 --load-mode none \
-      --moe-cache-mib "$AR" -f "$P/prompts/p2000.txt" --no-display-prompt -no-cnv -v \
+      --moe-cache-mib "$AR" -f "$P/prompts/$PROMPT" --no-display-prompt -no-cnv -v \
       > "$log" 2>&1 &
   else
     env -u GGML_VK_ENABLE_Q6K_MMVQ_T timeout 1800 "$BIN" -m "$M" -ngl 99 -fa 1 -ctk q4_0 -ctv q4_0 -c 131072 -n 128 \
       --temp 0 --ignore-eos -t 8 -b "$UB" -ub "$UB" --n-cpu-moe 26 --load-mode none \
-      --moe-cache-mib "$AR" -f "$P/prompts/p2000.txt" --no-display-prompt -no-cnv -v \
+      --moe-cache-mib "$AR" -f "$P/prompts/$PROMPT" --no-display-prompt -no-cnv -v \
       > "$log" 2>&1 &
   fi
   local bp=$!
@@ -88,11 +89,11 @@ greedy() {
   if [ -n "$kt" ]; then
     GGML_VK_ENABLE_Q6K_MMVQ_T=1 timeout 1200 "$BIN" -m "$M" -ngl 99 -fa 1 -ctk q4_0 -ctv q4_0 \
       -c 131072 -n 48 --temp 0 --ignore-eos -t 8 -b 1024 -ub 1024 --n-cpu-moe 26 --load-mode none \
-      --moe-cache-mib "$AR" -f "$P/prompts/p2000.txt" --no-display-prompt -no-cnv 2>/dev/null
+      --moe-cache-mib "$AR" -f "$P/prompts/$PROMPT" --no-display-prompt -no-cnv 2>/dev/null
   else
     env -u GGML_VK_ENABLE_Q6K_MMVQ_T timeout 1200 "$BIN" -m "$M" -ngl 99 -fa 1 -ctk q4_0 -ctv q4_0 \
       -c 131072 -n 48 --temp 0 --ignore-eos -t 8 -b 1024 -ub 1024 --n-cpu-moe 26 --load-mode none \
-      --moe-cache-mib "$AR" -f "$P/prompts/p2000.txt" --no-display-prompt -no-cnv 2>/dev/null
+      --moe-cache-mib "$AR" -f "$P/prompts/$PROMPT" --no-display-prompt -no-cnv 2>/dev/null
   fi | sed -e '/^$/d' -e '/eval time/d' -e '/prompt eval/d' -e '/^slot/d' | md5sum
 }
 gpu_cool_to 65
