@@ -106,3 +106,11 @@ prefill's floor is the DMA (1.76 s) against the 6.31 s it takes now: **1138 tok/
 `ggml_cpu_init()`; a harness that calls the vec_dot directly without it gets 0 for every input.
 `engine/linux/iq_trellis_bench.c` calls it, and says so in a comment, because the failure is
 silent.
+
+**2026-10-24 — the lever is built, and it is not the pipeline-parallel path.** Two commits in
+`~/llama.cpp-shortrow` (Event 41): the `iq2_s` q8_1 kernel registered into the subgroup
+`matmul_id` branch (+2.8% prefill), and `LLAMA_MOE_DBUF=N` private expert-upload buffers that
+skip the per-split synchronize (+11.3% alone, +13% combined, 319 → 360 tok/s prefill at the
+record's 16k config, three interleaved reps; PPL 6.0728 against 6.0984; +302 MiB VRAM).
+`data/prefill_levers_35b.csv`. Open on this ticket: the buffers at 32k/128k depth, one agreed
+harness, and the decode whose short-row op win lands nowhere.

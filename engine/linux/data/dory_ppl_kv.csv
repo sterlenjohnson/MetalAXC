@@ -1,0 +1,9 @@
+arm,loops,mode,ctx,batch,kv,ppl
+l2pl_f16,2,per_loop,2048,256,f16,9.8720
+l2ll_f16,2,last_loop,2048,256,f16,9.8539
+l2ll_q8,2,last_loop,2048,256,q8_0,9.8208
+l2ll_q4,2,last_loop,2048,256,q4_0,9.9033
+l4pl_f16,4,per_loop,2048,256,f16,9.8200
+l4ll_f16,4,last_loop,2048,256,f16,9.8182
+l3pl_f16,3,per_loop,2048,256,f16,9.8255
+l3ll_f16,3,last_loop,2048,256,f16,9.8254

@@ -1,0 +1,5 @@
+rep,arm,work_w,dec_w,tb,prefill_tps,decode_tps,jct_peak_c,mem_peak_c,cpu_mhz_prefill,cpu_mhz_decode,prefill_s,rc,note
+1,ported,35,35,8,127.51,16.78,91.0,77.0,1404,1866,1001,0,
+1,float,35,35,8,124.35,17.47,93.0,77.0,1362,2036,1024,0,
+2,float,35,35,8,125.14,16.51,93.0,76.0,1267,1532,1018,0,
+2,ported,35,35,8,126.58,16.80,90.0,76.0,1170,1586,1008,0,

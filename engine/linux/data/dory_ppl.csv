@@ -1,0 +1,9 @@
+arm,loops,kv_mode,ppl
+l1,1,per_loop,10.1100
+l2pl,2,per_loop,9.8208
+l2ll,2,last_loop,9.8208
+l4pl,4,per_loop,9.8056
+l4ll,4,last_loop,9.8056
+l3_per_loop,3,per_loop,9.7928
+l3_last_loop,3,last_loop,9.7928
+nvfp4_real,2,last_loop,542584.5673

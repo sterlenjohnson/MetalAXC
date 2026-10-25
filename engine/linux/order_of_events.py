@@ -689,8 +689,38 @@ parts.append(ev(39, "The placement sweep: fewer CPU-MoE layers is not a free win
   "a published UD-IQ2_XXS build with a proper BF16 imatrix.",
   "Lost - the placement sweep is a dead end on this VRAM budget; the baseline (26) is optimal.",
   "engine/linux/data/placement_sweep_35b.csv"))
-parts.append(ev(40, "Open items",
-  "q4_0 KV perplexity gate at 128k is still open (the +0.14% at 16k is a cross-model proxy). At-depth TTFT for long fills is self-clamped on this adapter. q4_0 KV at 128k for the 35B is unmeasured for quality. IQ2_XXS requant is unstarted. The clamp is no longer on this list: it is identified (Event 22) and switchable, but the switch is volatile - a reboot restores the SMC's authority over the CPU, and the bit has to be re-cleared after a resume on any platform whose EC rewrites it. The cap's depth limit is known (Event 25): 35 W for 128k, 40 W for 32k and 64k, 45 W only for 2k and 32k with the clamp cleared. The SMC-following cap is measured at 128k (Event 27) but not yet at 32k, 64k or 2k, and not with three reps.  The expert profile is measured at 32k, 64k and 128k (Event 28) but only against a profile saved from the SAME prompt, and the speed does not follow the hit rate at any of them.  The MTP head is measured on one arm each at 2k and 32k (Event 30): the +14.2% decode is still under the 20% threshold, though it is now three interleaved reps with a deterministic acceptance and a tighter spread than the baseline; the -33% prefill needs none.  Gemma 4's ladder (Event 29) is one run per depth and wants the same.  The 16x16x4 MFMA is measured against the FA kernel and comes out not worth doing (Event 29) - but that verdict is for Gemma 4's shape, and the 35B's attention is a different op.  Still open: the Strata 32k run at 35 W and 40 W (the 30 W floor works - Event 26), a 40 W versus 45 W pair at 32k with three reps each, and the 55-62 percent host-cache hit rate - which the uncommitted --moe-cache-profile work in the fork would lift, and which is what the depth ladder actually charges for. The dGPU's own blower question is closed: there is no blower.  The amdgpu hwmon reports a fan at 0 RPM with a maximum of 4950, but the 5600M in the T2 has none - the two chassis fans are controlled by applesmc and both cool the one shared heat pipe, and the hwmon fan entry is a phantom (engine/strata-hip/RESULTS.txt, 'The amdgpu fan is a phantom').  The 35B's prefill is PCIe-bound (Event 34) and the accounting says why: the bytes are right and the uploads are serialized with the compute by a per-layer backend synchronize (Event 37).  The pipeline-parallel copy path that would remove it is a dead end on this VRAM budget (Event 38): 29.8 GiB of compute buffer against 8 GiB.  The placement sweep (--n-cpu-moe 21 or 15) was tried and is also a dead end (Event 39): 21 and 15 overflow VRAM and the prefill collapses from 318 to 108 and 113 tok/s, the decode from 21 to 11 and 8 tok/s; the baseline (26) is already optimal for this VRAM budget.  So the only remaining lever that moves the bytes is the IQ2_XXS requant (1.39x fewer bytes, available as a published UD-IQ2_XXS build with a proper BF16 imatrix).  The ubatch lever is closed by VRAM at 16k context as well as at 128k.  The CPU's trellis kernel is measured at 3.60 GB/s (IQ2_S), 2.61 (IQ3_S) and 2.80 (IQ2_XXS) single-threaded (Event 34), which is the decode's bottleneck without the cache and not on the cached path's critical path.  The 35B's decode at 16k context is GPU-bound at 58.5 ms of a 64.9 ms token (Event 34), so the GPU's IQ matmul rate is the decode's lever.",
+parts.append(ev(40, "The ported integer kernels at the 128k bar: measured, and a wash",
+  "An open item said the ported IQ2_S/IQ3_S integer-DMMV kernels were gated on from a crossover measured only at 4096x14336 shapes, and the 128k bar had not been re-measured with them present.  The bar is an interleaved A/B on one binary, arms rotating through cooled reps, 35 W, -ub 1024 with the arena at 640, n26, q4_0 KV, the ported dispatch against GGML_VK_DISABLE_MMVQ=1 (the per-type float DMMV path): prefill ported 127.51, 126.58, 127.11 and 126.07 against float 124.35, 125.14, 123.40 and 125.48 - ported about 2 percent in front, under the 10 percent resolution threshold, and in the direction the crossover predicts rather than at its size.  Decode ported 16.78-16.80 against float 16.51-17.47 - inside the spread, because the decode's expert mat-vec at one column does not take the integer kernels at all (they are gated off below the crossover) and the prefill runs the matmul family, which the port does not touch.  **The first two reps priced the clamp by accident**: the boot had re-armed MSR 0x1FC bit 0, and the cpu_mhz columns show the decode of the two float rows and one ported row pinned at 800 MHz while the others ran at 1.5-2.0 GHz - the clamped decode reads 11.67-11.78 tok/s where the clamp-cleared rows read 16.5-17.5, so at the 128k bar the clamp costs about 30 percent of the decode against the ~5 percent measured at 32k (Event 22).  The harness cannot clear the bit without root, so cpu_mhz_decode stays the check on where a number is valid.",
+  "Won nothing - the ported kernels are not a 128k lever: the open item closes as measured.  The clamp's real price at depth is 30 percent of the decode, priced accidentally.",
+  "GGML_VK_DISABLE_MMVQ=1 (the A/B arm); cpu_mhz_decode is the clamp check (prochot.py needs root)",
+  "data/strata_vk_35b.csv - the clamp-on twins data/strata_vk_35b_clamp_on.csv"))
+parts.append(ev(41, "The prefill's lever is built: the uploads stop serializing, and iq2_s reaches matmul_id",
+  "Two commits land Event 37's finding, on the 35B's UD-IQ3_XXS build (experts: gate/up IQ2_S, down IQ3_S).  **The first is a dispatch fix.**  The iq2_s q8_1 mul_mmq kernel existed in the tree but ggml_vk_matmul_int_shmem_support() had no IQ2_S case, so every iq2_s q8_1 tile was marked unsupported and the prefill's gate/up experts fell back to the f16-y float path - and the subgroup matmul_id branch, the one RADV takes, never registered the type.  The fix adds the IQ2_S block size and its 8 KiB grid to the shmem check and registers matmul_id_subgroup_iq2_s_q8_1.  **The second is the overlap**: LLAMA_MOE_DBUF=N gives sched_copy_experts N private device buffers for the experts a big batch uploads, and the second and later MUL_MAT_IDs of a layer (same ids) skip the per-split backend synchronize that ran the uploads serially (the per-split sync survives for the layer's FIRST matmul, so a slot is reused only after a full synchronize and no upload can overwrite experts still in use).  **The A/B, three interleaved cooled reps at the record's 16k configuration, spread under one percent:** the baseline reads 317.88, 319.02, 319.72 tok/s; the dispatch fix alone 327.60-328.36 (+2.8); the buffers alone 354.72-355.13 (+11.3); both 358.93-361.41 (**+13 percent, 319 -> 360 tok/s prefill**) with the decode unchanged (22.0-24.6 across every arm).  The buffers cost 302 MiB of VRAM (7413 -> 7715 peak), leaving 477 MiB headroom.  **Quality moved the right way**: perplexity 6.0984 -> 6.0728 (-0.42 percent) comes from the dispatch arm - the f16-y fallback was the lossy path - and the buffer arm is bit-identical to its control.  **The decode side of the same tree is measured and does not pay.**  The short-row IQ3_S mat-vec-id (16-lane row groups; a K=512 row keeps 16 of 64 lanes busy and every 4-row workgroup restages the codebook) runs the decode's expert op at 62.69 -> 40.03 us, 267.6 -> 419.1 GFLOPS, and every arm of the hash gate (base, new, noshort, rows 8/16, srows 2/8) is bit-identical on the recorded shapes - yet the end-to-end A/B at 16k reads base 326.97-329.02 of prefill against new 327.0-329.0, decode 23.00-23.81 against 23.45-24.05: nothing.  That A/B also leaves its two harnesses about three percent apart on what should be the same configuration (the bench's baseline row is 317.88-319.72 against the record's Event 39 reading of 318; the e2e baseline row is 326.97-329.02) - so the +13 percent is quoted as an intra-bench comparison only, and the decode's own attribution is open again.  **The heat caveat is one line long**: PCIe-boundedness was what kept the 35B cool at depth (Events 22/25/34); healing the prefill's stall puts that stall time back on the GPU, and the overlap is measured at 2k only.",
+  "Won, with conditions - +13 percent of prefill at the record's configuration from the dispatch fix (+2.8) and the overlap buffers (+11.3), PPL 6.0728, the buffers off by default at 302 MiB of VRAM; the decode-side short-row kernel is a 1.6x op-level win that changes nothing end to end.",
+  "LLAMA_MOE_DBUF=3 (off by default); GGML_VK_DISABLE_IQ2_S_MMQ=1 (restore the f16 gate/up path); GGML_VK_DISABLE_IQ_SHORTROW=1 / GGML_VK_IQ_ID_ROWS=N",
+  "data/prefill_levers_35b.csv - the A/B; data/shortrow_e2e_35b.csv; data/shortrow_idhash.txt (bit-identity gate); data/shortrow_op_perf.txt"))
+parts.append(ev(42, "Two thermal levers on the 35B at depth: the threads and the cap are not them",
+  "The shared pipe says the CPU's heat is part of the GPU's budget (Events 22, 26, 27), and the CPU is idle for 99.9 percent of the prefill yet still hold threads (Event 34) - so thermal_levers_35b.sh priced two of the software knobs alone and together, 3 interleaved reps at a 32k prompt and a 40 W cap: base (40 W throughout, -t 8), tb2 (the prefill runs -tb 2), dcap (40 W for the prefill, 25 W once the first token is out) and both.  Prefill: base 236.25-247.79, tb2 235.85-240.94, dcap 235.74-239.60, both 233.77-237.98 - the four arms overlap (the base's first rep, 247.79, is the warmed-up first run of the pass and the one rep1 is worth nothing without its rep3 of 235.66).  Decode: base 19.70-20.52 and tb2 19.81-20.27 - equal; dcap 14.93-15.83 and both 15.19-15.22 - the 25 W decode cap costs 25 percent of the decode, matching Strata's decode-lower-than-prefill rule (Event 35) now priced on the 35B.  And within the matched pairs the tb2 arms run the junction 2 to 7 C warmer than base - cutting the prefill's threads does not give the pipe back to the GPU; the CPU's heat at the 35B's depths is part of its own payment, not a lever.  Neither lever pays.",
+  "Lost - -tb 2 buys nothing measurable and heats the junction within the matched pairs, and a 25 W decode cap costs 25 percent of the decode; the series stays 40 W throughout with -t 8.",
+  "-tb 2 (the prefill's threads); WORK_W / DEC_W (the phase-capped version)",
+  "data/thermal_levers_35b.csv"))
+parts.append(ev(43, "Dory 1.0 4B: 2 loops is the everyday setting, 35 W carries 32k, and the heat is the GPU's alone",
+  "Nemotron's Dory 1.0-4B (hybrid, recurrent) is the first model on this card that is fully VRAM-resident end to end: no expert upload, no pinned host cache, no --n-cpu-moe - the whole set of Event 37-39's problems does not exist for it.  What its architecture instead adds is the question the 35B never had: **the loop count** (dory.num_loops) and the recurrent-cache mode (dory.recurrent_kv_cache_mode).  Quality (wiki.test.raw, 512-token windows, same 6 chunks): 1 loop 10.110, 2 loops 9.821 (-2.9 percent), 3 loops 9.793, 4 loops 9.806 - 2 loops gets nearly everything, and **last_loop costs nothing** (9.8208 last_loop against 9.8255-9.872 per_loop across the counts), so the KV of all but the final loop is freed: at 4 loops and 32k that is 2.3 GiB of VRAM peak (7534 per_loop against 5138 last_loop).  Speed prices the loops at 2k and 40 W: 1 loop 503.7 prefill / 48.3 decode, 2 loops 313-320 / 31.0-32.2, 3 loops 241 / 24.7, 4 loops 180-185 / 18.6-19.1 - each loop is roughly 1.6x the work for a 0.1 to 3 percent quality return.  The KV type follows the same law the record already knows: q8_0 is free (9.8208 against 9.8539 for f16) and q4_0 costs 0.84 percent (9.9033) - f16 or q8_0 while it fits, q4_0 when forced.  **At 32k the cap decides whether the run finishes**: at 40 W the 1-loop row completes at 264.5/33.2 with a 98 C junction and every 2- and 4-loop row dies at the 100 C watchdog; at 30 W everything completes (2 loops 118.2/15.7 at 84 C, 3 loops 89.0/11.8, 4 loops 68.7/9.4); at 35 W the 2-loop row completes at 153.1/19.95 with an 85 C peak - 30 percent more prefill and 27 percent more decode than 30 W, at the same peak.  **The heat is the card's alone** (dory_heat_probe.py, 2 loops, 32k, 150 s): steady-state 29.5 W of a 30 W cap, junction 76 C peak, CPU package 64 C mean at 2.1 percent busy - the inverse of the 35B, whose prefill idles the GPU on PCIe stalls.  Two harness traps bleed one note each: wrapping dory_loops.sh in an outer flock deadlocked the queue for five hours (the script takes the lock itself per run), and three early chains ran on the iGPU (i915 fence timeouts in the kernel log); the harness now retries the device lookup, refuses to start without it, and flags rows whose VRAM never rose as nogpu.",
+  "Won - the loop count is a real quality knob worth exactly 2 (a third loop is +0.3 percent for 25 percent), 2 loops last_loop is the everyday setting, q8_0 KV free and q4_0 +0.84 percent, and 35 W carries 32k where 40 W dies at the watchdog and 30 W costs 30 percent.",
+  "--override-kv dory.num_loops=int:2,dory.recurrent_kv_cache_mode=str:last_loop -ctk/-ctv q8_0",
+  "data/dory_loops_40w.csv (the 2k ladder and the 40 W depth rows) - data/dory_loops_30w.csv, dory_loops_l3.csv, dory_loops_35w.csv; quality data/dory_ppl.csv, dory_ppl_kv.csv; heat data/dory_heat_probe.txt"))
+parts.append(ev(44, "Dory at depth: the driver's ring timeout, and -ub 256 is its cure",
+  "128k is the depth the 35B proves, so Dory went there the same way.  At 40 W the deep rows die at the junction watchdog - the depth law of Event 25, restated for the second model.  At 30 W with -ub 1024 the 1- and 2-loop runs died at 22 and 34 minutes, near the expected end of the prefill: **the card's log reads amdgpu ring comp_1.2.0 timeout, the driver resets the ring, and llama.cpp gets ErrorDeviceLost (rc 134)** - and every other sensor says the run was healthy: junction 84-85 C, HBM 77-78 C, VRAM peak 6.9-7.1 GiB (not the 8 GiB wall).  The submission-length theory is the only one that fits: one 1024-token ubatch's GPU work at 128k context runs longer than the ring's watchdog window, so the driver kills the whole submission - where -ub 256 crosses the same deadline many times without ever exceeding it.  The cure is the ubatch, not the config: with -ub 256, q8_0 KV and the 30 W cap the 1-loop run completes the whole prefill - 128757 tokens at 77.10 tok/s, 128 decoded at 15.57, junction 95 C, VRAM peak 6571 MiB - and the 2-loop last_loop run, the everyday setting, repeats it the same night at the same flags: 49.47 tok/s prefill, 10.22 decode, junction 84 C, VRAM peak 6661 MiB, rc 0.  The 2 loops cost their usual price at depth: 1.56x the prefill time, the same law Event 43 measured at 2k (1.6x), plus 90 MiB of VRAM for the loop's working KV; the cure is not sensitive to the loop count.  The 256k projection uses that valid row instead of the dead one: 6571 - 2448 (the q8_0 KV at 128k) + 2580 (q4_0 KV at 256k) + 256 (the ubatch's mask) = about 6960 MiB against the ~7400 budget - it fits on paper, and stays unforced (the chain's rule: never, unless the previous depth finished).  The dead rows are kept as their own CSVs because they are the evidence for the fault: data/dory_loops_128k_FAILED.csv (the first attempt, and its 20 MiB of VRAM peak says it ran on the iGPU) and data/dory_loops_128k_ub1024_devlost.csv (both loop counts, one depth).",
+  "Won, with a boundary - 128k is the proven depth on a second model, the fault is named (a ring watchdog against a large ubatch's submission) and its cure is -ub 256, not a tiny context or a cooler card; 256k projects to about 6.96 GiB against the 7.4 budget and stays unforced.",
+  "-ub 256 (the submission-size knob at depth); CAP_W=30 KVT=q8_0 (the depth recipe)",
+  "data/dory_loops_128k.csv - the devlost twins dory_loops_128k_FAILED.csv, dory_loops_128k_ub1024_devlost.csv"))
+parts.append(ev(45, "The native-format ladder: Q4_0 wins the card, and NVFP4 does not survive its own checkpoint",
+  "The same Dory weights were requantized into Q8_0, Q4_0 and NVFP4 (the requantized files are not quality tests - their values were already rounded once), and then NVIDIA's own NVFP4 checkpoint (the 3.2 GiB ModelOpt safetensors, size-verified against the Hugging Face API) was converted by the upstream converter in an isolated venv.  **Speed at 2k, 2 loops, two interleaved reps each:** Q4_0 391.9-392.4 prefill / 38.9-39.6 decode - the fastest, and the kit's Q4_0 lane-per-block kernel from Event 8 is what it inherits; Q8_0 358.4-359.8 / 25.3-25.5; the Q5_K_M reference 309.1-311.5 / 31.0-31.1 (its arm ran at a 30 W cap by a leftover env - at 2k the cap does not bind, the control-row lesson of Event 25); NVFP4 309-310 / 23.9, and NVIDIA's real checkpoint reads the same speed as the requantized one to one percent (309.06/308.63 prefill, 23.91/24.19 decode) - so the format's speed is the format's, not the file's.  **The paradox in one line**: NVFP4 is 4.84 bits per weight against Q4_0's 4.68 and takes less VRAM (2.9-3.3 against 3.1 GiB), and it is the slowest decode on the card - because the 5600M has no FP4 hardware (`fp4: 0` in the card's feature list), so NVFP4 runs the generic lookup-table dequant with no lane-per-block kernel, the exact gap Event 8 priced at +35 percent for Q4_0.  **Coherence** (16-token greedy generation from 'The capital of France is'): Q5_K_M, Q8_0 and NVFP4 name Paris, Berlin, Rome and Madrid; the Q4_0 requantization slips at the fourth (Washington then Ottawa for Madrid) - a warning, not a measurement, since the file is double-rounded.  **And the real NVFP4's quality is gone**: perplexity **542584.57** against the same file's 9.8208 - the conversion, not the format, destroyed it: the same GGML NVFP4 type decoded from a requantized source produces coherent text, so the vulkan dequant path stands, and the ModelOpt scale mapping does not land in the GGUF's space.  MXFP8 (NVIDIA's other native 8-bit checkpoint) has no ggml type at all and cannot be loaded; Q8_0 stays its only stand-in.",
+  "Won/lost by format - Q4_0 is the format for this card (fastest prefill and decode, and its existing kernel is what pays); NVFP4 is out twice: no FP4 hardware so the generic dequant runs at Q5_K_M's rate, and NVIDIA's own checkpoint converts to a file whose perplexity is 542584 against 9.82 - the converter is the suspect, not the runtime.",
+  "-ctk/-ctv (the formats live under the KV type names for Q4_0/Q8_0; NVFP4 is a weight format)",
+  "data/dory_formats_q5km.csv, dory_formats_q8_0.csv, dory_formats_q4_0.csv, dory_formats_nvfp4.csv, dory_formats_nvfp4_real.csv - quality in the last row of data/dory_ppl.csv"))
+parts.append(ev(46, "Open items",
+  "q4_0 KV perplexity gate at 128k for the 35B: still open; the +0.14% at 16k is a cross-model proxy. At-depth TTFT for long fills is self-clamped on this adapter. q4_0 KV at 128k for the 35B is unmeasured for quality. IQ2_XXS requant is unstarted. The clamp is no longer on this list: it is identified (Event 22) and switchable, but the switch is volatile - a reboot restores the SMC's authority over the CPU, and the bit has to be re-cleared after a resume on any platform whose EC rewrites it; at the 128k bar its price is now measured at 30 percent of the decode (Event 40), priced with the ported-kernels reps and clearable only with root. The cap's depth limit is known (Event 25): 35 W for 128k, 40 W for 32k and 64k, 45 W only for 2k and 32k with the clamp cleared. The SMC-following cap is measured at 128k (Event 27) but not yet at 32k, 64k or 2k, and not with three reps.  The expert profile is measured at 32k, 64k and 128k (Event 28) but only against a profile saved from the SAME prompt, and the speed does not follow the hit rate at any of them.  The MTP head is measured on one arm each at 2k and 32k (Event 30): the +14.2% decode is still under the 20% threshold, though it is now three interleaved reps with a deterministic acceptance and a tighter spread than the baseline; the -33% prefill needs none.  Gemma 4's ladder (Event 29) is one run per depth and wants the same.  The 16x16x4 MFMA is measured against the FA kernel and comes out not worth doing (Event 29) - but that verdict is for Gemma 4's shape, and the 35B's attention is a different op.  Still open: the Strata 32k run at 35 W and 40 W (the 30 W floor works - Event 26), a 40 W versus 45 W pair at 32k with three reps each. The dGPU's own blower question is closed: there is no blower (the amdgpu hwmon fan entry is a phantom; applesmc's two chassis fans cool the one shared pipe).  The ported-kernels bar is closed: measured at 128k and a wash (Event 40).  **The prefill, after Event 41:** it is 13 percent faster and the floor is now the upload DMA (1.76 s at 16k, Event 37); the overlap buffers are unmeasured at depth, and PCIe-boundedness was the 35B's thermal defense, so the depth ladder's temperatures may move with them - and the two harnesses' baselines are still 3 percent apart on what should be the same configuration, so further prefill percent needs one agreed harness.  **The decode, after Event 41:** the short-row kernel's 1.6x op-level win does not reach the token, so the decode's bottleneck is unnamed again; the per-op profile of the two states (plog_base/plog_new) is the artifact that answers it.  **New on the list:** NVFP4 needs a fixing hand upstream - NVIDIA's own checkpoint converts to a model whose perplexity is 542584 against 9.82 (Event 45); the GPU-side dequant is proven by the requantized file's coherence, so the suspect is the converter's scale mapping.  MXFP8 has no ggml type at all.  **Dory at depth:** the ring timeout named -ub 256 as its cure (Event 44); the 2-loop 128k row and the unforced 256k decision hang off it, and a 37-38 W point between the 35 W recipe and the 40 W death is unmeasured.",
   "Pending."))
 parts.append('<section><h2>Charts</h2>')
 parts.append('<p class="muted">Every chart is inline SVG generated by order_of_events.py from the tables in the markdown. Same palette and scales as the kit\'s other figures.</p>')
@@ -826,6 +856,77 @@ rows = [
  ["q4_0", "6.0005", "+0.14%"],
 ]
 parts.append(tbl(["KV type", "n:PPL", "delta"], rows))
+
+parts.append('<h3>The ported kernels at the 128k bar (35 W, interleaved reps, arms rotating)</h3>')
+rows = [
+  ["ported (default)/rep1, clamp clear", "127.51", "16.78", "91 / 77", "1404 / 1866"],
+  ["ported /rep2, clamp clear", "126.58", "16.80", "90 / 76", "1170 / 1586"],
+  ["float (DISABLE_MMVQ)/rep1, clamp clear", "124.35", "17.47", "93 / 77", "1362 / 2036"],
+  ["float /rep2, clamp clear", "125.14", "16.51", "93 / 76", "1267 / 1532"],
+  ["float /clamp on (both reps)", "123.40-125.48", "11.73-11.78", "91-94 / 75-77", "800 in decode"],
+]
+parts.append(tbl(["arm / rep", "n:prefill tok/s", "n:decode tok/s", "n:jct/mem peak C", "n:cpu MHz p/d"], rows))
+
+parts.append('<h3>35B prefill levers at the record configuration (16k ctx, 2k prompt, 3 interleaved reps)</h3>')
+rows = [
+  ["base (the Event 39 build)", "317.9-319.7", "22.0-23.5", "7412-7413"],
+  ["+ iq2_s q8_1 matmul_id", "327.6-328.4", "22.7-24.6", "7412-7413"],
+  ["+ upload buffers (dbuf2)", "346.7-346.9", "22.0-24.9", "7605"],
+  ["+ upload buffers (dbuf3)", "354.7-355.1", "21.9-23.1", "7715"],
+  ["both (dbuf3 + iq2_s)", "358.9-361.4", "23.1-23.8", "7715"],
+]
+parts.append(tbl(["lever", "n:prefill tok/s", "n:decode tok/s", "n:VRAM peak MiB"], rows))
+
+parts.append('<h3>The short-row decode: op bar against the token (bit-identical in every arm)</h3>')
+rows = [
+  ["iq2_s 512x1x2048 (gate/up, 1 col)", "442.61", "350.42", "37.9", "47.9"],
+  ["iq3_s 2048x1x512 (down, 1 col)", "62.69", "40.03", "267.6", "419.1"],
+  ["iq3_s 2048x2x512 (2 col)", "122.54", "122.57", "273.8", "273.8"],
+  ["e2e at 16k, decode tok/s", "/", "23.0-23.8 (new) against 23.5-24.1 (base)", "/", "/"],
+]
+parts.append(tbl(["shape", "n:us/run base", "n:us/run short-row", "n:GFLOPS base", "n:GFLOPS new"], rows))
+
+parts.append('<h3>Two thermal levers (35B, 32k prompt, 40 W, 3 interleaved reps, medians)</h3>')
+rows = [
+  ["base (40 W throughout, -t 8)", "236.3", "19.8", "-"],
+  ["tb2 (prefill -tb 2)", "237.7", "19.9", "0 %"],
+  ["dcap (25 W from the first token)", "236.9", "15.5", "-25 %"],
+  ["both", "236.6", "15.2", "-25 %"],
+]
+parts.append(tbl(["arm", "n:prefill tok/s", "n:decode tok/s", "n:decode change"], rows))
+
+parts.append('<h3>Dory loop ladder (2k prompt, 40 W, reps as given)</h3>')
+rows = [
+  ["1", "503.7-504 / 483.2", "48.3 / 46.2", "64 / 82", "3869"],
+  ["2 per_loop", "313.4 / 320.1", "32.2 / 31.0", "71-83", "4098"],
+  ["2 last_loop", "311.0-313.4", "31.0-31.5", "75-84", "3898"],
+  ["3 last_loop", "240.9", "24.7", "58", "3920"],
+  ["4 per_loop", "180.6-182.9", "18.7-19.1", "79-85", "4546"],
+  ["4 last_loop", "179.9-185.0", "18.6-19.0", "73-86", "3946"],
+]
+parts.append(tbl(["loops / mode", "n:prefill tok/s", "n:decode tok/s", "n:jct peak C", "n:VRAM peak MiB"], rows))
+
+parts.append('<h3>Dory depths (the working rows)</h3>')
+rows = [
+  ["32k, 2 loops last_loop, 35 W", "153.1", "19.95", "85", "5160"],
+  ["32k, 2 loops last_loop, 30 W", "118.2", "15.7", "84", "5160"],
+  ["32k, 3 loops last_loop, 30 W", "89.0", "11.8", "82", "5182"],
+  ["32k, 4 loops last_loop, 30 W", "68.7", "9.4", "85", "5306"],
+  ["32k, 1 loop, 40 W", "264.5", "33.2", "98", "5131"],
+  ["128k, 1 loop, -ub 256, q8_0 KV, 30 W", "77.10", "15.57", "95", "6571"],
+  ["128k, 2 loops last_loop, -ub 256, q8_0 KV, 30 W", "49.47", "10.22", "84", "6661"],
+]
+parts.append(tbl(["depth / config", "n:prefill tok/s", "n:decode tok/s", "n:jct peak C", "n:VRAM peak MiB"], rows))
+
+parts.append('<h3>Dory native formats (2k, 2 loops, two reps each)</h3>')
+rows = [
+  ["Q5_K_M (the reference file)", "5.5", "309.1-311.5", "31.0-31.1", "3898", "9.8208 (2-loop q8_0 KV)"],
+  ["Q8_0", "8.5", "358.4-359.8", "25.3-25.5", "4731", "not a quality test"],
+  ["Q4_0", "4.7", "391.9-392.4", "38.9-39.6", "3079", "not a quality test"],
+  ["NVFP4 (requantized)", "4.8", "308.4-310.2", "23.9", "2988", "not a quality test"],
+  ["NVFP4 (NVIDIA\u2019s checkpoint)", "4.8", "308.6-309.1", "23.9-24.2", "3448", "542584 (destroyed by conversion)"],
+]
+parts.append(tbl(["format", "n:bits/w", "n:prefill tok/s", "n:decode tok/s", "n:VRAM peak MiB", "n:PPL backdrop"], rows))
 parts.append('</section>')
 
 # ---- 5. innovations ledger ----
@@ -864,6 +965,12 @@ rows = [
  ["B-transpose in shader", "kernel", "~25% cost", "rejected"],
  ["PR28507 staging on RDNA1", "kernel", "2 to 4x slower quantized KV", "rejected on RDNA1"],
  ["IPv6 RPC dual-stack", "patch", "transport confirmed end to end", "kept"],
+ ["iq2_s q8_1 matmul_id (the subgroup branch)", "kernel", "+2.8% prefill at 16k, PPL -0.42%", "kept (the branch RADV takes)"],
+ ["Private expert-upload buffers (LLAMA_MOE_DBUF=3)", "llama", "+11.3% prefill alone, +13% combined, bit-identical decode", "off by default"],
+ ["Short-row IQ3_S mat-vec-id (16-lane row groups)", "kernel", "1.6x op-level (267.6 to 419.1 GFLOPS), wash end to end", "kept, gated"],
+ ["Dory loop count 2 + last_loop KV", "config", "-2.9% PPL over 1 loop, 2.3 GiB of KV freed at 4 loops", "kept"],
+ ["Dory depth recipe (-ub 256, 30 W, q8_0 KV)", "config", "128k finishes where -ub 1024 hits the ring timeout", "kept"],
+ ["Q4_0 as Dory's weight format", "config", "392/39.3 tok/s p/d at 2k, the fastest format", "kept (the requantized file's coherence slips at 24 tokens)"],
 ]
 parts.append(tbl(["Change", "Kind", "Measured effect", "Status"], rows))
 parts.append('</section>')
@@ -887,6 +994,11 @@ for t in [
  "Larger workgroup size and rows per workgroup 8: worse or flat.",
  "The rows per workgroup in the integer mat-vecs (GGML_VK_MMVQ_ROWS=2 or 4, upstream's B6 rows idea): the 35B's decode reads 22.41, 22.93 and 23.35 tok/s for rows 1/2/4 (medians of two interleaved reps, 40 W) - a 4% hint at four rows, inside the noise (Event 36).",
  "The SMC's dGPU request as a control for a Strata run: its step stays at 0 through the 32k prefill, so the follower sits at its ceiling and the junction reaches the 100 C watchdog in 49 s (Event 35).",
+ "The ported IQ2_S/IQ3_S integer-DMMV kernels at the 128k bar: a wash on both sides of the switch (Event 40) - the prefill runs the matmul family and the decode's one-column mat-vec is gated off at the crossover.",
+ "-tb 2 for the 35B's prefill heat: buys nothing measurable inside the arms' overlap and runs the junction 2-7 C warmer in the matched pairs; a 25 W decode cap costs 25 percent of the decode (Event 42).",
+ "Dory at 3 loops: +0.3 percent of perplexity over 2 loops for 25 percent less speed; 4 loops is no better than 3 and per_loop buys nothing over last_loop (Event 43).",
+ "NVFP4 on the 5600M: no FP4 hardware (fp4: 0), so the generic dequant decodes at Q5_K_M's rate against Q4_0's lane-per-block path (Event 45); NVIDIA's own checkpoint converts into a model whose perplexity is 542584 - the converter's ModelOpt scale mapping is the suspect, since the same GGML NVFP4 type is coherent from a requantized source.",
+ "The prefill-thread thermal levers were tried on the CPU's idle-quarters assumption (Event 34); the pipe does not care (Event 42).",
 ]:
     parts.append("<li>" + t + "</li>")
 parts.append("</ul></section>")
@@ -903,6 +1015,10 @@ rows = [
  ["GGML_VK_DISABLE_FA_QSPLIT", "revert FA split_k", "off"],
  ["GGML_VK_DISABLE_INTEGER_DOT_PRODUCT", "24B PPL 14.4496 to 14.2121", "off"],
  ["GGML_VK_DISABLE_MMVQ", "force float DMMV (bit-identical to default)", "off"],
+ ["LLAMA_MOE_DBUF=N", "N private device buffers for the expert uploads (overlap uploads with compute; +302 MiB VRAM)", "off"],
+ ["GGML_VK_DISABLE_IQ2_S_MMQ", "restore the prefill's f16 gate/up path (the q8_1 matmul_id fix's off switch)", "off"],
+ ["GGML_VK_DISABLE_IQ_SHORTROW / GGML_VK_IQ_ID_ROWS=N", "the short-row IQ3_S mat-vec-id; the rows knob for the IQ float mat-vec-id", "off / unchanged"],
+ ["LLAMA_PCIE_STATS=1", "per-run PCIe byte and transfer accounting by source", "off"],
  ["GGML_VK_PERF_LOGGER (+_FREQUENCY, _CONCURRENT)", "per-op GPU ms and GFLOPS", "off"],
  ["GGML_VK_SYNC_LOGGER", "barrier trace", "off"],
  ["GGML_VK_MEMORY_LOGGER", "allocation placement trace", "off"],
@@ -933,8 +1049,8 @@ for t in [
  "Gemma 4 Q4_0 kernel does not meet the 0.1% perplexity gate (KL 0.101 vs 0.156 upstream).",
  "q8_0 KV planner ceiling at 128k (planner 640, measured 768): planner is conservative pre-flight.",
  "GTT budget unreconciled between plan.py (274 + 520) and measured (277 + 398): prefer ncm 26.",
- "The ported IQ2_S/IQ3_S integer-dot kernels are enabled from a crossover measured at 4096x14336 shapes only, and the 128k bar has not been re-measured with them present.",
- "Prefill never reaches the ported kernels: at large n the experts go to the matmul family, where iq3_s already has matmul_id_iq3_s_q8_1 and iq2_s has no Q8_1 kernel at all (y falls back to f16); an iq2_s Q8_1 matmul on the fork tc_mmq_int_k machinery is the next prefill-side lever.",
+ "The ported IQ2_S/IQ3_S integer-dot kernels' 128k bar: closed - measured, an A/B wash at 35 W (Event 40); the clamp cost 30 percent of the decode in the same reps and cpu_mhz_decode stays the validity check.",
+ "The iq2_s q8_1 matmul_id reaches the prefill and the expert uploads no longer serialize (Event 41): +13 percent measured at 2k. Open: the overlap buffers at 32k and 128k, one agreed harness (the two A/B bases are 3 percent apart), and the decode's unnamed bottleneck (the short-row op win does not reach the token; the decode-op profile of both states is the artifact).",
 ]:
     parts.append("<li>" + t + "</li>")
 parts.append("</ul></section>")
@@ -949,6 +1065,8 @@ for t in [
  "Worker build: ~/llama.cpp/build-vulkan (GGML_RPC=ON, GGML_VULKAN=ON), relinked with the consolidated patch; RDNA1 Vulkan files untouched.",
  "Patches in the kit: p021-heads-first, rdna1-decode-kernels, rdna1-test-backend-ops-perf-shapes, rdna1-fa-wide-loads, fa-gqa-decode, moe-cache-one-sync, moe-no-pcie-decode (experimental), rpc-ipv6-dualstack.",
  "Port patch in the kit: engine/strata-vulkan/llamacpp-iq2s-iq3s-q8_1-mmvq.patch (mul_mat_vecq_funcs.glsl, mul_mat_vecq.comp, vulkan-shaders-gen.cpp, ggml-vulkan.cpp), applied in the working tree at ~/llama.cpp and uncommitted there.",
+ "The prefill-lever tree: ~/llama.cpp-shortrow, branch vk-rdna1-prefill-levers - commits 196fedb1b (the iq2_s q8_1 matmul_id and LLAMA_MOE_DBUF) and 179eef443 (the short-row IQ3_S mat-vec-id and GGML_VK_IQ_ID_ROWS); the Event 41 A/B ran from this tree with the previous library as its base arm (engine/linux/data/shortrow_*).",
+ "The Dory builds: ~/llama.cpp/build-dory (the upstream tree with the Dory architecture; the loop knobs --override-kv dory.num_loops / dory.recurrent_kv_cache_mode), the Q5_K_M file plus the requantized Q8_0/Q4_0/NVFP4 files, and NVIDIA's NVFP4 checkpoint converted in ~/venv_dory_convert (torch CPU wheels, numpy newer than the repo pins because Python 3.14 will not build the pinned numpy).",
  "Hub build b_4350: upstream 2a667032d plus the rpc patch plus -DGGML_RPC=ON, CUDA sm_89.",
  "Companion figures: LINUX_VS_MACOS.html, SPEED_REPORT.html, and the SVGs in this directory.",
 ]:
