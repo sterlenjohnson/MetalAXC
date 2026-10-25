@@ -82,3 +82,11 @@
 3 srows16   MUL_MAT_ID(type_a=iq3_s,type_b=f32,n_mats=256,n_used=8,b=0,m=2048,n=1,k=512,amax=1.000000,m_v=0,ids_offset=0):               29805 runs -    39.99 us/run -  16.78 MFLOP/run - 419.48 GFLOPS
 3 srows16   MUL_MAT_ID(type_a=iq2_s,type_b=f32,n_mats=256,n_used=8,b=1,m=512,n=2,k=2048,amax=1.000000,m_v=0,ids_offset=0):               17886 runs -    65.00 us/run -  33.55 MFLOP/run - 516.20 GFLOPS
 3 srows16   MUL_MAT_ID(type_a=iq3_s,type_b=f32,n_mats=256,n_used=8,b=0,m=2048,n=2,k=512,amax=1.000000,m_v=0,ids_offset=0):                8943 runs -   125.80 us/run -  33.55 MFLOP/run - 266.73 GFLOPS
+# 2026-10-24 the piped IQ2_S mat-vec-id A/B (build 8be7b18b2, gfx1011 same night, interleaved processes)
+1 base   MUL_MAT_ID(type_a=iq2_s,type_b=f32,n_mats=256,n_used=8,b=1,m=512,n=1,k=2048):   5961 runs -   382.01 us/run -  16.78 MFLOP/run -  43.92 GFLOPS
+1 base   MUL_MAT_ID(type_a=iq2_s,type_b=f32,n_mats=256,n_used=8,b=1,m=512,n=2,k=2048):   14905 runs -  71.41 us/run -  33.55 MFLOP/run - 469.87 GFLOPS
+1 pipe   MUL_MAT_ID(type_a=iq2_s,type_b=f32,n_mats=256,n_used=8,b=1,m=512,n=1,k=2048):   5961 runs -   357.04 us/run -  16.78 MFLOP/run -  46.99 GFLOPS
+1 pipe   MUL_MAT_ID(type_a=iq2_s,type_b=f32,n_mats=256,n_used=8,b=1,m=512,n=2,k=2048):   8943 runs -  136.44 us/run -  33.55 MFLOP/run - 245.92 GFLOPS
+1 base   MUL_MAT_ID(type_a=iq2_s,type_b=f32,n_mats=256,n_used=8,b=1,m=512,n=1,k=2048):   5961 runs -   351.76 us/run -  16.78 MFLOP/run -  47.69 GFLOPS
+1 base   MUL_MAT_ID(type_a=iq2_s,type_b=f32,n_mats=256,n_used=8,b=1,m=512,n=1,k=2048):   5961 runs -   351.22 us/run -  16.78 MFLOP/run -  47.77 GFLOPS  (opt-in off again)
+1 base   MUL_MAT_ID(type_a=iq2_s,type_b=f32,n_mats=256,n_used=8,b=1,m=512,n=2,k=2048):   14905 runs -  69.07 us/run -  33.55 MFLOP/run - 485.80 GFLOPS  (opt-in off again)
