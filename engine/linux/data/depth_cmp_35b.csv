@@ -1,0 +1,5 @@
+depth,prompt_tokens,prefill_tok_s,decode_tok_s,decode_tokens,hit_rate_pct,uploaded_mib,mem_peak_c,watts_peak_w,rc
+2k,2001,329.07,23.71,127,62.48,10770.5,77.0,42.0,0
+32k,32367,248.77,19.24,127,57.06,12328.9,95.0,43.0,0
+64k,63094,195.68,18.53,127,54.30,13118.8,101.0,42.0,0
+128k,,,,,,,101.0,43.0,143
