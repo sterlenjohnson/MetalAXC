@@ -1,6 +1,6 @@
 # 02 - q6_Kt: lane-per-block integer-dot MMVQ for Q6_K decode
 
-Label: ready-for-human (implementation shipped opt-in; priced at 2k)
+Label: resolved - built, gated, priced; the kernel stays opt-in as a named null.
 
 ## Context
 
@@ -53,4 +53,16 @@ stripped; an md5 of empty input compares vacuously (first run: both md5s = d41d8
 
 ## Result
 
-(pending - `data/q6kt_ab_2k.csv`)
+Wash, and the arm-proof earned its keep.  The first harness run caught the empty-env
+trap (plain was armed); the corrected interleaved rows: plain 23.12/22.89, kt
+23.98/22.69 tok/s decode (averages 23.34 vs 23.01, +1.4% inside the 3% floor, pairs
+split sign), prefill 328-331 identical in both arms, mem peaks 73-78 C, watts 39-43,
+all rc 0, notes ok, greedy text byte-identical (md5 bcb3079...).
+
+The lane-per-block pattern that paid +35% on Q4_0 does not transfer to Q6_K here:
+three consecutive kernel knobs on the 51.9% q6_K share (rows - Event 36; piped loop -
+Event 47; lane-per-block quantized-Y dots - this) all measure flat at the token
+level.  The token wall stays the per-layer upload sync (Events 28/37), not the
+mat-vec shape.  The kernel stays opt-in behind GGML_VK_ENABLE_Q6K_MMVQ_T (default
+off).  Kernel-side next candidate: the iq2_s gate/up codebook staging (9.7% share at
+the 5x op gap, Event 47's named candidate #1).
