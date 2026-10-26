@@ -17,6 +17,8 @@ BIN=${BIN:-$HOME/llama.cpp/build-vulkan/bin/llama-completion}
 M=${M:-$HOME/models/Qwen3.6-35B-A3B-MTP-UD-IQ3_XXS.gguf}
 P=$HOME/lin_work/arena_ctx
 UBS=${UBS:-"1024 2048 3072 8192"}
+CTX=${CTX:-131072}
+AR=${AR:-640}
 REPS=${REPS:-2}
 JCT_MAX=${JCT_MAX:-100}
 CSV=${CSV:-$HERE/data/ub_prefill_32k.csv}
@@ -37,9 +39,9 @@ run_one() {
       sleep 1
     done ) 2>/dev/null &
   local sp=$!
-  timeout 2400 "$BIN" -m "$M" -ngl 99 -fa 1 -ctk q4_0 -ctv q4_0 -c 131072 -n 16 \
+  timeout 2400 "$BIN" -m "$M" -ngl 99 -fa 1 -ctk q4_0 -ctv q4_0 -c "$CTX" -n 16 \
     --temp 0 --ignore-eos -t 8 -b "$ub" -ub "$ub" --n-cpu-moe 26 --load-mode none \
-    --moe-cache-mib 640 -f "$P/prompts/p31000.txt" --no-display-prompt -no-cnv -v \
+    --moe-cache-mib "$AR" -f "$P/prompts/p31000.txt" --no-display-prompt -no-cnv -v \
     > "$log" 2>&1 &
   local bp=$!
   bash "$HERE/junction_watch.sh" "$bp" "$JCT_MAX" 2 &
