@@ -1,0 +1,4 @@
+arena,rc,hit_rate_pct,uploaded_mib,prefill_tok_s,decode_tok_s,accepted_pct,mean_len
+768,134,,,,,,
+512,0,9.72,7357.33,70.82,9.38,0.54167,4.25
+640,0,14.97,6929.20,71.92,9.68,0.54167,4.25
