@@ -12,6 +12,8 @@ set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 source "$HERE/gpu_sysfs.sh"
 find_amd_gpu || { echo "no AMD GPU"; exit 1; }
+exec 200>/tmp/opencode/gpu.lock
+flock -x 200
 export GGML_VK_VISIBLE_DEVICES="$(amd_vulkan_index)"
 
 BIN=${BIN:-$HOME/llama.cpp/build-vulkan/bin/llama-cli}

@@ -1,0 +1,4 @@
+arm,rc,decode_tok_s,note
+fa0_ctx4096,1,,quantized V cache requires flash_attn - config invalid
+fa0_ctx131072,1,,quantized V cache requires flash_attn - config invalid
+q8kv_ctx4096,0,13.95,vs q4_0 15.12: -7.8 pct for 2x KV read bytes

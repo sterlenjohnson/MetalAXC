@@ -9,6 +9,8 @@ set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 source "$HERE/gpu_sysfs.sh"
 find_amd_gpu || { echo "no AMD GPU"; exit 1; }
+exec 200>/tmp/opencode/gpu.lock
+flock -x 200
 export GGML_VK_VISIBLE_DEVICES="$(amd_vulkan_index)"
 
 BIN=${BIN:-$HOME/llama.cpp/build-vulkan/bin/llama-completion}
@@ -31,7 +33,7 @@ run_one() {
     if awk -v j="$j" -v e="$e" 'BEGIN{exit !(j<=66 && e<=63)}'; then break; fi
     sleep 5
   done
-  local log=/tmp/opencode/arena.$ar.$rep.log smp=/tmp/opencode/arena.$ar.$rep.smp
+  local log=/tmp/opencode/arena.$ar.${CTX}.$rep.log smp=/tmp/opencode/arena.$ar.${CTX}.$rep.smp
   : > "$smp"
   ( while :; do
       echo "$(date +%s) $(awk '{print $1}' /proc/loadavg) $(hw temp2_input) $(hw freq1_input) $(awk -F: '/cpu MHz/{print $2; exit}' /proc/cpuinfo) $(hw power1_average 2>/dev/null)" >> "$smp"

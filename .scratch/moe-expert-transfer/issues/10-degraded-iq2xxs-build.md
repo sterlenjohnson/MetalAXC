@@ -1,9 +1,20 @@
-# 10 - Degraded IQ2_XXS build: the upload-byte-halving bet (user-authorized degradation)
+# 10 - Degraded IQ2_XXS build: the upload-byte-halving bet
 
-Status: ready-for-agent (quantize running; A/B protocol defined below)
+Status: wontfix (declined by the user - "not go to iq2"; artifacts purged)
 Type: measurement + artifact
 Feature: moe-expert-transfer
 Depends on: Event 54 (byte-bound decode), Events 60/61 (arena 768), Event 64 (bytes/token rule)
+
+## Disposition (Oct 26)
+
+The user declined the IQ2_XXS degradation path. The quantize runs were killed;
+the partial output and the bartowski imatrix were deleted (14 GiB free). The
+dissection finding stands as record knowledge: the UD-IQ3_XXS file is experts
+IQ2_S/IQ3_S + attention Q6_K + lm_head BF16. The byte-halving arithmetic
+(31.0 MiB/token, ~45% expert bytes) remains unpriced by user choice.
+
+Byte-side exploration continues on runtime knobs only (KV quantization,
+arena, MTP) - no model-file IQ2.
 
 ## Context
 
