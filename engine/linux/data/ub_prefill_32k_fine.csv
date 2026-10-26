@@ -1,0 +1,5 @@
+rep,ub,rc,prefill_tok_s,decode_tok_s,vram_peak_mib,jct_peak_c,note
+1,1280,134,,,,61.0,start-fail
+1,1536,134,,,,65.0,start-fail
+2,1536,134,,,,65.0,start-fail
+2,1280,134,,,,66.0,start-fail
