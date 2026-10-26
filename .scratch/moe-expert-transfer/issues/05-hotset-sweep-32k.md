@@ -39,5 +39,8 @@ not a win, and the default stays the plain 50/50 SLRU.
 
 ## Next
 
-Four-rep P = 1 decode pair (standard-error ~1.5%) as the bar for knob-worthiness.
-Ticket 04 (capture-side truncation, P = 1 ship form) stays open as the ship form.
+DONE - four-rep P = 1 decode pair (`data/moe_pin_top1_32k_r4.csv`): decode +2.05%
+with combined standard error ~1.23% - a real, reproducible gain below the 3% floor.
+Pinning closes as a documented opt-in knob (top-1 profile, Event 58); default stays
+the plain 50/50 SLRU. Ticket 04 (capture-side truncation) stands as the ship form
+if a future byte regime makes the gain cross the floor.
