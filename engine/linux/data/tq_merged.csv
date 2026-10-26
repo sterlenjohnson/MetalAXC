@@ -3,3 +3,7 @@ rep,arena,rc,hit_rate_pct,uploaded_mib,prefill_tok_s,decode_tok_s,jct_peak_c,not
 1,768,0,65.54,9892.90,329.02,24.89,76.0,q4_0_ctx131072
 1,768,0,64.41,10218.27,273.48,14.09,76.0,turbo4_ctx4096
 1,768,1,,,,,64.0,turbo4_ctx131072_device_lost_rc1
+1,768,0,64.60,10163.69,284.54,14.78,65.0,turbo4k_turbo3v_ctx4096
+1,768,1,,,,,60.0,turbo4k_turbo3v_ctx131072_device_lost_rc1
+1,768,0,65.40,9932.50,291.34,14.37,68.0,turbo3k_turbo3v_ctx4096
+1,768,1,,,,,62.0,turbo3k_turbo3v_ctx131072_device_lost_rc1

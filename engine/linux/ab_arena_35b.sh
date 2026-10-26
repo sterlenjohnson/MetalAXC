@@ -43,7 +43,7 @@ run_one() {
     done ) 2>/dev/null &
   local sp=$!
   LLAMA_MOE_CACHE_STATS_WINDOW=64 \
-    timeout 3600 "$BIN" -m "$M" -ngl 99 -fa 1 -ctk "$KVTYPE" -ctv "$KVTYPE" -c "$CTX" -n 128 \
+    timeout 3600 "$BIN" -m "$M" -ngl 99 -fa 1 -ctk "$KVTYPE" -ctv "${KVTYPEV:-$KVTYPE}" -c "$CTX" -n 128 \
       --temp 0 --ignore-eos -t 8 -b "$UB" -ub "$UB" --n-cpu-moe 26 --load-mode none \
       --moe-cache-mib "$ar" -f "$P/prompts/$PROMPT.txt" --no-display-prompt -no-cnv -v \
       > "$log" 2>&1 &
