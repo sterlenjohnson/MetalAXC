@@ -27,16 +27,17 @@ greedy byte-identity check per P.
 
 | P | hits (plain 57.06) | uploaded (plain 12328.93 MiB) | decode delta |
 |---|---|---|---|
+| 1 | 57.83 (+0.77) | 12107.38 (-1.80%) | -1.0% (noise) |
 | 2 | 57.71 (+0.65) | 12140.55 (-1.53%) | +0.4% (noise) |
 | 4 | 57.47 (+0.41) | 12209.05 (-0.97%) | +2.3% (noise) |
 | 8 | 56.82 (-0.24) | 12396.36 (+0.55%) | -0.7% (noise) |
 
-Peak at P = 2, monotone decline after it; the byte channel follows the hit channel.
-Greedy byte-identical at every P. The token gain stays inside the 3% floor at every P -
-pinning is a knob, not a win, and the default stays the plain 50/50 SLRU.
+Peak at P = 1 (one hot expert per layer, ~5 percent of the slots), monotone decline
+after it; the byte channel follows the hit channel at every P. Greedy byte-identical
+at every P. The token gain stays inside the 3% floor at every P - pinning is a knob,
+not a win, and the default stays the plain 50/50 SLRU.
 
 ## Next
 
-P = 1 probe (does the peak extend down?), and a four-rep P = 4 (or peak-P) decode pair
-for the standard-error ~1.5% resolution that decides default-worthiness. Ticket 04
-(capture-side truncation) stays open as the ship form of the knob.
+Four-rep P = 1 decode pair (standard-error ~1.5%) as the bar for knob-worthiness.
+Ticket 04 (capture-side truncation, P = 1 ship form) stays open as the ship form.
