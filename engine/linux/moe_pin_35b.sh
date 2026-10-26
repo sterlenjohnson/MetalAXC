@@ -30,10 +30,10 @@ run_one() {
     plain) ;;
     pinned) prof_flag=(--moe-cache-profile "$PROF") ;;
   esac
-  gpu_cool_to 65
-  for i in $(seq 1 80); do
+  gpu_cool_to 62
+  for i in $(seq 1 100); do
     j=$(gpu_junction_c); e=$(gpu_edge_c)
-    if awk -v j="$j" -v e="$e" 'BEGIN{exit !(j<=68 && e<=65)}'; then break; fi
+    if awk -v j="$j" -v e="$e" 'BEGIN{exit !(j<=66 && e<=63)}'; then break; fi
     sleep 5
   done
   local log=/tmp/opencode/moe_pin.$arm.$rep.log smp=/tmp/opencode/moe_pin.$arm.$rep.smp
