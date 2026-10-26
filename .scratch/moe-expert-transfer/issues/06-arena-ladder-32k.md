@@ -33,6 +33,14 @@ Baseline arm reproduces the ladder exactly.
 
 ## Next
 
-2k row (640 vs 768; 1024 at ctx 4096 where VRAM allows), 128k control (cap-bound —
-bytes predicted not to convert), greedy-text identity at 768. Adoption is
-launch-time (`--moe-cache-mib 768`), no tree change.
+DONE at 2k (`data/arena_ladder_2k_c131k.csv`): 768 wins there too - hits 65.54
+(+3.06), uploaded 9892.90 (−8.15%), decode 23.99 vs 23.05 = **+4.1%**, deterministic.
+Adoption: ladder runs `--moe-cache-mib 768` at 2k and 32k (zero code).
+
+- 1024 is dead on the current tree (budget allocates, model offload DeviceLost,
+  both ctx variants) - Event 28's 1024 row no longer starts.
+- The ctx-4096 variant reproduces the deterministic channels exactly (identical
+  hits/uploaded) but its decode level collapses −41% - flagged anomaly, mechanism
+  unnamed.
+- Open: 128k control (needs the 30-35 W out-of-band cap write), greedy-text
+  identity at 768.
