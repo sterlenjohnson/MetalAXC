@@ -1,0 +1,7 @@
+rep,arm,hit_rate_pct,uploaded_mib,prefill_tok_s,decode_tok_s,mem_peak_c,watts_peak_w,rc,note
+1,plain,57.06,12328.93,247.22,20.71,98.0,43.0,0,ok
+1,pinned,57.47,12209.05,241.80,21.31,101.0,43.0,0,ok
+2,pinned,,,,,101.0,43.0,143,ok
+2,plain,57.06,12328.93,241.27,20.20,100.0,43.0,0,ok
+greedy md5 plain=5c471ddcd3d7353fd43a6e920e6efeee  - pinned=5c471ddcd3d7353fd43a6e920e6efeee  - SAME
+3,pinned,57.47,12209.05,247.46,20.55,,,0,ok
