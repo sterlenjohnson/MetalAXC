@@ -14,6 +14,8 @@ flock -x 200
 idx=$(amd_vulkan_index); [ -n "$idx" ] && export GGML_VK_VISIBLE_DEVICES="$idx"
 
 BIN=${BIN:-$HOME/llama.cpp/build-vulkan/bin/llama-completion}
+KVTYPE=${KVTYPE:-q4_0}
+LOGTAG=${LOGTAG:-arena}
 M=${M:-$HOME/models/Qwen3.6-35B-A3B-MTP-UD-IQ3_XXS.gguf}
 P=$HOME/lin_work/arena_ctx
 PROMPT=${PROMPT:-p31000}
@@ -33,7 +35,7 @@ run_one() {
     if awk -v j="$j" -v e="$e" 'BEGIN{exit !(j<=66 && e<=63)}'; then break; fi
     sleep 5
   done
-  local log=/tmp/opencode/arena.$ar.${CTX}.$rep.log smp=/tmp/opencode/arena.$ar.${CTX}.$rep.smp
+  local log=/tmp/opencode/${LOGTAG}.$ar.${CTX}.$rep.log smp=/tmp/opencode/${LOGTAG}.$ar.${CTX}.$rep.smp
   : > "$smp"
   ( while :; do
       echo "$(date +%s) $(awk '{print $1}' /proc/loadavg) $(hw temp2_input) $(hw freq1_input) $(awk -F: '/cpu MHz/{print $2; exit}' /proc/cpuinfo) $(hw power1_average 2>/dev/null)" >> "$smp"
@@ -41,7 +43,7 @@ run_one() {
     done ) 2>/dev/null &
   local sp=$!
   LLAMA_MOE_CACHE_STATS_WINDOW=64 \
-    timeout 3600 "$BIN" -m "$M" -ngl 99 -fa 1 -ctk q4_0 -ctv q4_0 -c "$CTX" -n 128 \
+    timeout 3600 "$BIN" -m "$M" -ngl 99 -fa 1 -ctk "$KVTYPE" -ctv "$KVTYPE" -c "$CTX" -n 128 \
       --temp 0 --ignore-eos -t 8 -b "$UB" -ub "$UB" --n-cpu-moe 26 --load-mode none \
       --moe-cache-mib "$ar" -f "$P/prompts/$PROMPT.txt" --no-display-prompt -no-cnv -v \
       > "$log" 2>&1 &

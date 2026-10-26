@@ -1,0 +1,5 @@
+rep,arena,rc,hit_rate_pct,uploaded_mib,prefill_tok_s,decode_tok_s,jct_peak_c,note
+1,768,0,65.54,9892.90,319.72,14.91,71.0,q4_0_ctx4096
+1,768,0,65.54,9892.90,329.02,24.89,76.0,q4_0_ctx131072
+1,768,0,64.41,10218.27,273.48,14.09,76.0,turbo4_ctx4096
+1,768,1,,,,,64.0,turbo4_ctx131072_device_lost_rc1

@@ -51,3 +51,18 @@ order, RADV env), not bytes. Other queued probes: (a) `-c 131072` vs
 `-c 131072 --k-off -km 32` KV migration config, (b) graph reuse off
 (`-gr 0`) at 4096, (c) watch per-token ms distribution
 (first tokens?) for a warmup-shape difference. Cheap probes, decode-only rows.
+
+## Closed (Event 67)
+
+Placement pair ran (fork binary, arena 768, ncm 26, load-mode none, p2000,
+2k protocol): decode 14.43 at ctx 4096 and 24.29 at ctx 131072 - +68.3%,
+the fourth single-delta reproduction of the jump (data/struct_pair.csv line
+of the same pair, confirmed again on the merged binary's q4_0 control:
+14.91 -> 24.89). The decisive fdinfo instrument is NOT MEASURABLE at
+runtime: this kernel exposes no fdinfo-* nodes under
+/sys/class/drm/card*/device (amdgpu per-fd stats require a boot-time enable
+flag; root-only, like power1_cap). /tmp/opencode/placement.<ctx>.fdinfo.txt
+are empty. The placement hypothesis stays open; the plateau itself is
+reproducible, load-bearing facts: bytes are not it (turbo4's 8.3% smaller
+KV did not remove it, and it OOM-launched at 131072), graph reuse is on
+for both arms, and the jump survives every binary in the record.
