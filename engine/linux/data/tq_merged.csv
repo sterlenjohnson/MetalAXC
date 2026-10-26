@@ -11,3 +11,14 @@ rep,arena,rc,hit_rate_pct,uploaded_mib,prefill_tok_s,decode_tok_s,jct_peak_c,not
 1,948,1,,,,,52.0,turbo4k_turbo3v_arena948_131072_device_lost_rc1
 1,832,134,,,,,49.0,q4_0_arena832_131072_device_lost_rc1
 1,896,134,,,,,53.0,q4_0_arena896_131072_device_lost_rc1
+1,640,1,,,,,51.0,turbo_arena640_131072_rc1
+1,640,1,,,,,53.0,turbo_arena640_131072_rc1
+1,640,1,,,,,55.0,turbo_arena640_131072_rc1
+1,512,0,57.90,12087.04,333.23,22.28,60.0,arena512_131072_q4run_if_rc0_rc0
+1,512,1,,,,,58.0,arena512_131072_q4run_if_rc0_rc1
+1,512,1,,,,,59.0,arena512_131072_q4run_if_rc0_rc1
+1,384,134,,,,,54.0,arena384_131072_rc134
+1,384,134,,,,,57.0,arena384_131072_rc134
+1,384,134,,,,,53.0,arena384_131072_rc134
+1,384,134,,,,,56.0_mergedbinary_singlearm
+1,384,134,,,,,54.0,arena384_131072_rc134
