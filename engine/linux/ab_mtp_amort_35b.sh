@@ -14,7 +14,7 @@ source "$HERE/gpu_sysfs.sh"
 find_amd_gpu || { echo "no AMD GPU"; exit 1; }
 exec 200>/tmp/opencode/gpu.lock
 flock -x 200
-export GGML_VK_VISIBLE_DEVICES="$(amd_vulkan_index)"
+idx=$(amd_vulkan_index); [ -n "$idx" ] && export GGML_VK_VISIBLE_DEVICES="$idx"
 
 BIN=${BIN:-$HOME/llama.cpp/build-vulkan/bin/llama-cli}
 M=${M:-$HOME/models/Qwen3.6-35B-A3B-MTP-UD-IQ3_XXS.gguf}
