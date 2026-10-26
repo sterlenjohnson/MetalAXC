@@ -9,3 +9,5 @@ rep,arena,rc,hit_rate_pct,uploaded_mib,prefill_tok_s,decode_tok_s,jct_peak_c,not
 1,768,1,,,,,62.0,turbo3k_turbo3v_ctx131072_device_lost_rc1
 1,988,1,,,,,49.0,turbo3k_turbo3v_arena988_131072_device_lost_rc1
 1,948,1,,,,,52.0,turbo4k_turbo3v_arena948_131072_device_lost_rc1
+1,832,134,,,,,49.0,q4_0_arena832_131072_device_lost_rc1
+1,896,134,,,,,53.0,q4_0_arena896_131072_device_lost_rc1
