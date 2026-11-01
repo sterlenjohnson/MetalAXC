@@ -1,0 +1,32 @@
+# /etc/systemd/system/llama-serve.service   (system unit; see PLAN.md for why)
+[Unit]
+Description=llama-server (Vulkan, 5600M) on the LAN
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+# Root-owned 0600 env file is handed to the sandboxed service as a credential.
+LoadCredential=serve.env:/etc/llama-serve/serve.env
+ExecStart=/opt/llama-serve/serve-llama.sh
+DynamicUser=yes
+SupplementaryGroups=render video
+Restart=on-failure
+RestartSec=10
+# Hardening. /dev/dri is required for Vulkan; model lives under /home (read-only).
+ProtectHome=read-only
+ProtectSystem=strict
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+CapabilityBoundingSet=
+DevicePolicy=closed
+DeviceAllow=/dev/dri/renderD128 rw
+DeviceAllow=/dev/dri/card0 rw
+# Keep one wedged GPU job from eating RAM: the VRAM envelope forbids spill.
+MemoryMax=10G
+
+[Install]
+WantedBy=multi-user.target

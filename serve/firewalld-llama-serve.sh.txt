@@ -1,0 +1,9 @@
+# Documentation snippet, NOT executed by anything here. Review, then run as root.
+# Replace 192.168.1.0/24 with your LAN subnet. The port stays closed to everyone else.
+firewall-cmd --permanent --new-service=llama-serve
+firewall-cmd --permanent --service=llama-serve --add-port=8080/tcp
+firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="192.168.1.0/24" service name="llama-serve" accept'
+# mDNS (only if using the Avahi advert); the stock "mdns" service already restricts nothing
+# by source, so scope it too:
+firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="192.168.1.0/24" service name="mdns" accept'
+firewall-cmd --reload
