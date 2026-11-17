@@ -231,5 +231,15 @@ def stage_QQ():
 def stage_M():
     """Flint middle ground: -ub 1536 + cache 448 (prefill and decode gains together?)"""
     flint('M-flintmid', 'M_flint_up_ub1536_cache448', 'up', ub=1536, cache=448, reqs=RD + R28)
+def stage_Q3():
+    """Qwen IQ3_XXS with the 11-16 findings: upstream, n26, cache 640; ub 1024 vs ub 2048; honest decode first"""
+    m = QW['iq3']; e = dict(VK)
+    R = RD + R28 + [('32k', P('p32k'), 64, 1)]
+    for ub in (1024, 2048):
+        session('Q3-iq3', f'Q3_qwen_iq3_up_n26_ub{ub}', 'up', args('up', m, ub=ub, ncmoe=26, cache=640), e, m, 131072, R, note=f'iq3 n26 ub{ub}')
+def stage_Q3C():
+    """same-session IQ2_M control for stage Q3 (same requests, upstream, n22, cache 640, ub 1024)"""
+    R = RD + R28 + [('32k', P('p32k'), 64, 1)]
+    qwen('Q3-iq3', 'Q3_qwen_iq2m_up_n22_ub1024_control', 'up', ub=1024, cache=640, reqs=R)
 if __name__ == '__main__':
     globals()['stage_' + sys.argv[1]]()

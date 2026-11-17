@@ -52,6 +52,18 @@ All on upstream e8fbcad85, 50 W, governor on, q4_0 KV, `-t 8`. Every point is a 
 
 Max context for both models is 131072 as configured (the models allow 262144, which does not fit 8 GB). Past ~64k the governor pauses for 20-35% of the wall time, so long-prompt numbers are set by heat, not by the engine.
 
+### Qwen IQ3_XXS with the new findings (added 21:25-21:43, one session each, back to back)
+
+Upstream, `--n-cpu-moe 26` (IQ3_XXS needs 4 more CPU expert layers than IQ2_M to fit), cache 640, context 131072. The card ran hotter this evening (98 C peaks), so compare only within this block.
+
+| config | fresh-prompt decode (3 x 256) | 2k pp / tg | 8k pp / tg | 32k pp / tg | VRAM MiB |
+|---|---|---|---|---|---|
+| IQ3_XXS n26, ub 1024 | 22.2-23.1 | 193-195 / 25.2-26.3 | 184-194 / 23.3-24.9 | 174 / 22.1 | 7538 |
+| IQ3_XXS n26, **ub 2048** | 21.8-23.5 | 285-334 / 24.9-25.1 | **286-310** / 22.2-24.0 | **229** / 21.7 | 7974 |
+| IQ2_M n22, ub 1024 (control) | 26.6-28.2 | 258-260 / 28.6-30.9 | 262-281 / 27.1-27.6 | 212 / 26.4 | 7748 |
+
+IQ3_XXS decodes ~17% slower than IQ2_M (the extra CPU layers); `-ub 2048` lifts its prefill by 30-55% to IQ2_M-at-ub-1024 level. Perplexity from 11-06: IQ3_XXS is 2.5% (prose), 2.6% (docs) and 4.9% (code) better than IQ2_M; both pass the code check. 128k with ub 2048 was not tried on IQ3_XXS; at 7974 MiB expect the same ~115k device lost, so cap the context at 102400.
+
 ## 3. Best flags
 
 Common prefix (upstream build; the fork binary works with the same flags but prefills ~11% slower):
@@ -64,6 +76,11 @@ Qwen3.6-35B IQ2_M, up to 100k context (prefill 439-538 at 2k, 136 at 98k; honest
   -m ~/models/Qwen3.6-35B-A3B-UD-IQ2_M.gguf --n-cpu-moe 22 --moe-cache-mib 640 -c 102400 -b 2048 -ub 2048
 ```
 Qwen, full 131072 context (prefill 108 at 121k): same, with `-c 131072 -b 1024 -ub 1024`.
+
+Qwen IQ3_XXS when quality matters more than ~17% of decode speed (fresh-prompt decode 21.8-23.5, 8k prefill 286-310):
+```
+  -m ~/models/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf --n-cpu-moe 26 --moe-cache-mib 640 -c 102400 -b 2048 -ub 2048
+```
 
 Flint IQ2_XXS, prompt-heavy work such as code context (prefill 353-425 at 2k, 192 at 30k; decode 15.7-18.9):
 ```
