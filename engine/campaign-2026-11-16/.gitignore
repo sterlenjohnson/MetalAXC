@@ -1,0 +1,5 @@
+harness/logs/
+harness/__pycache__/
+harness/queue.txt
+harness/deadline.epoch
+harness/code_*.txt
