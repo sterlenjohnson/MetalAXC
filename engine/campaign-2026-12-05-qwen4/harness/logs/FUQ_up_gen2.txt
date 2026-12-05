@@ -1,0 +1,20 @@
+    return ' '.join(s.split()[::-1])
+
+
+def reverse_words_in_place(s: list[str]) -> None:
+    """Reverse the order of the words in s, in place."""
+    s[:] = s[::-1]
+
+
+def reverse_words_in_place2(s: list[str]) -> None:
+    """Reverse the order of the words in s, in place."""
+    i, j = 0, len(s) - 1
+    while i < j:
+        s[i], s[j] = s[j], s[i]
+        i += 1
+        j -= 1
+
+
+def reverse_words_in_place3(s: list[str]) -> None:
+    """Reverse the order of the words in s, in place."""
+   

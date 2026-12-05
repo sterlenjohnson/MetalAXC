@@ -1,0 +1,21 @@
+    # Remove all non‑alphanumeric characters and convert to lowercase
+    cleaned = ''.join(ch.lower() for ch in s if ch.isalnum())
+    # Compare the cleaned string with its reverse
+    return cleaned == cleaned[::-1]
+
+
+def main():
+    """Demonstrate the palindrome checker with a few examples."""
+    test_cases = [
+        "A man, a plan, a canal: Panama",
+        "race a car",
+        "Was it a car or a cat I saw?",
+        "No 'x' in 'Nixon'",
+    ]
+
+    for text in test_cases:
+        result = is_palindrome(text)
+        print(f'"{text}" -> {result}')
+
+
+if __name__ == "__main__

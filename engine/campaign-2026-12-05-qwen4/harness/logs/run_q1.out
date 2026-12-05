@@ -1,0 +1,141 @@
+=== stage FU 24 10:32:51
+FU_up_n24_1032 d2k_a 1 pp 304.5 tg 16.3 vram 7741 jct 91 paused 0 W 27 ok 1 FU_up_n24_1032
+FU_up_n24_1032 d2k_b 1 pp 159.1 tg 11.63 vram 7742 jct 101 paused 12 W 20 ok 1 FU_up_n24_1032
+FU_up_n24_1032 d2k_c 1 pp 169.4 tg 12.95 vram 7744 jct 102 paused 10 W 22 ok 1 FU_up_n24_1032
+FU_up_n24_1032 2k 1 pp 174.3 tg 16.49 vram 7744 jct 101 paused 6 W 21 ok 1 FU_up_n24_1032
+FU_up_n24_1032 2k 2 pp 193.7 tg 16.58 vram 7744 jct 102 paused 5 W 25 ok 1 FU_up_n24_1032
+FU_upf_n24_1035 d2k_a 1 pp 256.1 tg 17.2 vram 7793 jct 87 paused 0 W 24 ok 1 FU_upf_n24_1035
+FU_upf_n24_1035 d2k_b 1 pp 196.1 tg 14.95 vram 7794 jct 98 paused 6 W 22 ok 1 FU_upf_n24_1035
+FU_upf_n24_1035 d2k_c 1 pp 171.5 tg 13.41 vram 7795 jct 102 paused 10 W 23 ok 1 FU_upf_n24_1035
+FU_upf_n24_1035 2k 1 pp 161.5 tg 17.46 vram 7795 jct 101 paused 7 W 21 ok 1 FU_upf_n24_1035
+FU_upf_n24_1035 2k 2 pp 195.2 tg 17.86 vram 7795 jct 101 paused 5 W 25 ok 1 FU_upf_n24_1035
+FU_up_n24_1037 d2k_a 1 pp 312.3 tg 17.06 vram 7735 jct 86 paused 0 W 23 ok 1 FU_up_n24_1037
+FU_up_n24_1037 d2k_b 1 pp 195.1 tg 16.7 vram 7737 jct 98 paused 4 W 25 ok 1 FU_up_n24_1037
+FU_up_n24_1037 d2k_c 1 pp 156.8 tg 15.33 vram 7739 jct 102 paused 9 W 21 ok 1 FU_up_n24_1037
+FU_up_n24_1037 2k 1 pp 175.5 tg 17.49 vram 7739 jct 102 paused 6 W 25 ok 1 FU_up_n24_1037
+FU_up_n24_1037 2k 2 pp 192.8 tg 16.82 vram 7739 jct 101 paused 5 W 25 ok 1 FU_up_n24_1037
+FU_upf_n24_1040 d2k_a 1 pp 291.3 tg 17.73 vram 7792 jct 86 paused 0 W 23 ok 1 FU_upf_n24_1040
+FU_upf_n24_1040 d2k_b 1 pp 196.0 tg 18.5 vram 7794 jct 96 paused 4 W 26 ok 1 FU_upf_n24_1040
+FU_upf_n24_1040 d2k_c 1 pp 158.2 tg 16.26 vram 7795 jct 102 paused 9 W 23 ok 1 FU_upf_n24_1040
+FU_upf_n24_1040 2k 1 pp 177.0 tg 17.56 vram 7795 jct 100 paused 6 W 24 ok 1 FU_upf_n24_1040
+FU_upf_n24_1040 2k 2 pp 215.8 tg 18.29 vram 7795 jct 101 paused 4 W 28 ok 1 FU_upf_n24_1040
+=== stage FUQ 10:42:23
+PROBE 'a prime number."""\n    if n < ' -> '2:\n        return False\n    if n == '
+PROBE 'The year was 19' -> '94. The place was the 1994'
+PROBE 'x = [1, 2, 3]\ny = x[0] + ' -> '1\nprint(y)\nprint(x)\nx['
+PROBE 'The capital of France is' -> ' Paris. The capital of the United States is Washington, D'
+CHAT '```python\ndef is_prime(n):\n    if n < 2:\n        return False\n    if n == 2:\n        return True\n    if n % 2 == 0:\n        return False\n    for i in range(3, int(n**0.5) + 1, 2):\n        if n % i == 0:\n            return False\n    return True\n```'
+FUQ_upf code0 1 pp 19.6 tg 17.45 vram 6601 jct 82 paused 0 W 21 ok 1 
+FUQ_upf code1 1 pp 37.7 tg 18.31 vram 6601 jct 85 paused 0 W 22 ok 1 
+FUQ_upf code2 1 pp 36.3 tg 18.22 vram 6601 jct 90 paused 0 W 24 ok 1 
+FUQ_upf code3 1 pp 40.1 tg 18.35 vram 6601 jct 92 paused 0 W 23 ok 1 
+FUQ_upf code4 1 pp 34.6 tg 12.78 vram 6601 jct 93 paused 4 W 19 ok 1 
+FUQ_upf code5 1 pp 33.1 tg 12.66 vram 6601 jct 93 paused 4 W 18 ok 1 
+FUQ_upf code pass 6/6
+FUQ_upf_prose ppl:ppl_prose.txt PPL 5.0107 +/-0.27365
+FUQ_upf_docs ppl:ppl_docs.txt PPL 4.8255 +/-0.24780
+FUQ_upf_code ppl:ppl_code.txt PPL 2.0718 +/-0.07646
+PROBE 'a prime number."""\n    if n < ' -> '2:\n        return False\n    if n == '
+PROBE 'The year was 19' -> '94. The place was the University of Michigan. The'
+PROBE 'x = [1, 2, 3]\ny = x[0] + ' -> '1\nprint(y)\nprint(x)\nx['
+PROBE 'The capital of France is' -> ' Paris. The capital of the United States is Washington, D'
+CHAT '```python\ndef is_prime(n):\n    if n < 2:\n        return False\n    if n == 2:\n        return True\n    if n % 2 == 0:\n        return False\n    for i in range(3, int(n**0.5) + 1, 2):\n        if n % i == 0:\n            return False\n    return True\n```'
+FUQ_up code0 1 pp 31.1 tg 14.84 vram 6599 jct 83 paused 0 W 19 ok 1 
+FUQ_up code1 1 pp 32.1 tg 14.44 vram 6599 jct 87 paused 0 W 22 ok 1 
+FUQ_up code2 1 pp 29.8 tg 13.18 vram 6599 jct 92 paused 0 W 24 ok 1 
+FUQ_up code3 1 pp 31.8 tg 8.32 vram 6599 jct 93 paused 7 W 16 ok 1 
+FUQ_up code4 1 pp 28.7 tg 7.94 vram 6599 jct 93 paused 8 W 16 ok 1 
+FUQ_up code5 1 pp 26.8 tg 6.59 vram 6599 jct 93 paused 13 W 14 ok 1 
+FUQ_up code pass 6/6
+FUQ_up_prose ppl:ppl_prose.txt PPL 5.0234 +/-0.27413
+FUQ_up_docs ppl:ppl_docs.txt PPL 4.8151 +/-0.24680
+FUQ_up_code ppl:ppl_code.txt PPL 2.0740 +/-0.07665
+=== stage ST 10:58:28
+ST_smoke_p2k rc 2 vram 16 jct 66 paused 0 wall 0
+=== stage MC 24 10:58:49
+MC_upf_n24_ub1024_c0 d2k_a 1 pp 291.3 tg 17.82 vram 7792 jct 89 paused 0 W 25 ok 1 MC_upf_n24_ub1024_c0
+MC_upf_n24_ub1024_c0 d2k_b 1 pp 175.4 tg 13.85 vram 7794 jct 100 paused 9 W 22 ok 1 MC_upf_n24_ub1024_c0
+MC_upf_n24_ub1024_c0 d2k_c 1 pp None tg None vram 7794 jct 103 paused None W None ok 0 watchdog Remote end closed connection without response
+MC_upf_n24_ub1024_c448 d2k_a 1 pp 81.4 tg 13.42 vram 7566 jct 86 paused 0 W 26 ok 1 MC_upf_n24_ub1024_c448
+MC_upf_n24_ub1024_c448 d2k_b 1 pp 88.7 tg 13.85 vram 7567 jct 89 paused 0 W 27 ok 1 MC_upf_n24_ub1024_c448
+MC_upf_n24_ub1024_c448 d2k_c 1 pp 89.4 tg 13.6 vram 7569 jct 91 paused 0 W 28 ok 1 MC_upf_n24_ub1024_c448
+MC_upf_n24_ub1024_c448 2k 1 pp 91.6 tg 13.81 vram 7569 jct 92 paused 0 W 28 ok 1 MC_upf_n24_ub1024_c448
+MC_upf_n24_ub1024_c448 2k 2 pp 92.0 tg 13.83 vram 7569 jct 91 paused 0 W 28 ok 1 MC_upf_n24_ub1024_c448
+MC_upf_n24_ub1024_c640 d2k_a 1 pp 81.7 tg 13.74 vram 7759 jct 83 paused 0 W 25 ok 1 MC_upf_n24_ub1024_c640
+MC_upf_n24_ub1024_c640 d2k_b 1 pp 88.7 tg 14.58 vram 7760 jct 86 paused 0 W 27 ok 1 MC_upf_n24_ub1024_c640
+MC_upf_n24_ub1024_c640 d2k_c 1 pp 89.5 tg 13.99 vram 7761 jct 88 paused 0 W 27 ok 1 MC_upf_n24_ub1024_c640
+MC_upf_n24_ub1024_c640 2k 1 pp 91.8 tg 13.97 vram 7761 jct 87 paused 0 W 27 ok 1 MC_upf_n24_ub1024_c640
+MC_upf_n24_ub1024_c640 2k 2 pp 92.0 tg 14.44 vram 7761 jct 88 paused 0 W 28 ok 1 MC_upf_n24_ub1024_c640
+=== stage ST 11:06:42
+ST_smoke_p2k rc 1 vram 16 jct 65 paused 0 wall 0
+=== stage UB 24 11:07:02
+UB_upf_n24_ub512 2k 1 pp 256.1 tg 15.58 vram 7491 jct 90 paused 0 W 32 ok 1 UB_upf_n24_ub512
+UB_upf_n24_ub512 2k 2 pp 214.1 tg 18.48 vram 7491 jct 95 paused 2 W 27 ok 1 UB_upf_n24_ub512
+UB_upf_n24_ub512 2k 3 pp 192.6 tg 18.95 vram 7491 jct 98 paused 3 W 29 ok 1 UB_upf_n24_ub512
+UB_upf_n24_ub512 8k 1 pp 174.5 tg 18.11 vram 7496 jct 97 paused 14 W 27 ok 1 UB_upf_n24_ub512
+UB_upf_n24_ub512 8k 2 pp 175.9 tg 17.79 vram 7496 jct 98 paused 14 W 27 ok 1 UB_upf_n24_ub512
+UB_upf_n24_ub2048 2k 1 pp 423.5 tg 16.5 vram 7855 jct 90 paused 0 W 47 ok 1 UB_upf_n24_ub2048
+UB_upf_n24_ub2048 2k 2 pp 326.2 tg 19.07 vram 7855 jct 93 paused 2 W 27 ok 1 UB_upf_n24_ub2048
+UB_upf_n24_ub2048 2k 3 pp 277.4 tg 18.46 vram 7855 jct 94 paused 3 W 29 ok 1 UB_upf_n24_ub2048
+UB_upf_n24_ub2048 8k 1 pp 254.2 tg 16.74 vram 7872 jct 95 paused 12 W 27 ok 1 UB_upf_n24_ub2048
+UB_upf_n24_ub2048 8k 2 pp 266.8 tg 17.47 vram 7872 jct 96 paused 11 W 28 ok 1 UB_upf_n24_ub2048
+UB_upf_n24_ub1024 2k 1 pp 345.8 tg 15.91 vram 7795 jct 89 paused 0 W 27 ok 1 UB_upf_n24_ub1024
+UB_upf_n24_ub1024 2k 2 pp 276.1 tg 19.04 vram 7795 jct 95 paused 2 W 31 ok 1 UB_upf_n24_ub1024
+UB_upf_n24_ub1024 2k 3 pp 242.9 tg 19.16 vram 7795 jct 98 paused 3 W 27 ok 1 UB_upf_n24_ub1024
+UB_upf_n24_ub1024 8k 1 pp 222.9 tg 17.81 vram 7803 jct 97 paused 12 W 28 ok 1 UB_upf_n24_ub1024
+UB_upf_n24_ub1024 8k 2 pp 224.6 tg 17.83 vram 7803 jct 97 paused 12 W 30 ok 1 UB_upf_n24_ub1024
+=== stage CX 11:13:48
+CX_upf_c65536_n22 d2k_a 1 pp 300.2 tg 17.97 vram 7517 jct 88 paused 0 W 26 ok 1 CX_upf_c65536_n22
+CX_upf_c65536_n22 d2k_b 1 pp 198.4 tg 18.45 vram 7518 jct 97 paused 4 W 24 ok 1 CX_upf_c65536_n22
+CX_upf_c65536_n22 d2k_c 1 pp 189.4 tg 15.94 vram 7519 jct 101 paused 7 W 21 ok 1 CX_upf_c65536_n22
+CX_upf_c65536_n22 2k 1 pp None tg None vram 7519 jct 103 paused None W None ok 0 watchdog Remote end closed connection without response
+CX_upf_c32768_n22 d2k_a 1 pp 300.3 tg 18.29 vram 7201 jct 89 paused 0 W 24 ok 1 CX_upf_c32768_n22
+CX_upf_c32768_n22 d2k_b 1 pp 199.6 tg 19.16 vram 7203 jct 98 paused 4 W 24 ok 1 CX_upf_c32768_n22
+CX_upf_c32768_n22 d2k_c 1 pp 173.7 tg 17.11 vram 7204 jct 100 paused 8 W 22 ok 1 CX_upf_c32768_n22
+CX_upf_c32768_n22 2k 1 pp 177.3 tg 19.75 vram 7204 jct 102 paused 6 W 20 ok 1 CX_upf_c32768_n22
+CX_upf_c32768_n22 2k 2 pp 197.0 tg 19.92 vram 7204 jct 100 paused 5 W 24 ok 1 CX_upf_c32768_n22
+CX_upf_c32768_n21 d2k_a 1 pp 301.4 tg 19.28 vram 7433 jct 88 paused 0 W 24 ok 1 CX_upf_c32768_n21
+CX_upf_c32768_n21 d2k_b 1 pp 199.5 tg 20.25 vram 7434 jct 97 paused 4 W 24 ok 1 CX_upf_c32768_n21
+CX_upf_c32768_n21 d2k_c 1 pp 174.2 tg 16.92 vram 7436 jct 101 paused 8 W 24 ok 1 CX_upf_c32768_n21
+CX_upf_c32768_n21 2k 1 pp 195.5 tg 18.84 vram 7436 jct 101 paused 5 W 24 ok 1 CX_upf_c32768_n21
+CX_upf_c32768_n21 2k 2 pp 196.3 tg 20.52 vram 7436 jct 101 paused 5 W 24 ok 1 CX_upf_c32768_n21
+=== stage SUB 11:20:04
+SUB_upf_n24_nps30 d2k_a 1 pp 293.1 tg 18.38 vram 7792 jct 86 paused 0 W 25 ok 1 SUB_upf_n24_nps30
+SUB_upf_n24_nps30 d2k_b 1 pp 47.3 tg 18.11 vram 7794 jct 97 paused 2 W 13 ok 1 SUB_upf_n24_nps30
+SUB_upf_n24_nps30 d2k_c 1 pp 255.4 tg 18.54 vram 7795 jct 95 paused 2 W 25 ok 1 SUB_upf_n24_nps30
+SUB_upf_n24_nps30 2k 1 pp 194.3 tg 18.04 vram 7795 jct 100 paused 5 W 26 ok 1 SUB_upf_n24_nps30
+SUB_upf_n24_nps30 2k 2 pp 193.3 tg 19.26 vram 7795 jct 99 paused 5 W 25 ok 1 SUB_upf_n24_nps30
+SUB_upf_n24_nps300 d2k_a 1 pp 293.2 tg 17.75 vram 7793 jct 88 paused 0 W 23 ok 1 SUB_upf_n24_nps300
+SUB_upf_n24_nps300 d2k_b 1 pp 176.8 tg 17.69 vram 7794 jct 96 paused 5 W 22 ok 1 SUB_upf_n24_nps300
+SUB_upf_n24_nps300 d2k_c 1 pp None tg None vram 7794 jct 103 paused None W None ok 0 watchdog Remote end closed connection without response
+SUB_upf_n24_nps100 d2k_a 1 pp 293.8 tg 18.02 vram 7792 jct 87 paused 0 W 23 ok 1 SUB_upf_n24_nps100
+SUB_upf_n24_nps100 d2k_b 1 pp 176.8 tg 17.75 vram 7794 jct 96 paused 5 W 24 ok 1 SUB_upf_n24_nps100
+SUB_upf_n24_nps100 d2k_c 1 pp 159.0 tg 15.97 vram 7795 jct 101 paused 9 W 22 ok 1 SUB_upf_n24_nps100
+SUB_upf_n24_nps100 2k 1 pp 176.4 tg 17.47 vram 7795 jct 102 paused 6 W 24 ok 1 SUB_upf_n24_nps100
+SUB_upf_n24_nps100 2k 2 pp 193.8 tg 17.3 vram 7795 jct 99 paused 5 W 26 ok 1 SUB_upf_n24_nps100
+=== stage CX2 11:26:26
+CX_upf_c32768_n20_ub2048 d2k_a 1 pp 396.5 tg 19.56 vram 7966 jct 88 paused 0 W 27 ok 1 CX_upf_c32768_n20_ub2048
+CX_upf_c32768_n20_ub2048 d2k_b 1 pp 262.7 tg 20.34 vram 7971 jct 97 paused 3 W 25 ok 1 CX_upf_c32768_n20_ub2048
+CX_upf_c32768_n20_ub2048 d2k_c 1 pp 236.6 tg 17.38 vram 7977 jct 101 paused 6 W 23 ok 1 CX_upf_c32768_n20_ub2048
+CX_upf_c32768_n20_ub2048 2k 1 pp None tg None vram 7977 jct 103 paused None W None ok 0 watchdog Remote end closed connection without response
+CX_upf_c32768_n19_ub2048 d2k_a 1 pp 399.0 tg 19.08 vram 8163 jct 88 paused 0 W 28 ok 1 CX_upf_c32768_n19_ub2048
+CX_upf_c32768_n19_ub2048 d2k_b 1 pp 248.6 tg 21.36 vram 8163 jct 97 paused 3 W 26 ok 1 CX_upf_c32768_n19_ub2048
+CX_upf_c32768_n19_ub2048 d2k_c 1 pp 206.8 tg 19.76 vram 8163 jct 100 paused 6 W 25 ok 1 CX_upf_c32768_n19_ub2048
+CX_upf_c32768_n19_ub2048 2k 1 pp 209.7 tg 20.19 vram 8163 jct 102 paused 5 W 25 ok 1 CX_upf_c32768_n19_ub2048
+CX_upf_c32768_n19_ub2048 2k 2 pp 207.8 tg 21.24 vram 8163 jct 99 paused 5 W 23 ok 1 CX_upf_c32768_n19_ub2048
+=== stage TH 11:30:21
+TH_upf_n24_ub2048_t6 d2k_a 1 pp 381.3 tg 16.89 vram 7844 jct 87 paused 0 W 27 ok 1 TH_upf_n24_ub2048_t6
+TH_upf_n24_ub2048_t6 d2k_b 1 pp 254.9 tg 17.53 vram 7849 jct 96 paused 3 W 24 ok 1 TH_upf_n24_ub2048_t6
+TH_upf_n24_ub2048_t6 d2k_c 1 pp 211.7 tg 15.11 vram 7856 jct 102 paused 7 W 22 ok 1 TH_upf_n24_ub2048_t6
+TH_upf_n24_ub2048_t6 2k 1 pp 214.7 tg 17.07 vram 7856 jct 102 paused 5 W 26 ok 1 TH_upf_n24_ub2048_t6
+TH_upf_n24_ub2048_t6 2k 2 pp 217.7 tg 16.92 vram 7856 jct 101 paused 5 W 24 ok 1 TH_upf_n24_ub2048_t6
+TH_upf_n24_ub2048_t8 d2k_a 1 pp 379.4 tg 17.75 vram 7845 jct 87 paused 0 W 26 ok 1 TH_upf_n24_ub2048_t8
+TH_upf_n24_ub2048_t8 d2k_b 1 pp 51.0 tg 17.71 vram 7850 jct 82 paused 0 W 13 ok 1 TH_upf_n24_ub2048_t8
+TH_upf_n24_ub2048_t8 d2k_c 1 pp 296.7 tg 18.02 vram 7857 jct 96 paused 2 W 26 ok 1 TH_upf_n24_ub2048_t8
+TH_upf_n24_ub2048_t8 2k 1 pp 240.7 tg 17.82 vram 7857 jct 101 paused 4 W 22 ok 1 TH_upf_n24_ub2048_t8
+TH_upf_n24_ub2048_t8 2k 2 pp 243.0 tg 18.29 vram 7857 jct 101 paused 4 W 26 ok 1 TH_upf_n24_ub2048_t8
+TH_upf_n24_ub2048_t7 d2k_a 1 pp 382.0 tg 17.57 vram 7844 jct 86 paused 0 W 25 ok 1 TH_upf_n24_ub2048_t7
+TH_upf_n24_ub2048_t7 d2k_b 1 pp 255.4 tg 18.0 vram 7849 jct 97 paused 3 W 24 ok 1 TH_upf_n24_ub2048_t7
+TH_upf_n24_ub2048_t7 d2k_c 1 pp 230.8 tg 15.64 vram 7856 jct 101 paused 6 W 24 ok 1 TH_upf_n24_ub2048_t7
+TH_upf_n24_ub2048_t7 2k 1 pp None tg None vram 7856 jct 104 paused None W None ok 0 watchdog Remote end closed connection without response
+=== queue done 11:36:59

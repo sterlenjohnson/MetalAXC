@@ -1,0 +1,22 @@
+    while b:
+        a, b = b, a % b
+    return a
+
+
+def lcm(a: int, b: int) -> int:
+    """Return the least common multiple of a and b."""
+    return a * b // gcd(a, b)
+
+
+def main() -> None:
+    """Compute the sum of all numbers that are multiples of 3 or 5 below 1000."""
+    total = 0
+    for n in range(1, 1000):
+        if n % 3 == 0 or n % 5 == 0:
+            total += n
+    print(total)
+
+
+if __name__ == "__main__":
+    main()
+# Expected output: 

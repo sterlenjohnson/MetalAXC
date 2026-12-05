@@ -1,0 +1,18 @@
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index 93ae9e4f3..1bf255bb4 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -1144,6 +1144,13 @@ void launch_fattn(
+     const dim3 block_dim(warp_size, nwarps, 1);
+     int max_blocks_per_sm = 1; // Max. number of active blocks limited by occupancy.
+     CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, fattn_kernel, block_dim.x * block_dim.y * block_dim.z, nbytes_shared));
++#if defined(GGML_USE_HIP)
++    if (max_blocks_per_sm <= 0 && GGML_CUDA_CC_IS_RDNA1(cc)) {
++        // The HIP runtime reports 0 for a launchable kernel on RDNA1 (256 threads, 256 VGPRs, 33 KiB LDS on gfx1010):
++        // run one block per SM, which is all the estimate is used to bound.
++        max_blocks_per_sm = 1;
++    }
++#endif // defined(GGML_USE_HIP)
+     GGML_ASSERT(max_blocks_per_sm > 0);
+     int parallel_blocks = max_blocks_per_sm;
+ 

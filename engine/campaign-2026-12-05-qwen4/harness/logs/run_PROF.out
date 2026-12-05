@@ -1,0 +1,6 @@
+PROF_up_n24_vkperf 2k 1 pp 353.7 tg 15.15 vram 6599 jct 82 paused 0 W 33 ok 1 PROF_up_n24_vkperf
+PROF_up_n40 load None pp None tg None vram None jct None paused None W None ok 0 server failed to start PROF_up_n40
+PROF_up_n24_t6 2k 1 pp 369.5 tg 16.22 vram 6615 jct 85 paused 0 W 44 ok 1 PROF_up_n24_t6
+PROF_up_n24_t6 2k 2 pp 371.9 tg 16.1 vram 6615 jct 92 paused 0 W 36 ok 1 PROF_up_n24_t6
+PROF_up_n24_t16 2k 1 pp 365.7 tg 13.46 vram 6615 jct 87 paused 0 W 28 ok 1 PROF_up_n24_t16
+PROF_up_n24_t16 2k 2 pp 314.3 tg 14.03 vram 6615 jct 96 paused 1 W 33 ok 1 PROF_up_n24_t16
