@@ -161,3 +161,57 @@ python3 report.py ../tables
 ```
 Prompts are the 11-16 set (wikitext prefixes `p2k`..`p124k` plus three distinct ~2k prompts). Strata needs the
 pre-tokenized `tok_*.txt` (made with `llama-tokenize --ids`).
+
+## 10. Follow-up (16:20-17:15): updates, hardware telemetry, clock levers, drafters
+
+**Updates checked 16:15.** Upstream llama.cpp has 7 new commits, none for Qwen4 text or RDNA1. PRs #33710, #33412, #33745, #33287, #33288 and #33170 are unchanged and still open. Avalon has nothing new. Strata only has packaging updates (Control 0.1.75.2).
+
+**Telemetry** (`harness/telemetry.py`, 4 Hz, no root; stage TEL, fused build, n24, ub 2048):
+
+| phase | GPU busy | server CPU | DMA engine | NVMe read | VRAM | RAM available |
+|---|---|---|---|---|---|---|
+| prefill 2k-8k | 82-97 % | 0.4-1.1 cores | 0 % | 6-23 MB/s | 7.82-7.86 GB | 6.2-6.8 GB |
+| decode | 56-61 % | 6.2-6.7 cores | 0 % | 0.3-4 MB/s | 7.84-7.97 GB | 6.1-6.7 GB |
+
+- PCIe stays at Gen3 x8 at the root port (GPU side 8.0 GT/s x8 DPM state 1) and never downshifts.
+- Uploads run on the compute queue, never on the DMA engine.
+- HBM drops to 316 MHz in ~19 % of GPU-busy samples.
+- The SSD is not a factor; the n-gram table costs <1 MB/s during decode.
+- Decode alternates between CPU (experts) and GPU, and neither saturates.
+
+**Clock levers** (stage CLK, one session each, bracketed by two auto sessions):
+
+| config | 3 prompts x256 decode | 2k pp/tg | 8k pp/tg |
+|---|---|---|---|
+| auto (x2) | 12.7-18.1 | 195-215 / 18.2-18.5 | 213-222 / 18.1-18.4 |
+| HBM pinned 770 MHz (LACT) | 12.8-17.6 | 197 / 18.2 | 222 / 18.2 |
+| **performance level high (LACT)** | **15.0-22.0** | 217 / 18.7 | 216 / **25.6** |
+| `GGML_VK_ASYNC_USE_TRANSFER_QUEUE=1` | 12.5-17.3 | 215 / 17.5 | 212 / 17.1 |
+
+Perf level high was confirmed in stage SPEC2: no-drafter chat ran 12.1-24.5 vs 10.0-18.2 at auto.
+
+**Drafters** (stages SPEC, SPEC2; chat, thinking off, temperature 0, 256 tokens, x2; `--n-cpu-moe 25 -ub 1024 -c 32768`).
+`edit` = return a 60-line file with one rename; `summary`; `prose`.
+
+| drafter | edit | summary | prose | accepted |
+|---|---|---|---|---|
+| none (x2) | 12.1-18.2 | 10.0-14.8 | 10.3-11.5 | - |
+| ngram-simple | 32.7-34.4 | 10.5-15.9 | 10.6-11.2 | edit 86 % |
+| ngram-mod | 29.2-44.8 | 17.3 | 10.8-11.0 | edit 76-86 % |
+| ngram-suffix (PR #33352, `~/llama.cpp-q4s`) | 39.7-62.7 | 15.3-17.7 | 10.2-11.2 | edit 97-100 % |
+| MTP 1 | 21.1-23.3 | 15.4-17.7 | 13.6-13.7 | 74-100 % |
+| **MTP 2** | 22.4-24.7 | **17.6-20.5** | **14.0-15.4** | 56-88 % |
+| MTP 3 | 20.6-22.7 | 13.3-15.1 | 11.5-12.0 | 41-67 % |
+| suffix + MTP 2 | 36.2-61.7 | 12.6-20.2 | 11.9-13.4 | - |
+| **suffix + MTP 2, perf high** | **40.8-65.7** | 13.9-21.4 | 13.7-14.4 | - |
+
+- **Output check.** The edit is byte-identical under every drafter. Suffix and ngram-mod also give byte-identical summary and prose. MTP (and ngram-simple on the summary) takes a different but accurate path; the summaries were read side by side.
+- **MTP now wins on this box.** It was a 1.3-9x loss before. Qwen4's decode is GPU-dispatch-bound, so verifying 2-3 tokens costs little more than one.
+- **Recommendation.**
+  - Chat: `--spec-type draft-mtp --spec-draft-n-max 2`.
+  - Code and agents: the suffix PR build with `--spec-type ngram-suffix,draft-mtp --spec-draft-n-max 2`.
+  - Both: perf level high via LACT.
+  - The combo's summary rep 2 was weaker (121 of 359 drafts accepted, 12.6 tok/s). The shared suffix history replays the previous answer, so for repeated identical requests consider `--spec-ngram-suffix-shared 0`.
+- **Not measured:** MTP with `-ub 2048` at 131k context.
+
+Artifact: `qwen4-5600m.html` (published).

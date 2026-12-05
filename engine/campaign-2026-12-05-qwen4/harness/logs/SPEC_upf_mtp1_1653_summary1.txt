@@ -1,0 +1,5 @@
+The provided text covers two unrelated topics.
+
+**Osbert of Bayeux** was a medieval figure who ceased to be archdeacon by 1158 but continued to use the title while holding lands in Lacy and Skipton as a secular lord. He served as a steward for Hugh de Tilly and was likely alive until at least 1184, possibly 1194. Osbert had two sons and was a benefactor to several monasteries and religious orders.
+
+**The Dvorak Technique**, developed by Vernon Dvorak between 1969 and 1984, is a widely used system for estimating tropical cyclone intensity using satellite imagery. It analyzes visual patterns—such as curved bands, central dense overcasts, and eye formations—to assign a "T-number" that correlates to storm strength. The method evolved from subjective pattern matching to include objective measurements of cloud-top temperatures and computer-automated analysis to reduce human bias. Agencies like the National Hurricane Center and the Joint Typhoon Warning Center utilize this technique to track storm development and estimate central pressure.

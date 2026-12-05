@@ -1,0 +1,8 @@
+=== stage TEL 16:20:27
+TEL_upf_n24_ub2048 d2k_a 1 pp 385.0 tg 17.01 vram 7844 jct 76 paused 0 W 25 ok 1 TEL_upf_n24_ub2048
+TEL_upf_n24_ub2048 d2k_b 1 pp 300.5 tg 14.83 vram 7849 jct 89 paused 5 W 22 ok 1 TEL_upf_n24_ub2048
+TEL_upf_n24_ub2048 d2k_c 1 pp 174.9 tg 9.74 vram 7855 jct 99 paused 19 W 17 ok 1 TEL_upf_n24_ub2048
+TEL_upf_n24_ub2048 2k 1 pp 162.7 tg 11.54 vram 7855 jct 99 paused 10 W 18 ok 1 TEL_upf_n24_ub2048
+TEL_upf_n24_ub2048 8k 1 pp 207.1 tg 17.29 vram 7871 jct 99 paused 19 W 24 ok 1 TEL_upf_n24_ub2048
+TEL_upf_n24_ub2048 32k 1 pp 151.3 tg 10.54 vram 7967 jct 99 paused 96 W 22 ok 1 TEL_upf_n24_ub2048
+=== queue done 16:26:35

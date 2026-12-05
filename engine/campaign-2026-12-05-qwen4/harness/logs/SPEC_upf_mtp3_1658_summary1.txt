@@ -1,0 +1,5 @@
+The provided text covers two unrelated topics: the life of Osbert and the Dvorak technique.
+
+Osbert was no longer archdeacon by 1158 but continued to use the title while holding lands in Lacy and Skipton. He served as a steward for Hugh de Tilly and was alive as a witness in 1184, possibly living until 1194. Osbert had two sons and was a significant benefactor to several monasteries, hospitals, and military orders like the Templars.
+
+The Dvorak technique, developed by Vernon Dvorak between 1969 and 1984, estimates tropical cyclone intensity using satellite imagery. It analyzes visual patterns—such as curved bands, central dense overcasts, and eye features—to assign T-numbers. The method evolved from subjective pattern matching to objective measurements using infrared imagery and computer programs. While early versions relied on human analysis, automated techniques developed in the late 1990s and 2000s improved accuracy by addressing biases and utilizing higher-resolution data to determine storm center placement and central pressure.

@@ -1,0 +1,20 @@
+```python
+and m.read_cap() != w: m.set_cap(w)
+    return m.read_cap()
+def wait_cool(maxwait=900):
+    t0 = time.time()
+    while time.time() - t0 < maxwait:
+        if rd(H + '/temp1_input') // 1000 <= 65 and rd(H + '/temp2_input') // 1000 <= 68: return
+        time.sleep(10)
+def busy():
+    for p in glob.glob('/proc/[0-9]*/comm'):
+        try:
+            if open(p).read().strip() in ('llama-server', 'llama-perplexity', 'inferssd-server', 'llama-cli', 'llama-bench'): return p
+        except Exception: pass
+    return None
+def append(rows):
+    new = not os.path.exists(RESULTS)
+    with open(RESULTS, 'a', newline='') as f:
+        w = csv.DictWriter(f, FIELDS); 
+        if new: w.writeheader()
+        for r in rows: w.writerow({k: r.get(k, '') for k in F

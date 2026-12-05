@@ -1,0 +1,81 @@
+=== stage CLK 16:30:53
+CLK_upf_auto_1630 d2k_a 1 pp 310.2 tg 15.66 vram 7846 jct 90 paused 3 W 22 ok 1 CLK_upf_auto_1630
+CLK_upf_auto_1630 d2k_b 1 pp 225.1 tg 13.53 vram 7851 jct 96 paused 9 W 20 ok 1 CLK_upf_auto_1630
+CLK_upf_auto_1630 d2k_c 1 pp 174.1 tg 12.66 vram 7857 jct 98 paused 13 W 18 ok 1 CLK_upf_auto_1630
+CLK_upf_auto_1630 2k 1 pp 214.9 tg 18.17 vram 7857 jct 99 paused 5 W 23 ok 1 CLK_upf_auto_1630
+CLK_upf_auto_1630 8k 1 pp 212.6 tg 18.08 vram 7873 jct 97 paused 18 W 23 ok 1 CLK_upf_auto_1630
+mclk [3] {"status":"ok","data":5} 0: 316Mhz  1: 337Mhz  2: 680Mhz  3: 770Mhz * 
+CLK_upf_mclk770_1633 d2k_a 1 pp 385.2 tg 17.59 vram 7844 jct 87 paused 0 W 25 ok 1 CLK_upf_mclk770_1633
+CLK_upf_mclk770_1633 d2k_b 1 pp 224.7 tg 13.76 vram 7849 jct 97 paused 8 W 21 ok 1 CLK_upf_mclk770_1633
+CLK_upf_mclk770_1633 d2k_c 1 pp 191.8 tg 12.81 vram 7856 jct 98 paused 12 W 20 ok 1 CLK_upf_mclk770_1633
+CLK_upf_mclk770_1633 2k 1 pp 197.1 tg 18.22 vram 7856 jct 98 paused 6 W 20 ok 1 CLK_upf_mclk770_1633
+CLK_upf_mclk770_1633 8k 1 pp 222.0 tg 18.19 vram 7872 jct 98 paused 17 W 25 ok 1 CLK_upf_mclk770_1633
+restored [' 0 BOOTUP_DEFAULT*:'] auto
+perf level high
+CLK_upf_perfhigh_1636 d2k_a 1 pp 318.6 tg 22.04 vram 7844 jct 89 paused 2 W 26 ok 1 CLK_upf_perfhigh_1636
+CLK_upf_perfhigh_1636 d2k_b 1 pp 226.1 tg 15.77 vram 7849 jct 98 paused 10 W 23 ok 1 CLK_upf_perfhigh_1636
+CLK_upf_perfhigh_1636 d2k_c 1 pp 195.1 tg 15.03 vram 7855 jct 97 paused 13 W 21 ok 1 CLK_upf_perfhigh_1636
+CLK_upf_perfhigh_1636 2k 1 pp 217.0 tg 18.7 vram 7855 jct 98 paused 6 W 23 ok 1 CLK_upf_perfhigh_1636
+CLK_upf_perfhigh_1636 8k 1 pp 215.8 tg 25.64 vram 7871 jct 96 paused 18 W 24 ok 1 CLK_upf_perfhigh_1636
+restored [' 0 BOOTUP_DEFAULT*:'] auto
+CLK_upf_xferq_1638 d2k_a 1 pp 311.5 tg 17.3 vram 7844 jct 88 paused 1 W 25 ok 1 CLK_upf_xferq_1638
+CLK_upf_xferq_1638 d2k_b 1 pp 223.3 tg 14.17 vram 7850 jct 96 paused 8 W 21 ok 1 CLK_upf_xferq_1638
+CLK_upf_xferq_1638 d2k_c 1 pp 192.0 tg 12.52 vram 7856 jct 97 paused 12 W 19 ok 1 CLK_upf_xferq_1638
+CLK_upf_xferq_1638 2k 1 pp 215.4 tg 17.48 vram 7856 jct 97 paused 5 W 22 ok 1 CLK_upf_xferq_1638
+CLK_upf_xferq_1638 8k 1 pp 211.7 tg 17.1 vram 7872 jct 97 paused 18 W 24 ok 1 CLK_upf_xferq_1638
+CLK_upf_auto_1641 d2k_a 1 pp 312.0 tg 18.09 vram 7844 jct 88 paused 1 W 24 ok 1 CLK_upf_auto_1641
+CLK_upf_auto_1641 d2k_b 1 pp 254.6 tg 14.96 vram 7849 jct 96 paused 6 W 19 ok 1 CLK_upf_auto_1641
+CLK_upf_auto_1641 d2k_c 1 pp 189.2 tg 12.99 vram 7856 jct 97 paused 11 W 19 ok 1 CLK_upf_auto_1641
+CLK_upf_auto_1641 2k 1 pp 194.9 tg 18.45 vram 7856 jct 97 paused 6 W 22 ok 1 CLK_upf_auto_1641
+CLK_upf_auto_1641 8k 1 pp 222.0 tg 18.44 vram 7872 jct 98 paused 17 W 24 ok 1 CLK_upf_auto_1641
+restored [' 0 BOOTUP_DEFAULT*:'] auto
+=== stage SPEC 16:43:58
+SPEC_upf_none_1643 edit 1 tg 18.16 draft 0 accepted 0
+SPEC_upf_none_1643 edit 2 tg 12.1 draft 0 accepted 0
+SPEC_upf_none_1643 summary 1 tg 14.13 draft 0 accepted 0
+SPEC_upf_none_1643 summary 2 tg 9.98 draft 0 accepted 0
+SPEC_upf_none_1643 prose 1 tg 10.39 draft 0 accepted 0
+SPEC_upf_none_1643 prose 2 tg 11.51 draft 0 accepted 0
+SPEC_upf_ngram-simple_1646 edit 1 tg 32.65 draft 259 accepted 224
+SPEC_upf_ngram-simple_1646 edit 2 tg 34.43 draft 259 accepted 224
+SPEC_upf_ngram-simple_1646 summary 1 tg 15.92 draft 48 accepted 0
+SPEC_upf_ngram-simple_1646 summary 2 tg 10.46 draft 48 accepted 0
+SPEC_upf_ngram-simple_1646 prose 1 tg 11.18 draft 0 accepted 0
+SPEC_upf_ngram-simple_1646 prose 2 tg 10.59 draft 0 accepted 0
+SPEC_upf_ngram-mod_1648 edit 1 tg 29.21 draft 264 accepted 201
+SPEC_upf_ngram-mod_1648 edit 2 tg 44.83 draft 289 accepted 249
+SPEC_upf_ngram-mod_1648 summary 1 tg 17.27 draft 0 accepted 0
+SPEC_upf_ngram-mod_1648 summary 2 tg 17.26 draft 64 accepted 64
+SPEC_upf_ngram-mod_1648 prose 1 tg 10.99 draft 0 accepted 0
+SPEC_upf_ngram-mod_1648 prose 2 tg 10.81 draft 64 accepted 14
+SPEC_ups_suffix_1651 edit 1 tg 39.7 draft 224 accepted 217
+SPEC_ups_suffix_1651 edit 2 tg 62.67 draft 251 accepted 251
+SPEC_ups_suffix_1651 summary 1 tg 17.68 draft 0 accepted 0
+SPEC_ups_suffix_1651 summary 2 tg 15.32 draft 183 accepted 74
+SPEC_ups_suffix_1651 prose 1 tg 11.23 draft 0 accepted 0
+SPEC_ups_suffix_1651 prose 2 tg 10.23 draft 64 accepted 14
+SPEC_upf_mtp1_1653 edit 1 tg 21.14 draft 127 accepted 127
+SPEC_upf_mtp1_1653 edit 2 tg 23.28 draft 127 accepted 127
+SPEC_upf_mtp1_1653 summary 1 tg 17.65 draft 124 accepted 103
+SPEC_upf_mtp1_1653 summary 2 tg 15.4 draft 124 accepted 103
+SPEC_upf_mtp1_1653 prose 1 tg 13.62 draft 146 accepted 108
+SPEC_upf_mtp1_1653 prose 2 tg 13.65 draft 146 accepted 108
+SPEC_upf_mtp2_1655 edit 1 tg 22.35 draft 185 accepted 162
+SPEC_upf_mtp2_1655 edit 2 tg 24.67 draft 185 accepted 162
+SPEC_upf_mtp2_1655 summary 1 tg 20.54 draft 226 accepted 141
+SPEC_upf_mtp2_1655 summary 2 tg 17.63 draft 226 accepted 141
+SPEC_upf_mtp2_1655 prose 1 tg 15.39 draft 240 accepted 134
+SPEC_upf_mtp2_1655 prose 2 tg 14.03 draft 240 accepted 134
+SPEC_upf_mtp3_1658 edit 1 tg 20.56 draft 252 accepted 170
+SPEC_upf_mtp3_1658 edit 2 tg 22.67 draft 252 accepted 170
+SPEC_upf_mtp3_1658 summary 1 tg 15.11 draft 297 accepted 135
+SPEC_upf_mtp3_1658 summary 2 tg 13.31 draft 297 accepted 135
+SPEC_upf_mtp3_1658 prose 1 tg 11.53 draft 341 accepted 140
+SPEC_upf_mtp3_1658 prose 2 tg 11.95 draft 341 accepted 140
+SPEC_upf_none_1701 edit 1 tg 17.86 draft 0 accepted 0
+SPEC_upf_none_1701 edit 2 tg 12.76 draft 0 accepted 0
+SPEC_upf_none_1701 summary 1 tg 14.84 draft 0 accepted 0
+SPEC_upf_none_1701 summary 2 tg 10.85 draft 0 accepted 0
+SPEC_upf_none_1701 prose 1 tg 10.25 draft 0 accepted 0
+SPEC_upf_none_1701 prose 2 tg 10.32 draft 0 accepted 0
+=== queue done 17:04:06

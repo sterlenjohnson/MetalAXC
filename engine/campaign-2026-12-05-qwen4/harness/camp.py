@@ -102,6 +102,8 @@ def session(stage, tag, engine, argv, env, model, ctx, reqs, jmax=103, note='', 
                         body = json.dumps({'prompt': prompt, 'n_predict': npred, 'cache_prompt': False, 'ignore_eos': True, 'temperature': 0, **(body_extra or {})}).encode()
                         d = json.load(urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{port}/completion', body, {'Content-Type': 'application/json'}), timeout=5400))
                         t = d['timings']
+                        with open(os.path.join(CAMP, 'logs', 'marks.csv'), 'a') as mk:
+                            mk.write(f"{tag},{label},{r + 1},{t1:.2f},{t['prompt_ms']:.0f},{t['predicted_ms']:.0f},{t.get('draft_n', '')},{t.get('draft_n_accepted', '')}\n")
                         rows.append(dict(base, text=d.get('content',''), label=label, rep=r + 1, prompt_n=t['prompt_n'], pp=round(t['prompt_per_second'], 1), tg=round(t['predicted_per_second'], 2), gen_n=t['predicted_n'], wall_s=round(time.time() - t1), vram_mib=w.v, jct_c=w.j, ok=1, paused_s=round(w.cur_paused()), jct_avg=round(w.jsum / max(w.n, 1)), gpu_w=round(w.wsum / max(w.n, 1)), note=note))
                     except Exception as ex:
                         rows.append(dict(base, label=label, rep=r + 1, ok=0, vram_mib=w.v, jct_c=w.j, note=('watchdog ' if w.killed else '') + str(ex)[:80])); raise

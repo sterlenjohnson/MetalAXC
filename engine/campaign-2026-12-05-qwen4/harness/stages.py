@@ -7,10 +7,10 @@ C = CAMP; M = HOME + '/models/'
 Q4 = {'iq2xs': M + 'qwen4/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf'}
 QW36 = M + 'Qwen3.6-35B-A3B-UD-IQ2_M.gguf'
 BIN = {'up': HOME + '/llama.cpp-q4/build/bin/', 'up1116': HOME + '/llama.cpp-up1116/build/bin/',
-       'av': HOME + '/avalon-q4/build-gfx1010/bin/', 'upf': HOME + '/llama.cpp-q4f/build/bin/'}
+       'av': HOME + '/avalon-q4/build-gfx1010/bin/', 'upf': HOME + '/llama.cpp-q4f/build/bin/', 'ups': HOME + '/llama.cpp-q4s/build/bin/'}
 VK = {'GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM': '1', 'GGML_VK_VISIBLE_DEVICES': '1'}
 HIP = {'HSA_OVERRIDE_GFX_VERSION': '10.1.0'}
-ENV = {'up': VK, 'up1116': VK, 'av': HIP, 'upf': VK}
+ENV = {'up': VK, 'up1116': VK, 'av': HIP, 'upf': VK, 'ups': VK}
 P = lambda n: f'{C}/{n}.txt'
 
 def args(eng, model, ctx=131072, ub=1024, t=8, ncmoe=26, cache=None, kv='q4_0', lm='none', extra=()):
@@ -189,5 +189,94 @@ def stage_SUB2():
     for n in (30, 100, 30, 100):
         q4('SUB2', f'SUB2_upf_n24_ub2048_nps{n}_' + time.strftime('%H%M'), eng='upf', ncmoe=24, ub=2048, reqs=RD + R2,
            env={'GGML_VK_MAX_NODES_PER_SUBMIT': str(n)})
+def tele(tag):
+    """prep hook: start telemetry.py on the running server (it exits with the server)"""
+    def run(port):
+        pid = subprocess.run(['pgrep', '-n', '-x', 'llama-server'], capture_output=True, text=True).stdout.strip()
+        if pid: subprocess.Popen(['python3', '-I', f'{C}/telemetry.py', pid, f'{C}/logs/{tag}_tele.csv', '4'])
+    return run
+def stage_TEL():
+    """telemetry of the recommended config: honest decode prompts, 2k, 8k, 32k"""
+    R = RD + [('2k', P('p2k'), 64, 1), ('8k', P('p8k'), 64, 1), ('32k', P('p32k'), 64, 1)]
+    q4('TEL', 'TEL_upf_n24_ub2048', eng='upf', ncmoe=24, ub=2048, reqs=R, prep=tele('TEL_upf_n24_ub2048'))
+SPEC_PROMPTS = [
+    ('edit', 'Here is some Python code:\n\n```python\n' + open(f'{C}/spec_code.txt').read() + '\n```\n\nReturn the same code unchanged except: rename the function `cool` to `wait_cool`. Output only the full code.'),
+    ('summary', 'Summarize this text in about 150 words:\n\n' + open(f'{C}/d2k_a.txt').read()[:6000]),
+    ('prose', 'Explain in about 200 words how a laptop heat pipe moves heat from the GPU to the fins.'),
+]
+def spec_prep(tag):
+    """prep hook: chat requests (thinking off, temperature 0, 256 tokens), timings + draft stats into results.csv"""
+    def run(port):
+        rows = []
+        for lab, msg in SPEC_PROMPTS:
+            for rep in range(2):
+                t1 = time.time()
+                body = json.dumps({'messages': [{'role': 'user', 'content': msg}], 'max_tokens': 256, 'temperature': 0,
+                                   'chat_template_kwargs': {'enable_thinking': False}}).encode()
+                try:
+                    d = json.load(urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{port}/v1/chat/completions', body, {'Content-Type': 'application/json'}), timeout=1800))
+                    t = d.get('timings', {})
+                    note = f"draft {t.get('draft_n', 0)} accepted {t.get('draft_n_accepted', 0)}"
+                    rows.append(dict(ts=time.strftime('%F %T'), stage='SPEC', tag=tag, engine='upf', label=lab, rep=rep + 1, prompt_n=t.get('prompt_n'),
+                                     pp=round(t.get('prompt_per_second', 0), 1), tg=round(t.get('predicted_per_second', 0), 2), gen_n=t.get('predicted_n'),
+                                     wall_s=round(time.time() - t1), ok=1, note=note))
+                    open(f'{C}/logs/{tag}_{lab}{rep}.txt', 'w').write(d['choices'][0]['message'].get('content', ''))
+                    print(tag, lab, rep + 1, 'tg', rows[-1]['tg'], note, flush=True)
+                except Exception as ex:
+                    rows.append(dict(ts=time.strftime('%F %T'), stage='SPEC', tag=tag, label=lab, rep=rep + 1, ok=0, note=str(ex)[:80])); print(tag, lab, 'ERR', ex, flush=True)
+        append(rows)
+    return run
+SPEC_CFG = {'none': [], 'ngram-simple': ['--spec-type', 'ngram-simple'], 'ngram-mod': ['--spec-type', 'ngram-mod'],
+            'mtp1': ['--spec-type', 'draft-mtp', '--spec-draft-n-max', '1'], 'mtp2': ['--spec-type', 'draft-mtp', '--spec-draft-n-max', '2'],
+            'mtp3': ['--spec-type', 'draft-mtp', '--spec-draft-n-max', '3'], 'suffix': ['--spec-type', 'ngram-suffix'], 'suffix+mtp2': ['--spec-type', 'ngram-suffix,draft-mtp', '--spec-draft-n-max', '2']}
+def stage_SPEC():
+    """speculative decoding on the 5600M: none / n-gram lookup / MTP (/ ngram-suffix with the PR build)"""
+    for name in (sys.argv[2:] or ('none', 'ngram-simple', 'ngram-mod', 'suffix', 'mtp1', 'mtp2', 'mtp3', 'none')):
+        eng = 'ups' if name.startswith('suffix') else 'upf'
+        tag = f'SPEC_{eng}_{name}_' + ('high_' if open(DEV + '/power_dpm_force_performance_level').read().strip() == 'high' else '') + time.strftime('%H%M')
+        q4('SPEC', tag, eng=eng, ncmoe=25, ub=1024, ctx=32768, reqs=[], extra=['--jinja'] + SPEC_CFG[name], prep=spec_prep(tag))
+GPU_ID = '1002:7360-106B:021E-0000:03:00.0'
+def lact(command, a):
+    out = subprocess.run(['ncat', '-U', '/run/lactd.sock'], input=json.dumps({'command': command, 'args': a}) + '\n', capture_output=True, text=True, timeout=5)
+    return out.stdout.strip()
+def confirm():
+    time.sleep(0.6); lact('confirm_pending_config', {'command': 'confirm'}); time.sleep(0.6)
+def restore_gpu():
+    """back to the boot state: perf level auto, profile 0, all DPM states enabled"""
+    lact('set_enabled_power_states', {'id': GPU_ID, 'kind': 'core_clock', 'states': [0, 1]}); confirm()
+    lact('set_enabled_power_states', {'id': GPU_ID, 'kind': 'memory_clock', 'states': [0, 1, 2, 3]}); confirm()
+    lact('set_performance_level', {'id': GPU_ID, 'performance_level': 'manual'}); confirm()
+    lact('set_power_profile_mode', {'id': GPU_ID, 'index': 0, 'custom_heuristics': []}); confirm()
+    lact('set_power_profile_mode', {'id': GPU_ID, 'index': None, 'custom_heuristics': []}); confirm()
+    lact('set_performance_level', {'id': GPU_ID, 'performance_level': 'auto'}); confirm()
+    print('restored', [l for l in open(DEV + '/pp_power_profile_mode').read().splitlines() if '*' in l], open(DEV + '/power_dpm_force_performance_level').read().strip(), flush=True)
+def memstates(states):
+    lact('set_performance_level', {'id': GPU_ID, 'performance_level': 'manual'}); confirm()
+    r = lact('set_enabled_power_states', {'id': GPU_ID, 'kind': 'memory_clock', 'states': states}); confirm()
+    print('mclk', states, r[:120], open(DEV + '/pp_dpm_mclk').read().replace(chr(10), ' '), flush=True)
+def perflevel(lv):
+    lact('set_performance_level', {'id': GPU_ID, 'performance_level': lv}); confirm()
+    print('perf level', open(DEV + '/power_dpm_force_performance_level').read().strip(), flush=True)
+def stage_CLK():
+    """GPU clock levers seen in telemetry (HBM drops to 316 MHz while busy; uploads never use the DMA engine)"""
+    R = RD + [('2k', P('p2k'), 64, 1), ('8k', P('p8k'), 64, 1)]
+    def run(name, env=None):
+        tag = f'CLK_upf_{name}_' + time.strftime('%H%M')
+        q4('CLK', tag, eng='upf', ncmoe=24, ub=2048, reqs=R, env=env, prep=tele(tag))
+    try:
+        run('auto')
+        memstates([3]); run('mclk770')
+        restore_gpu(); perflevel('high'); run('perfhigh')
+        restore_gpu(); run('xferq', env={'GGML_VK_ASYNC_USE_TRANSFER_QUEUE': '1'})
+        run('auto')
+    finally:
+        restore_gpu()
+def stage_SPEC2():
+    """combined drafter, and the drafters with GPU performance level high"""
+    try:
+        sys.argv[2:] = ['suffix+mtp2']; stage_SPEC()
+        perflevel('high'); sys.argv[2:] = ['none', 'mtp2', 'suffix+mtp2']; stage_SPEC()
+    finally:
+        restore_gpu()
 if __name__ == '__main__':
     globals()['stage_' + sys.argv[1]]()

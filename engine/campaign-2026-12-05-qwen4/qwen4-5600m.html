@@ -1,0 +1,262 @@
+<title>Qwen4 on the 5600M</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=Space+Grotesk:wght@500;600&display=swap">
+<style>
+/* Layout: a single lab-notebook column; numbers in mono; charts drawn to one scale each, tooltips on hover */
+:root {
+  --bg: #f6f7f8; --panel: #ffffff; --ink: #14181c; --ink-2: #4b535b; --ink-3: #7a828a;
+  --rule: #dfe3e7; --grid: #eceff2; --accent: #1f6fb2; --pause: rgba(120,128,136,.16); --prefill: rgba(31,111,178,.07);
+  --s1: #2a78d6; --s2: #eb6834; --s3: #1baf7a; --s4: #e34948;
+  --good: #1f7a3a; --bad: #b3362f; --warn: #a86a00;
+  --f-display: "Space Grotesk", "Helvetica Neue", Arial, sans-serif;
+  --f-body: "IBM Plex Sans", "Helvetica Neue", Arial, sans-serif;
+  --f-mono: "IBM Plex Mono", ui-monospace, Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #121416; --panel: #1a1d20; --ink: #eef0f2; --ink-2: #b6bcc2; --ink-3: #8a9198;
+  --rule: #2c3135; --grid: #24282c; --accent: #5aa2e0; --pause: rgba(160,168,176,.14); --prefill: rgba(90,162,224,.09);
+  --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #e66767; --good: #4cb36b; --bad: #e0675f; --warn: #d89a2b; color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #121416; --panel: #1a1d20; --ink: #eef0f2; --ink-2: #b6bcc2; --ink-3: #8a9198;
+  --rule: #2c3135; --grid: #24282c; --accent: #5aa2e0; --pause: rgba(160,168,176,.14); --prefill: rgba(90,162,224,.09);
+  --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #e66767; --good: #4cb36b; --bad: #e0675f; --warn: #d89a2b; color-scheme: dark }
+* { box-sizing: border-box }
+body { background: var(--bg); color: var(--ink); font: 15px/1.55 var(--f-body);
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); padding-block: 28px 64px }
+main { max-width: 980px; margin: 0 auto; display: grid; gap: 40px }
+h1, h2, h3 { font-family: var(--f-display); text-wrap: balance; margin: 0; line-height: 1.15 }
+h1 { font-size: clamp(28px, 4.4vw, 40px); font-weight: 600 }
+h2 { font-size: 22px; font-weight: 600 }
+h3 { font-size: 15px; font-weight: 600 }
+p { margin: 0; max-width: 68ch } .muted { color: var(--ink-2) } .small { font-size: 13px; color: var(--ink-3) }
+.eyebrow { font: 500 12px/1 var(--f-mono); letter-spacing: .08em; text-transform: uppercase; color: var(--accent) }
+header { display: grid; gap: 12px }
+section { display: grid; gap: 16px; min-width: 0 }
+.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px }
+.kpi { background: var(--panel); border: 1px solid var(--rule); border-radius: 8px; padding: 14px 16px; display: grid; gap: 4px }
+.kpi b { font: 500 26px/1.1 var(--f-mono); font-variant-numeric: tabular-nums }
+.kpi span { font-size: 13px; color: var(--ink-2) }
+.grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 20px }
+.chart { background: var(--panel); border: 1px solid var(--rule); border-radius: 8px; padding: 14px 14px 8px; display: grid; gap: 8px; min-width: 0; position: relative }
+.chart svg { width: 100%; height: auto; display: block; overflow: visible }
+.legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 13px; color: var(--ink-2) }
+.legend i { display: inline-block; width: 12px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 6px }
+.tip { position: absolute; pointer-events: none; background: var(--ink); color: var(--bg); font: 12px/1.4 var(--f-mono); padding: 6px 8px; border-radius: 4px; white-space: nowrap; z-index: 5 }
+.tbl { overflow-x: auto; background: var(--panel); border: 1px solid var(--rule); border-radius: 8px }
+table { border-collapse: collapse; width: 100%; font-size: 13.5px }
+th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--rule); vertical-align: top }
+th { font-weight: 600; color: var(--ink-2); font-size: 12.5px; white-space: nowrap }
+tr:last-child td { border-bottom: 0 }
+td.n { font-family: var(--f-mono); font-variant-numeric: tabular-nums; white-space: nowrap }
+.pill { display: inline-block; font: 500 11.5px/1 var(--f-mono); padding: 4px 7px; border-radius: 99px; border: 1px solid currentColor; white-space: nowrap }
+.pill.good { color: var(--good) } .pill.bad { color: var(--bad) } .pill.warn { color: var(--warn) } .pill.neutral { color: var(--ink-3) }
+pre { margin: 0; background: var(--panel); border: 1px solid var(--rule); border-radius: 8px; padding: 14px 16px; overflow-x: auto; font: 13px/1.6 var(--f-mono) }
+.codewrap { position: relative }
+.copy { position: absolute; top: 8px; right: 8px; font: 500 12px var(--f-body); background: var(--bg); color: var(--ink); border: 1px solid var(--rule); border-radius: 6px; padding: 5px 10px; cursor: pointer }
+.copy:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
+.split { display: flex; height: 34px; border-radius: 4px; overflow: hidden; gap: 2px; background: var(--panel) }
+.split div { display: flex; align-items: center; padding: 0 10px; font: 500 12.5px var(--f-mono); color: #fff; white-space: nowrap; overflow: hidden }
+ul { margin: 0; padding-left: 20px; display: grid; gap: 6px; max-width: 75ch }
+.bars { display: grid; gap: 10px }
+.barrow { display: grid; grid-template-columns: minmax(120px, 200px) 1fr; gap: 12px; align-items: center; font-size: 13.5px }
+.track { position: relative; height: 18px; background: var(--grid); border-radius: 3px }
+.track .r { position: absolute; top: 0; bottom: 0; border-radius: 3px }
+.track .v { position: absolute; left: calc(100% + 0px); top: 0; font: 12px/18px var(--f-mono); color: var(--ink-2); white-space: nowrap }
+@media (max-width: 520px) { .barrow { grid-template-columns: 1fr } }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important } }
+</style>
+
+<main>
+<header>
+  <div class="eyebrow">engine campaign · 2026-12-05 · Radeon Pro 5600M 8 GB · 16 GB RAM · Fedora 45</div>
+  <h1>Qwen4-35B-A3B on the 5600M</h1>
+  <p class="muted">Unsloth UD-IQ2_XS: a 12.95 GB core plus an 11.5 GB per-layer n-gram table that stays on the SSD. Each engine was rebuilt for RDNA1 (gfx1011, run as gfx1010) and measured with one GPU queue, repeated runs and fresh prompts. All numbers are at a stuck 50 W GPU cap, and thermal pauses are counted inside every tok/s figure.</p>
+</header>
+
+<section class="kpis" aria-label="Headline numbers">
+  <div class="kpi"><b>17–19</b><span>decode tok/s, short prompts, no drafter</span></div>
+  <div class="kpi"><b>40–66</b><span>decode tok/s on code edits, suffix + MTP drafting</span></div>
+  <div class="kpi"><b>243–424</b><span>prefill tok/s, 2k prompt, <code>-ub 2048</code></span></div>
+  <div class="kpi"><b>0.65 / 11.5 GB</b><span>n-gram table in RAM during a 100k prompt</span></div>
+  <div class="kpi"><b>131,072</b><span>context in 7.86–8.13 GB VRAM</span></div>
+</section>
+
+<section>
+  <h2>Performance over context</h2>
+  <p class="muted">Master build at <code>-ub 1024</code> against master plus fusion PRs #33710 and #33412 at <code>-ub 2048</code>. Both runs use <code>--n-cpu-moe 24</code>, 131k context and the same session. Bars show the min–max of repeated runs. Past 32k, heat pauses land inside the 64-token decode, so those decode points measure heat, not the engine.</p>
+  <div class="grid2">
+    <div class="chart" id="c-pp"><h3>Prefill tok/s</h3><div class="legend"><span><i style="background:var(--s1)"></i>master, ub 1024</span><span><i style="background:var(--s2)"></i>fused, ub 2048</span></div></div>
+    <div class="chart" id="c-tg"><h3>Decode tok/s</h3><div class="legend"><span><i style="background:var(--s1)"></i>master, ub 1024</span><span><i style="background:var(--s2)"></i>fused, ub 2048</span></div></div>
+  </div>
+  <p class="small">128k with <code>-ub 2048</code> fails with a Vulkan device lost at depth, the same per-submit limit seen on 11-16. The 128k point uses <code>-ub 1024</code>. 100k uses <code>-c 102400</code>.</p>
+</section>
+
+<section>
+  <h2>Where a decoded token's time goes</h2>
+  <p class="muted">The Vulkan perf logger on 48 decoded tokens at <code>--n-cpu-moe 24</code>: 66 ms per token. Qwen4's 4-stream hyper-connections and gates add ~2,270 GPU dispatches per token (Qwen3.6 had ~1,365), each costing 6–10 µs on RDNA1 whatever its size. Unlike Qwen3.6, decode is held back on the GPU side, not by the CPU experts.</p>
+  <div class="split" role="img" aria-label="66 ms per token: about 40 ms GPU, about 26 ms CPU experts and hand-offs">
+    <div style="flex:40;background:var(--s1)">GPU ≈ 40 ms</div>
+    <div style="flex:26;background:var(--s2)">CPU experts + 25 hand-offs ≈ 26 ms</div>
+  </div>
+  <div class="tbl"><table>
+    <thead><tr><th>GPU work per token</th><th>ms</th><th>dispatches</th><th>note</th></tr></thead>
+    <tbody>
+      <tr><td>GDN in-projection, q5_K 12288×2048</td><td class="n">3.4</td><td class="n">29</td><td>~147 GB/s of ~394 GB/s HBM</td></tr>
+      <tr><td>hyper-connection mat-vecs, q6_K 8192×256</td><td class="n">3.3</td><td class="n">78</td><td>tiny, latency-bound</td></tr>
+      <tr><td>SCALE + SIGMOID + MUL + SILU</td><td class="n">5.0</td><td class="n">597</td><td>the target of the fusion PRs</td></tr>
+      <tr><td>hc_pre / hc_post / RMS_NORM_MUL</td><td class="n">2.9</td><td class="n">245</td><td>more fusion candidates</td></tr>
+      <tr><td>GPU-resident experts (16 layers)</td><td class="n">2.6</td><td class="n">46</td><td></td></tr>
+      <tr><td>output head, 248,320 × 2048 q6_K</td><td class="n">1.3</td><td class="n">1</td><td></td></tr>
+    </tbody></table></div>
+</section>
+
+<section>
+  <h2>Hardware telemetry</h2>
+  <p class="muted">Sampled at 4 Hz, no root needed: CPU from <code>/proc/stat</code>, GPU busy, clocks and temperatures from amdgpu sysfs, per-engine GPU time from the server's <code>fdinfo</code>, NVMe from <code>/proc/diskstats</code>. Three distinct ~2k prompts and one 2k prompt, 256 or 64 generated tokens. Shaded: prefill (tint) and thermal pauses (grey).</p>
+  <div class="chart" id="c-tel"><div class="legend"><span><i style="background:var(--s1)"></i>GPU busy %</span><span><i style="background:var(--s2)"></i>server CPU, cores of 8</span><span><i style="background:var(--s4)"></i>junction °C</span></div></div>
+  <div class="tbl"><table>
+    <thead><tr><th>phase</th><th>GPU busy</th><th>server CPU</th><th>DMA engine</th><th>NVMe read</th><th>VRAM</th><th>RAM available</th><th>reading</th></tr></thead>
+    <tbody>
+      <tr><td>prefill (2k–8k)</td><td class="n">82–97 %</td><td class="n">0.4–1.1 cores</td><td class="n">0 %</td><td class="n">6–23 MB/s</td><td class="n">7.82–7.86 GB</td><td class="n">6.2–6.8 GB</td><td>GPU-bound; the CPU waits</td></tr>
+      <tr><td>decode</td><td class="n">56–61 %</td><td class="n">6.2–6.7 cores</td><td class="n">0 %</td><td class="n">0.3–4 MB/s</td><td class="n">7.84–7.97 GB</td><td class="n">6.1–6.7 GB</td><td>CPU and GPU take turns; neither saturates</td></tr>
+    </tbody></table></div>
+  <ul>
+    <li><b>PCIe</b>: Gen3 x8 at the root port (8.0 GT/s x8 on the GPU side, ~6.8 GB/s measured), held at full speed the whole time; it never downshifts. Uploads run on the compute queue: the DMA engine stays at 0 %.</li>
+    <li><b>HBM clock</b>: drops to 316 MHz in ~19 % of GPU-busy samples (770 MHz is the top state), so mat-vecs sometimes get 40 % of the bandwidth.</li>
+    <li><b>SSD</b>: the n-gram table costs under 1 MB/s during decode. Not a factor.</li>
+    <li><b>Heat</b>: the junction climbs from ~76 °C to 90 °C within 5 s at 45 W; the governor pauses the server for 20–60 % of long prompts.</li>
+  </ul>
+</section>
+
+<section id="levers">
+  <h2>Levers the telemetry points at</h2>
+  <p class="muted">Each config is one server session on the same prompts, run in order and bracketed by the default auto clocks. Clocks were set through LACT, without root.</p>
+  <div class="tbl"><table><thead><tr><th>config</th><th>3 prompts × 256 decode</th><th>2k prefill / decode</th><th>8k prefill / decode</th><th>verdict</th></tr></thead><tbody id="clk-rows"></tbody></table></div>
+</section>
+
+<section id="spec">
+  <h2>Drafters: suffix, n-gram and MTP</h2>
+  <p class="muted">Chat requests with thinking off, temperature 0 and 256 tokens, two reps each. <b>edit</b> asks for a 60-line file back with one rename, so the answer repeats the prompt (a lookup drafter's best case). <b>summary</b> and <b>prose</b> are ordinary text. <code>--n-cpu-moe 25 -ub 1024 -c 32768</code>, leaving room for the MTP layer. The suffix drafter is open PR #33352 (<code>ngram-suffix</code>).</p>
+  <p class="muted">Output is unchanged where it can be checked: the edit is byte-identical under every drafter, and suffix and n-gram give identical summary and prose too. MTP's batched verification takes a slightly different but equally accurate path on summary and prose (read side by side). MTP used to be a 1.3–9× loss on this machine. Qwen4 changes that because its decode is GPU-bound: verifying 2–3 tokens costs little more than one.</p>
+  <div class="tbl"><table><thead><tr><th>drafter</th><th>edit tok/s</th><th>summary tok/s</th><th>prose tok/s</th><th>drafts accepted</th><th>verdict</th></tr></thead><tbody id="spec-rows"></tbody></table></div>
+</section>
+
+<section>
+  <h2>Engines</h2>
+  <div class="bars" id="engines" aria-label="Decode tok/s by engine"></div>
+  <ul>
+    <li><b>Avalon</b> (HIP): loads Qwen4 and answers correctly, but its expert cache fills the 8 GB, and HIP runs hotter than Vulkan here (two sessions killed at 103–105 °C).</li>
+    <li><b>Strata</b> (HIP): needed three patches for this card: a byte-wise fallback for the missing <code>sdot4</code> instruction, IQ2_XS/IQ2_S down-projection kernels, and ggml-cpu's CPU kernels (10× faster on IQ2_XS). Output is correct, but its GPU verify window takes 82–147 ms per round on RDNA1.</li>
+  </ul>
+</section>
+
+<section>
+  <h2>Best flags</h2>
+  <div class="codewrap"><button class="copy" id="copy1" type="button">Copy</button><pre id="flags">GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1 GGML_VK_VISIBLE_DEVICES=1 \
+~/llama.cpp-q4f/build/bin/llama-server \
+  -m ~/models/qwen4/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf \
+  -ngl 99 --n-cpu-moe 25 -fa 1 -ctk q4_0 -ctv q4_0 -t 8 -np 1 \
+  --load-mode none -c 32768 -b 1024 -ub 1024 --jinja \
+  --spec-type draft-mtp --spec-draft-n-max 2</pre></div>
+  <p class="small">The config the drafters were measured with. For long prompts without drafting: <code>--n-cpu-moe 24 -c 131072 -b 2048 -ub 2048</code> and no <code>--spec-type</code>. MTP at 131k was not measured.</p>
+  <ul>
+    <li>Code and agent work: build <code>~/llama.cpp-q4s</code> (fusion PRs + suffix PR #33352) and use <code>--spec-type ngram-suffix,draft-mtp --spec-draft-n-max 2</code>. Same flags as above.</li>
+    <li>Set the GPU performance level to <code>high</code> in LACT before a session (+10–40 % decode).</li>
+    <li>Full 128k prompts: <code>-b 1024 -ub 1024</code>. Up to 32k only: <code>-c 32768 --n-cpu-moe 21</code> (decode 16.9–20.5).</li>
+    <li>The n-gram shard sits next to shard 1 and is read on demand (<code>--lazy-mode auto</code>). Never pass <code>--lazy-mode off</code>.</li>
+    <li>Quality is unchanged by the fusion PRs: perplexity 5.01 / 4.83 / 2.07 vs master 5.02 / 4.82 / 2.07 (prose / docs / code), code check 6/6.</li>
+  </ul>
+</section>
+
+<section>
+  <h2>Did not help</h2>
+  <div class="tbl"><table><thead><tr><th>what</th><th>result</th></tr></thead><tbody>
+    <tr><td>upstream expert cache 448 / 640 MiB</td><td>prefill 81–92 vs 175–291; no decode gain</td></tr>
+    <tr><td>6 or 7 CPU threads instead of 8</td><td>slower, same heat</td></tr>
+    <tr><td>Vulkan nodes per submit 30 / 300</td><td>interleaved repeat: no difference</td></tr>
+    <tr><td>HBM pinned at 770 MHz; Vulkan transfer queue</td><td>inside noise</td></tr>
+    <tr><td>MTP with 3 drafts</td><td>acceptance falls to 41–67 %; slower than 2</td></tr>
+    <tr><td>trading context for GPU expert layers</td><td>32k + n21: about +5–10%, inside heat noise</td></tr>
+    <tr><td>open PR #33745 (fused MoE kernels)</td><td>not tried: conflicts with #33412 and touches only ~2.5 ms per token</td></tr>
+  </tbody></table></div>
+</section>
+
+<section>
+  <h2>Open items</h2>
+  <ul>
+    <li><b>Root</b>: restore the 35 W cap (<code>t2smc</code> on kernel 7.2.15). Heat sets every number past 8k.</li>
+    <li><b>Shader work</b>: about 1,600 tiny dispatches per token remain after the PRs (hc_pre + norm, gate chains, CONCAT/CPY).</li>
+    <li><b>ub 2048 past ~115k</b>: device lost; the failing submission needs splitting.</li>
+  </ul>
+  <p class="small">Branch <code>campaign-20261205-qwen4</code> (local) · report <code>engine/campaign-2026-12-05-qwen4/IMPROVEMENTS.md</code> · upstream llama.cpp db7654fe6, Avalon fb78456b1, Strata v0.2.28.</p>
+</section>
+</main>
+
+<script>
+const LAD = { labels: ['2k','8k','16k','32k','64k','100k','128k'],
+  master: { pp: [[194,315],[180,182],[179,182],[139,139],null,null,null], tg: [[16.7,17.5],[16.1,16.4],[15.8,15.9],[16.7,16.7],null,null,null] },
+  fused:  { pp: [[243,357],[233,237],[219,221],[195,195],[146,146],[100,100],[134,134]], tg: [[15.3,19.0],[17.6,19.3],[16.9,17.0],[16.4,16.4],[10.3,10.3],[4.3,4.3],[13.7,13.7]] } };
+const TEL = {"s": [[2.3, 99, 1.08, 62, 0, 770], [2.6, 98, 0.72, 62, 0, 680], [2.8, 97, 0.4, 62, 0, 770], [3.1, 99, 0.44, 64, 0, 770], [3.3, 98, 0.52, 63, 0, 316], [3.6, 96, 0.36, 66, 0, 770], [3.8, 98, 0.48, 66, 0, 770], [4.1, 97, 0.48, 66, 0, 680], [4.3, 98, 0.4, 67, 0, 316], [4.6, 99, 0.32, 69, 0, 770], [4.8, 99, 0.16, 70, 0, 770], [5.1, 99, 0.16, 71, 0, 770], [5.3, 99, 0.24, 71, 0, 770], [5.6, 0, 0.95, 61, 0, 316], [5.8, 22, 1.47, 60, 0, 316], [6.1, 0, 3.58, 59, 0, 316], [6.3, 32, 1.87, 59, 0, 316], [6.6, 46, 6.72, 60, 0, 680], [6.8, 85, 6.81, 61, 0, 770], [7.1, 86, 6.73, 61, 0, 770], [7.3, 74, 6.81, 61, 0, 770], [7.6, 46, 6.05, 61, 0, 770], [7.8, 46, 6.75, 62, 0, 770], [8.1, 48, 6.76, 62, 0, 770], [8.3, 53, 6.76, 63, 0, 770], [8.6, 60, 6.72, 63, 0, 770], [8.8, 79, 6.73, 63, 0, 770], [9.1, 81, 6.85, 63, 0, 770], [9.4, 71, 6.73, 64, 0, 770], [9.6, 54, 6.56, 64, 0, 770], [9.9, 72, 6.6, 65, 0, 770], [10.1, 64, 6.93, 64, 0, 770], [10.4, 83, 6.73, 65, 0, 770], [10.6, 64, 6.65, 66, 0, 770], [10.9, 47, 6.88, 65, 0, 680], [11.1, 64, 6.68, 66, 0, 770], [11.4, 49, 6.84, 65, 0, 680], [11.6, 41, 6.8, 66, 0, 680], [11.9, 72, 6.85, 66, 0, 770], [12.1, 47, 6.65, 67, 0, 680], [12.4, 51, 6.84, 67, 0, 680], [12.6, 45, 6.64, 68, 0, 680], [12.9, 45, 6.84, 67, 0, 316], [13.1, 26, 6.85, 68, 0, 316], [13.4, 52, 6.63, 69, 0, 680], [13.6, 54, 6.71, 69, 0, 770], [13.9, 49, 6.88, 69, 0, 680], [14.1, 61, 6.64, 70, 0, 770], [14.4, 49, 7.0, 69, 0, 680], [14.6, 48, 6.79, 70, 0, 770], [14.9, 47, 6.85, 70, 0, 680], [15.1, 77, 6.92, 70, 0, 770], [15.4, 51, 6.72, 71, 0, 770], [15.6, 48, 6.84, 71, 0, 680], [15.9, 79, 6.81, 71, 0, 770], [16.1, 47, 6.73, 72, 0, 770], [16.4, 88, 6.84, 72, 0, 770], [16.7, 76, 6.73, 72, 0, 770], [16.9, 50, 6.6, 73, 0, 770], [17.2, 53, 6.84, 73, 0, 770], [17.4, 53, 6.8, 73, 0, 770], [17.7, 53, 6.8, 74, 0, 770], [17.9, 48, 6.88, 74, 0, 770], [18.2, 41, 6.8, 74, 0, 680], [18.4, 43, 6.75, 74, 0, 680], [18.7, 64, 6.67, 75, 0, 770], [18.9, 53, 6.65, 74, 0, 680], [19.2, 52, 6.72, 75, 0, 770], [19.4, 53, 6.76, 75, 0, 770], [19.7, 58, 6.8, 76, 0, 770], [19.9, 48, 6.88, 75, 0, 680], [20.2, 76, 6.71, 76, 0, 770], [20.4, 52, 6.88, 76, 0, 770], [20.7, 67, 6.64, 77, 0, 770], [20.9, 58, 6.81, 76, 0, 770], [21.2, 99, 1.47, 79, 0, 316], [21.4, 98, 0.36, 83, 0, 316], [21.7, 99, 0.6, 86, 0, 770], [21.9, 93, 0.4, 87, 0, 770], [22.2, 98, 0.48, 87, 0, 316], [22.4, 99, 0.36, 89, 0, 770], [22.7, 98, 0.52, 88, 0, 770], [22.9, 99, 0.36, 90, 0, 770], [23.2, 0, 0.08, 78, 1, 316], [23.4, 0, 0.0, 75, 1, 316], [23.7, 0, 0.0, 74, 1, 316], [24.0, 0, 0.0, 73, 1, 316], [24.2, 97, 0.44, 82, 0, 316], [24.5, 95, 0.36, 86, 0, 770], [24.7, 99, 0.32, 88, 0, 770], [25.0, 99, 0.08, 89, 0, 770], [25.2, 0, 0.0, 80, 1, 316], [25.5, 0, 0.0, 76, 1, 316], [25.7, 0, 0.0, 74, 1, 316], [26.0, 56, 0.04, 73, 0, 316], [26.2, 99, 0.04, 86, 0, 770], [26.5, 99, 0.04, 88, 0, 770], [26.7, 36, 1.7, 83, 0, 316], [27.0, 51, 6.57, 80, 0, 680], [27.2, 52, 6.64, 80, 0, 770], [27.5, 56, 6.52, 80, 0, 770], [27.7, 72, 6.77, 79, 0, 770], [28.0, 50, 6.69, 79, 0, 770], [28.2, 83, 6.77, 79, 0, 770], [28.5, 53, 6.56, 80, 0, 770], [28.7, 46, 6.8, 80, 0, 680], [29.0, 47, 6.84, 80, 0, 316], [29.2, 54, 6.05, 80, 0, 770], [29.5, 81, 6.77, 80, 0, 770], [29.8, 56, 6.68, 80, 0, 680], [30.0, 52, 6.52, 81, 0, 770], [30.2, 55, 6.87, 81, 0, 316], [30.5, 51, 6.65, 81, 0, 770], [30.8, 72, 6.68, 81, 0, 770], [31.0, 69, 6.76, 81, 0, 770], [31.3, 58, 6.57, 82, 0, 770], [31.5, 55, 6.56, 83, 0, 770], [31.8, 58, 6.85, 82, 0, 680], [32.0, 53, 6.61, 83, 0, 770], [32.3, 57, 6.84, 83, 0, 770], [32.5, 59, 6.69, 83, 0, 770], [32.8, 82, 6.85, 84, 0, 770], [33.0, 59, 6.6, 84, 0, 770], [33.3, 53, 6.64, 85, 0, 770], [33.5, 81, 6.76, 84, 0, 770], [33.8, 69, 6.88, 84, 0, 770], [34.0, 57, 6.57, 85, 0, 770], [34.3, 62, 6.83, 84, 0, 680], [34.5, 57, 6.77, 85, 0, 770], [34.8, 73, 6.85, 85, 0, 770], [35.0, 53, 6.64, 86, 0, 770], [35.3, 88, 6.69, 86, 0, 770], [35.5, 41, 6.84, 86, 0, 680], [35.8, 55, 6.8, 87, 0, 680], [36.0, 55, 6.57, 87, 0, 770], [36.3, 54, 6.8, 87, 0, 680], [36.5, 81, 6.76, 87, 0, 770], [36.8, 55, 6.56, 87, 0, 770], [37.0, 47, 6.8, 87, 0, 316], [37.3, 88, 6.65, 88, 0, 770], [37.5, 54, 6.68, 88, 0, 770], [37.8, 54, 6.84, 88, 0, 316], [38.0, 0, 4.62, 86, 1, 316], [38.3, 0, 0.0, 83, 1, 316], [38.5, 0, 0.0, 82, 1, 316], [38.8, 0, 0.0, 81, 1, 316], [39.1, 0, 0.0, 80, 1, 316], [39.3, 0, 0.0, 80, 1, 316], [39.6, 0, 0.0, 79, 1, 316], [39.8, 0, 0.0, 79, 1, 316], [40.1, 55, 2.65, 81, 0, 770], [40.3, 50, 6.65, 84, 0, 770], [40.6, 82, 6.85, 85, 0, 770], [40.8, 54, 6.61, 86, 0, 770], [41.1, 40, 6.68, 86, 0, 680], [41.3, 50, 6.77, 87, 0, 770], [41.6, 54, 6.69, 87, 0, 770], [41.8, 65, 6.92, 87, 0, 770], [42.1, 0, 3.7, 84, 1, 316], [42.3, 0, 0.0, 82, 1, 316], [42.6, 0, 0.0, 81, 1, 316], [42.8, 0, 0.0, 81, 1, 316], [43.1, 53, 3.68, 83, 0, 770], [43.3, 47, 6.92, 85, 0, 680], [43.6, 53, 6.76, 86, 0, 770], [43.8, 61, 6.84, 87, 0, 770], [44.1, 6, 5.09, 86, 0, 316], [44.3, 36, 6.99, 85, 0, 316], [44.6, 0, 2.58, 85, 0, 316], [44.9, 99, 1.03, 94, 0, 316], [45.1, 0, 0.2, 89, 1, 316], [45.4, 0, 0.0, 84, 1, 316], [45.6, 0, 0.0, 83, 1, 316], [45.9, 0, 0.0, 81, 1, 316], [46.1, 0, 0.0, 81, 1, 316], [46.4, 0, 0.0, 81, 1, 316], [46.6, 0, 0.0, 80, 1, 316], [46.9, 0, 0.0, 80, 1, 316], [47.1, 98, 0.56, 89, 0, 316], [47.4, 99, 0.48, 93, 0, 770], [47.6, 98, 0.4, 95, 0, 316], [47.9, 99, 0.36, 97, 0, 770], [48.1, 0, 0.2, 91, 1, 316], [48.4, 0, 0.0, 84, 1, 316], [48.7, 0, 0.0, 83, 1, 316], [48.9, 0, 0.0, 82, 1, 316], [49.2, 0, 0.0, 81, 1, 316], [49.4, 0, 0.0, 80, 1, 316], [49.7, 0, 0.0, 80, 1, 316], [49.9, 0, 0.0, 79, 1, 316], [50.2, 98, 0.36, 89, 0, 770], [50.4, 99, 0.4, 93, 0, 770], [50.7, 99, 0.44, 96, 0, 770], [50.9, 99, 0.39, 97, 0, 770], [51.2, 0, 0.16, 87, 1, 316], [51.4, 0, 0.0, 83, 1, 316], [51.7, 0, 0.0, 81, 1, 316], [51.9, 0, 0.0, 81, 1, 316], [52.2, 99, 0.36, 91, 0, 770], [52.4, 99, 0.4, 95, 0, 770], [52.7, 99, 0.04, 97, 0, 316], [53.0, 99, 0.04, 99, 0, 770], [53.2, 0, 0.0, 91, 1, 316], [53.5, 0, 0.0, 85, 1, 316], [53.7, 0, 0.0, 83, 1, 316], [54.0, 0, 0.0, 82, 1, 316], [54.2, 0, 0.0, 80, 1, 316], [54.5, 0, 0.0, 80, 1, 316], [54.7, 0, 0.0, 80, 1, 316], [55.0, 0, 0.0, 79, 1, 316], [55.2, 99, 0.08, 91, 0, 770], [55.5, 99, 0.04, 95, 0, 770], [55.7, 37, 1.35, 91, 0, 316], [56.0, 32, 6.41, 88, 1, 316], [56.2, 0, 0.0, 82, 1, 316], [56.5, 0, 0.0, 81, 1, 316], [56.8, 0, 0.0, 80, 1, 316], [57.0, 40, 0.48, 79, 0, 316], [57.2, 51, 6.84, 82, 0, 680], [57.5, 88, 6.81, 84, 0, 770], [57.8, 64, 6.81, 84, 0, 770], [58.0, 56, 6.73, 85, 0, 770], [58.2, 55, 6.64, 85, 0, 770], [58.5, 38, 6.84, 86, 0, 770], [58.8, 44, 6.8, 85, 0, 770], [59.0, 61, 6.8, 86, 0, 770], [59.3, 54, 6.64, 86, 0, 770], [59.5, 83, 7.0, 87, 0, 770], [59.8, 58, 6.69, 87, 0, 680], [60.0, 57, 6.53, 88, 0, 770], [60.3, 53, 6.87, 87, 0, 680], [60.5, 53, 6.57, 88, 0, 770], [60.8, 86, 6.85, 88, 0, 770], [61.0, 4, 5.81, 87, 1, 316], [61.3, 0, 0.0, 84, 1, 316], [61.5, 0, 0.0, 82, 1, 316], [61.8, 0, 0.0, 81, 1, 316], [62.0, 0, 0.0, 81, 1, 316], [62.3, 0, 0.0, 80, 1, 316], [62.5, 0, 0.0, 80, 1, 316], [62.8, 0, 0.0, 80, 1, 316], [63.0, 74, 1.86, 80, 0, 770], [63.3, 42, 6.73, 82, 0, 770], [63.5, 54, 6.69, 84, 0, 680], [63.8, 57, 6.68, 85, 0, 770], [64.0, 78, 6.77, 86, 0, 770], [64.3, 80, 6.93, 86, 0, 770], [64.5, 42, 6.69, 86, 0, 770], [64.8, 51, 6.77, 86, 0, 680], [65.1, 89, 6.77, 87, 0, 770], [65.3, 60, 6.85, 87, 0, 680], [65.6, 53, 6.61, 88, 0, 680], [65.8, 52, 6.8, 89, 0, 770], [66.1, 0, 4.85, 87, 1, 316], [66.3, 0, 0.0, 84, 1, 316], [66.6, 0, 0.0, 83, 1, 316], [66.8, 0, 0.0, 82, 1, 316], [67.1, 0, 0.0, 81, 1, 316], [67.3, 0, 0.0, 81, 1, 316], [67.6, 0, 0.0, 81, 1, 316], [67.8, 0, 0.0, 80, 1, 316], [68.1, 51, 2.85, 81, 0, 316], [68.3, 52, 6.8, 84, 0, 680], [68.6, 51, 6.68, 85, 0, 770], [68.8, 47, 6.77, 86, 0, 316], [69.1, 88, 6.73, 87, 0, 770], [69.3, 83, 6.81, 87, 0, 770], [69.6, 54, 6.69, 88, 0, 680], [69.8, 52, 6.8, 88, 0, 770], [70.1, 0, 3.73, 85, 1, 316], [70.3, 0, 0.0, 83, 1, 316], [70.6, 0, 0.0, 82, 1, 316], [70.9, 0, 0.0, 81, 1, 316], [71.1, 0, 0.0, 81, 1, 316], [71.4, 0, 0.0, 81, 1, 316], [71.6, 0, 0.0, 80, 1, 316], [71.9, 0, 0.0, 80, 1, 316], [72.1, 73, 3.89, 83, 0, 770], [72.4, 49, 6.69, 85, 0, 680], [72.6, 63, 6.64, 87, 0, 770], [72.9, 84, 6.8, 87, 0, 770], [73.1, 79, 6.84, 87, 0, 770], [73.4, 68, 6.73, 88, 0, 770], [73.6, 54, 6.65, 88, 0, 680], [73.9, 57, 6.64, 89, 0, 770], [74.1, 0, 2.73, 85, 1, 316], [74.4, 0, 0.0, 83, 1, 316], [74.7, 0, 0.0, 83, 1, 316], [74.9, 0, 0.0, 82, 1, 316], [75.2, 0, 0.0, 81, 1, 316], [75.4, 0, 0.0, 81, 1, 316], [75.7, 0, 0.0, 81, 1, 316], [75.9, 0, 0.0, 81, 1, 316], [76.2, 89, 4.38, 83, 0, 770], [76.4, 52, 6.77, 85, 0, 680], [76.7, 53, 6.52, 86, 0, 770], [76.9, 64, 6.73, 87, 0, 770], [77.2, 48, 6.52, 88, 0, 770], [77.4, 73, 6.64, 88, 0, 770], [77.7, 64, 6.85, 88, 0, 770], [77.9, 51, 6.81, 89, 0, 680], [78.2, 0, 1.94, 85, 1, 316], [78.4, 0, 0.0, 83, 1, 316], [78.7, 0, 0.0, 83, 1, 316], [78.9, 0, 0.0, 82, 1, 316], [79.2, 0, 0.0, 82, 1, 316], [79.4, 0, 0.0, 81, 1, 316], [79.7, 0, 0.0, 81, 1, 316], [79.9, 0, 0.0, 81, 1, 316], [80.2, 0, 0.0, 81, 1, 316], [80.5, 0, 0.0, 81, 1, 316], [80.7, 0, 0.0, 80, 1, 316], [81.0, 0, 0.0, 80, 1, 316], [81.2, 86, 5.75, 83, 0, 770], [81.5, 28, 6.13, 84, 0, 316], [81.7, 57, 6.88, 85, 0, 680], [82.0, 56, 6.8, 87, 0, 770], [82.2, 99, 2.03, 89, 0, 316], [82.5, 99, 0.32, 97, 0, 770], [82.7, 99, 0.4, 98, 0, 770], [83.0, 96, 0.47, 99, 0, 316], [83.2, 0, 0.08, 90, 1, 316], [83.5, 0, 0.0, 86, 1, 316], [83.7, 0, 0.0, 84, 1, 316], [84.0, 0, 0.0, 83, 1, 316], [84.2, 0, 0.0, 82, 1, 316], [84.5, 0, 0.0, 82, 1, 316], [84.8, 0, 0.0, 81, 1, 316], [85.0, 0, 0.0, 81, 1, 316], [85.3, 0, 0.0, 80, 1, 316], [85.5, 0, 0.0, 80, 1, 316], [85.8, 0, 0.0, 80, 1, 316], [86.0, 80, 0.08, 80, 0, 316], [86.3, 99, 0.44, 90, 0, 316], [86.5, 99, 0.4, 95, 0, 770], [86.8, 99, 0.36, 97, 0, 770], [87.0, 7, 0.4, 95, 1, 316], [87.3, 0, 0.0, 85, 1, 316], [87.5, 0, 0.0, 83, 1, 316], [87.8, 0, 0.0, 82, 1, 316], [88.0, 0, 0.0, 81, 1, 316], [88.3, 0, 0.0, 81, 1, 316], [88.5, 0, 0.0, 80, 1, 316], [88.8, 0, 0.0, 80, 1, 316], [89.1, 96, 0.16, 82, 0, 316], [89.3, 99, 0.36, 92, 0, 770], [89.6, 95, 0.44, 93, 0, 680], [89.8, 96, 0.47, 95, 0, 770], [90.1, 99, 0.04, 99, 1, 770], [90.3, 0, 0.0, 88, 1, 316], [90.6, 0, 0.0, 84, 1, 316], [90.8, 0, 0.0, 82, 1, 316], [91.1, 0, 0.0, 81, 1, 316], [91.3, 0, 0.0, 81, 1, 316], [91.6, 0, 0.0, 80, 1, 316], [91.8, 0, 0.0, 79, 1, 316], [92.1, 99, 0.0, 87, 0, 770], [92.3, 99, 0.08, 94, 0, 770], [92.6, 99, 0.0, 97, 0, 770], [92.9, 99, 0.08, 98, 0, 770], [93.1, 0, 0.47, 91, 1, 316], [93.4, 0, 0.0, 85, 1, 316], [93.6, 0, 0.0, 83, 1, 316], [93.9, 0, 0.0, 81, 1, 316], [94.1, 34, 2.22, 81, 0, 316], [94.4, 53, 6.4, 84, 0, 770], [94.6, 85, 6.76, 85, 0, 770], [94.9, 49, 6.68, 85, 0, 316], [95.1, 55, 6.64, 86, 0, 770], [95.4, 81, 6.84, 86, 0, 770], [95.6, 54, 6.69, 86, 0, 770], [95.9, 51, 6.69, 87, 0, 770], [96.1, 82, 6.76, 87, 0, 770], [96.4, 52, 6.68, 87, 0, 680], [96.6, 52, 6.6, 88, 0, 770], [96.9, 52, 6.81, 87, 0, 770], [97.1, 0, 3.13, 84, 1, 316], [97.4, 0, 0.0, 83, 1, 316], [97.7, 0, 0.0, 82, 1, 316], [97.9, 0, 0.0, 81, 1, 316], [98.2, 0, 0.0, 81, 1, 316], [98.4, 0, 0.0, 80, 1, 316], [98.7, 0, 0.0, 80, 1, 316], [98.9, 0, 0.0, 80, 1, 316], [99.2, 50, 4.41, 82, 0, 770], [99.4, 50, 6.68, 84, 0, 770], [99.7, 1, 6.04, 84, 0, 316], [99.9, 91, 0.71, 94, 0, 770], [100.2, 0, 0.16, 86, 1, 316], [100.4, 0, 0.0, 82, 1, 316], [100.7, 0, 0.0, 82, 1, 316], [100.9, 0, 0.0, 80, 1, 316], [101.2, 99, 0.64, 89, 0, 680], [101.4, 98, 0.36, 94, 0, 770]], "phases": [["d2k_a", 2.0, 5.9, 20.9], ["d2k_b", 20.9, 26.8, 44.0], ["d2k_c", 44.0, 55.8, 82.0], ["2k", 82.0, 94.1, 99.6]]};
+const CLK = [["auto clocks (default, two sessions)", "12.7\u201318.1", "195\u2013215 / 18.2\u201318.5", "213\u2013222 / 18.1\u201318.4", "same"], ["HBM pinned at 770 MHz", "12.8\u201317.6", "197 / 18.2", "222 / 18.2", "same"], ["GPU performance level <code>high</code>", "15.0\u201322.0", "217 / 18.7", "216 / 25.6", "better"], ["Vulkan transfer queue (DMA engine)", "12.5\u201317.3", "215 / 17.5", "212 / 17.1", "same"]];
+const SPEC = [["none (two sessions)", "12.1\u201318.2", "10.0\u201314.8", "10.3\u201311.5", "\u2013", "same"], ["<code>ngram-simple</code>", "32.7\u201334.4", "10.5\u201315.9", "10.6\u201311.2", "edit 86 %, else 0 %", "mixed"], ["<code>ngram-mod</code>", "29.2\u201344.8", "17.3", "10.8\u201311.0", "edit 76\u201386 %", "mixed"], ["<code>ngram-suffix</code> (PR #33352)", "39.7\u201362.7", "15.3\u201317.7", "10.2\u201311.2", "edit 97\u2013100 %", "better"], ["MTP, 1 draft", "21.1\u201323.3", "15.4\u201317.7", "13.6\u201313.7", "74\u2013100 %", "better"], ["<b>MTP, 2 drafts</b>", "22.4\u201324.7", "17.6\u201320.5", "14.0\u201315.4", "56\u201388 %", "better"], ["MTP, 3 drafts", "20.6\u201322.7", "13.3\u201315.1", "11.5\u201312.0", "41\u201367 %", "mixed"], ["<b>suffix + MTP 2</b>", "36.2\u201361.7", "12.6\u201320.2", "11.9\u201313.4", "edit 95\u2013100 %", "better"], ["none, perf level high", "14.3\u201324.5", "13.0\u201315.8", "12.1\u201312.2", "\u2013", "better"], ["MTP 2, perf level high", "23.6\u201328.1", "15.4\u201317.4", "13.8\u201315.0", "56\u201388 %", "better"], ["<b>suffix + MTP 2, perf level high</b>", "40.8\u201365.7", "13.9\u201321.4", "13.7\u201314.4", "edit 95\u2013100 %", "better"]];
+const ENG = [['llama.cpp + fusion PRs (Vulkan)',17,19,'var(--s2)'],['llama.cpp master (Vulkan)',16,18,'var(--s1)'],['Strata v0.2.28 (HIP, patched)',5.3,8.0,'var(--ink-3)'],['Avalon (HIP, expert cache)',1.7,2.8,'var(--ink-3)']];
+const NS = 'http://www.w3.org/2000/svg';
+const el = (t, a, p) => { const e = document.createElementNS(NS, t); for (const k in a) e.setAttribute(k, a[k]); if (p) p.appendChild(e); return e; };
+function tipper(box) { const t = document.createElement('div'); t.className = 'tip'; t.hidden = true; box.appendChild(t);
+  return { show(html, x, y) { t.innerHTML = html; t.hidden = false; const bw = box.clientWidth; const w = t.offsetWidth; t.style.left = Math.max(4, Math.min(bw - w - 4, x + 12)) + 'px'; t.style.top = (y - 34) + 'px'; }, hide() { t.hidden = true; } }; }
+function ladder(id, key, unit) {
+  const box = document.getElementById(id), W = 460, H = 250, m = { l: 40, r: 12, t: 10, b: 28 };
+  const s = el('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': `${key === 'pp' ? 'Prefill' : 'Decode'} tok/s by prompt length` }, box);
+  const vals = [...LAD.master[key], ...LAD.fused[key]].filter(Boolean).flat();
+  const ymax = key === 'pp' ? 400 : 20, n = LAD.labels.length;
+  const x = i => m.l + (i + .5) * (W - m.l - m.r) / n, y = v => H - m.b - v / ymax * (H - m.t - m.b);
+  for (let v = 0; v <= ymax; v += ymax / 4) { el('line', { x1: m.l, x2: W - m.r, y1: y(v), y2: y(v), stroke: 'var(--grid)', 'stroke-width': 1 }, s);
+    const t = el('text', { x: m.l - 6, y: y(v) + 4, 'text-anchor': 'end', fill: 'var(--ink-3)', 'font-size': 11, 'font-family': 'var(--f-mono)' }, s); t.textContent = v; }
+  LAD.labels.forEach((l, i) => { const t = el('text', { x: x(i), y: H - 8, 'text-anchor': 'middle', fill: 'var(--ink-3)', 'font-size': 11, 'font-family': 'var(--f-mono)' }, s); t.textContent = l; });
+  const tip = tipper(box);
+  [['master', 'var(--s1)', -7], ['fused', 'var(--s2)', 7]].forEach(([k, c, dx]) => {
+    const pts = LAD[k][key].map((r, i) => r && [x(i) + dx, y((r[0] + r[1]) / 2)]).filter(Boolean);
+    el('polyline', { points: pts.map(p => p.join(',')).join(' '), fill: 'none', stroke: c, 'stroke-width': 2, 'stroke-linejoin': 'round', opacity: .55 }, s);
+    LAD[k][key].forEach((r, i) => { if (!r) return; const cx = x(i) + dx;
+      el('line', { x1: cx, x2: cx, y1: y(r[0]), y2: y(r[1]), stroke: c, 'stroke-width': 4, 'stroke-linecap': 'round' }, s);
+      el('circle', { cx, cy: y((r[0] + r[1]) / 2), r: 4.5, fill: c, stroke: 'var(--panel)', 'stroke-width': 2 }, s);
+      const hit = el('rect', { x: cx - 10, y: m.t, width: 20, height: H - m.t - m.b, fill: 'transparent' }, s);
+      hit.addEventListener('mousemove', e => { const b = box.getBoundingClientRect(); tip.show(`${k === 'master' ? 'master ub1024' : 'fused ub2048'} · ${LAD.labels[i]}<br>${r[0] === r[1] ? r[0] : r[0] + '–' + r[1]} ${unit}`, e.clientX - b.left, e.clientY - b.top); });
+      hit.addEventListener('mouseleave', () => tip.hide()); });
+  });
+}
+ladder('c-pp', 'pp', 'tok/s'); ladder('c-tg', 'tg', 'tok/s');
+(function tel() {
+  const box = document.getElementById('c-tel'), W = 940, H = 330, m = { l: 44, r: 12, t: 8, b: 26 }, gap = 14;
+  const s = el('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': 'GPU busy, server CPU cores and junction temperature over 100 seconds' }, box);
+  const tmax = TEL.s[TEL.s.length - 1][0], x = t => m.l + t / tmax * (W - m.l - m.r);
+  const ph = (H - m.t - m.b - 2 * gap) / 3;
+  const rows = [{ i: 1, max: 100, c: 'var(--s1)', lab: 'GPU %', ticks: [0, 50, 100] }, { i: 2, max: 8, c: 'var(--s2)', lab: 'CPU cores', ticks: [0, 4, 8] }, { i: 3, max: 105, min: 55, c: 'var(--s4)', lab: '°C', ticks: [60, 80, 100] }];
+  // phase + pause shading
+  TEL.phases.forEach(p => el('rect', { x: x(p[1]), y: m.t, width: x(p[2]) - x(p[1]), height: H - m.t - m.b, fill: 'var(--prefill)' }, s));
+  let ps = null; TEL.s.forEach((r, k) => { if (r[4] && ps === null) ps = r[0]; if ((!r[4] || k === TEL.s.length - 1) && ps !== null) { el('rect', { x: x(ps), y: m.t, width: Math.max(1, x(r[0]) - x(ps)), height: H - m.t - m.b, fill: 'var(--pause)' }, s); ps = null; } });
+  rows.forEach((R, j) => { const top = m.t + j * (ph + gap), mn = R.min || 0, yy = v => top + ph - (v - mn) / (R.max - mn) * ph;
+    R.ticks.forEach(v => { el('line', { x1: m.l, x2: W - m.r, y1: yy(v), y2: yy(v), stroke: 'var(--grid)' }, s); const t = el('text', { x: m.l - 6, y: yy(v) + 4, 'text-anchor': 'end', fill: 'var(--ink-3)', 'font-size': 11, 'font-family': 'var(--f-mono)' }, s); t.textContent = v; });
+    const t = el('text', { x: m.l + 4, y: top + 12, fill: 'var(--ink-2)', 'font-size': 11, 'font-family': 'var(--f-mono)' }, s); t.textContent = R.lab;
+    el('polyline', { points: TEL.s.map(r => `${x(r[0]).toFixed(1)},${yy(Math.max(mn, Math.min(R.max, r[R.i]))).toFixed(1)}`).join(' '), fill: 'none', stroke: R.c, 'stroke-width': 1.6, 'stroke-linejoin': 'round' }, s); });
+  for (let t = 0; t <= tmax; t += 20) { const tx = el('text', { x: x(t), y: H - 8, 'text-anchor': 'middle', fill: 'var(--ink-3)', 'font-size': 11, 'font-family': 'var(--f-mono)' }, s); tx.textContent = t + ' s'; }
+  TEL.phases.forEach(p => { const tx = el('text', { x: x(p[1]) + 3, y: H - m.b - 4, fill: 'var(--ink-3)', 'font-size': 10, 'font-family': 'var(--f-mono)' }, s); tx.textContent = p[0]; });
+  const tip = tipper(box), cross = el('line', { y1: m.t, y2: H - m.b, stroke: 'var(--ink-3)', 'stroke-dasharray': '3 3', visibility: 'hidden' }, s);
+  const hit = el('rect', { x: m.l, y: m.t, width: W - m.l - m.r, height: H - m.t - m.b, fill: 'transparent' }, s);
+  hit.addEventListener('mousemove', e => { const b = s.getBoundingClientRect(), t = (e.clientX - b.left) / b.width * W; const tt = (t - m.l) / (W - m.l - m.r) * tmax;
+    let r = TEL.s.reduce((a, c) => Math.abs(c[0] - tt) < Math.abs(a[0] - tt) ? c : a); cross.setAttribute('x1', x(r[0])); cross.setAttribute('x2', x(r[0])); cross.setAttribute('visibility', 'visible');
+    const bb = box.getBoundingClientRect(); tip.show(`${r[0]} s${r[4] ? ' · paused' : ''}<br>GPU ${r[1]} % · CPU ${r[2]} cores<br>${r[3]} °C · HBM ${r[5]} MHz`, e.clientX - bb.left, e.clientY - bb.top); });
+  hit.addEventListener('mouseleave', () => { tip.hide(); cross.setAttribute('visibility', 'hidden'); });
+})();
+(function engines() { const box = document.getElementById('engines'), max = 22;
+  ENG.forEach(([n, a, b, c]) => { const row = document.createElement('div'); row.className = 'barrow';
+    row.innerHTML = `<div>${n}</div><div class="track" style="margin-right:70px"><div class="r" style="left:0;width:${a / max * 100}%;background:${c};opacity:.35"></div><div class="r" style="left:${a / max * 100}%;width:${(b - a) / max * 100}%;background:${c}"></div><span class="v" style="left:calc(${b / max * 100}% + 8px)">${a}–${b} tok/s</span></div>`;
+    box.appendChild(row); }); })();
+function pill(v) { const m = { better: 'good', worse: 'bad', same: 'neutral', 'n/a': 'neutral', mixed: 'warn' }; return `<span class="pill ${m[v] || 'neutral'}">${v}</span>`; }
+document.getElementById('clk-rows').innerHTML = CLK.length ? CLK.map(r => `<tr><td>${r[0]}</td><td class="n">${r[1]}</td><td class="n">${r[2]}</td><td class="n">${r[3]}</td><td>${pill(r[4])}</td></tr>`).join('') : '<tr><td colspan="5" class="small">Running when this page was published.</td></tr>';
+document.getElementById('spec-rows').innerHTML = SPEC.length ? SPEC.map(r => `<tr><td>${r[0]}</td><td class="n">${r[1]}</td><td class="n">${r[2]}</td><td class="n">${r[3]}</td><td class="n">${r[4]}</td><td>${pill(r[5])}</td></tr>`).join('') : '<tr><td colspan="6" class="small">Running when this page was published.</td></tr>';
+document.getElementById('copy1').addEventListener('click', async e => { const txt = document.getElementById('flags').textContent;
+  try { await navigator.clipboard.writeText(txt); e.target.textContent = 'Copied'; } catch (_) { const r = document.createRange(); r.selectNodeContents(document.getElementById('flags')); const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r); e.target.textContent = 'Selected'; }
+  setTimeout(() => e.target.textContent = 'Copy', 1500); });
+</script>
