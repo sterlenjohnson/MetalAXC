@@ -215,3 +215,78 @@ Perf level high was confirmed in stage SPEC2: no-drafter chat ran 12.1-24.5 vs 1
 - **Not measured:** MTP with `-ub 2048` at 131k context.
 
 Artifact: `qwen4-5600m.html` (published).
+
+## 11. Follow-up (18:50-20:30): DFlash2, more Vulkan PRs, RDNA1 levers
+
+New worktrees, all local:
+- `~/llama.cpp-q4d` (branch `q4-dflash`): q4-suffix + PR #33695 (Qwen4 hidden-state capture for DFlash2).
+- `~/llama.cpp-q4m` (branch `q4-moe`): q4-dflash + PRs #33170 (topk_moe) and #33745 (fused MoE gate+up / down+sum; merge conflicts with #33412 resolved), plus an opt-in `GGML_VK_MMVID_DENSITY=1` gate ported from #27332.
+
+Drafter: `dzannotti/Qwen4-35B-A3B-DFlash2-GGUF` Q8_0 (431 MB, sha256 7a6e254e…), a conversion of RadixArk's 5-layer, block-8 DFlash2 for Qwen4-35B-A3B.
+Same chat prompts as section 10. Settings: `--n-cpu-moe 26` to make room for the drafter, `-ub 1024 -c 32768`, perf level auto.
+
+| drafter (build q4d) | edit | summary | prose | drafts accepted |
+|---|---|---|---|---|
+| none (x2) | 15.4-18.2 | 10.3-16.9 | 11.4-12.6 | - |
+| MTP 2 (x2) | 21.5-24.4 | 17.0-19.9 | 13.4-14.8 | 60-86 % |
+| DFlash2 n 3 | 26.1-29.1 | 19.5-19.7 | 12.3-13.2 | edit 99 %, prose 39 % |
+| DFlash2 n 5 | 25.3-32.4 | 17.0-18.3 | 10.3-10.6 | edit 97 %, prose 29 % |
+| DFlash2 n 7 | 24.4-32.3 | 13.2-14.3 | 8.5-8.8 | edit 92 %, prose 21 % |
+| DFlash2 n 5, p-min 0.3 | 28.9-32.9 | 17.5-19.1 | 9.8-11.1 | |
+| **DFlash2 n 5, p-min 0.6** | **28.2-33.0** | 17.4-18.7 | **14.3** | edit 100 %, prose 68 % |
+| DFlash2 n 7, p-min 0.6 | 23.6-33.1 | 17.0-18.6 | 14.0-14.5 | |
+| suffix + DFlash2 n 5 | 39.7-62.1 | 13.8-18.2 | 7.9-11.2 | |
+| MTP + DFlash2 | fails: `failed to create MTP context` (MTP with an external draft model is not supported yet; see draft PR #27897) | | | |
+
+- **DFlash2 works on RDNA1.** With the selector cutoff `--spec-draft-p-min 0.6` it is the best single drafter: edits +35 % over MTP 2, prose equal, summaries ~5 % lower.
+- **The cutoff matters.** Without it, prose drafts get rejected (21-39 % accepted) and long drafts lose to no drafter.
+- **Output.** The edit is byte-identical under every drafter. Summary and prose take different but accurate wording, as with MTP.
+- **Code and agents.** suffix + DFlash2 ties suffix + MTP 2 on edits. The suffix drafter does the copying either way.
+
+**Vulkan MoE PRs (stage MOE, decode-only, n24 ub2048 131k, alternating x2):** q4d 14.1-18.6 vs q4m 14.9-17.8 decode. No change.
+- Qwen4 stores gate and up as separate tensors, so the fusion pattern can match.
+- With `--n-cpu-moe 24`, only 16 layers run their experts on the GPU, saving ~32 of ~2,270 dispatches per token.
+
+**Density gate (#27332, stage DEN, suffix drafter x2 each):** edit 38.4-63.2 off vs 40.1-62.7 on. No change.
+- Verify batches of 16-64 tokens are limited by the CPU expert layers, not by the GPU mat-vec choice.
+
+**RADV wave32 compute (`RADV_PERFTEST=cswave32`, stage RADV):** decode 14.2-18.6 vs 14.2-17.7 default. No change.
+- Two default-config requests were killed by the 103 °C junction watchdog. That is thermal, not a crash (see fans below).
+
+**KV cache type (stage KV, 40k context, n24 ub2048; decode unchanged at 15-18):**
+
+| KV | 8k pp | 32k pp | VRAM |
+|---|---|---|---|
+| q4_0 (x2) | 298-308 | 195-226 | 7.22 GB |
+| **q8_0** | 323 | **251** | 7.47 GB |
+| f16 | 427 | 257 | 7.93 GB |
+
+**KV2, 64k context** (warm-up request first; q8_0 x2, f16 x2):
+
+| KV | 8k pp | 32k pp | decode | VRAM |
+|---|---|---|---|---|
+| q4_0 | 320 | 227 | 16.5-17.5 | 7.47 GB |
+| **q8_0** | **338-339** | **245-254** | 16.6-18.0 | 7.87 GB |
+| f16 | 102 | 87-94 | 10.9-13.6 | 7.85 GB, spills |
+
+- **q8_0 is a free +6-12 % on prefill** up to 64k, and it is higher precision than q4_0, so no quality cost.
+- At 131k it needs about another 0.8 GB, so use `--n-cpu-moe 25-26` there. That combination is untested.
+- f16 only fits to about 40k.
+
+**Skipped:**
+- #27973 (fuse the GDN state write into the cache) targets an older ggml-vulkan layout and would need a hand port. It saves 30 dispatches per token (~1 %).
+- #24720 (command-buffer reuse) is a June prototype; its author measured no gain.
+
+**Found: the GPU-aware fan daemon is not working.**
+- `t2fan-gpu.service` logs `Permission denied` every 2 s since boot. Neither SMC driver is loaded: `t2smc` is not built for this kernel, and `applesmc.ko` ships with the kernel but was never loaded.
+- So the fans run on firmware auto and do not follow the Radeon junction, which reached 103 °C in this session.
+- Fix (root):
+  - `sudo modprobe applesmc && sudo systemctl restart t2fan-gpu`
+  - to keep it across reboots: `echo applesmc | sudo tee /etc/modules-load.d/applesmc.conf`
+- Then optionally set `MODE=full` in `/etc/t2fan-gpu.conf` while benchmarking.
+- This is the cheapest likely gain left: the thermal governor pauses decode, and the clock-level test showed +10-40 % when the GPU holds its clocks.
+
+**Updated recommendation:**
+- Chat: `--spec-type draft-dflash2 -md Qwen4-35B-A3B-DFlash2-Q8_0.gguf -ngld 99 --spec-draft-n-max 5 --spec-draft-p-min 0.6` (build q4d), or MTP 2 when VRAM is tight.
+- Code: keep `ngram-suffix` in front.
+- Long prompts: `-ctk q8_0 -ctv q8_0` up to 64k.

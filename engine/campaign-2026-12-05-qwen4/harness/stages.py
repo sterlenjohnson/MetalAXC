@@ -4,13 +4,16 @@ import sys, os, json, subprocess, time, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from camp import *
 C = CAMP; M = HOME + '/models/'
-Q4 = {'iq2xs': M + 'qwen4/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf'}
+Q4 = {'iq2xs': M + 'qwen4/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf', 'ink': M + 'inkling2/Inkling-2-Mini-UD-IQ2_XXS.gguf'}
 QW36 = M + 'Qwen3.6-35B-A3B-UD-IQ2_M.gguf'
 BIN = {'up': HOME + '/llama.cpp-q4/build/bin/', 'up1116': HOME + '/llama.cpp-up1116/build/bin/',
-       'av': HOME + '/avalon-q4/build-gfx1010/bin/', 'upf': HOME + '/llama.cpp-q4f/build/bin/', 'ups': HOME + '/llama.cpp-q4s/build/bin/'}
+       'av': HOME + '/avalon-q4/build-gfx1010/bin/', 'upf': HOME + '/llama.cpp-q4f/build/bin/', 'ups': HOME + '/llama.cpp-q4s/build/bin/',
+       'upd': HOME + '/llama.cpp-q4d/build/bin/', 'upm': HOME + '/llama.cpp-q4m/build/bin/',
+       'uph': HOME + '/llama.cpp-q4h/build/bin/', 'uph11': HOME + '/llama.cpp-q4h/build/bin/',
+       'uph12': HOME + '/llama.cpp-q4h2/build/bin/', 'upv': HOME + '/llama.cpp-q4v/build/bin/'}
 VK = {'GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM': '1', 'GGML_VK_VISIBLE_DEVICES': '1'}
 HIP = {'HSA_OVERRIDE_GFX_VERSION': '10.1.0'}
-ENV = {'up': VK, 'up1116': VK, 'av': HIP, 'upf': VK, 'ups': VK}
+ENV = {'up': VK, 'up1116': VK, 'av': HIP, 'upf': VK, 'ups': VK, 'upd': VK, 'upm': VK, 'uph': HIP, 'uph11': {}, 'uph12': {'HSA_OVERRIDE_GFX_VERSION': '10.1.2'}, 'upv': VK}
 P = lambda n: f'{C}/{n}.txt'
 
 def args(eng, model, ctx=131072, ub=1024, t=8, ncmoe=26, cache=None, kv='q4_0', lm='none', extra=()):
@@ -105,7 +108,7 @@ def stage_UB():
         q4('UB', f'UB_upf_n{nc}_ub{ub}', eng='upf', ncmoe=nc, ub=ub, reqs=R28)
 def stage_MC():
     """upstream expert cache: honest decode (3 distinct prompts) with 0 / 448 / 640 MiB"""
-    nc = int(sys.argv[2]); ub = int(sys.argv[3]) if len(sys.argv) > 3 else 1024
+    nc = int(sys.argv[2]); ub = int(sys.argv[3]) if len(sys.argv) > 3 else 2048
     for c in (0, 448, 640):
         q4('MC', f'MC_upf_n{nc}_ub{ub}_c{c}', eng='upf', ncmoe=nc, ub=ub, cache=c, reqs=RD + R2)
 
@@ -276,6 +279,186 @@ def stage_SPEC2():
     try:
         sys.argv[2:] = ['suffix+mtp2']; stage_SPEC()
         perflevel('high'); sys.argv[2:] = ['none', 'mtp2', 'suffix+mtp2']; stage_SPEC()
+    finally:
+        restore_gpu()
+DFM = M + 'qwen4/Qwen4-35B-A3B-DFlash2-Q8_0.gguf'
+DF = lambda n, *more: ['-md', DFM, '-ngld', '99', '--spec-type', ','.join(more + ('draft-dflash2',)), '--spec-draft-n-max', str(n)]
+SPEC_CFG.update({'df3': DF(3), 'df5': DF(5), 'df7': DF(7), 'suffix+df5': DF(5, 'ngram-suffix'), 'suffix+df3': DF(3, 'ngram-suffix')})
+def spec_run(names, eng, ncmoe=26, env=None, label='', q='iq2xs', ub=1024):
+    for name in names:
+        tag = f'SPEC_{eng}_{name}{label}_' + ('high_' if open(DEV + '/power_dpm_force_performance_level').read().strip() == 'high' else '') + time.strftime('%H%M')
+        q4('SPEC', tag, eng=eng, q=q, ncmoe=ncmoe, ub=ub, ctx=32768, reqs=[], env=env, extra=['--jinja'] + SPEC_CFG[name], prep=spec_prep(tag))
+def stage_DF():
+    """DFlash2 (RadixArk Qwen4 drafter, Q8_0) on PR #33695, against none and MTP-2 on the same build, n-cpu-moe 26 for the drafter's VRAM"""
+    spec_run(sys.argv[2:] or ('none', 'mtp2', 'df3', 'df5', 'df7', 'suffix+df5', 'none'), 'upd')
+def stage_MOE():
+    """Vulkan MoE PRs #33745 (fused gate+up / down+sum) + #33170 (topk_moe): decode-only A/B, upd vs upm, alternating"""
+    R = RD + [('2k', P('p2k'), 64, 1), ('8k', P('p8k'), 64, 1)]
+    for rep in range(2):
+        for eng in ('upd', 'upm'):
+            q4('MOE', f'MOE_{eng}_r{rep}_' + time.strftime('%H%M'), eng=eng, ncmoe=24, ub=2048, reqs=R)
+def stage_MOEQ():
+    """quality of the MoE fusion build"""
+    ppl3('MOEQ', 'MOEQ_upm', 'upm', 24); codecheck('MOEQ_upm_code', 'upm', 24)
+def stage_DEN():
+    """density gate (#27332) for draft-verify batches > 8 tokens: suffix drafter with and without GGML_VK_MMVID_DENSITY"""
+    for rep in range(2):
+        spec_run(['suffix'], 'upm', ncmoe=25)
+        spec_run(['suffix'], 'upm', ncmoe=25, env={'GGML_VK_MMVID_DENSITY': '1'}, label='den')
+def stage_RADV():
+    """RADV knobs on the best build: wave32 compute (RADV_PERFTEST=cswave32) vs default, decode-only, alternating"""
+    R = RD + [('2k', P('p2k'), 64, 1)]
+    eng = sys.argv[2] if len(sys.argv) > 2 else 'upm'
+    for rep in range(2):
+        q4('RADV', f'RADV_{eng}_def_r{rep}_' + time.strftime('%H%M'), eng=eng, ncmoe=24, ub=2048, reqs=R)
+        q4('RADV', f'RADV_{eng}_cs32_r{rep}_' + time.strftime('%H%M'), eng=eng, ncmoe=24, ub=2048, reqs=R, env={'RADV_PERFTEST': 'cswave32'})
+def stage_BUILD():
+    """build a worktree between measurements (never during one): BUILD:q4m"""
+    d = HOME + '/llama.cpp-' + sys.argv[2]
+    r = subprocess.run(f'cmake --build {d}/build -j8 --target llama-server llama-perplexity >> {d}/build.log 2>&1', shell=True)
+    print('BUILD', d, 'rc', r.returncode, flush=True)
+def stage_KV():
+    """KV cache type at long prefill (only 10 attention layers, so f16 KV is cheap): q4_0 vs q8_0 vs f16, 32k context"""
+    R = [('2k', P('p2k'), 64, 1), ('8k', P('p8k'), 64, 1), ('32k', P('p32k'), 64, 1)]
+    eng = sys.argv[2] if len(sys.argv) > 2 else 'upm'
+    for kv in ('q4_0', 'q8_0', 'f16', 'q4_0'):
+        q4('KV', f'KV_{eng}_{kv}_' + time.strftime('%H%M'), eng=eng, ncmoe=24, ub=2048, ctx=40960, kv=kv, reqs=R)
+SPEC_CFG.update({'df5p3': DF(5) + ['--spec-draft-p-min', '0.3'], 'df5p6': DF(5) + ['--spec-draft-p-min', '0.6'],
+                 'df7p6': DF(7) + ['--spec-draft-p-min', '0.6'], 'mtp+df5p6': DF(5, 'draft-mtp') + ['--spec-draft-p-min', '0.6']})
+def stage_DF2():
+    """DFlash2 with the selector cutoff (--spec-draft-p-min) so prose drafts stop early; MTP chained in front"""
+    spec_run(sys.argv[2:] or ('df5p3', 'df5p6', 'df7p6', 'mtp+df5p6', 'mtp2'), 'upd')
+def stage_KV2():
+    """confirm KV type at 64k context: warm-up request first, then 8k and 32k"""
+    R = [('warm', P('p2k'), 16, 1), ('8k', P('p8k'), 64, 1), ('32k', P('p32k'), 64, 1)]
+    for kv in ('f16', 'q8_0', 'q4_0', 'q8_0', 'f16'):
+        q4('KV2', f'KV2_upm_{kv}_' + time.strftime('%H%M'), eng='upm', ncmoe=24, ub=2048, ctx=65536, kv=kv, reqs=R)
+IDS = M + 'inkling2/dspark-Inkling-2-Mini-Q8_0.gguf'
+SPEC_CFG.update({'ds3': ['-md', IDS, '-ngld', '99', '--spec-type', 'draft-dspark', '--spec-draft-n-max', '3'],
+                 'ds5p6': ['-md', IDS, '-ngld', '99', '--spec-type', 'draft-dspark', '--spec-draft-n-max', '5', '--spec-draft-p-min', '0.6'],
+                 'ink_suffix': ['--spec-type', 'ngram-suffix']})
+def stage_INKFIT():
+    """Inkling 2 Mini IQ2_XXS: how few expert layers on CPU fit 8 GB (24 layers; 32k ctx, ub 1024), decode + prefill each"""
+    for n in sys.argv[2:] or ('2', '4', '6', '9'):
+        q4('INK', f'INK_upm_n{n}_' + time.strftime('%H%M'), eng='upm', q='ink', ncmoe=int(n), ub=1024, ctx=32768, reqs=RD + R28)
+def stage_INKSPEC():
+    """Inkling chat prompts: none / DSpark drafter / suffix, at the best n-cpu-moe (argv[2])"""
+    n = int(sys.argv[2]) if len(sys.argv) > 2 else 4
+    spec_run(('none', 'ds3', 'ds5p6', 'ink_suffix'), 'upm', ncmoe=n, q='ink', label=f'_ink_n{n}')
+def stage_INKCX():
+    """Inkling context ladder at the best n (argv[2]): 2k 8k 32k 64k"""
+    n = int(sys.argv[2]) if len(sys.argv) > 2 else 4
+    R = [('2k', P('p2k'), 64, 1), ('8k', P('p8k'), 64, 1), ('32k', P('p32k'), 64, 1), ('64k', P('p64k'), 64, 1)]
+    q4('INKCX', f'INKCX_upm_n{n}_' + time.strftime('%H%M'), eng='upm', q='ink', ncmoe=n, ub=1024, ctx=73728, reqs=R)
+def stage_INKQ():
+    """Inkling quality next to Qwen4: perplexity on the same three corpora + code check"""
+    n = int(sys.argv[2]) if len(sys.argv) > 2 else 4
+    ppl3('INKQ', f'INKQ_upm_n{n}', 'upm', n, q='ink'); codecheck(f'INKQ_upm_n{n}_code', 'upm', n, q='ink')
+MODELCFG = {'iq2xs': dict(ncmoe=24, ub=2048, kv='q8_0'), 'ink': dict(ncmoe=4, ub=1024, kv='q4_0')}
+def stage_HIPB():
+    """backend A/B, both models, 32k context: Vulkan (upm) vs HIP gfx1010 override (uph) vs HIP native gfx1011 (uph11)"""
+    engs = sys.argv[2].split(',') if len(sys.argv) > 2 else ['upm', 'uph', 'uph12']
+    for q in ('ink', 'iq2xs'):
+        for eng in engs:
+            q4('HIPB', f'HIPB_{q}_{eng}_' + time.strftime('%H%M'), eng=eng, q=q, ctx=32768, reqs=RD + R28, **MODELCFG[q])
+def stage_HIGH():
+    """GPU perf level high (LACT) for both models on the given engine, against auto in the same session"""
+    eng = sys.argv[2] if len(sys.argv) > 2 else 'upm'
+    try:
+        for lv in ('auto', 'high', 'auto', 'high'):
+            perflevel(lv)
+            for q in ('ink', 'iq2xs'):
+                q4('HIGH', f'HIGH_{q}_{eng}_{lv}_' + time.strftime('%H%M'), eng=eng, q=q, ctx=32768, reqs=RD + [('8k', P('p8k'), 64, 1)], **MODELCFG[q])
+    finally:
+        restore_gpu()
+def stage_OMB():
+    """idea 1: GGML_OP_OFFLOAD_MIN_BATCH (default 32) so verify batches / short tails stop uploading CPU experts over PCIe"""
+    for mb in ('32', '128', '32', '128'):
+        spec_run(('suffix',), 'upd', ncmoe=24, env={'GGML_OP_OFFLOAD_MIN_BATCH': mb}, label=f'_omb{mb}')
+        q4('OMB', f'OMB_upd_{mb}_' + time.strftime('%H%M'), eng='upd', ncmoe=24, ub=2048, reqs=[('2k', P('p2k'), 64, 2)], env={'GGML_OP_OFFLOAD_MIN_BATCH': mb})
+OV2 = ['--override-kv', 'inkling2_loop.loop.count=int:2']
+def stage_LOOP():
+    """idea 2: Inkling with 2 loop passes instead of 3 (quality-gated)"""
+    for n in (4, 2):
+        q4('LOOP', f'LOOP_upm_n{n}_l2_' + time.strftime('%H%M'), eng='upm', q='ink', ncmoe=n, ub=1024, ctx=32768, reqs=RD + R28, extra=OV2)
+    ppl3('LOOPQ', 'LOOPQ_upm_n4_l2', 'upm', 4, q='ink', extra=OV2); codecheck('LOOPQ_upm_n4_l2_code', 'upm', 4, q='ink', extra=OV2)
+SPEC_CFG['mtp2ot'] = SPEC_CFG['mtp2'] + ['-ot', r'blk\.40\.ffn_(gate|up|down)_exps=CPU']
+def stage_MTPOT():
+    """idea 3: MTP block experts on CPU, fewer CPU expert layers"""
+    spec_run(('mtp2',), 'upd', ncmoe=25); spec_run(('mtp2ot',), 'upd', ncmoe=23); spec_run(('mtp2ot',), 'upd', ncmoe=22)
+    q4('MTPOT', 'MTPOT_131k_' + time.strftime('%H%M'), eng='upd', ncmoe=24, ub=2048, reqs=R28, extra=['--jinja'] + SPEC_CFG['mtp2ot'])
+def stage_OTL():
+    """idea 4: choose CPU expert layers by tensor size (-ot) instead of the first N"""
+    q4('OTL', 'OTL_ink_5_18_19_' + time.strftime('%H%M'), eng='upm', q='ink', ncmoe=0, ub=1024, ctx=32768, reqs=RD + R28, extra=['-ot', r'blk\.(5|18|19)\.ffn_(gate_up|down)_exps=CPU'])
+    q4('OTL', 'OTL_ink_18_19_' + time.strftime('%H%M'), eng='upm', q='ink', ncmoe=0, ub=1024, ctx=16384, reqs=RD + R28, extra=['-ot', r'blk\.(18|19)\.ffn_(gate_up|down)_exps=CPU'])
+    q4('OTL', 'OTL_ink_n4_ref_' + time.strftime('%H%M'), eng='upm', q='ink', ncmoe=4, ub=1024, ctx=32768, reqs=RD + R28)
+    q4('OTL', 'OTL_q4_18_39_' + time.strftime('%H%M'), eng='upm', ncmoe=0, ub=2048, reqs=RD + R28, extra=['-ot', r'blk\.(1[89]|[23][0-9])\.ffn_(gate|up|down)_exps=CPU'])
+    q4('OTL', 'OTL_q4_n24_ref_' + time.strftime('%H%M'), eng='upm', ncmoe=24, ub=2048, reqs=RD + R28)
+def stage_EXP6():
+    """idea 5: 6 routed experts instead of 8, both models, quality-gated"""
+    for q, key, n, ub in (('iq2xs', 'qwen4exp', 24, 2048), ('ink', 'inkling2_loop', 4, 1024)):
+        ov = ['--override-kv', f'{key}.expert_used_count=int:6']
+        q4('EXP6', f'EXP6_{q}_' + time.strftime('%H%M'), eng='upm', q=q, ncmoe=n, ub=ub, ctx=32768, reqs=RD + R28, extra=ov)
+        ppl3('EXP6Q', f'EXP6Q_{q}', 'upm', n, q=q, extra=ov); codecheck(f'EXP6Q_{q}_code', 'upm', n, q=q, extra=ov)
+SPEC_CFG['df5p6'] = DF(5) + ['--spec-draft-p-min', '0.6']
+SPEC_CFG['df5p6s'] = SPEC_CFG['df5p6'] + ['--spec-draft-n-ubatch', '16', '-ctkd', 'q8_0', '-ctvd', 'q8_0']
+def stage_DFS():
+    """idea 9: slimmer DFlash2 context so it fits at n25"""
+    spec_run(('df5p6',), 'upd', ncmoe=26); spec_run(('df5p6s',), 'upd', ncmoe=25); spec_run(('df5p6s',), 'upd', ncmoe=24)
+def stage_INKLV():
+    """verbose load of Inkling n4 on Vulkan: which expert tensors land on CPU (NVFP4 fallback check, issue #33326)"""
+    q4('INKLV', 'INKLV_upm_n4_' + time.strftime('%H%M'), eng='upm', q='ink', ncmoe=4, ub=1024, ctx=32768, reqs=[('2k', P('p2k'), 16, 1)], extra=['-lv', '4'])
+def stage_VTILE():
+    """Vulkan prefill: #33784 large tile extended to RDNA1 (GGML_VK_RDNA1_LARGE_TILE=1) + #30738, both models, q4_0 KV (what #30738 targets)"""
+    for rep in range(1):
+        for q in ('ink', 'iq2xs'):
+            q4('VTILE', f'VTILE_{q}_upm_r{rep}_' + time.strftime('%H%M'), eng='upm', q=q, ctx=32768, reqs=R28, **MODELCFG[q])
+            q4('VTILE', f'VTILE_{q}_upv_r{rep}_' + time.strftime('%H%M'), eng='upv', q=q, ctx=32768, reqs=R28, **MODELCFG[q])
+            q4('VTILE', f'VTILE_{q}_upvL_r{rep}_' + time.strftime('%H%M'), eng='upv', q=q, ctx=32768, reqs=R28, env={'GGML_VK_RDNA1_LARGE_TILE': '1'}, **MODELCFG[q])
+def stage_HIPB2():
+    """HIP needs VRAM headroom (pool grows, CUBLAS_STATUS_ALLOC_FAILED): sweep CPU expert layers on HIP gfx1012, gfx1010 at the winner, Vulkan reference"""
+    R = RD + R28
+    for n, ub in ((26, 1024), (25, 2048), (26, 2048)):
+        q4('HIPB2', f'HIPB2_iq2xs_uph12_n{n}_ub{ub}_' + time.strftime('%H%M'), eng='uph12', ctx=32768, kv='q8_0', ncmoe=n, ub=ub, reqs=R)
+    q4('HIPB2', 'HIPB2_iq2xs_upm_n24_' + time.strftime('%H%M'), eng='upm', ctx=32768, kv='q8_0', ncmoe=24, ub=2048, reqs=R)
+    for n in (6, 8):
+        q4('HIPB2', f'HIPB2_ink_uph12_n{n}_' + time.strftime('%H%M'), eng='uph12', q='ink', ctx=32768, kv='q4_0', ncmoe=n, ub=1024, reqs=R)
+    q4('HIPB2', 'HIPB2_iq2xs_uph_n26_' + time.strftime('%H%M'), eng='uph', ctx=32768, kv='q8_0', ncmoe=26, ub=1024, reqs=R)
+def stage_HIPQ():
+    """quality of HIP gfx1012 native-dot build (Qwen4 n26, Inkling n8): perplexity on 3 corpora + code check"""
+    ppl3('HIPQ', 'HIPQ_iq2xs_uph12', 'uph12', 26); codecheck('HIPQ_iq2xs_uph12_code', 'uph12', 26)
+    ppl3('HIPQ', 'HIPQ_ink_uph12', 'uph12', 8, q='ink'); codecheck('HIPQ_ink_uph12_code', 'uph12', 8, q='ink')
+def stage_HIPK():
+    """HIP gfx1012 knobs at the HIPB2 setting (argv: n ub): pool cap, graphs off, f16 KV; Inkling n4/n5 with pool cap + small rocBLAS workspace"""
+    n = int(sys.argv[2]) if len(sys.argv) > 2 else 26; ub = int(sys.argv[3]) if len(sys.argv) > 3 else 2048
+    R = RD + R28
+    cfgs = [('base', {}, 'q8_0'), ('pool1k', {'GGML_CUDA_POOL_MAX_MIB': '1024'}, 'q8_0'), ('nograph', {'GGML_CUDA_DISABLE_GRAPHS': '1'}, 'q8_0'),
+            ('f16kv', {'GGML_CUDA_POOL_MAX_MIB': '1024'}, 'f16'), ('base', {}, 'q8_0')]
+    for name, env, kv in cfgs:
+        q4('HIPK', f'HIPK_iq2xs_uph12_n{n}_{name}_' + time.strftime('%H%M'), eng='uph12', ctx=32768, kv=kv, ncmoe=n, ub=ub, reqs=R, env=env)
+    small = {'GGML_CUDA_POOL_MAX_MIB': '512', 'ROCBLAS_DEVICE_MEMORY_SIZE': '67108864'}
+    for ni in (5, 4):
+        q4('HIPK', f'HIPK_ink_uph12_n{ni}_small_' + time.strftime('%H%M'), eng='uph12', q='ink', ctx=32768, kv='q4_0', ncmoe=ni, ub=1024, reqs=R, env=small)
+def stage_PLV():
+    """sustained throughput under the thermal governor: GPU perf levels x backend (Qwen4); compare wall-clock tokens/s incl. pauses"""
+    cfg = {'upm': dict(ncmoe=24, ub=2048), 'uph12': dict(ncmoe=26, ub=2048)}
+    try:
+        for lv in ('profile_standard', 'auto', 'high', 'low'):
+            perflevel(lv)
+            print('sclk', open(DEV + '/pp_dpm_sclk').read().replace(chr(10), ' '), flush=True)
+            for eng in ('upm', 'uph12'):
+                q4('PLV', f'PLV_iq2xs_{eng}_{lv}_' + time.strftime('%H%M'), eng=eng, ctx=32768, kv='q8_0', reqs=RD + R28, **cfg[eng])
+    finally:
+        restore_gpu()
+def stage_BEST():
+    """final context ladder, best settings, perf level high: Qwen4 Vulkan (upd, n24 ub2048 q8_0 KV up to 64k, q4_0 beyond), Inkling Vulkan n4"""
+    R = lambda ks: [(k, P('p' + k), 64, 1) for k in ks]
+    try:
+        perflevel('high')
+        q4('BEST', 'BEST_iq2xs_upd_64k_' + time.strftime('%H%M'), eng='upd', ncmoe=24, ub=2048, ctx=73728, kv='q8_0', reqs=RD + R(['2k', '8k', '16k', '32k', '64k']))
+        q4('BEST', 'BEST_iq2xs_upd_128k_' + time.strftime('%H%M'), eng='upd', ncmoe=24, ub=1024, ctx=131072, kv='q4_0', reqs=R(['100k', '124k']))
+        q4('BEST', 'BEST_ink_upm_64k_' + time.strftime('%H%M'), eng='upm', q='ink', ncmoe=4, ub=1024, ctx=73728, kv='q4_0', reqs=RD + R(['2k', '8k', '16k', '32k', '64k']))
+        q4('BEST', 'BEST_ink_upm_128k_' + time.strftime('%H%M'), eng='upm', q='ink', ncmoe=5, ub=1024, ctx=131072, kv='q4_0', reqs=R(['100k', '124k']))
     finally:
         restore_gpu()
 if __name__ == '__main__':
