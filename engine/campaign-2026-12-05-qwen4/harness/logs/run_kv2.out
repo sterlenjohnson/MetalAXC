@@ -1,0 +1,17 @@
+=== stage KV2 20:14:19
+KV2_upm_f16_2014 warm 1 pp 101.5 tg 9.52 vram 7832 jct 80 paused 0 W 26 ok 1 KV2_upm_f16_2014
+KV2_upm_f16_2014 8k 1 pp 101.8 tg 13.6 vram 7850 jct 88 paused 0 W 28 ok 1 KV2_upm_f16_2014
+KV2_upm_f16_2014 32k 1 pp 94.1 tg 10.87 vram 7945 jct 93 paused 6 W 28 ok 1 KV2_upm_f16_2014
+KV2_upm_q8_0_2022 warm 1 pp 427.7 tg 12.24 vram 7868 jct 90 paused 0 W 33 ok 1 KV2_upm_q8_0_2022
+KV2_upm_q8_0_2022 8k 1 pp 338.2 tg 18.02 vram 7886 jct 96 paused 6 W 33 ok 1 KV2_upm_q8_0_2022
+KV2_upm_q8_0_2022 32k 1 pp 244.8 tg 16.59 vram 7982 jct 97 paused 53 W 29 ok 1 KV2_upm_q8_0_2022
+KV2_upm_q4_0_2025 warm 1 pp 421.0 tg 12.04 vram 7468 jct 91 paused 0 W 34 ok 1 KV2_upm_q4_0_2025
+KV2_upm_q4_0_2025 8k 1 pp 319.5 tg 17.48 vram 7486 jct 96 paused 6 W 34 ok 1 KV2_upm_q4_0_2025
+KV2_upm_q4_0_2025 32k 1 pp 226.5 tg 16.45 vram 7582 jct 96 paused 51 W 31 ok 1 KV2_upm_q4_0_2025
+KV2_upm_q8_0_2029 warm 1 pp 428.3 tg 11.99 vram 7868 jct 90 paused 0 W 33 ok 1 KV2_upm_q8_0_2029
+KV2_upm_q8_0_2029 8k 1 pp 338.6 tg 16.91 vram 7886 jct 95 paused 6 W 33 ok 1 KV2_upm_q8_0_2029
+KV2_upm_q8_0_2029 32k 1 pp 254.0 tg 17.75 vram 7982 jct 97 paused 48 W 30 ok 1 KV2_upm_q8_0_2029
+KV2_upm_f16_2032 warm 1 pp 102.1 tg 9.0 vram 7832 jct 80 paused 0 W 23 ok 1 KV2_upm_f16_2032
+KV2_upm_f16_2032 8k 1 pp 102.2 tg 12.45 vram 7850 jct 85 paused 0 W 27 ok 1 KV2_upm_f16_2032
+KV2_upm_f16_2032 32k 1 pp 86.5 tg 11.33 vram 7945 jct 93 paused 3 W 26 ok 1 KV2_upm_f16_2032
+=== queue done 20:40:51

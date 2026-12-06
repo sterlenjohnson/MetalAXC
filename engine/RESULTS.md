@@ -1581,3 +1581,16 @@ head; the `-MTP-` twin adds `blk.40.nextn.*` and three norm tensors, 753 vs 733 
   35B cannot be resident in 8 GB, MTP is off the table for the model Strata actually targets — on this
   hardware the expert fetch is the wall, and speculation multiplies it.
 
+
+## Qwen4-35B-A3B and Inkling-2-Mini, Vulkan vs ROCm/HIP (2026-12-05/06)
+
+Full reports: [`campaign-2026-12-05-qwen4/IMPROVEMENTS.md`](campaign-2026-12-05-qwen4/IMPROVEMENTS.md) and
+[`campaign-2026-12-05b-q4-inkling/IMPROVEMENTS.md`](campaign-2026-12-05b-q4-inkling/IMPROVEMENTS.md) (best flags in section 3, patches in `patches/`).
+
+- **The Navi 12 chip is gfx1011 and has dot instructions.** `HSA_OVERRIDE_GFX_VERSION=10.1.0` throws them away. Building HIP for gfx1012 with the dp4a/dot2 guards widened (and running with override 10.1.2) gives Qwen4 prefill 166 -> 429 and decode 25-26 tok/s, with the same perplexity as Vulkan.
+- **Heat decides the sustained number.** The 50 W cap is fixed and the fan daemon is broken (applesmc not loaded). HIP holds 1145 MHz, so it is paused ~68 % of the time. Vulkan with LACT perf level `high` sustains 176 tok/s, against 147 for HIP and 92 for Vulkan at `auto`.
+- **Qwen4 (Vulkan, perf level high):** decode ~25 tok/s at 2k-8k. DFlash2 reaches 28-33 on edits, and the suffix drafter 40-65 on code edits. Context reaches 131072 with ub 1024 and q4_0 KV.
+- **Inkling-2-Mini UD-IQ2_XXS:** decode 18-24 tok/s at short context, and flatter at long context (12.4 at 64k).
+  - The DSpark drafter loses (6-9 tok/s).
+  - Fewer loop passes ruins quality.
+- **No gain:** MoE fusion PRs #33745 and #33170, the tile PRs #33784 and #30738, and `GGML_OP_OFFLOAD_MIN_BATCH`.

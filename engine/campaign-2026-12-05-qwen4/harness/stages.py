@@ -457,8 +457,16 @@ def stage_BEST():
         perflevel('high')
         q4('BEST', 'BEST_iq2xs_upd_64k_' + time.strftime('%H%M'), eng='upd', ncmoe=24, ub=2048, ctx=73728, kv='q8_0', reqs=RD + R(['2k', '8k', '16k', '32k', '64k']))
         q4('BEST', 'BEST_iq2xs_upd_128k_' + time.strftime('%H%M'), eng='upd', ncmoe=24, ub=1024, ctx=131072, kv='q4_0', reqs=R(['100k', '124k']))
-        q4('BEST', 'BEST_ink_upm_64k_' + time.strftime('%H%M'), eng='upm', q='ink', ncmoe=4, ub=1024, ctx=73728, kv='q4_0', reqs=RD + R(['2k', '8k', '16k', '32k', '64k']))
-        q4('BEST', 'BEST_ink_upm_128k_' + time.strftime('%H%M'), eng='upm', q='ink', ncmoe=5, ub=1024, ctx=131072, kv='q4_0', reqs=R(['100k', '124k']))
+        q4('BEST', 'BEST_ink_upm_64k_' + time.strftime('%H%M'), eng='upm', q='ink', ncmoe=6, ub=1024, ctx=73728, kv='q4_0', reqs=RD + R(['2k', '8k', '16k', '32k', '64k']))
+        q4('BEST', 'BEST_ink_upm_128k_' + time.strftime('%H%M'), eng='upm', q='ink', ncmoe=8, ub=1024, ctx=131072, kv='q4_0', reqs=R(['100k', '124k']))
+    finally:
+        restore_gpu()
+def stage_BEST2():
+    """Qwen4 32k/64k rerun with ub1024 (ub2048 device-lost at 32k under perf level high)"""
+    R = lambda ks: [(k, P('p' + k), 64, 1) for k in ks]
+    try:
+        perflevel('high')
+        q4('BEST', 'BEST2_iq2xs_upd_64k_' + time.strftime('%H%M'), eng='upd', ncmoe=24, ub=1024, ctx=73728, kv='q8_0', reqs=R(['2k', '32k', '64k']))
     finally:
         restore_gpu()
 if __name__ == '__main__':
