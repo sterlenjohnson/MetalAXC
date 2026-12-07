@@ -219,8 +219,153 @@ Qwen4's reference is the HIP 16-chunk run, which matched Vulkan at chunk 8.
 | undervolt / lower power cap | not possible | overdrive table exposes no ranges; cap fixed at 50 W |
 
 ## 7. Open items (need the user)
-- `sudo modprobe applesmc && sudo systemctl restart t2fan-gpu` to make the fans follow the GPU.
+- **Fans (biggest remaining gain).** applesmc does not work on this T2 Mac (`No such device`; blacklisted in `/etc/modprobe.d/90-t2smc.conf`).
+  The fan daemon `t2fan-gpu` needs the out-of-tree `t2smc` driver, which was only built for kernel 7.2.8, so the service has failed since Oct 16.
+  `~/src/t2smc-kait2en/t2smc.ko` is now built for 7.2.15 (0.0.4). From a real terminal on this machine:
+  `ssh -t sterl@100.124.231.95 'cd ~/src/t2smc-kait2en && sudo make install && sudo modprobe t2smc && sudo systemctl restart t2fan-gpu'`,
+  then check `journalctl -u t2fan-gpu` says backend t2smc. Rebuild after every kernel update (or package it with DKMS).
   - Junction reached 98-103 °C in this session, and the harness paused decode.
-- Persist it: `echo applesmc | sudo tee /etc/modules-load.d/applesmc.conf`.
-- 50 W cap: build `t2smc` for kernel 7.2.15-310.t2.
 - `sudo dnf install perf rocprofiler-sdk` for CPU and HIP profiling.
+
+## 8. Follow-up (2026-12-06 08:00 to 2026-12-07 06:55): KV types, expert cache, Strata, speed rounds
+
+New worktree `~/llama.cpp-q4s2` (branch q4-speed) = q4k (per-layer KV types, patch `patches/llama-per-layer-kv-types.patch`)
++ PR #32946 (CPU MUL_MAT_ID rows over all threads) + PR #33327 (Vulkan MoE cache split groups). Harness engine `ups2`.
+All runs at perf level high with the default fan curve (fans not under control, see section 7).
+
+### 8.1 Best settings after the same-session checks (H2H, ISO)
+
+Stages H2H and ISO put old and new settings side by side with a 2-minute rest before each, 2 rounds, on the same workload
+(3 chat replies of 256 tokens, plus 2k and 8k). The expert cache that looked best in earlier stages costs ~1 tok/s at short context.
+The heat-pause order made it look better before.
+
+| model | settings | cold decode | prefill | tok/s overall (incl. pauses) | VRAM |
+|---|---|---|---|---|---|
+| **Qwen4, to 32k** | q4s2 n24 ub2048, **adaptive q4 KV, no cache** | 25.8-27.3 | 238-458 | 9.1-10.0 | 7.11 GB |
+| Qwen4 | same, q8 KV, no cache | 25.7-26.8 | 228-458 | 9.2-9.9 | 7.27 GB |
+| Qwen4 | adaptive q4 + 512 MiB cache | 23.9-25.6 | 239-457 | 9.3-9.6 | 7.62 GB |
+| Qwen4 | q8 KV + 512 MiB cache | 23.0-26.7 | 241-463 | 9.7-9.9 | 7.78 GB |
+| Qwen4 (H2H) | old best: q4d n24 ub2048 q8 KV 16k ctx | 25.5-27.4 | 222-456 | 9.7-10.2 | 7.04 GB |
+| **Inkling, to 32k** | `-ot` layers 5,18,19 on CPU, ub1024, q4_0 or adaptive q4 KV | 24.0-24.8 | 133-240 | 6.2-6.3 | 7.88-7.98 GB |
+| Inkling (H2H) | n8 + 256 MiB cache, adaptive q4 | 14.0-20.1 | 111-175 | 5.2 (one 103 °C watchdog kill) | 7.69 GB |
+| Qwen4 chat | n24, cache 512, ub 1024, suffix + DFlash2 (p-min 0.6) | edits 48-72, summary 9.5-23, prose 9-12.5 | | | |
+
+- Short context: the KV type does not matter for speed (q4 = q8) and q4 saves 160 MiB, so adaptive q4 is free headroom. Skip the expert cache.
+- Prefill: ub 2048 is +25-30 % over ub 1024 (stage UB2) at 32k; the older q4d best already used ub 2048 at 16k.
+- Net: at short context this session did not beat the previous best (decode equal, within noise). The gains are 32k context at the same speed,
+  q4 KV with no quality cost, and the long-context results in 8.3.
+
+Adaptive q4 KV = `-ctk q4_0 -ctv q4_0` with `LLAMA_KV_EDGE=1:q8_0/q8_0` (first and last layer q8_0; opt-in env from the per-layer patch).
+
+### 8.2 KV cache quality (8 chunks; code check = 6 generated programs)
+
+| model | KV | prose | docs | code | code check |
+|---|---|---|---|---|---|
+| Qwen4 | f16 | 5.669 | 3.281 | 1.543 | |
+| Qwen4 | q8/q8 | 5.654 | 3.285 | 1.542 | |
+| Qwen4 | K q8 / V q4 | 5.655 | 3.288 | 1.543 | 6/6 |
+| Qwen4 | q4/q4 | 5.663 | 3.286 | 1.543 | 6/6 |
+| Qwen4 | adaptive q4 | 5.676 | 3.284 | 1.544 | 6/6 |
+| Inkling | f16 | 6.281 | 3.237 | 1.408 | |
+| Inkling | q8/q8 | 6.305 | 3.243 | 1.409 | |
+| Inkling | K q8 / V q4 | 6.311 | 3.241 | 1.409 | 6/6 |
+| Inkling | q4/q4 | 6.328 | 3.260 | 1.410 | 6/6 |
+| Inkling | adaptive q4 | 6.305 | 3.251 | 1.410 | 6/6 |
+
+All within the ±0.07-0.17 error of f16. q4 KV costs nothing measurable.
+
+### 8.3 Performance over context (stage R2L / R2X / LONG / LONGR, one fresh server per ladder)
+
+**Qwen4** (n24 ub2048 c512 adaptive q4 to 32k; 64k: n24 no cache; 124k: n25 adaptive q4 ub1024):
+
+| depth | prefill | decode | VRAM | paused s |
+|---|---|---|---|---|
+| 2k | 363-440 | 10.2-21.6 | 7.60 GB | 0-1 |
+| 8k | 311-342 | 10.1-10.2 | 7.62 GB | 4-7 |
+| 16k | 276 | 9.8 | 7.66 GB | 18 |
+| 32k | 244 | 9.6 | 7.72 GB | 43 |
+| 64k (ub 2048, c0) | 213 | 9.7 | 7.90 GB | 100 |
+| 64k (ub 1024, c0) | 202 | 9.5 | 7.41 GB | 75 |
+| 124k | 170 | 9.0 | 7.92 GB | 185 |
+
+With a 256-token decode (LC64) 64k decodes 17.9-19.1 (n24 k4v4 no cache, prefill 182-192); the 64-token rows above catch more pause time.
+Other 64k/128k points: q8 KV n24 64k 211 / 9.5 (7.77 GB); GPU-as-cache n28 + c1250 64k 187 / 21.3; n28 + c650 128k 158 / 18.5 (7.62 GB);
+K q8 / V q4 n24 124k 70 / 5.6. Device lost above ~8.05 GB (ak4v4 + c768 at 64k, q8 n26 128k, base n27 128k).
+
+**Inkling** (n8 c256 ub1024 adaptive q4; measured before ISO showed the `-ot` 5,18,19 setup decodes ~24 at 2k-8k, so these short rows are not its best):
+
+| depth | prefill | decode | VRAM | paused s |
+|---|---|---|---|---|
+| 2k | 182-216 | 19.1-19.6 | 7.69 GB | 0 |
+| 8k | 150-162 | 9.6-19.2 | 7.71 GB | 20-23 |
+| 16k | 143 | 9.6 | 7.75 GB | 50 |
+| 32k | 111 | 18.8 | 7.94 GB | 104 |
+| 64k (k4v4 n6) | 108 | 12.7 | | |
+| 64k (base n8) | 42 | 8.1 | 7.83 GB | 0 |
+| 128k (k4v4 n10) | 43 | | | |
+
+### 8.4 Why "hot" decode is ~10: heat-governor pauses, not slower kernels
+
+Every config decodes 21-27 tok/s on its first request and ~10 after. The drop is exactly the pause time:
+8k at 26 tok/s = 2.5 s for 64 tokens; plus 4 s paused = 6.5 s = 9.9 tok/s, as measured. The GPU clock stays at 1145 MHz (293 of 297 busy samples).
+The harness governor stops the server at 93 °C junction and resumes at 83 °C; GOVLO tests a nearer resume point (8.5).
+Consequence: split, ub and flag differences only show on the first request; interactive use with idle gaps gets the cold numbers.
+
+### 8.5 Speed round results
+
+| experiment | result | verdict |
+|---|---|---|
+| split n22/c512, n23/c768, n24/c1024, n25/c1280 (SPLIT, 2 rounds) | cold 25.5-27.8 all; hot 10-17 by run order | no difference |
+| ub 2048 vs 1024 at 32k (UB2) | prefill 394/356/326 vs 306/300/275 (cold/2k/8k); decode same; 7.60 GB | **+25-30 % prefill, new default** |
+| Qwen4 drafters (DRAFT, 2 rounds) | none: edits 12-26, summary 12, prose 12-14; suffix: edits 51-75; DFlash2 p0.6: edits 35-45, summary 13-23; suffix+DFlash2: edits 48-72, summary 12-22; MTP 2: 12-36 | suffix+DFlash2 for chat |
+| suffix+DFlash2 with ub 2048 c256 (R2D) | device lost at load | keep ub 1024 with a drafter |
+| Inkling suffix (INKD) | edits 11-17 vs 10-18, prose 8.6-10 vs 10.7 | off |
+| 64k GPU-as-cache n28 + 1250 MiB vs static n24 no cache (LC64, 256-token decode, 2 rounds) | cache: prefill 193-195, decode 16.6-16.7; static: 182-192, **17.9-19.1** | static split; the earlier 21.3 was a lucky 64-token run |
+| Qwen4 KV type and cache, isolated (ISO) | see 8.1: q4 = q8; cache -1 tok/s at short context | no cache below 32k |
+| Inkling ub 2048 (R2I) | prefill 48-228 erratic vs 171-195; VRAM 7.90-8.00 GB | keep ub 1024 |
+| governor resume 83 / 88 / 91 °C (GOVLO, 2 rounds, same 896-token workload) | 9.3-9.6 tok/s wall clock for all (first run 8.2); junction overshoots to 100-103 °C anyway, one 103 °C watchdog kill | no difference: the cooling rate sets throughput |
+| perf level auto vs high (PLV, 2 rounds, same workload) | auto 8.3-8.5 tok/s wall clock, decode 15-20, 25 W; high 9.2-9.6, decode 19-25.6, 28 W | high stays |
+| CPU repack PR #32946 (SPEED) | no change | IQ2 weights are not repacked |
+| all 40 expert layers on CPU + 3.5-5.6 GB expert cache (MOE40/EVICT) | decode 8-21 vs 29 static split; needs `--no-host` (pinned 10 GB host buffer exceeds GTT) | static split wins |
+| GPU-only cache at short ctx (GCACHE): n28 c1950 vs n24 c1024 | 28.7-29.6 both; Inkling n12 c1400 12.8 | no gain at short ctx; helps 64k/128k |
+| FLAGS: poll 0/100, pinning, 16 batch threads, prio 2, MTP 2 | none beyond noise; prio 2 -3 tok/s | |
+| MTP in llama.cpp | off by default: nextn tensors "unused ... ignoring" | no wasted compute |
+
+### 8.6 Strata (`~/strata-q4`, HIP gfx1012 build `build-gfx1012-hip`)
+
+- Default: decode 6.4-6.7. Cause: with no MTP drafter loaded, the CLI still verified `--spec` rows of stale drafts every round.
+  Patch `patches/strata-nodraft-t1-cli-profile.patch`: `STRATA_NODRAFT_T1=1` uses one-token windows (as the serve path does), plus
+  `STRATA_VERIFY_PROFILE` stage timing. With the patch + suffix drafter: 9.6-13.2 (peak 16.5).
+- GPU work ~35 ms/token, about the same as llama.cpp; the remaining "waitA" is heat-governor freeze time.
+  Prefill 122-150 (rocBLAS FP16 generic kernels, host-side grouping) heats the GPU and pauses decode.
+- `STRATA_EXPERT_I8`, `--pcie-frac 0`, `--pool-workers 6`: no gain. `HC_PERSIST`: memory fault. Perf level low: no pauses but 108 ms/token.
+- Basalt (`jesdga95/basalt`, a Strata fork) requires NVIDIA Blackwell; not runnable here. **Parked.**
+
+### 8.7 The n-gram/PLE table stays on the SSD
+
+llama.cpp `--lazy-mode` auto (default; harness `--load-mode none`) maps shard 2 lazily; Strata reads it from shard 2 directly. Neither copies it to VRAM or RAM.
+
+### 8.8 PRs looked at
+
+Merged into q4s2: #32946, #33327. Not applicable: #24720 (unrelated history), #30594/#27861 (conflict), #30971 (CUDA/HIP single-graph offload),
+stew675/llama-cpp-rdna-boosts (RDNA2-4 HIP only), Basalt (Blackwell).
+
+### 8.9 Best flags (replaces section 3 where they differ)
+
+```bash
+# Qwen4 to 32k (decode 25.8-27.3 cold, prefill 238-458, 7.11 GB). LLAMA_KV_EDGE needs the q4k/q4s2 per-layer KV patch;
+# without it, plain q4_0 KV measured the same perplexity.
+LLAMA_KV_EDGE=1:q8_0/q8_0 GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1 ~/llama.cpp-q4s2/build/bin/llama-server \
+  -m ~/models/qwen4/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf --load-mode none \
+  -ngl 99 -fa 1 -t 8 --n-cpu-moe 24 -b 2048 -ub 2048 -c 32768 -ctk q4_0 -ctv q4_0 -np 1
+# Qwen4 chat: add a drafter, drop to ub 1024 (ub 2048 + drafter loses the device):
+#   -b 1024 -ub 1024 --moe-cache-mib 512 --moe-cache-cpu-share 1.0 --jinja --spec-type ngram-suffix,draft-dflash2 \
+#   -md ~/models/qwen4/Qwen4-35B-A3B-DFlash2-Q8_0.gguf -ngld 99 --spec-draft-n-max 5 --spec-draft-p-min 0.6   (edits 48-72)
+# Qwen4 64k: --n-cpu-moe 24 -b 1024 -ub 1024 -c 73728 (q4 KV, no cache): prefill 182-192, decode 17.9-19.1 (256 tokens)
+# Qwen4 128k: --n-cpu-moe 25 -b 1024 -ub 1024 -c 131072 + adaptive q4: prefill 170, decode 9.0 at 124k (7.92 GB)
+
+# Inkling to 32k: unchanged from section 3 (-ot layers 5,18,19 on CPU, ub 1024, q4_0 KV): decode 24.0-24.8, prefill 133-240
+```
+
+Keep perf level high (PLV: auto is 10-13 % slower overall). Expect cold numbers only for requests after an idle gap; under continuous load
+every config falls to ~9-10 tok/s overall because the GPU is paused for heat (8.4). Fixing the fans (section 7) is the remaining lever.

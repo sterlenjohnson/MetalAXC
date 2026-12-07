@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """2026-12-05 campaign: Qwen4-35B-A3B on the 5600M. python3 stages.py <stage> [args]"""
+import re
 import sys, os, json, subprocess, time, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from camp import *
@@ -8,12 +9,12 @@ Q4 = {'iq2xs': M + 'qwen4/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf', 'ink': M
 QW36 = M + 'Qwen3.6-35B-A3B-UD-IQ2_M.gguf'
 BIN = {'up': HOME + '/llama.cpp-q4/build/bin/', 'up1116': HOME + '/llama.cpp-up1116/build/bin/',
        'av': HOME + '/avalon-q4/build-gfx1010/bin/', 'upf': HOME + '/llama.cpp-q4f/build/bin/', 'ups': HOME + '/llama.cpp-q4s/build/bin/',
-       'upd': HOME + '/llama.cpp-q4d/build/bin/', 'upm': HOME + '/llama.cpp-q4m/build/bin/',
+       'upd': HOME + '/llama.cpp-q4d/build/bin/', 'upm': HOME + '/llama.cpp-q4m/build/bin/', 'upk': HOME + '/llama.cpp-q4k/build/bin/', 'ups2': HOME + '/llama.cpp-q4s2/build/bin/',
        'uph': HOME + '/llama.cpp-q4h/build/bin/', 'uph11': HOME + '/llama.cpp-q4h/build/bin/',
        'uph12': HOME + '/llama.cpp-q4h2/build/bin/', 'upv': HOME + '/llama.cpp-q4v/build/bin/'}
 VK = {'GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM': '1', 'GGML_VK_VISIBLE_DEVICES': '1'}
 HIP = {'HSA_OVERRIDE_GFX_VERSION': '10.1.0'}
-ENV = {'up': VK, 'up1116': VK, 'av': HIP, 'upf': VK, 'ups': VK, 'upd': VK, 'upm': VK, 'uph': HIP, 'uph11': {}, 'uph12': {'HSA_OVERRIDE_GFX_VERSION': '10.1.2'}, 'upv': VK}
+ENV = {'up': VK, 'up1116': VK, 'av': HIP, 'upf': VK, 'ups': VK, 'upd': VK, 'upm': VK, 'uph': HIP, 'uph11': {}, 'uph12': {'HSA_OVERRIDE_GFX_VERSION': '10.1.2'}, 'upv': VK, 'upk': VK, 'ups2': VK}
 P = lambda n: f'{C}/{n}.txt'
 
 def args(eng, model, ctx=131072, ub=1024, t=8, ncmoe=26, cache=None, kv='q4_0', lm='none', extra=()):
@@ -26,7 +27,7 @@ R2 = [('2k', P('p2k'), 64, 2)]
 R28 = [('2k', P('p2k'), 64, 3), ('8k', P('p8k'), 64, 2)]
 RD = [('d2k_a', P('d2k_a'), 256, 1), ('d2k_b', P('d2k_b'), 256, 1), ('d2k_c', P('d2k_c'), 256, 1)]
 def q4(stage, tag, eng='up', reqs=R28, q='iq2xs', env=None, note='', gov=True, prep=None, **kw):
-    e = dict(ENV[eng]); e.update(env or {})
+    e = dict(ENV[eng]); e.update(env or {}); e = {k: v for k, v in e.items() if v is not None}   # None unsets a default
     m = Q4[q]
     return session(stage, tag, eng, args(eng, m, **kw), e, m, kw.get('ctx', 131072), reqs, note=note or tag, gov=gov, prep=prep)
 
@@ -140,13 +141,13 @@ def stage_SUB():
         q4('SUB', f'SUB_upf_n24_nps{n}', eng='upf', ncmoe=24, reqs=RD + R2, env={'GGML_VK_MAX_NODES_PER_SUBMIT': str(n)})
     q4('SUB', 'SUB_upf_n24_nps100', eng='upf', ncmoe=24, reqs=RD + R2)
 S = HOME + '/models/qwen4/strata/'
-def strata_run(tag, tokfile, extra=(), max_new=64, ctx=8192, env=None, timeout=1500):
+def strata_run(tag, tokfile, extra=(), max_new=64, ctx=8192, env=None, timeout=1500, build='build-q4lite-hip', hip=None):
     """Strata one-shot generate under the GPU lock with the thermal watch; returns the log text"""
-    argv = [HOME + '/strata-q4/build-q4lite-hip/strata', '--pack', S + 'pack', '--native', S + 'qwen4-iq2xs-trunk40.gguf',
+    argv = [HOME + '/strata-q4/' + build + '/strata', '--pack', S + 'pack', '--native', S + 'qwen4-iq2xs-trunk40.gguf',
             '--native-dense-gguf', S + 'qwen4-iq2xs-trunk40.gguf', '--ple-gguf', Q4['iq2xs'].replace('00001-of', '00002-of'),
             '--expert-profile', S + 'expert-profile.bin', '--expert-cache', 'auto', '--prefill', '1024', '--max-context', str(ctx),
             '--kv', 'int8', '--vram-reserve-mib', '256', '--max-new', str(max_new), '--spec', '2', '--tokens-file', tokfile] + list(extra)
-    e = dict(os.environ); e.update(HIP); e['STRATA_NO_ARENA_THP'] = '1'; e.update(env or {})
+    e = dict(os.environ); e.update(hip or HIP); e['STRATA_NO_ARENA_THP'] = '1'; e.update(env or {})
     with open(LOCK, 'w') as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
         if busy(): print('BUSY'); return ''
@@ -467,6 +468,564 @@ def stage_BEST2():
     try:
         perflevel('high')
         q4('BEST', 'BEST2_iq2xs_upd_64k_' + time.strftime('%H%M'), eng='upd', ncmoe=24, ub=1024, ctx=73728, kv='q8_0', reqs=R(['2k', '32k', '64k']))
+    finally:
+        restore_gpu()
+KVS = {'k8v8': ('q8_0', 'q8_0'), 'k8v4': ('q8_0', 'q4_0'), 'k4v4': ('q4_0', 'q4_0'), 'f16': ('f16', 'f16')}
+def stage_KV3():
+    """K q8_0 / V q4_0 vs q8/q8 vs q4/q4, both models, 64k context, perf level high, 2 reps (ub 1024: ub 2048 device-lost at 32k)"""
+    R = [('warm', P('p2k'), 16, 1), ('2k', P('p2k'), 64, 1), ('8k', P('p8k'), 64, 1), ('32k', P('p32k'), 64, 1)]
+    try:
+        perflevel('high')
+        for rep in (1, 2):
+            for name in (('k8v8', 'k8v4', 'k4v4') if rep == 1 else ('k4v4', 'k8v4', 'k8v8')):
+                k, v = KVS[name]
+                q4('KV3', f'KV3_iq2xs_{name}_r{rep}_' + time.strftime('%H%M'), eng='upd', ncmoe=24, ub=1024, ctx=65536, kv=k, extra=['-ctv', v], reqs=R)
+                q4('KV3', f'KV3_ink_{name}_r{rep}_' + time.strftime('%H%M'), eng='upm', q='ink', ncmoe=6, ub=1024, ctx=65536, kv=k, extra=['-ctv', v], reqs=R)
+    finally:
+        restore_gpu()
+def stage_KV3Q():
+    """quality of KV types: 2048-token perplexity windows (8 chunks), prose/docs/code, f16 reference; code check"""
+    for q, eng, n in (('iq2xs', 'upd', 24), ('ink', 'upm', 4)):
+        for name in ('f16', 'k8v8', 'k8v4', 'k4v4'):
+            k, v = KVS[name]
+            ppl3('KV3Q', f'KV3Q_{q}_{name}', eng, n, q=q, chunks=8, extra=['-c', '2048', '-b', '2048', '-ctk', k, '-ctv', v])
+        for name in ('k8v4', 'k4v4'):
+            k, v = KVS[name]
+            codecheck(f'KV3C_{q}_{name}', eng, n, q=q, kv=k, extra=['-ctv', v])
+def stage_MCS():
+    """expert cache with misses computed on the CPU (--moe-cache-cpu-share) vs plain, both models, perf level high, ABC order twice (CBA second)"""
+    R = [('warm', P('p2k'), 16, 1), ('2k', P('p2k'), 64, 2), ('8k', P('p8k'), 64, 1)]
+    cfgs = {'plain': (None, []), 'c448s1': (448, ['--moe-cache-cpu-share', '1.0']), 'c448s05': (448, ['--moe-cache-cpu-share', '0.5'])}
+    try:
+        perflevel('high')
+        for rep, order in ((1, ('plain', 'c448s1', 'c448s05')), (2, ('c448s05', 'c448s1', 'plain'))):
+            for name in order:
+                cache, ex = cfgs[name]
+                q4('MCS', f'MCS_iq2xs_{name}_r{rep}_' + time.strftime('%H%M'), eng='upd', ncmoe=24, ub=1024, ctx=32768, kv='q8_0', cache=cache, extra=ex, reqs=R)
+                q4('MCS', f'MCS_ink_{name}_r{rep}_' + time.strftime('%H%M'), eng='upm', q='ink', ncmoe=8, ub=1024, ctx=32768, kv='q4_0', cache=cache, extra=ex, reqs=R)
+    finally:
+        restore_gpu()
+def stage_MCSP():
+    """replacement for MCS plain Qwen4 round 1 (server killed by operator cleanup)"""
+    R = [('warm', P('p2k'), 16, 1), ('2k', P('p2k'), 64, 2), ('8k', P('p8k'), 64, 1)]
+    try:
+        perflevel('high')
+        q4('MCS', 'MCS_iq2xs_plain_r1b_' + time.strftime('%H%M'), eng='upd', ncmoe=24, ub=1024, ctx=32768, kv='q8_0', reqs=R)
+    finally:
+        restore_gpu()
+# ---- expert cache x KV type x adaptive (per-layer) KV sweep on q4k (LLAMA_KV_EDGE patch)
+EDGE = {'LLAMA_KV_EDGE': '1:q8_0/q8_0'}
+SWEEP = {
+    # name: (KV k, KV v, moe cache MiB, cpu share, env)
+    'base':      ('q8_0', 'q8_0', None, None, {}),
+    'k8v4':      ('q8_0', 'q4_0', None, None, {}),
+    'k4v4':      ('q4_0', 'q4_0', None, None, {}),
+    'ak4v4':     ('q4_0', 'q4_0', None, None, EDGE),
+    'c448':      ('q8_0', 'q8_0', 448, '1.0', {}),
+    'c768':      ('q8_0', 'q8_0', 768, '1.0', {}),
+    'ak4v4c768': ('q4_0', 'q4_0', 768, '1.0', EDGE),
+    'ak4v4c1024':('q4_0', 'q4_0', 1024, '1.0', EDGE),
+}
+def sweep_one(q, name, rep, R):
+    k, v, cache, share, env = SWEEP[name]
+    ex = ['-ctv', v] + (['--moe-cache-cpu-share', share] if share else [])
+    if q == 'iq2xs':
+        q4('SWEEP', f'SW_iq2xs_{name}_r{rep}_' + time.strftime('%H%M'), eng='upk', ncmoe=24, ub=1024, ctx=32768, kv=k, cache=cache, extra=ex, env=env, reqs=R)
+    else:
+        # Inkling at n6 is already ~8 GB, so it runs at n8 with the cache scaled to what fits
+        ic = {None: None, 448: 256, 768: 448, 1024: 576}[cache]
+        q4('SWEEP', f'SW_ink_{name}_r{rep}_' + time.strftime('%H%M'), eng='upk', q='ink', ncmoe=8, ub=1024, ctx=32768, kv=k, cache=ic, extra=ex, env=env, reqs=R)
+def stage_SWEEP():
+    """expert cache size x KV types x adaptive per-layer KV, both models, perf level high, 2 rounds (second reversed)"""
+    R = [('warm', P('p2k'), 16, 1), ('2k', P('p2k'), 64, 2), ('8k', P('p8k'), 64, 1), ('32k', P('p32k'), 64, 1)]
+    names = list(SWEEP)
+    try:
+        perflevel('high')
+        for rep, order in ((1, names), (2, names[::-1])):
+            for name in order:
+                for q in ('iq2xs', 'ink'):
+                    sweep_one(q, name, rep, R)
+    finally:
+        restore_gpu()
+def stage_AKVQ():
+    """quality of adaptive KV (q4_0 bulk, first+last KV layer q8_0) on q4k, same windows as KV3Q; code check"""
+    k, v = 'q4_0', 'q4_0'
+    for q, n in (('iq2xs', 24), ('ink', 4)):
+        ppl3('AKVQ', f'AKVQ_{q}_ak4v4', 'upk', n, q=q, chunks=8, env=EDGE, extra=['-c', '2048', '-b', '2048', '-ctk', k, '-ctv', v])
+        codecheck(f'AKVC_{q}_ak4v4', 'upk', n, q=q, kv=k, extra=['-ctv', v], env=EDGE)
+def stage_SWI32():
+    """Inkling 32k point for every SWEEP config (its tokenizer makes the 32k prompt 33.4k tokens, over the 32768 context): ctx 36864, one round"""
+    R = [('warm', P('p2k'), 16, 1), ('32k', P('p32k'), 64, 1)]
+    try:
+        perflevel('high')
+        for name in SWEEP:
+            k, v, cache, share, env = SWEEP[name]
+            ex = ['-ctv', v] + (['--moe-cache-cpu-share', share] if share else [])
+            ic = {None: None, 448: 256, 768: 448, 1024: 576}[cache]
+            q4('SWEEP', f'SWI32_ink_{name}_' + time.strftime('%H%M'), eng='upk', q='ink', ncmoe=8, ub=1024, ctx=36864, kv=k, cache=ic, extra=ex, env=env, reqs=R)
+    finally:
+        restore_gpu()
+def stage_LONG():
+    """64k and 128k points for the KV / adaptive KV / expert-cache configs, perf level high, one run each (long prefills)"""
+    W = ('warm', P('p2k'), 16, 1)
+    def run(q, name, ctx, n, cache, req):
+        k, v, _, share, env = SWEEP[name]
+        ex = ['-ctv', v] + (['--moe-cache-cpu-share', '1.0'] if cache else [])
+        tag = f'LONG_{q}_{name}_n{n}' + (f'_c{cache}' if cache else '') + f'_{ctx // 1024}k_' + time.strftime('%H%M')
+        q4('LONG', tag, eng='upk', q=q, ncmoe=n, ub=1024, ctx=ctx, kv=k, cache=cache, extra=ex, env=env, reqs=[W, (req, P('p' + req), 64, 1)])
+    try:
+        perflevel('high')
+        # 64k context (73728)
+        for name, cache in (('base', None), ('k8v4', None), ('k4v4', None), ('ak4v4', None), ('ak4v4', 768)):
+            run('iq2xs', name, 73728, 24, cache, '64k')
+        for name, n in (('base', 8), ('k4v4', 8), ('ak4v4', 8), ('k4v4', 6)):
+            run('ink', name, 73728, n, None, '64k')
+        # 128k context (131072): q4 KV lets Qwen4 stay at n24; q8/q8 needs n26
+        for name, n in (('k4v4', 24), ('ak4v4', 24), ('k8v4', 24), ('base', 26)):
+            run('iq2xs', name, 131072, n, None, '124k')
+        # Inkling prefilled at 38-40 tok/s at 100k with n8 (spill signature): try n10
+        for name, n in (('k4v4', 10), ('ak4v4', 10)):
+            run('ink', name, 131072, n, None, '100k')
+    finally:
+        restore_gpu()
+def stage_LONGR():
+    """rerun LONG points that followed a device-lost (GPU stayed slow) and retry the device-lost ones with one more CPU expert layer"""
+    W = ('warm', P('p2k'), 16, 1)
+    def run(q, name, ctx, n, req):
+        k, v, _, _, env = SWEEP[name]
+        time.sleep(120)
+        tag = f'LONGR_{q}_{name}_n{n}_{ctx // 1024}k_' + time.strftime('%H%M')
+        q4('LONGR', tag, eng='upk', q=q, ncmoe=n, ub=1024, ctx=ctx, kv=k, extra=['-ctv', v], env=env, reqs=[W, (req, P('p' + req), 64, 1)])
+    try:
+        perflevel('high')
+        run('ink', 'base', 73728, 8, '64k')
+        run('iq2xs', 'k8v4', 131072, 24, '124k')
+        run('iq2xs', 'ak4v4', 131072, 25, '124k')
+        run('iq2xs', 'base', 131072, 27, '124k')
+    finally:
+        restore_gpu()
+def stage_GCACHE():
+    """GPU as an expert cache: move more expert layers to host RAM and give the freed VRAM to --moe-cache-mib (misses on the CPU, share 1.0).
+    Experts are ~240 MiB/layer (Qwen4) and ~300 MiB/layer (Inkling); sizes keep VRAM near 7.75 GB (device lost above ~8.05 GB)."""
+    W = ('warm', P('p2k'), 16, 1)
+    SHORT = [W, ('2k', P('p2k'), 64, 2), ('8k', P('p8k'), 64, 1)]
+    def run(q, kvn, ctx, n, cache, reqs, rep=''):
+        k, v, _, _, env = SWEEP[kvn]
+        ex = ['-ctv', v] + (['--moe-cache-cpu-share', '1.0'] if cache else [])
+        tag = f'GC_{q}_{kvn}_n{n}_c{cache or 0}_{ctx // 1024}k{rep}_' + time.strftime('%H%M')
+        q4('GCACHE', tag, eng='upk', q=q, ncmoe=n, ub=1024, ctx=ctx, kv=k, cache=cache, extra=ex, env=env, reqs=reqs)
+    QS = [(24, 1024), (28, 1950), (32, 2900), (40, 4800)]
+    IS = [(8, 256), (12, 1400), (16, 2600), (24, 4900)]
+    try:
+        perflevel('high')
+        for rep, order in (('_r1', 1), ('_r2', -1)):
+            for n, c in QS[::order]:
+                run('iq2xs', 'ak4v4', 32768, n, c, SHORT, rep)
+            for n, c in IS[::order]:
+                run('ink', 'ak4v4', 32768, n, c, SHORT, rep)
+        # long context: shrink the cache instead of moving layers
+        run('iq2xs', 'k4v4', 73728, 28, 1250, [W, ('64k', P('p64k'), 64, 1)])
+        run('iq2xs', 'k4v4', 131072, 28, 650, [W, ('124k', P('p124k'), 64, 1)])
+        run('ink', 'k4v4', 73728, 12, 1000, [W, ('64k', P('p64k'), 64, 1)])
+    finally:
+        restore_gpu()
+def stage_STBUILD12():
+    """build Strata for gfx1012 (Navi 12 native v_dot4_i32_i8, the RX 6800/6900 sdot4 path) between measurements"""
+    d = HOME + '/strata-q4/build-gfx1012-hip'
+    r = subprocess.run(f'cmake --build {d} -j8 --target strata >> {d}.log 2>&1', shell=True)
+    print('BUILD', d, 'rc', r.returncode, flush=True)
+def strata_stats(txt):
+    g = lambda pat: (re.findall(pat, txt) or [None])[-1]
+    return dict(pp=g(r'prefill\s+\d+ tokens in [\d.]+ ms\s+->\s+([\d.]+)'), tg=g(r'decode\s+\d+ tokens in [\d.]+ ms\s+->\s+([\d.]+)'),
+                wait=g(r'wait for rings ([\d.]+)'), acc=g(r'drafts accepted (\d+ of \d+)'))
+def stage_ST12():
+    """Strata on the RX 6800/6900 (RDNA2) path: gfx1012 build with native sdot4 vs the gfx1010 byte-wise build, then the RDNA2 switches; perf high"""
+    H12 = {'HSA_OVERRIDE_GFX_VERSION': '10.1.2'}
+    RD2 = {'STRATA_HIP_PROMPT_F16': '1', 'STRATA_ATTN_PRE75': '1', 'STRATA_HIP_RDNA2_MOE': '1', 'STRATA_HIP_RDNA2_GEMM': '1'}
+    cfgs = [('g1010', 'build-q4lite-hip', HIP, {}), ('g1012', 'build-gfx1012-hip', H12, {}), ('g1012rd2', 'build-gfx1012-hip', H12, RD2)]
+    try:
+        perflevel('high')
+        for rep in (1, 2):
+            for name, b, h, env in (cfgs if rep == 1 else cfgs[::-1]):
+                txt = strata_run(f'ST12_{name}_p2k_r{rep}_' + time.strftime('%H%M'), f'{C}/tok_p2k.txt', build=b, hip=h, env=env, max_new=128)
+                st = strata_stats(txt)
+                print('ST12', name, rep, st, 'out', (re.findall(r'output\s*:\s*([\d ]{0,80})', txt) or [''])[-1], flush=True)
+    finally:
+        restore_gpu()
+def stage_STDIAG():
+    """why Strata is slower than llama.cpp: GPU section profile of the verify window + prefill timing, gfx1010 byte-wise build vs gfx1012 native sdot4"""
+    H12 = {'HSA_OVERRIDE_GFX_VERSION': '10.1.2'}
+    PROF = {'STRATA_VERIFY_PROFILE': '1', 'STRATA_PREFILL_TIMING': '1'}
+    cfgs = [('g1010', 'build-q4lite-hip', HIP), ('g1012', 'build-gfx1012-hip', H12)]
+    try:
+        perflevel('high')
+        for rep in (1, 2):
+            for name, b, h in (cfgs if rep == 1 else cfgs[::-1]):
+                if not os.path.exists(HOME + '/strata-q4/' + b + '/strata'): print('STDIAG missing', b, flush=True); continue
+                for pname, env in (('plain', {}), ('f16', {'STRATA_HIP_PROMPT_F16': '1'}), ('prof', PROF)):
+                    if rep == 2 and pname == 'prof': continue
+                    txt = strata_run(f'STD_{name}_{pname}_r{rep}_' + time.strftime('%H%M'), f'{C}/tok_p2k.txt', build=b, hip=h, env=env, max_new=128)
+                    print('STDIAG', name, pname, rep, strata_stats(txt), 'out', (re.findall(r'output\s*:\s*([\d ]{0,80})', txt) or [''])[-1], flush=True)
+    finally:
+        restore_gpu()
+def stage_STND():
+    """Strata drafts without wasted compute: with no MTP loaded the CLI loop verified --spec rows of stale drafts every round;
+    STRATA_NODRAFT_T1=1 (our opt-in patch) gives one-token windows that suffix drafts can still widen"""
+    H12 = {'HSA_OVERRIDE_GFX_VERSION': '10.1.2'}
+    T1 = {'STRATA_NODRAFT_T1': '1'}
+    cfgs = [('g1012_default', H12, {}, []), ('g1012_t1_suffix', H12, T1, []), ('g1012_t1_nosuffix', H12, T1, ['--suffix-draft', '0'])]
+    try:
+        perflevel('high')
+        for rep in (1, 2):
+            for name, h, env, ex in (cfgs if rep == 1 else cfgs[::-1]):
+                txt = strata_run(f'STND_{name}_r{rep}_' + time.strftime('%H%M'), f'{C}/tok_p2k.txt', build='build-gfx1012-hip', hip=h, env=env, extra=ex, max_new=128)
+                print('STND', name, rep, strata_stats(txt), (re.findall(r'speculation\s+(.*)', txt) or [''])[-1], '|', (re.findall(r'suffix drafts\s+(.*)', txt) or [''])[-1],
+                      '| out', (re.findall(r'output\s*:\s*([\d ]{0,80})', txt) or [''])[-1], flush=True)
+    finally:
+        restore_gpu()
+def stage_STPROF():
+    """Strata with one-token windows (STRATA_NODRAFT_T1=1, suffix kept): GPU section profile, then STRATA_HC_PERSIST=1 against it"""
+    H12 = {'HSA_OVERRIDE_GFX_VERSION': '10.1.2'}
+    T1 = {'STRATA_NODRAFT_T1': '1'}
+    def one(name, env, rep):
+        txt = strata_run(f'STP_{name}_r{rep}_' + time.strftime('%H%M'), f'{C}/tok_p2k.txt', build='build-gfx1012-hip', hip=H12, env=dict(T1, **env), max_new=128)
+        print('STP', name, rep, strata_stats(txt), '|', (re.findall(r'GPU stages \(ms/window\)(.*)', txt) or [''])[-1][:900], flush=True)
+    try:
+        perflevel('high')
+        one('prof', {'STRATA_VERIFY_PROFILE': '1'}, 1)
+        for rep in (1, 2):
+            for name, env in ((('t1', {}), ('hcp', {'STRATA_HC_PERSIST': '1'})) if rep == 1 else (('hcp', {'STRATA_HC_PERSIST': '1'}), ('t1', {}))):
+                one(name, env, rep)
+    finally:
+        restore_gpu()
+def stage_STP2():
+    """Strata, one-token windows: where the QSA layers' waitA (GPU waiting for the host's plan, ~25 of 61 ms/window) comes from"""
+    H12 = {'HSA_OVERRIDE_GFX_VERSION': '10.1.2'}
+    E = {'STRATA_NODRAFT_T1': '1', 'STRATA_VERIFY_PROFILE': '1'}
+    def one(name, ex, rep):
+        txt = strata_run(f'STP2_{name}_r{rep}_' + time.strftime('%H%M'), f'{C}/tok_p2k.txt', build='build-gfx1012-hip', hip=H12, env=E, extra=ex, max_new=128)
+        pr = (re.findall(r'GPU stages \(ms/window\)(.*)', txt) or [''])[-1]
+        g = lambda k: (re.findall(k, pr) or ['?'])
+        print('STP2', name, rep, strata_stats(txt), 'waitA', g(r'waitA ([\d.]+)'), 'hits', g(r'VRAM hits ([\d.]+)'), 'total', g(r'total ([\d.]+)'), flush=True)
+    cfgs = [('base', []), ('pw6', ['--pool-workers', '6']), ('pcie0', ['--pcie-frac', '0'])]
+    try:
+        perflevel('high')
+        for rep in (1, 2):
+            for name, ex in (cfgs if rep == 1 else cfgs[::-1]):
+                one(name, ex, rep)
+    finally:
+        restore_gpu()
+def stage_STPL():
+    """patched Strata (one-token windows + suffix): GPU performance level high / auto / low against the heat-guard freezes"""
+    H12 = {'HSA_OVERRIDE_GFX_VERSION': '10.1.2'}
+    E = {'STRATA_NODRAFT_T1': '1', 'STRATA_VERIFY_PROFILE': '1'}
+    try:
+        for rep in (1, 2):
+            for lv in (('high', 'auto', 'low') if rep == 1 else ('low', 'auto', 'high')):
+                perflevel(lv)
+                txt = strata_run(f'STPL_{lv}_r{rep}_' + time.strftime('%H%M'), f'{C}/tok_p2k.txt', build='build-gfx1012-hip', hip=H12, env=E, max_new=128)
+                pr = (re.findall(r'GPU stages \(ms/window\)(.*)', txt) or [''])[-1]
+                print('STPL', lv, rep, strata_stats(txt), 'waitA', re.findall(r'waitA ([\d.]+)', pr), 'total', re.findall(r'total ([\d.]+)', pr), flush=True)
+    finally:
+        restore_gpu()
+def stage_STI8():
+    """patched Strata prefill: STRATA_EXPERT_I8=1 (our int8 dot kernels for the prompt experts, the RX 6000 default) vs dequant + rocBLAS FP16"""
+    H12 = {'HSA_OVERRIDE_GFX_VERSION': '10.1.2'}
+    E = {'STRATA_NODRAFT_T1': '1', 'STRATA_PREFILL_TIMING': '1'}
+    try:
+        perflevel('high')
+        for rep in (1, 2):
+            for name, env in ((('fp16', {}), ('i8', {'STRATA_EXPERT_I8': '1'})) if rep == 1 else (('i8', {'STRATA_EXPERT_I8': '1'}), ('fp16', {}))):
+                txt = strata_run(f'STI8_{name}_r{rep}_' + time.strftime('%H%M'), f'{C}/tok_p2k.txt', build='build-gfx1012-hip', hip=H12, env=dict(E, **env), max_new=128)
+                pt = (re.findall(r'prefill timing: \d+ tokens, GPU timeline.*', txt) or [''])[-1]
+                print('STI8', name, rep, strata_stats(txt), '|', pt[:700], '| out', (re.findall(r'output\s*:\s*([\d ]{0,60})', txt) or [''])[-1], flush=True)
+    finally:
+        restore_gpu()
+def stage_SPEED():
+    """speed before long context: q4s2 = q4k + #32946 (CPU MUL_MAT_ID rows over all threads) + #33327 (Vulkan MoE cache split groups,
+    so caches above the max allocation can work); adaptive q4 KV, 32k ctx, short requests, 2 rounds"""
+    W = ('warm', P('p2k'), 16, 1)
+    SHORT = [W, ('2k', P('p2k'), 64, 2), ('8k', P('p8k'), 64, 1)]
+    k, v, _, _, env = SWEEP['ak4v4']
+    def run(eng, q, n, c, rep):
+        ex = ['-ctv', v] + (['--moe-cache-cpu-share', '1.0'] if c else [])
+        q4('SPEED', f'SP_{q}_{eng}_n{n}_c{c or 0}_r{rep}_' + time.strftime('%H%M'), eng=eng, q=q, ncmoe=n, ub=1024, ctx=32768, kv=k, cache=c, extra=ex, env=env, reqs=SHORT)
+    cfgs = [('upk', 'iq2xs', 24, 1024), ('ups2', 'iq2xs', 24, 1024), ('ups2', 'iq2xs', 32, 2900), ('ups2', 'iq2xs', 40, 4500),
+            ('upk', 'ink', 8, 256), ('ups2', 'ink', 8, 256)]
+    try:
+        perflevel('high')
+        run('ups2', 'iq2xs', 40, 7680, 0)   # the literal 7.5 GB cache asked for (8 GB card, ~2.9 GB of non-expert weights + KV): expected not to fit
+        for rep in (1, 2):
+            for c in (cfgs if rep == 1 else cfgs[::-1]):
+                run(*c, rep)
+    finally:
+        restore_gpu()
+def stage_MOE40():
+    """all experts on the CPU (--n-cpu-moe 40, -ngl 99), the GPU only as the expert cache: the literal 7.5 GB cache, then caches sized
+    for ~7.5 GB and ~7.2 GB of total VRAM; q4s2 (#33327 split groups), adaptive q4 KV, 32k ctx, 2 rounds"""
+    W = ('warm', P('p2k'), 16, 1)
+    SHORT = [W, ('2k', P('p2k'), 64, 2), ('8k', P('p8k'), 64, 1)]
+    k, v, _, _, env = SWEEP['ak4v4']
+    def run(c, rep):
+        q4('MOE40', f'M40_iq2xs_n40_c{c}_r{rep}_' + time.strftime('%H%M'), eng='ups2', q='iq2xs', ncmoe=40, ub=1024, ctx=32768, kv=k, cache=c,
+           extra=['-ctv', v, '--moe-cache-cpu-share', '1.0'], env=env, reqs=SHORT)
+    try:
+        perflevel('high')
+        run(7680, 1)
+        for rep in (1, 2):
+            for c in ((4500, 4200) if rep == 1 else (4200, 4500)):
+                time.sleep(60)   # a device lost leaves the GPU slow for the next run
+                run(c, rep)
+    finally:
+        restore_gpu()
+def stage_M40B():
+    """GPU as the expert cache, made to load: --no-host keeps the host experts in plain RAM (pinned Vulkan_Host buffers of 10 GB
+    exceeded the 8.3 GB GTT -> 'Not enough memory for command submission'); q4s2, adaptive q4 KV, 32k ctx, 2 rounds"""
+    W = ('warm', P('p2k'), 16, 1)
+    SHORT = [W, ('2k', P('p2k'), 64, 2), ('8k', P('p8k'), 64, 1)]
+    k, v, _, _, env = SWEEP['ak4v4']
+    def run(q, n, c, nohost, rep):
+        ex = ['-ctv', v, '--moe-cache-cpu-share', '1.0'] + (['--no-host'] if nohost else [])
+        q4('M40B', f'M40B_{q}_n{n}_c{c}' + ('_nohost' if nohost else '') + f'_r{rep}_' + time.strftime('%H%M'), eng='ups2', q=q, ncmoe=n, ub=1024, ctx=32768,
+           kv=k, cache=c, extra=ex, env=env, reqs=SHORT)
+    cfgs = [('iq2xs', 24, 1024, False), ('iq2xs', 24, 1024, True), ('iq2xs', 40, 4500, True), ('iq2xs', 40, 5600, True), ('ink', 24, 4500, True)]
+    try:
+        perflevel('high')
+        for rep in (1, 2):
+            for c in (cfgs if rep == 1 else cfgs[::-1]):
+                run(*c, rep)
+    finally:
+        restore_gpu()
+def stage_EVICT():
+    """is the GPU expert cache evicted to system RAM? 4 Hz VRAM/GTT telemetry + the cache's own hit/miss/upload log (-lv 4):
+    all 40 expert layers on the CPU + 4500 MiB cache (--no-host) against the static split (n24 + 1024 MiB, pinned host)"""
+    W = ('warm', P('p2k'), 16, 1)
+    R = [W, ('2k', P('p2k'), 64, 2), ('8k', P('p8k'), 64, 1), ('d2k_a', P('d2k_a'), 256, 1)]
+    k, v, _, _, env = SWEEP['ak4v4']
+    try:
+        perflevel('high')
+        for n, c, nh in ((40, 4500, True), (24, 1024, False)):
+            tag = f'EV_iq2xs_n{n}_c{c}' + ('_nohost' if nh else '') + '_' + time.strftime('%H%M')
+            q4('EVICT', tag, eng='ups2', q='iq2xs', ncmoe=n, ub=1024, ctx=32768, kv=k, cache=c,
+               extra=['-ctv', v, '--moe-cache-cpu-share', '1.0', '-lv', '4'] + (['--no-host'] if nh else []), env=env, reqs=R, prep=tele(tag))
+    finally:
+        restore_gpu()
+def stage_EVICT2():
+    """the cache in system RAM came from GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1? same all-on-CPU run without it, and the static split without it"""
+    W = ('warm', P('p2k'), 16, 1)
+    R = [W, ('2k', P('p2k'), 64, 2), ('8k', P('p8k'), 64, 1), ('d2k_a', P('d2k_a'), 256, 1)]
+    k, v, _, _, env = SWEEP['ak4v4']
+    e2 = dict(env, GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=None)
+    try:
+        perflevel('high')
+        for n, c, nh in ((40, 4500, True), (40, 5600, True), (24, 1024, False)):
+            tag = f'EV2_iq2xs_n{n}_c{c}' + ('_nohost' if nh else '') + '_hvv_' + time.strftime('%H%M')
+            q4('EVICT2', tag, eng='ups2', q='iq2xs', ncmoe=n, ub=1024, ctx=32768, kv=k, cache=c,
+               extra=['-ctv', v, '--moe-cache-cpu-share', '1.0'] + (['--no-host'] if nh else []), env=e2, reqs=R, prep=tele(tag))
+    finally:
+        restore_gpu()
+def stage_EVICT3():
+    """largest all-on-CPU cache that stays fully in VRAM (GTT ~0): 3500 / 4000 MiB, default env, telemetry"""
+    W = ('warm', P('p2k'), 16, 1)
+    R = [W, ('2k', P('p2k'), 64, 2), ('8k', P('p8k'), 64, 1), ('d2k_a', P('d2k_a'), 256, 1)]
+    k, v, _, _, env = SWEEP['ak4v4']
+    try:
+        perflevel('high')
+        for c in (3500, 4000):
+            tag = f'EV3_iq2xs_n40_c{c}_nohost_' + time.strftime('%H%M')
+            q4('EVICT3', tag, eng='ups2', q='iq2xs', ncmoe=40, ub=1024, ctx=32768, kv=k, cache=c,
+               extra=['-ctv', v, '--moe-cache-cpu-share', '1.0', '--no-host'], env=env, reqs=R, prep=tele(tag))
+    finally:
+        restore_gpu()
+def stage_FLAGS():
+    """untested llama.cpp flags on the best short-context setup (q4s2, n24 + 1024 MiB cache, adaptive q4 KV, 32k ctx), 2 rounds:
+    CPU wait polling, thread priority, pinning to the 8 physical cores, 16 prompt threads, and MTP 2 (blk.40 nextn; cache 512 to make room)"""
+    R = RD + [('2k', P('p2k'), 64, 1), ('8k', P('p8k'), 64, 1)]
+    k, v, _, _, env = SWEEP['ak4v4']
+    base = ['-ctv', v, '--moe-cache-cpu-share', '1.0']
+    cfgs = [('base', 1024, []), ('poll0', 1024, ['--poll', '0']), ('poll100', 1024, ['--poll', '100']), ('prio2', 1024, ['--prio', '2']),
+            ('pin', 1024, ['-Cr', '0-7', '--cpu-strict', '1']), ('tb16', 1024, ['-tb', '16']),
+            ('mtp2', 512, ['--spec-type', 'draft-mtp', '--spec-draft-n-max', '2'])]
+    try:
+        perflevel('high')
+        for rep in (1, 2):
+            for name, c, ex in (cfgs if rep == 1 else cfgs[::-1]):
+                q4('FLAGS', f'FL_iq2xs_{name}_r{rep}_' + time.strftime('%H%M'), eng='ups2', q='iq2xs', ncmoe=24, ub=1024, ctx=32768, kv=k, cache=c,
+                   extra=base + ex, env=env, reqs=R)
+    finally:
+        restore_gpu()
+# ---- 9-hour continuation (12-06 21:55 -> 12-07 06:55): speed first on the new best (q4s2, adaptive q4 KV, expert cache) ----
+BEST_K, BEST_V, _, _, BEST_ENV = SWEEP['ak4v4']
+def best(tag, stage, q='iq2xs', n=24, c=1024, ub=1024, ctx=32768, extra=(), reqs=None, prep=None, env=None):
+    ex = ['-ctv', BEST_V] + (['--moe-cache-cpu-share', '1.0'] if c else []) + list(extra)
+    q4(stage, tag, eng='ups2', q=q, ncmoe=n, ub=ub, ctx=ctx, kv=BEST_K, cache=c, extra=ex, env=dict(BEST_ENV, **(env or {})),
+       reqs=RD + [('2k', P('p2k'), 64, 1), ('8k', P('p8k'), 64, 1)] if reqs is None else reqs, prep=prep)
+def stage_SPLIT():
+    """VRAM between static GPU expert layers and the cache: n22 c512 / n23 c768 / n24 c1024 / n25 c1280, 2 rounds"""
+    cfgs = [(22, 512), (23, 768), (24, 1024), (25, 1280)]
+    try:
+        perflevel('high')
+        for rep in (1, 2):
+            for n, c in (cfgs if rep == 1 else cfgs[::-1]):
+                best(f'SPL_iq2xs_n{n}_c{c}_r{rep}_' + time.strftime('%H%M'), 'SPLIT', n=n, c=c)
+    finally:
+        restore_gpu()
+def stage_DRAFT():
+    """drafters on the new best setup, chat prompts (edit / summary / prose x2, 256 tokens, temp 0): none, suffix, MTP 2, DFlash2 (p-min 0.6), suffix+DFlash2"""
+    cfgs = [('none', 1024), ('suffix', 1024), ('mtp2', 512), ('df5p6', 512), ('suffix+df5p6', 512)]
+    if 'suffix+df5p6' not in SPEC_CFG: SPEC_CFG['suffix+df5p6'] = DF(5, 'ngram-suffix') + ['--spec-draft-p-min', '0.6']
+    try:
+        perflevel('high')
+        for rep in (1, 2):
+            for name, c in (cfgs if rep == 1 else cfgs[::-1]):
+                tag = f'DR_iq2xs_{name}_c{c}_r{rep}_' + time.strftime('%H%M')
+                best(tag, 'DRAFT', c=c, extra=['--jinja'] + SPEC_CFG[name], reqs=[], prep=spec_prep(tag))
+    finally:
+        restore_gpu()
+def stage_UB2():
+    """-ub 2048 at 32k context on the new best (cache 768 to make room for the bigger compute buffer) vs -ub 1024, 2 rounds"""
+    cfgs = [(1024, 768), (2048, 768), (2048, 512)]
+    try:
+        perflevel('high')
+        for rep in (1, 2):
+            for ub, c in (cfgs if rep == 1 else cfgs[::-1]):
+                best(f'UB_iq2xs_ub{ub}_c{c}_r{rep}_' + time.strftime('%H%M'), 'UB2', c=c, ub=ub)
+    finally:
+        restore_gpu()
+def stage_INKD():
+    """Inkling chat drafters on its best (n8 + 256 MiB, adaptive q4 KV): none vs suffix"""
+    try:
+        perflevel('high')
+        for rep in (1, 2):
+            for name in (('none', 'suffix') if rep == 1 else ('suffix', 'none')):
+                tag = f'IKD_ink_{name}_r{rep}_' + time.strftime('%H%M')
+                best(tag, 'INKD', q='ink', n=8, c=256, extra=['--jinja'] + SPEC_CFG[name], reqs=[], prep=spec_prep(tag))
+    finally:
+        restore_gpu()
+def stage_R2D():
+    """round 2: best chat drafter (suffix + DFlash2 p-min 0.6) with -ub 2048 (cache 256) vs -ub 1024 (cache 512), 2 rounds"""
+    if 'suffix+df5p6' not in SPEC_CFG: SPEC_CFG['suffix+df5p6'] = DF(5, 'ngram-suffix') + ['--spec-draft-p-min', '0.6']
+    cfgs = [(1024, 512), (2048, 256)]
+    try:
+        perflevel('high')
+        for rep in (1, 2):
+            for ub, c in (cfgs if rep == 1 else cfgs[::-1]):
+                tag = f'R2D_iq2xs_sdf_ub{ub}_c{c}_r{rep}_' + time.strftime('%H%M')
+                best(tag, 'R2D', c=c, ub=ub, extra=['--jinja'] + SPEC_CFG['suffix+df5p6'], reqs=[], prep=spec_prep(tag))
+    finally:
+        restore_gpu()
+def stage_R2I():
+    """round 2: Inkling -ub 2048 vs 1024 (n8 + 256 MiB cache, adaptive q4 KV), 2 rounds"""
+    cfgs = [(1024, 256), (2048, 256), (2048, 0)]
+    try:
+        perflevel('high')
+        for rep in (1, 2):
+            for ub, c in (cfgs if rep == 1 else cfgs[::-1]):
+                best(f'R2I_ink_ub{ub}_c{c}_r{rep}_' + time.strftime('%H%M'), 'R2I', q='ink', n=8, c=c, ub=ub)
+    finally:
+        restore_gpu()
+def stage_R2L():
+    """round 2: context ladder 2k-32k of the new best (Qwen4 n24 ub2048 c512, Inkling n8 ub best), fresh server per point"""
+    L = [('2k', P('p2k'), 64, 2), ('8k', P('p8k'), 64, 2), ('16k', P('p16k'), 64, 1), ('32k', P('p32k'), 64, 1)]
+    try:
+        perflevel('high')
+        best('R2L_iq2xs_ub2048_c512_' + time.strftime('%H%M'), 'R2L', c=512, ub=2048, reqs=L)
+        time.sleep(120)
+        best('R2L_ink_ub1024_c256_' + time.strftime('%H%M'), 'R2L', q='ink', n=8, c=256, ub=1024, reqs=L)
+    finally:
+        restore_gpu()
+def stage_R2X():
+    """round 2: 64k with the faster prompt batch: Qwen4 n24 -ub 2048 no cache vs -ub 1024 no cache (adaptive q4 KV), fresh server each"""
+    L = [('warm', P('p2k'), 16, 1), ('64k', P('p64k'), 64, 1)]
+    try:
+        perflevel('high')
+        for ub in (2048, 1024):
+            best(f'R2X_iq2xs_64k_ub{ub}_c0_' + time.strftime('%H%M'), 'R2X', c=0, ub=ub, ctx=72 * 1024, reqs=L)
+            time.sleep(120)
+    finally:
+        restore_gpu()
+def stage_GOVLO():
+    """heat governor resume point (harness only; the 93 C pause point is unchanged): resume at 83 (default) vs 88 vs 91,
+    Qwen4 best (n24 ub2048 c512, adaptive q4 KV), 3 chat replies of 256 tokens + 2k + 8k, 2 rounds, 2 min rest before each"""
+    import camp
+    try:
+        perflevel('high')
+        for rep in (1, 2):
+            for lo in ((83, 88, 91) if rep == 1 else (91, 88, 83)):
+                camp.GOV_LO = lo; time.sleep(120)
+                best(f'GOV_iq2xs_lo{lo}_r{rep}_' + time.strftime('%H%M'), 'GOVLO', c=512, ub=2048)
+    finally:
+        camp.GOV_LO = 83; restore_gpu()
+def stage_R2LI():
+    """Inkling 32k point of the ladder (its tokenizer makes the 32k prompt 33.4k tokens, so allocate 40k)"""
+    try:
+        perflevel('high')
+        best('R2L_ink_ub1024_c256_32k_' + time.strftime('%H%M'), 'R2L', q='ink', n=8, c=256, ub=1024, ctx=40960, reqs=[('32k', P('p32k'), 64, 1)])
+    finally:
+        restore_gpu()
+def stage_PLV():
+    """decode-heavy sustained throughput, perf level auto vs high: Qwen4 best, 3 chat replies (256 tok) + 2k + 8k, 2 rounds, 2 min rest"""
+    try:
+        for rep in (1, 2):
+            for lv in (('high', 'auto') if rep == 1 else ('auto', 'high')):
+                perflevel(lv); time.sleep(120)
+                tag = f'PLV_iq2xs_{lv}_r{rep}_' + time.strftime('%H%M')
+                best(tag, 'PLV', c=512, ub=2048, prep=tele(tag))
+    finally:
+        restore_gpu()
+def stage_H2H():
+    """same-session old best vs new best, 2 rounds, 2 min rest before each; workload = 3 chat replies (256 tok) + 2k + 8k.
+    Qwen4 old: q4d n24 ub2048 q8_0 KV 16k ctx; new: q4s2 n24 ub2048 c512 adaptive q4 KV 32k ctx.
+    Inkling old: q4m -ot layers 5,18,19 q4_0 KV 32k; new: q4s2 n8 c256 ub1024 adaptive q4 KV 32k."""
+    R = RD + [('2k', P('p2k'), 64, 1), ('8k', P('p8k'), 64, 1)]
+    OT = ['-ot', 'blk\\.(5|18|19)\\.ffn_(gate_up|down)_exps=CPU']
+    runs = [('q4old', lambda tag: q4('H2H', tag, eng='upd', ncmoe=24, ub=2048, ctx=16384, kv='q8_0', reqs=R)),
+            ('q4new', lambda tag: best(tag, 'H2H', c=512, ub=2048)),
+            ('inkold', lambda tag: q4('H2H', tag, eng='upm', q='ink', ncmoe=0, ub=1024, ctx=32768, kv='q4_0', extra=OT, reqs=R)),
+            ('inknew', lambda tag: best(tag, 'H2H', q='ink', n=8, c=256, ub=1024))]
+    try:
+        perflevel('high')
+        for rep in (1, 2):
+            for name, fn in (runs if rep == 1 else runs[::-1]):
+                time.sleep(120); fn(f'H2H_{name}_r{rep}_' + time.strftime('%H%M'))
+    finally:
+        restore_gpu()
+def stage_ISO():
+    """which part of the new best costs decode: all 32k ctx, 2 rounds, 2 min rest; same workload as H2H.
+    Qwen4 q4s2 n24 ub2048: q8 KV no cache / adaptive q4 no cache / adaptive q4 + c512 / q8 KV + c512.
+    Inkling q4s2 -ot 5,18,19 ub1024: q4_0 KV / adaptive q4 KV."""
+    R = RD + [('2k', P('p2k'), 64, 1), ('8k', P('p8k'), 64, 1)]
+    OT = ['-ot', 'blk\\.(5|18|19)\\.ffn_(gate_up|down)_exps=CPU']
+    def qw(kv, c):
+        def f(tag):
+            if kv == 'ak4': best(tag, 'ISO', c=c, ub=2048)
+            else: q4('ISO', tag, eng='ups2', ncmoe=24, ub=2048, ctx=32768, kv='q8_0', cache=c, extra=(['--moe-cache-cpu-share', '1.0'] if c else []), reqs=R)
+        return f
+    def ik(kv):
+        def f(tag):
+            if kv == 'ak4': q4('ISO', tag, eng='ups2', q='ink', ncmoe=0, ub=1024, ctx=32768, kv=BEST_K, extra=['-ctv', BEST_V] + OT, env=BEST_ENV, reqs=R)
+            else: q4('ISO', tag, eng='ups2', q='ink', ncmoe=0, ub=1024, ctx=32768, kv='q4_0', extra=OT, reqs=R)
+        return f
+    runs = [('q4_q8_c0', qw('q8', 0)), ('q4_ak4_c0', qw('ak4', 0)), ('q4_ak4_c512', qw('ak4', 512)), ('q4_q8_c512', qw('q8', 512)),
+            ('ink_ot_q4', ik('q4')), ('ink_ot_ak4', ik('ak4'))]
+    try:
+        perflevel('high')
+        for rep in (1, 2):
+            for name, fn in (runs if rep == 1 else runs[::-1]):
+                time.sleep(120); fn(f'ISO_{name}_r{rep}_' + time.strftime('%H%M'))
+    finally:
+        restore_gpu()
+def stage_LC64():
+    """64k: does GPU-as-cache (n28 + 1250 MiB) beat the static split (n24, no cache)? 256-token decode to average over pauses, ub 1024, 2 rounds"""
+    R = [('warm', P('p2k'), 16, 1), ('64k', P('p64k'), 256, 1)]
+    k, v, _, _, env = SWEEP['k4v4']
+    runs = [('n24_c0', lambda tag: q4('LC64', tag, eng='ups2', ncmoe=24, ub=1024, ctx=73728, kv=k, extra=['-ctv', v], env=env, reqs=R)),
+            ('n28_c1250', lambda tag: q4('LC64', tag, eng='ups2', ncmoe=28, ub=1024, ctx=73728, kv=k, cache=1250, extra=['-ctv', v, '--moe-cache-cpu-share', '1.0'], env=env, reqs=R))]
+    try:
+        perflevel('high')
+        for rep in (1, 2):
+            for name, fn in (runs if rep == 1 else runs[::-1]):
+                time.sleep(120); fn(f'LC64_iq2xs_{name}_r{rep}_' + time.strftime('%H%M'))
     finally:
         restore_gpu()
 if __name__ == '__main__':

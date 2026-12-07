@@ -1,0 +1,27 @@
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index c0ce81b..1de09bb 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -25784,7 +25784,10 @@ int main(int argc, char** argv) {
+ #ifdef STRATA_Q4_OPT   // qwen4-opt: no drafter at all on the q4_lite shape = one-token windows (a lookup draft below can still widen it)
+             if (first_window || (!draft_on && strata::core::q4_opt_enabled())) T = 1;
+ #else
+-            if (first_window) T = 1;
++            // STRATA_NODRAFT_T1=1 (opt-in): with no drafter loaded, one-token windows as the serve path and the qwen4-opt
++            // build do (a lookup draft below can still widen it); otherwise every round verifies --spec rows of stale drafts
++            static const bool nodraft_t1 = [] { const char* e = std::getenv("STRATA_NODRAFT_T1"); return e != nullptr && e[0] == '1'; }();
++            if (first_window || (!draft_on && nodraft_t1)) T = 1;
+ #endif
+             std::copy(dprob.begin(), dprob.begin() + (std::ptrdiff_t) o.spec, dwin.begin());
+             if (!t_cycle.empty() && !first_window) T = t_cycle[(size_t) (rounds % (int64_t) t_cycle.size())];
+@@ -26006,6 +26009,10 @@ int main(int argc, char** argv) {
+                     "speculation", (long long) rounds, o.spec, (long long) drafts_ok, (long long) drafts_total,
+                     drafts_total > 0 ? (double) drafts_ok / (double) drafts_total : 0.0,
+                     rounds > 0 ? (double) (drafts_ok + rounds) / (double) rounds : 0.0);
++        if (std::getenv("STRATA_VERIFY_PROFILE") != nullptr) {   // the CLI loop's GPU sections (the batch path prints the same report)
++            const std::string pr = ver.profile_report();
++            std::printf("%-24s%s\n", "GPU stages (ms/window)", pr.empty() ? " (no windows profiled)" : pr.c_str());
++        }
+         if (!follow.empty())
+             std::printf("%-24s %lld of %lld emitted tokens differ from the argmax\n", "follow",
+                         (long long) follow_differ, (long long) follow_emitted);

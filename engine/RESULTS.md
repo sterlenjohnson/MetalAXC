@@ -1594,3 +1594,24 @@ Full reports: [`campaign-2026-12-05-qwen4/IMPROVEMENTS.md`](campaign-2026-12-05-
   - The DSpark drafter loses (6-9 tok/s).
   - Fewer loop passes ruins quality.
 - **No gain:** MoE fusion PRs #33745 and #33170, the tile PRs #33784 and #30738, and `GGML_OP_OFFLOAD_MIN_BATCH`.
+
+### Follow-up (2026-12-06/07): KV types, expert cache, Strata, speed rounds
+
+Section 8 of the 12-05b report. Measured with fans still uncontrolled.
+- **q4 KV is free.** q4/q8/mixed/adaptive KV (opt-in `LLAMA_KV_EDGE`, per-layer KV patch) all stay within error of f16 on prose/docs/code perplexity for both models, and pass the 6/6 code check. q4 is as fast as q8.
+- **`-ub 2048` at 32k: +25-30 % prefill** (Qwen4 394/356/326 vs 306/300/275).
+  It loses the device when combined with a drafter, so use ub 1024 there.
+- **The GPU expert cache does not pay.**
+  - Same-session checks with a rest before each run show `--moe-cache-mib` costs ~1 tok/s at short context.
+  - At 64k it decodes slower than the static split (16.6 vs 17.9-19.1).
+  - All 40 expert layers on the CPU with a big cache: 8-21 vs 29, and it needs `--no-host`.
+  - Best Qwen4 stays n24 with no cache: decode 25.8-27.3, prefill 238-458, at 32k context.
+- **Inkling:** `-ot` layers 5,18,19 on CPU stays best (decode 24-24.8). n8 + cache: 14-20.
+- **Hot decode (~10) is heat pauses**, not slower kernels.
+  - The pauses account for the whole gap.
+  - Moving the governor resume point (83/88/91 °C) changes nothing.
+  - Perf level auto is 10-13 % slower than high.
+  - Fixing the fans (`t2smc` for kernel 7.2.15, built in `~/src/t2smc-kait2en`, needs root to install) is the remaining lever.
+- **Strata:** decode 6.4 -> 9.6-13.2 with an opt-in patch (`STRATA_NODRAFT_T1`; it stops verifying stale draft rows when no drafter is loaded). GPU time per token matches llama.cpp; heat pauses and slow prefill make it lose. Parked.
+- **Drafters (Qwen4 chat):** suffix + DFlash2 (p-min 0.6): edits 48-72, summary 12-22. Inkling suffix: no gain.
+
