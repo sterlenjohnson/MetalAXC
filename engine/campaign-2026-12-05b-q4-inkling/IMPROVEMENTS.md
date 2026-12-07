@@ -369,3 +369,20 @@ LLAMA_KV_EDGE=1:q8_0/q8_0 GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1 ~/llama.cpp-q4s2
 
 Keep perf level high (PLV: auto is 10-13 % slower overall). Expect cold numbers only for requests after an idle gap; under continuous load
 every config falls to ~9-10 tok/s overall because the GPU is paused for heat (8.4). Fixing the fans (section 7) is the remaining lever.
+
+### 8.10 ISTA-DASLab GSQ-RCO IQ2_S with the Q8_0 n-gram table (stage GSQ, 2026-12-07)
+
+[ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF): IQ2_S file (2.75 bpw) in `~/models/qwen4gsq`, file 2 = `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf`.
+The Unsloth IQ2_XS shard 2 was deleted for disk space; its file 2 is now a symlink to the same Q8_0 table.
+q4s2, ub2048, 32k, adaptive q4 KV, no cache, perf high, 2 rounds with a 2-minute rest; ppl 8 chunks, adaptive q4 KV.
+
+| model | CPU expert layers | cold decode | prefill | tok/s overall | VRAM | ppl prose / docs / code | code check |
+|---|---|---|---|---|---|---|---|
+| Unsloth UD-IQ2_XS + Q8_0 table | 24 | 23.3-27.5 | 197-391 (one 52 outlier) | 7.2-8.5 | 7.11 GB | 5.651 / 3.280 / 1.543 | 6/6 |
+| GSQ-RCO IQ2_S + Q8_0 table | 25 | 22.6-25.6 | 244-478 | 9.1-9.6 | 6.83 GB | 6.069 / 3.510 / 1.595 | 6/6 |
+| GSQ-RCO IQ2_S + Q8_0 table | 26 | 23.0-25.2 (one run 13-14) | 177-471 | 7.5-9.1 | 6.57 GB | (ppl run at n26) | |
+
+- The Q8_0 table does not change the IQ2_XS quality: 5.651 / 3.280 / 1.543 vs 5.676 / 3.284 / 1.544 with the old table.
+- GSQ IQ2_S is **worse** on perplexity on all three domains: +7 % prose, +7 % docs (outside the ±0.08 error), +3 % code. Its card reports task scores only for the 3-bit builds.
+- It is smaller on the GPU than its card's 11.88 GB suggests relative to IQ2_XS: n25 uses 0.28 GB less than IQ2_XS n24, so n23 would fit. Speed per token is the same within noise.
+- Verdict: keep Unsloth UD-IQ2_XS. GSQ IQ2_S has no speed gain and loses quality.

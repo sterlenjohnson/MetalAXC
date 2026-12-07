@@ -1028,5 +1028,21 @@ def stage_LC64():
                 time.sleep(120); fn(f'LC64_iq2xs_{name}_r{rep}_' + time.strftime('%H%M'))
     finally:
         restore_gpu()
+Q4['gsq2s'] = M + 'qwen4gsq/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf'   # ISTA-DASLab GSQ-RCO IQ2_S, n-gram table Q8_0 as file 2
+def stage_GSQ():
+    """ISTA-DASLab GSQ-RCO IQ2_S (2.75 bpw, 11.88 GB on GPU) vs Unsloth UD-IQ2_XS, both with the Q8_0 n-gram table as file 2.
+    Best short-context setup (q4s2, ub2048, 32k, adaptive q4 KV, no cache); IQ2_S needs ~2 more CPU expert layers for the same VRAM.
+    Speed: 2 rounds, 2 min rest before each, chat replies + 2k + 8k. Then quality: ppl prose/docs/code (8 chunks) + code check."""
+    runs = [('iq2xs_n24', 'iq2xs', 24), ('gsq2s_n26', 'gsq2s', 26), ('gsq2s_n25', 'gsq2s', 25)]
+    try:
+        perflevel('high')
+        for rep in (1, 2):
+            for name, q, n in (runs if rep == 1 else runs[::-1]):
+                time.sleep(120); best(f'GSQ_{name}_r{rep}_' + time.strftime('%H%M'), 'GSQ', q=q, n=n, c=0, ub=2048)
+    finally:
+        restore_gpu()
+    for q, n in (('gsq2s', 26), ('iq2xs', 24)):
+        ppl3('GSQQ', f'GSQQ_{q}_ak4v4', 'upk', n, q=q, chunks=8, env=EDGE, extra=['-c', '2048', '-b', '2048', '-ctk', 'q4_0', '-ctv', 'q4_0'])
+        codecheck(f'GSQC_{q}_ak4v4', 'upk', n, q=q, kv='q4_0', extra=['-ctv', 'q4_0'], env=EDGE)
 if __name__ == '__main__':
     globals()['stage_' + sys.argv[1]]()
