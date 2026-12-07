@@ -1074,5 +1074,25 @@ def stage_GSQ3():
                 best(f'GSQ3_{name}_r{rep}_' + time.strftime('%H%M'), 'GSQ3', q=q, n=n, c=0, ub=2048)
     finally:
         restore_gpu()
+def stage_WATT():
+    """lower GPU power below the fixed 50 W cap with clock levers (no root): perf high / auto / auto + POWER_SAVING profile /
+    HBM capped at 680 MHz / perf low (300 MHz shader). Qwen4 UD-IQ2_XS best short setup, cool-down rest, governor 85/78."""
+    def setp(name):
+        restore_gpu()
+        if name == 'high': perflevel('high')
+        elif name == 'powersave':
+            lact('set_performance_level', {'id': GPU_ID, 'performance_level': 'manual'}); confirm()
+            lact('set_power_profile_mode', {'id': GPU_ID, 'index': 2, 'custom_heuristics': []}); confirm()
+            print('profile', [l for l in open(DEV + '/pp_power_profile_mode').read().splitlines() if '*' in l], flush=True)
+        elif name == 'mclk680': memstates([0, 1, 2])
+        elif name == 'low': perflevel('low')
+    order = ['high', 'auto', 'powersave', 'mclk680', 'low', 'low', 'high']
+    try:
+        for i, name in enumerate(order):
+            restore_gpu(); cool(); setp(name)
+            tag = f'WATT_{name}_{i}_' + time.strftime('%H%M')
+            best(tag, 'WATT', c=0, ub=2048, prep=tele(tag))
+    finally:
+        restore_gpu()
 if __name__ == '__main__':
     globals()['stage_' + sys.argv[1]]()

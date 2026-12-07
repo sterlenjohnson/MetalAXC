@@ -402,3 +402,20 @@ The 25/26 split above came from a wrong size estimate. GSQ3 waits until the junc
 Same speed at every split; GSQ keeps its +3-7 % perplexity. The earlier "GSQ runs hotter" reading was run order:
 with a fixed 2-minute rest, later runs started at 79-81 °C and collapsed whichever model they were (UD n23 too).
 Same-session comparisons before this point used the fixed rest, so gaps of ~1 tok/s in them may carry this bias.
+
+### 8.11 Lowering GPU watts (stage WATT, governor 85/78 °C, cool-down rest)
+
+The 50 W cap is fixed (power1_cap min = max = default = 50 W; overdrive exposes no ranges), so only clock levers remain.
+Qwen4 UD-IQ2_XS n24 ub2048 q4 KV no cache; busy W = GPU power while the server runs and the GPU is >30 % busy.
+
+| setting | busy W | tok/s overall | paused s | peak °C | decode range | prefill first |
+|---|---|---|---|---|---|---|
+| perf high (2 runs) | 31.5-32.9 | **5.6-7.1** | 60-95 | 94 | 8.5-25.7 | 387-389 |
+| perf auto | 27.3 | 4.5 | 119 | 94 | 6.6-14.7 | 380 |
+| auto + POWER_SAVING profile | 24.7 | 4.7 | 99 | 93 | 7.4-15.2 | 343 |
+| HBM capped at 680 MHz | 27.8 | 5.4 | 84 | 94 | 8.2-17.9 | 378 |
+| perf low, 300 MHz shader (2 runs) | **19.5-19.6** | 4.3-4.6 | 21-33 | **85-86** | 7.3-12.3 | 146 |
+
+- Every lower-power setting is slower overall; perf high stays the fastest even counting its pauses.
+- Perf low is the coolest (peak 85-86 °C, 19.5 W), but still pauses 21-33 s at 19.5 W GPU power. The CPU, which runs 24 expert
+  layers per token and shares the heatpipe, keeps adding heat. Further cuts need CPU-side limits (root: intel_pstate max_perf_pct / no_turbo) or the fans.
