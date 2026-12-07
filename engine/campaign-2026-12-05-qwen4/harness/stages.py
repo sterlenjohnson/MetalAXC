@@ -1094,5 +1094,42 @@ def stage_WATT():
             best(tag, 'WATT', c=0, ub=2048, prep=tele(tag))
     finally:
         restore_gpu()
+def stage_CPUQ():
+    """CPU heat on the shared heatpipe: GNOME Power Saver (TuneD mbp-quiet via thermal-profile: RAPL PL1/PL2 20/30 W, no turbo, TCC 10)
+    with GPU perf high and low, 2 rounds; compare with WATT (Balanced: PL1/PL2 35/60 W, turbo). Cool-down rest, governor 85/78."""
+    tp = open('/etc/tuned/active_profile').read().strip()
+    print('TuneD', tp, 'RAPL PL1', int(open('/sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw').read()) // 10**6, 'W', flush=True)
+    try:
+        for rep in (1, 2):
+            for lv in (('high', 'low') if rep == 1 else ('low', 'high')):
+                restore_gpu(); cool(); perflevel(lv)
+                tag = f'CPUQ_{tp}_{lv}_r{rep}_' + time.strftime('%H%M')
+                best(tag, 'CPUQ', c=0, ub=2048, prep=tele(tag))
+    finally:
+        restore_gpu()
+def stage_FANS():
+    """fans working (t2smc loaded, t2fan-gpu mode=full): same workload as WATT/GSQ3, governor 85/78, cool-down rest.
+    Qwen4 UD-IQ2_XS perf high x2 and perf auto, Inkling -ot 5,18,19 perf high x2."""
+    R = RD + [('2k', P('p2k'), 64, 1), ('8k', P('p8k'), 64, 1)]
+    OT = ['-ot', 'blk\\.(5|18|19)\\.ffn_(gate_up|down)_exps=CPU']
+    def ink(tag): q4('FANS', tag, eng='ups2', q='ink', ncmoe=0, ub=1024, ctx=32768, kv=BEST_K, extra=['-ctv', BEST_V] + OT, env=BEST_ENV, reqs=R, prep=tele(tag))
+    def qw(tag): best(tag, 'FANS', c=0, ub=2048, prep=tele(tag))
+    runs = [('q4_high', 'high', qw), ('ink_high', 'high', ink), ('q4_auto', 'auto', qw), ('q4_high', 'high', qw), ('ink_high', 'high', ink)]
+    try:
+        for i, (name, lv, fn) in enumerate(runs):
+            restore_gpu(); cool(); perflevel(lv)
+            fn(f'FANS_{name}_{i}_' + time.strftime('%H%M'))
+    finally:
+        restore_gpu()
+def stage_FANS2():
+    """FANS repeats skipped by the deadline: Qwen4 perf high, Inkling perf high (fans on, governor 85/78, cool-down rest)"""
+    R = RD + [('2k', P('p2k'), 64, 1), ('8k', P('p8k'), 64, 1)]
+    OT = ['-ot', 'blk\\.(5|18|19)\\.ffn_(gate_up|down)_exps=CPU']
+    try:
+        restore_gpu(); cool(); perflevel('high'); tag = 'FANS_q4_high_3_' + time.strftime('%H%M'); best(tag, 'FANS', c=0, ub=2048, prep=tele(tag))
+        restore_gpu(); cool(); perflevel('high'); tag = 'FANS_ink_high_4_' + time.strftime('%H%M')
+        q4('FANS', tag, eng='ups2', q='ink', ncmoe=0, ub=1024, ctx=32768, kv=BEST_K, extra=['-ctv', BEST_V] + OT, env=BEST_ENV, reqs=R, prep=tele(tag))
+    finally:
+        restore_gpu()
 if __name__ == '__main__':
     globals()['stage_' + sys.argv[1]]()

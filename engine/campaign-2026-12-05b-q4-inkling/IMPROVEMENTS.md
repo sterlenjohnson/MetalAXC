@@ -219,11 +219,8 @@ Qwen4's reference is the HIP 16-chunk run, which matched Vulkan at chunk 8.
 | undervolt / lower power cap | not possible | overdrive table exposes no ranges; cap fixed at 50 W |
 
 ## 7. Open items (need the user)
-- **Fans (biggest remaining gain).** applesmc does not work on this T2 Mac (`No such device`; blacklisted in `/etc/modprobe.d/90-t2smc.conf`).
-  The fan daemon `t2fan-gpu` needs the out-of-tree `t2smc` driver, which was only built for kernel 7.2.8, so the service has failed since Oct 16.
-  `~/src/t2smc-kait2en/t2smc.ko` is now built for 7.2.15 (0.0.4). From a real terminal on this machine:
-  `ssh -t sterl@100.124.231.95 'cd ~/src/t2smc-kait2en && sudo make install && sudo modprobe t2smc && sudo systemctl restart t2fan-gpu'`,
-  then check `journalctl -u t2fan-gpu` says backend t2smc. Rebuild after every kernel update (or package it with DKMS).
+- **Fans: done 2026-12-07** (t2smc 0.1 via DKMS, loads at boot; see 8.12).
+- Power cap range: still 50-50 W; re-check after a reboot with t2smc loaded at boot.
   - Junction reached 98-103 °C in this session, and the harness paused decode.
 - `sudo dnf install perf rocprofiler-sdk` for CPU and HIP profiling.
 
@@ -419,3 +416,21 @@ Qwen4 UD-IQ2_XS n24 ub2048 q4 KV no cache; busy W = GPU power while the server r
 - Every lower-power setting is slower overall; perf high stays the fastest even counting its pauses.
 - Perf low is the coolest (peak 85-86 °C, 19.5 W), but still pauses 21-33 s at 19.5 W GPU power. The CPU, which runs 24 expert
   layers per token and shares the heatpipe, keeps adding heat. Further cuts need CPU-side limits (root: intel_pstate max_perf_pct / no_turbo) or the fans.
+
+### 8.12 Fans working (t2smc via DKMS, t2fan-gpu mode=full, stage FANS, 2026-12-07)
+
+`t2smc` 0.1 is installed through DKMS (`dkms status`: installed for 7.2.15; rebuilds on kernel updates) and loads at boot
+(`/etc/modules-load.d/t2smc.conf`). `t2fan-gpu` reports `backend=t2smc`, fans 5450 / 5050 rpm in mode full.
+Same workload, governor 85/78 °C and cool-down rest as WATT/GSQ3.
+
+| run | tok/s overall | decode, all 5 replies | prefill | paused s | peak °C | GPU W busy |
+|---|---|---|---|---|---|---|
+| Qwen4 perf high, fans off (WATT, 2 runs) | 5.6-7.1 | 25.7 first, then 8.5-13.7 | 134-389 | 60-95 | 94 | 31.5-32.9 |
+| **Qwen4 perf high, fans on (2 runs)** | **10.8-10.9** | **23.0-27.0** | 255-457 | 15-18 | 88-90 | 30.9 |
+| Qwen4 perf auto, fans on | 8.5 | 17.4-18.1 | 224-379 | 25 | 91 | 26.4 |
+| Inkling `-ot` 5,18,19 perf high, fans on (2 runs) | 5.2-6.4 | 13.1-24.7 | 107-209 | 51-81 | 89-93 | 34.4-36.1 |
+
+- With the fans on, Qwen4 holds 26-27 tok/s decode through every reply, and sustained throughput nearly doubles.
+- Inkling keeps only 3 expert layers on the CPU, so its GPU runs hotter (34-36 W), and it still pauses.
+- The GPU power cap still reads 50-50 W with t2smc loaded after boot. In October (kernel 7.2.8, t2smc loaded at boot) LACT showed 20-50 W.
+  Re-check after a reboot; if the range is back, `engine/linux/smc_cap_follow.py` or LACT `set_power_cap` set it without root.
