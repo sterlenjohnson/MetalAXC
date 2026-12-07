@@ -1044,5 +1044,35 @@ def stage_GSQ():
     for q, n in (('gsq2s', 26), ('iq2xs', 24)):
         ppl3('GSQQ', f'GSQQ_{q}_ak4v4', 'upk', n, q=q, chunks=8, env=EDGE, extra=['-c', '2048', '-b', '2048', '-ctk', 'q4_0', '-ctv', 'q4_0'])
         codecheck(f'GSQC_{q}_ak4v4', 'upk', n, q=q, kv='q4_0', extra=['-ctv', 'q4_0'], env=EDGE)
+def stage_GSQ2():
+    """GSQ IQ2_S at the matched split: its GPU part is 12.32 GB vs UD-IQ2_XS 12.63 GB (file is bigger only from the BF16 token embedding,
+    which stays in RAM), and its first layers are the small low-bit ones. n24 and n23 for both, 2 rounds, 2 min rest."""
+    runs = [('iq2xs_n24', 'iq2xs', 24), ('gsq2s_n24', 'gsq2s', 24), ('gsq2s_n23', 'gsq2s', 23), ('iq2xs_n23', 'iq2xs', 23)]
+    try:
+        perflevel('high')
+        for rep in (1, 2):
+            for name, q, n in (runs if rep == 1 else runs[::-1]):
+                time.sleep(120); best(f'GSQ2_{name}_r{rep}_' + time.strftime('%H%M'), 'GSQ2', q=q, n=n, c=0, ub=2048)
+    finally:
+        restore_gpu()
+def cool(target=62, maxwait=900):
+    """rest until the GPU junction is at or below target C (max maxwait s), so every run starts from the same temperature"""
+    t0 = time.time()
+    while time.time() - t0 < maxwait:
+        j = int(open(DEV + '/hwmon/hwmon5/temp2_input').read()) // 1000
+        if j <= target: break
+        time.sleep(10)
+    time.sleep(30)
+    print('cooled to', int(open(DEV + '/hwmon/hwmon5/temp2_input').read()) // 1000, 'C after', round(time.time() - t0), 's', flush=True)
+def stage_GSQ3():
+    """GSQ2 again with a temperature-based rest (junction <= 62 C) instead of a fixed 2 minutes: n24 and n23 for both, 2 rounds"""
+    runs = [('iq2xs_n24', 'iq2xs', 24), ('gsq2s_n24', 'gsq2s', 24), ('gsq2s_n23', 'gsq2s', 23), ('iq2xs_n23', 'iq2xs', 23)]
+    try:
+        for rep in (1, 2):
+            for name, q, n in (runs if rep == 1 else runs[::-1]):
+                restore_gpu(); cool(); perflevel('high')
+                best(f'GSQ3_{name}_r{rep}_' + time.strftime('%H%M'), 'GSQ3', q=q, n=n, c=0, ub=2048)
+    finally:
+        restore_gpu()
 if __name__ == '__main__':
     globals()['stage_' + sys.argv[1]]()

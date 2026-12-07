@@ -386,3 +386,19 @@ q4s2, ub2048, 32k, adaptive q4 KV, no cache, perf high, 2 rounds with a 2-minute
 - GSQ IQ2_S is **worse** on perplexity on all three domains: +7 % prose, +7 % docs (outside the ±0.08 error), +3 % code. Its card reports task scores only for the 3-bit builds.
 - It is smaller on the GPU than its card's 11.88 GB suggests relative to IQ2_XS: n25 uses 0.28 GB less than IQ2_XS n24, so n23 would fit. Speed per token is the same within noise.
 - Verdict: keep Unsloth UD-IQ2_XS. GSQ IQ2_S has no speed gain and loses quality.
+
+**Matched split, cooler limits (stage GSQ3).** The GSQ IQ2_S GPU part is 12.32 GB vs 12.63 GB for UD-IQ2_XS; its file is bigger only from the BF16 token embedding
+(1.02 vs 0.29 GB, kept in RAM). Its first layers are the small low-bit ones (0.17-0.35 GB vs a flat 0.24), so n24 matches UD n24 in VRAM (7.08 vs 7.11 GB).
+The 25/26 split above came from a wrong size estimate. GSQ3 waits until the junction is <= 62 °C before each run and uses the new harness limits
+(pause 85 °C, resume 78 °C, kill 97 °C, 0.5 s polling; peaks 94 °C instead of 104-105 °C). 2 rounds each:
+
+| model, split | first reply decode | tok/s overall | VRAM |
+|---|---|---|---|
+| UD-IQ2_XS n24 | 23.7-24.4 | 5.5-6.6 | 7.11 GB |
+| GSQ IQ2_S n24 | 24.0-24.4 | 6.5-6.6 | 7.08 GB |
+| GSQ IQ2_S n23 | 24.0-24.1 | 5.7-6.6 | 7.29 GB |
+| UD-IQ2_XS n23 | 23.5-25.5 | 6.4-6.6 | 7.34 GB |
+
+Same speed at every split; GSQ keeps its +3-7 % perplexity. The earlier "GSQ runs hotter" reading was run order:
+with a fixed 2-minute rest, later runs started at 79-81 °C and collapsed whichever model they were (UD n23 too).
+Same-session comparisons before this point used the fixed rest, so gaps of ~1 tok/s in them may carry this bias.

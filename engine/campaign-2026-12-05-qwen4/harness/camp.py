@@ -41,7 +41,7 @@ def append(rows):
 def deadline():
     return int(open(os.path.join(CAMP, 'deadline.epoch')).read())
 def port_for(tag): return 20000 + int(hashlib.md5(tag.encode()).hexdigest(), 16) % 9000
-GOV_HI = int(os.environ.get("GOV_HI", 93)); GOV_LO = int(os.environ.get("GOV_LO", 83))
+GOV_HI = int(os.environ.get("GOV_HI", 85)); GOV_LO = int(os.environ.get("GOV_LO", 78))   # was 93/83: junction overshot to 104-105 C
 class Watch:
     """peak junction/VRAM, kill at jmax, and a duty-cycle governor: pause the server process group at GOV_HI, resume at GOV_LO"""
     def __init__(self, proc, jmax, gov=True):
@@ -63,8 +63,8 @@ class Watch:
                     if self.t_pause is None and j >= GOV_HI: os.killpg(self.proc.pid, signal.SIGSTOP); self.t_pause = time.time()
                     elif self.t_pause is not None and j <= GOV_LO: os.killpg(self.proc.pid, signal.SIGCONT); self.paused += time.time() - self.t_pause; self.t_pause = None
                 except Exception: pass
-            time.sleep(1)
-def session(stage, tag, engine, argv, env, model, ctx, reqs, jmax=103, note='', cap=50, ready=900, gov=True, body_extra=None, prep=None):
+            time.sleep(0.5)
+def session(stage, tag, engine, argv, env, model, ctx, reqs, jmax=int(os.environ.get('JMAX', 97)), note='', cap=50, ready=900, gov=True, body_extra=None, prep=None):
     """reqs: list of (label, promptfile, npred, reps). One server, many requests."""
     if time.time() > deadline() - 1800 and not os.environ.get('CAMP_FORCE'):
         print('PAST experiment cutoff, skipping', tag); return []
