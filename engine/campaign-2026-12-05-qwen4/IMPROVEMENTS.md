@@ -290,3 +290,62 @@ Same chat prompts as section 10. Settings: `--n-cpu-moe 26` to make room for the
 - Chat: `--spec-type draft-dflash2 -md Qwen4-35B-A3B-DFlash2-Q8_0.gguf -ngld 99 --spec-draft-n-max 5 --spec-draft-p-min 0.6` (build q4d), or MTP 2 when VRAM is tight.
 - Code: keep `ngram-suffix` in front.
 - Long prompts: `-ctk q8_0 -ctv q8_0` up to 64k.
+
+## 12. Follow-up (2026-12-08 evening): the nine remaining ideas, measured
+
+Baseline for this round: q4r + `GGML_VK_MMV_SMALLK` + graph replay + async split-input reads + `LLAMA_KV_EDGE`, fans on (t2smc
+working since Dec 07), perf level high, kernel 7.3.4. Reproduced: decode 27.7-29.6 tok/s on the RD prompts, 28.3 at 8k
+(`ALLBASE`). Harness stages `ALLBASE/ALLFIT/ALLPROF/ALLQ2KQ/ALLUB64/ALLRPLD/ALLCOMBO/ALLCAP/ALLCACHE/ALLFIT2/ALLQ2K/
+ALLUB64B/ALLRPLD2/ALLHCG9/ALLCACHE2` in `harness/stages.py`; rows in `harness/results.csv`.
+
+1. **More tiny-op fusion - histogram says the epilogue well is dry.** Per-op decode profile on the best config
+   (`ALLPROF`, 47 tokens): 1,522 dispatches/token (was 2,270 pre-fusion), 18.31 ms GPU/token under the logger.
+   Top shares: q5_K GDN in-proj 1,952 us (263 GB/s), q6_K hc-up (k=256) 1,400 us (97 GB/s), lm_head 1,208 us (345 GB/s),
+   q6_K m2048k4096 1,120 us (243 GB/s). The chains are already fused (`MUL_MAT+SCALE+[SILU]`, `MUL_MAT+[ADD+SOFTPLUS+MUL]`,
+   `SSM_CONV+SILU`, `RMS_NORM+MUL`, `UNARY+SCALE SIGMOID`); `GGML_VK_HC_POST_GATE_FIRST` re-measured with replay on
+   (`ALLHCG9`, off/on/on/off): RD decode means 30.2 off vs 29.7 on - a wash. What dispatch overhead remains sits in
+   already-fused 2-op kernels (RMS_NORM+MUL 124x/token at ~6 us) and CPYs; going further needs prologue fusion
+   (norm-into-matvec), a new shader feature, for an estimated 1-3%. Not built.
+2. **CPU-layer experts requantized to Q2_K - speed yes, quality no.** A mixed GGUF was built by splicing the UD-IQ2_XS
+   shard at the byte level (header patched in place) and converting only blk.0-23 `*_exps` tensors IQ2_XS/IQ2_S -> Q2_K
+   with ggml's own row functions (72 tensors; everything else byte-identical;
+   `~/models/qwen4q2k/`). Same-session A/B (`ALLQ2K`, 2 rounds mirrored): decode **+12-17%** (RD prompts 31.0-35.6 vs
+   29.3-30.9; 8k 32.1-34.1 vs 29.0-30.0), prefill **-7-13%**, code check 6/6 both. But perplexity (`ALLQ2KQ`):
+   prose 5.8325 vs 5.6509 (+3.2%), docs 3.3490 vs 3.2803 (+2.1%), code 1.5673 vs 1.5434 (+1.5%) - over the gate, so
+   **not adopted**. (Absolute PPLs differ from section 1 because shard 2 is now the GSQ Q8_0 n-gram table from the
+   Dec 07 symlink; the comparison above is same-session.) The recovery path is an imatrix-weighted requant of the
+   same tensors; it needs `llama-imatrix` built and ~14 GB of disk (5.9 GB free after this file).
+3. **Replay coverage for drafter verify graphs - already covered.** `GGML_VK_REC_TIMING` steady state (`ALLRPLD2`):
+   plain 0.043 ms/graph, MTP-2 ~0.054, DFlash2 ~0.050, all labelled replayed - about 0.5 ms per generated token under
+   drafters vs 1.2 ms plain. Verify-shape bucketing would buy <1%. Closed without a build.
+4. **n23 at 131k - closed negative in both variants.** ub2048: loads at 8,098 MiB but prefill collapses to 102-105 and
+   decode 15.4-17.6 (the full-VRAM spill). ub1024 (`ALLFIT2`): prefill recovers (340-351) but decode is *worse* than the
+   n24 control at the same context (19.5 at 8k vs 25.8, 8,167 MiB used). n24 stays.
+5. **ub2048 at depth - ring timeout on this kernel; ub256 is the recipe.** A 64k prompt at ctx 131072 dies with
+   `radv/amdgpu: The CS has been cancelled` (device lost, junction 95-97 C): ub2048 at 16,384 tokens in, ub1024 at
+   54,272, and replay-off ub2048 also dies (replay exonerated). Replay on with **ub256 finishes: 134.4 prefill /
+   20.0 decode**. On kernel 7.3.4 use `-ub 256` for prompts past ~32k (Dec 05's ub2048-at-64k success was on 7.2.15;
+   the EDGE q8 KV layers were on in every arm here and were not isolated).
+6. **MTP + external draft combo - PR applied, both-active decode broken upstream of it.** Cherry-pick of PR #27897
+   (separate MTP/external draft contexts) onto q4r (`~/llama.cpp-q4x`, branch `q4-spec-combo`, b2b9bcf4f) builds and
+   loads, but the first decode fails: the MTP catch-up `process()` sees its context KV at position 848 against a batch
+   starting at 846 (`llama_process(ctx_dft) head=0 failed`). The PR preserves the contexts but does not synchronize
+   their process passes; its upstream test only covers the degrade-only case (target without MTP layers). Singles on
+   q4x with replay: MTP-2 edit 34.8/38.2, summary 30.3/31.1, prose 26.5/26.1; DFlash2-p0.6 edit 38.1/45.0,
+   summary 24.9/28.6, prose 21.9/23.0. Fenced pending an upstream process-sync fix; q4x is not adopted.
+7. **128-byte-aligned repack - fenced by arithmetic, not built.** From the same histogram: dense GEMVs already run
+   62-88% of HBM peak; the low-bandwidth ops are the GPU trellis expert mat-vec-ids (45-96 GB/s), which are
+   lookup-ALU-bound (the CPU-side finding of section 11/IDEAS) and only 8% of GPU time. Block straddle is not their wall.
+8. **Cap ladder - the cap is still not writable.** `power1_cap_min == power1_cap_max == 50 W` on kernel 7.3.4 despite
+   t2smc being loaded (fans work); `t2-zone-power` is inactive. The 35/40/50 W arms (`ALLCAP`) are therefore three
+   replicates at 50 W: 32k prefill 313-329, decode 22.1-23.4, junction 96-97 C. An SMC-following governor through
+   LACT is blocked by the same range. Repasting (the ~15 C junction-edge gap) remains the human-only item.
+9. **Prompt-cache persistence - works, adopt as config.** Intra-session (`ALLCACHE`, `--cache-reuse 256`): 8k prompt
+   17,750 ms cold -> 152 ms warm (prompt_n=4); shared-prefix variant processes only the new half (8,273 ms, 3,827 tokens).
+   Cross-restart (`ALLCACHE2`): with `--slot-save-path DIR`, `POST /slots/0?action=save` with body `{"filename": ...}`
+   saves 262 MB in 98 ms; a fresh server `action=restore` (109 ms) then answers the same 8k prompt in 550 ms vs
+   17,727 ms cold. For the app: save the slot after the system-prompt/RAG warmup, restore at launch.
+
+**Net of the round:** adopted - the ub256 depth recipe (5) and the cache config (9), both launch-time only. Measured
+and not adopted: the Q2_K-CPU mixed file (2, quality gate), n23 (4), combo build (6, upstream fence). Closed by
+measurement: fusion headroom (1), replay padding (3), repack (7), cap ladder (8, driver fence).

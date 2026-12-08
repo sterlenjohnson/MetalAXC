@@ -1412,5 +1412,203 @@ def stage_AGETS():
                env=dict(BEST_ENV, GGML_VK_MMV_SMALLK='1', **RPL['on'], **AGET[name]), reqs=[], prep=spec_prep(tag))
     finally:
         restore_gpu()
+# ---- 2026-12-08 "do them all" round: q4r + SMALLK + replay + async-get is the Dec-08 best config
+BEST9 = dict(BEST_ENV, GGML_VK_MMV_SMALLK='1', GGML_VK_GRAPH_REPLAY='1', GGML_VK_GRAPH_REPLAY_STATS='1', GGML_SCHED_ASYNC_GET='1')
+def q9(stage, tag, **kw):
+    kw.setdefault('eng', 'q4r'); kw.setdefault('ncmoe', 24); kw.setdefault('ub', 2048); kw.setdefault('ctx', 32768)
+    kw.setdefault('kv', 'q4_0'); kw.setdefault('cache', 0)
+    kw.setdefault('extra', ['-ctv', 'q4_0', '-C', 'FF', '--cpu-strict', '1'])
+    e = dict(BEST9); e.update(kw.pop('env', {}) or {}); kw['env'] = e
+    return q4(stage, tag, **kw)
+def stage_ALLBASE():
+    """sanity: Dec-08 best config reproduced (fans on, perf high)"""
+    R = RD + [('2k', P('p2k'), 64, 1), ('8k', P('p8k'), 64, 1)]
+    try:
+        restore_gpu(); cool(); perflevel('high')
+        q9('ALLBASE', 'ALLBASE_q4r_best_' + time.strftime('%H%M'), reqs=R, prep=tele('ALLBASE_q4r_best'))
+    finally:
+        restore_gpu()
+def stage_ALLFIT():
+    """#4/#5 screens at ctx 131072: n23/n22 fit (idea 4), ub2048@128k-class depth device-lost vs nodes-per-submit 30 (idea 5)"""
+    try:
+        for name, n, ub, env, reqs in (
+            ('n23', 23, 2048, None, [('2k', P('p2k'), 64, 2)]),
+            ('n22', 22, 2048, None, [('2k', P('p2k'), 64, 2)]),
+            ('n24ub2048d8k', 24, 2048, None, [('8k', P('p8k'), 64, 1)]),
+            ('n24ub2048nps30d8k', 24, 2048, {'GGML_VK_MAX_NODES_PER_SUBMIT': '30'}, [('8k', P('p8k'), 64, 1)]),
+        ):
+            restore_gpu(); cool(); perflevel('high')
+            q9('ALLFIT', f'ALLFIT_{name}_' + time.strftime('%H%M'), ncmoe=n, ub=ub, ctx=131072, env=env, reqs=reqs, prep=tele(f'ALLFIT_{name}'))
+    finally:
+        restore_gpu()
+def stage_ALLPROF():
+    """#1 histogram: per-op decode profile + dispatch counts on the Dec-08 best config (q4r, replay+async+SMALLK)"""
+    try:
+        restore_gpu(); cool(); perflevel('high')
+        e = {k: v for k, v in BEST9.items() if k not in BEST_ENV}
+        vkprof('ALLPROF', 'ALLPROF_q4r_best9_' + time.strftime('%H%M'), eng='q4r', env=e, extra=['-C', 'FF', '--cpu-strict', '1'])
+    finally:
+        restore_gpu()
+DF5 = ['--spec-type', 'draft-dflash2', '-md', HOME + '/models/qwen4/Qwen4-35B-A3B-DFlash2-Q8_0.gguf', '-ngld', '99', '--spec-draft-n-max', '5', '--spec-draft-p-min', '0.6']
+def stage_ALLRPLD():
+    """#3: graph-replay stats (log lines) for plain decode vs suffix+mtp2 vs dflash2 on q4r; replay coverage per path"""
+    try:
+        for name, extra, reqs, prep in (
+            ('plain', [], RD, None),
+            ('sufmtp2', ['--jinja'] + SPEC_CFG['suffix+mtp2'], [], 'spec'),
+            ('df5p6', ['--jinja'] + DF5, [], 'spec'),
+        ):
+            restore_gpu(); cool(); perflevel('high')
+            tag = f'ALLRPLD_{name}_' + time.strftime('%H%M')
+            q9('ALLRPLD', tag, ncmoe=26, ub=1024, extra=['-ctv', 'q4_0', '--cpu-strict', '0'] + extra,
+               reqs=reqs, prep=(spec_prep(tag) if prep == 'spec' else tele(tag)))
+            lg = open(f'{C}/logs/{tag}.log', errors='ignore').read()
+            for line in lg.splitlines():
+                if 'VK_GRAPH_REPLAY replays' in line: print('REPLAYSTATS', name, line.strip()[-160:], flush=True)
+    finally:
+        restore_gpu()
+def stage_ALLCAP():
+    """#8: cap ladder 35/40/50 W (session cap=) on 32k prefill + decode, fans on, perf high; cap restored to 50 after"""
+    R = [('32k', P('p32k'), 64, 1)]
+    try:
+        for w in (35, 40, 50):
+            restore_gpu(); cool(); perflevel('high')
+            tag = f'ALLCAP_{w}w_' + time.strftime('%H%M')
+            e = dict(os.environ); e.update(ENV['q4r']); e.update(BEST9)
+            av = args('q4r', Q4['iq2xs'], ctx=32768, ub=2048, ncmoe=24, kv='q4_0', cache=0,
+                      extra=['-ctv', 'q4_0', '-C', 'FF', '--cpu-strict', '1'])
+            session('ALLCAP', tag, 'q4r', av, e, Q4['iq2xs'], 32768, R, note=tag, cap=w)
+    finally:
+        restore_gpu(); set_cap(50)
+def stage_ALLCACHE():
+    """#9: prompt-cache reuse measurements - same 8k prompt twice (cache_prompt=true), then shared-prefix variant (--cache-reuse 256)"""
+    def prepf(port):
+        prompt = open(P('p8k')).read()
+        for lab, body_txt in (('cold', prompt), ('warm_same', prompt), ('warm_prefix', prompt[:len(prompt) // 2] + '\nThe topic shifts here. Summarize the above.')):
+            for i in range(2 if lab == 'cold' else 1):
+                b = json.dumps({'prompt': body_txt, 'n_predict': 16, 'temperature': 0, 'cache_prompt': True}).encode()
+                t0 = time.time()
+                d = json.load(urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{port}/completion', b, {'Content-Type': 'application/json'}), timeout=900))
+                t = d['timings']
+                print(f'CACHE {lab} rep{i} prompt_ms={t["prompt_ms"]:.0f} pp={t["prompt_per_second"]:.1f} prompt_n={t["prompt_n"]} tg={t["predicted_per_second"]:.1f} wall={time.time()-t0:.1f}', flush=True)
+    try:
+        restore_gpu(); cool(); perflevel('high')
+        q9('ALLCACHE', 'ALLCACHE_q4r_' + time.strftime('%H%M'), extra=['-ctv', 'q4_0', '-C', 'FF', '--cpu-strict', '1', '--cache-reuse', '256'],
+           reqs=[], prep=prepf)
+    finally:
+        restore_gpu()
+# ---- all9 round 2: mixed-Q2KCPU model (#2) and MTP+external-draft combo on q4x (#6)
+Q4['q2kcpu'] = M + 'qwen4q2k/Qwen4-35B-A3B-MIX-Q2KCPU-00001-of-00002.gguf'
+BIN['q4x'] = HOME + '/llama.cpp-q4x/build/bin/'; ENV['q4x'] = VK   # q4r + PR27897 (separate MTP/external draft contexts)
+def stage_ALLQ2KQ():
+    """#2 quality gate: perplexity (3 corpora) + code check of the mixed Q2_K-CPU-layers file vs UD-IQ2_XS numbers on record"""
+    for name, (q, n) in {'mix': ('q2kcpu', 24), 'orig': ('iq2xs', 24)}.items():
+        ppl3('ALLQ2KQ', f'ALLQ2KQ_{name}', 'q4r', n, q=q, chunks=8, env=dict(EDGE), extra=['-c', '2048', '-b', '2048', '-ctk', 'q4_0', '-ctv', 'q4_0'])
+        codecheck(f'ALLQ2KC_{name}', 'q4r', n, q=q, kv='q4_0', extra=['-ctv', 'q4_0'], env=dict(EDGE))
+def stage_ALLQ2K():
+    """#2 speed: mixed file vs original, Dec-08 best config, off/on order mirrored, 2 rounds alternating"""
+    R = RD + [('2k', P('p2k'), 64, 1), ('8k', P('p8k'), 64, 1)]
+    try:
+        for rep in (1, 2):
+            for name, q in ((('mix', 'q2kcpu'), ('orig', 'iq2xs')) if rep == 1 else (('orig', 'iq2xs'), ('mix', 'q2kcpu'))):
+                restore_gpu(); cool(); perflevel('high')
+                q9('ALLQ2K', f'ALLQ2K_{name}_r{rep}_' + time.strftime('%H%M'), q=q, reqs=R, prep=tele(f'ALLQ2K_{name}'))
+    finally:
+        restore_gpu()
+def stage_ALLCOMBO():
+    """#6: MTP + external DFlash2 contexts preserved (PR27897 on q4x): mtp2 alone, df5p6 alone, combo n3, combo n5; chat prompts"""
+    CFGS = {'mtp2': ['--spec-type', 'draft-mtp', '--spec-draft-n-max', '2'],
+            'df5p6': DF5,
+            'combo3': ['--spec-type', 'draft-mtp,draft-dflash2', '-md', HOME + '/models/qwen4/Qwen4-35B-A3B-DFlash2-Q8_0.gguf', '-ngld', '99', '--spec-draft-n-max', '3', '--spec-draft-p-min', '0.6'],
+            'combo5': ['--spec-type', 'draft-mtp,draft-dflash2', '-md', HOME + '/models/qwen4/Qwen4-35B-A3B-DFlash2-Q8_0.gguf', '-ngld', '99', '--spec-draft-n-max', '5', '--spec-draft-p-min', '0.6']}
+    try:
+        for name in ('mtp2', 'df5p6', 'combo3', 'combo5', 'combo3'):
+            restore_gpu(); cool(); perflevel('high')
+            tag = f'ALLCOMBO_{name}_' + time.strftime('%H%M')
+            q9('ALLCOMBO', tag, eng='q4x', ncmoe=26, ub=1024, extra=['-ctv', 'q4_0', '--jinja'] + CFGS[name], reqs=[], prep=spec_prep(tag))
+    finally:
+        restore_gpu()
+def stage_ALLUB64():
+    """#5 decisive: ub2048 vs ub1024 at a 64k prompt, ctx 131072, n24 - does the depth device-lost reproduce at half depth?"""
+    try:
+        for ub in (2048, 1024):
+            restore_gpu(); cool(); perflevel('high')
+            q9('ALLUB64', f'ALLUB64_ub{ub}_' + time.strftime('%H%M'), ncmoe=24, ub=ub, ctx=131072,
+               reqs=[('64k', P('p64k'), 32, 1)], prep=tele(f'ALLUB64_ub{ub}'))
+    finally:
+        restore_gpu()
+def stage_ALLFIT2():
+    """#4 variant: n23 at ctx 131072 with ub1024 (smaller compute buffer than the ub2048 screen that spilled)"""
+    try:
+        restore_gpu(); cool(); perflevel('high')
+        q9('ALLFIT2', 'ALLFIT2_n23ub1024_' + time.strftime('%H%M'), ncmoe=23, ub=1024, ctx=131072,
+           reqs=[('2k', P('p2k'), 64, 2), ('8k', P('p8k'), 64, 1)], prep=tele('ALLFIT2_n23ub1024'))
+    finally:
+        restore_gpu()
+def stage_ALLUB64B():
+    """#5 decisive follow-up: 64k prompt ctx131072 with (a) graph replay OFF ub2048, (b) replay ON ub256 - ring-timeout culprit isolation"""
+    try:
+        restore_gpu(); cool(); perflevel('high')
+        q9('ALLUB64B', 'ALLUB64B_noreplay_ub2048_' + time.strftime('%H%M'), ncmoe=24, ub=2048, ctx=131072,
+           env={'GGML_VK_GRAPH_REPLAY': None}, reqs=[('64k', P('p64k'), 32, 1)], prep=tele('ALLUB64B_noreplay'))
+        restore_gpu(); cool(); perflevel('high')
+        q9('ALLUB64B', 'ALLUB64B_replay_ub256_' + time.strftime('%H%M'), ncmoe=24, ub=256, ctx=131072,
+           reqs=[('64k', P('p64k'), 32, 1)], prep=tele('ALLUB64B_ub256'))
+    finally:
+        restore_gpu()
+def stage_ALLRPLD2():
+    """#3 follow-up: per-path recording time with REC_TIMING/SCHED_TIMING (prints during run, survives SIGKILL): plain vs mtp2 vs df5p6"""
+    TIM = {'GGML_SCHED_TIMING': '128', 'GGML_VK_REC_TIMING': '512'}
+    try:
+        for name, extra, reqs, prep in (
+            ('plain', [], RD, 'tele'),
+            ('mtp2', ['--jinja', '--spec-type', 'draft-mtp', '--spec-draft-n-max', '2'], [], 'spec'),
+            ('df5p6', ['--jinja'] + DF5, [], 'spec'),
+        ):
+            restore_gpu(); cool(); perflevel('high')
+            tag = f'ALLRPLD2_{name}_' + time.strftime('%H%M')
+            q9('ALLRPLD2', tag, ncmoe=26, ub=1024, extra=['-ctv', 'q4_0'] + extra, env=TIM,
+               reqs=reqs, prep=(spec_prep(tag) if prep == 'spec' else tele(tag)))
+    finally:
+        restore_gpu()
+def stage_ALLHCG9():
+    """#1 follow-up: HC_POST gate-first fusion (q4r env) on the Dec-08 best config (replay+async on), off/on/on/off"""
+    R = RD + [('2k', P('p2k'), 64, 1)]
+    try:
+        for i, name in enumerate(('off', 'on', 'on', 'off')):
+            restore_gpu(); cool(); perflevel('high')
+            e = {'GGML_VK_HC_POST_GATE_FIRST': '1'} if name == 'on' else {'GGML_VK_HC_POST_GATE_FIRST': None}
+            q9('ALLHCG9', f'ALLHCG9_{name}_{i}_' + time.strftime('%H%M'), env=e, reqs=R, prep=tele(f'ALLHCG9_{name}'))
+    finally:
+        restore_gpu()
+def stage_ALLCACHE2():
+    """#9 persistence: warm the slot cache, save it via the slots API, restart the server (new session), load it back, re-request"""
+    SLOTDIR = '/tmp/opencode/slots'; os.makedirs(SLOTDIR, exist_ok=True)
+    prompt = open(P('p8k')).read()
+    def req(port, lab):
+        b = json.dumps({'prompt': prompt, 'n_predict': 16, 'temperature': 0, 'cache_prompt': True}).encode()
+        t0 = time.time()
+        d = json.load(urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{port}/completion', b, {'Content-Type': 'application/json'}), timeout=900))
+        t = d['timings']
+        print(f'CACHE2 {lab} prompt_ms={t["prompt_ms"]:.0f} prompt_n={t["prompt_n"]} tg={t["predicted_per_second"]:.1f} wall={time.time()-t0:.1f}', flush=True)
+    def slot_api(port, action):
+        try:
+            body = json.dumps({'filename': 'cache.bin'}).encode()
+            r = urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{port}/slots/0?action={action}', body, {'Content-Type': 'application/json'}), timeout=300)
+            print(f'CACHE2 slot {action} ->', r.read()[:200], flush=True)
+        except Exception as ex:
+            print(f'CACHE2 slot {action} ERR', ex, flush=True)
+    def prep_save(port):
+        req(port, 'save-session cold'); slot_api(port, 'save')
+    def prep_load(port):
+        slot_api(port, 'restore'); req(port, 'load-session warm')
+    EX = ['-ctv', 'q4_0', '-C', 'FF', '--cpu-strict', '1', '--cache-reuse', '256', '--slot-save-path', SLOTDIR]
+    try:
+        restore_gpu(); cool(); perflevel('high')
+        q9('ALLCACHE2', 'ALLCACHE2_save_' + time.strftime('%H%M'), extra=EX, reqs=[], prep=prep_save)
+        restore_gpu(); cool(); perflevel('high')
+        q9('ALLCACHE2', 'ALLCACHE2_load_' + time.strftime('%H%M'), extra=EX, reqs=[], prep=prep_load)
+    finally:
+        restore_gpu()
 if __name__ == '__main__':
     globals()['stage_' + sys.argv[1]]()

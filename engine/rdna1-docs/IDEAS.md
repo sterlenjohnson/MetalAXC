@@ -33,3 +33,15 @@ GPU->CPU split inputs read one blocking round trip each (13 ms "input copies" in
 | UD-Q2_K_XL model | CPU experts still IQ3 types | 15-20% slower | same ppl |
 
 True CPU/GPU overlap within a layer is limited to the shared expert (~0.6 ms/token): attention -> router -> CPU experts -> next layer is a strict chain.
+
+## Results 2026-12-08 evening - the nine-item round (campaign IMPROVEMENTS.md section 12)
+
+Histogram on the best config (`ALLPROF`): 1,522 dispatches/token, GPU 18.31 ms/token under the logger. Dense GEMVs at
+62-88% of HBM peak (lm_head 345 GB/s, GDN q5_K in-proj 263 GB/s); GPU trellis expert mat-vec-ids at 45-96 GB/s are
+lookup-bound, 8% of GPU time - idea 10 (128B repack) fenced by that arithmetic. Idea 1 (more fusion): epilogue chains
+are saturated; `GGML_VK_HC_POST_GATE_FIRST` with replay on measured a wash (RD decode 30.2 off vs 29.7 on). Idea 3
+(replay padding for drafters) unnecessary: steady recording 0.043 ms/graph plain, ~0.054 MTP-2, ~0.050 DFlash2, all
+replayed. New fences found: ub>=1024 at depth dies by amdgpu ring timeout on kernel 7.3.4 (64k prompt: ub2048 at 26%,
+ub1024 at 88%, replay-off also dies; ub256 finishes at 134 tok/s prefill) and the power cap range is still pinned
+min=max=50 W despite t2smc (fans work, cap does not). Adopted from the round: ub256 for >32k prompts, and
+slot-cache persistence (`--slot-save-path`, save/restore ~0.1 s, 17.7 s -> 0.55 s TTFT on an 8k prefix).
