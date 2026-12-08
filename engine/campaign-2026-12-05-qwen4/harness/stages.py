@@ -1205,10 +1205,10 @@ def stage_BUILDR():
         r = subprocess.run(c, capture_output=True, text=True)
         print('BUILDR', c[1], 'rc', r.returncode, (r.stdout + r.stderr)[-1500:] if r.returncode else '', flush=True)
         if r.returncode: return
-def vkprof(stage, tag, eng='ups2', env=None, ub=2048):
-    """one perf-logger run: 2k prompt then 48 decoded tokens, n24 32k q4 KV; per-op times in the log"""
+def vkprof(stage, tag, eng='ups2', env=None, ub=2048, q='iq2xs', n=24, extra=()):
+    """one perf-logger run: 2k prompt then 48 decoded tokens, 32k q4 KV; per-op times in the log"""
     e = dict(BEST_ENV, GGML_VK_PERF_LOGGER='1', GGML_VK_PERF_LOGGER_FREQUENCY='8', **(env or {}))
-    q4(stage, tag, eng=eng, q='iq2xs', ncmoe=24, ub=ub, ctx=32768, kv=BEST_K, cache=0, extra=['-ctv', BEST_V], env=e, reqs=[('2k', P('p2k'), 48, 1)])
+    q4(stage, tag, eng=eng, q=q, ncmoe=n, ub=ub, ctx=32768, kv=BEST_K, cache=0, extra=['-ctv', BEST_V] + list(extra), env=e, reqs=[('2k', P('p2k'), 48, 1)])
 RTUNE = {'base': {}, 'large_wg': {'GGML_VK_MMV_LARGE_WG': '1'}, 'wave64': {'GGML_VK_MMV_WAVE': '64'},
          'kq1': {'GGML_VK_MMV_RM_KQ': '1'}, 'kq4': {'GGML_VK_MMV_RM_KQ': '4'}, 'kq8': {'GGML_VK_MMV_RM_KQ': '8'},
          'iq2': {'GGML_VK_MMV_RM_IQ': '2'}, 'iq8': {'GGML_VK_MMV_RM_IQ': '8'},
@@ -1285,6 +1285,65 @@ def stage_TTH():
                 restore_gpu(); cool(); perflevel('high')
                 tag = f'TTH_{name}_r{rep}_' + time.strftime('%H%M')
                 best(tag, 'TTH', c=0, ub=2048, extra=TTH[name], reqs=R, prep=tele(tag))
+    finally:
+        restore_gpu()
+Q4['q2kxl'] = M + 'qwen4/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf'   # 12-08: experts IQ3_XXS gate/up + IQ3_S/IQ4_XS down; shard 2 = GSQ Q8_0 n-gram table (symlink)
+def stage_Q2K():
+    """UD-Q2_K_XL on the fans-on best config (q4s2, ub2048, 32k, adaptive q4 KV, pinned 8 threads): fit at n-cpu-moe 30 / 29 / 28
+    (VRAM, decode, 2k/8k prefill), then quality (ppl 3 corpora, code check) at n30"""
+    R = RD + [('2k', P('p2k'), 64, 1), ('8k', P('p8k'), 64, 1)]
+    PIN = ['-C', 'FF', '--cpu-strict', '1', '--no-host']   # --no-host: 9.7 GB of CPU experts exceed the 7.9 GB GTT pinned-host limit
+    try:
+        for n in (30, 29, 28):
+            restore_gpu(); cool(); perflevel('high')
+            tag = f'Q2K_n{n}_' + time.strftime('%H%M')
+            q4('Q2K', tag, eng='ups2', q='q2kxl', ncmoe=n, ub=2048, ctx=32768, kv=BEST_K, cache=0, extra=['-ctv', BEST_V] + PIN, env=BEST_ENV, reqs=R, prep=tele(tag))
+    finally:
+        restore_gpu()
+    ppl3('Q2KQ', 'Q2KQ_n30', 'ups2', 30, q='q2kxl', chunks=8, env=EDGE, extra=['-c', '2048', '-b', '2048', '-ctk', 'q4_0', '-ctv', 'q4_0', '--no-host'])
+    codecheck('Q2KC_n30', 'ups2', 30, q='q2kxl', kv='q4_0', extra=['-ctv', 'q4_0', '--no-host'], env=EDGE)
+def stage_PROF3():
+    """per-op decode profile of UD-Q2_K_XL on q4r (n-cpu-moe from argv, default 30)"""
+    n = int(sys.argv[2]) if len(sys.argv) > 2 else 30
+    try:
+        restore_gpu(); cool(); perflevel('high'); vkprof('PROF3', f'PROF3_q2kxl_n{n}_' + time.strftime('%H%M'), eng='q4r', q='q2kxl', n=n, extra=['--no-host'])
+    finally:
+        restore_gpu()
+FSUB = {'base': {}, 'fs16': {'GGML_VK_FIRST_SUBMIT_NODES': '16'}, 'fs48': {'GGML_VK_FIRST_SUBMIT_NODES': '48'}}
+def stage_FSUB():
+    """early first submit per Vulkan split (q4r GGML_VK_FIRST_SUBMIT_NODES): GPU starts while the rest of the split is recorded.
+    UD-Q2_K_XL, pinned 8 threads, n-cpu-moe from argv (default 30), 2 rounds in mirrored order"""
+    n = int(sys.argv[2]) if len(sys.argv) > 2 else 30
+    R = RD + [('2k', P('p2k'), 64, 1), ('8k', P('p8k'), 64, 1)]
+    names = list(FSUB)
+    try:
+        for rep in (1, 2):
+            for name in (names if rep == 1 else names[::-1]):
+                restore_gpu(); cool(); perflevel('high')
+                tag = f'FSUB_{name}_r{rep}_' + time.strftime('%H%M')
+                q4('FSUB', tag, eng='q4r', q='q2kxl', ncmoe=n, ub=2048, ctx=32768, kv=BEST_K, cache=0,
+                   extra=['-ctv', BEST_V, '-C', 'FF', '--cpu-strict', '1', '--no-host'], env=dict(BEST_ENV, **FSUB[name]), reqs=R, prep=tele(tag))
+    finally:
+        restore_gpu()
+SMK = {'off': {}, 'on': {'GGML_VK_MMV_SMALLK': '1'}}
+def stage_SMK():
+    """q6_K small-k mat-vec row split (q4r GGML_VK_MMV_SMALLK, hc up m=8192 k=256): per-kernel profile off/on, ppl 3 corpora + code check,
+    then end-to-end decode/prefill off/on/on/off, IQ2_XS best config with pinned threads"""
+    try:
+        for name in ('off', 'on'):
+            restore_gpu(); cool(); perflevel('high'); vkprof('SMK', f'SMKP_{name}_' + time.strftime('%H%M'), eng='q4r', env=SMK[name])
+    finally:
+        restore_gpu()
+    for name, env in SMK.items():
+        ppl3('SMKQ', f'SMKQ_{name}', 'q4r', 24, chunks=8, env=dict(EDGE, **env), extra=['-c', '2048', '-b', '2048', '-ctk', 'q4_0', '-ctv', 'q4_0'])
+        codecheck(f'SMKC_{name}', 'q4r', 24, kv='q4_0', extra=['-ctv', 'q4_0'], env=dict(EDGE, **env))
+    R = RD + [('2k', P('p2k'), 64, 1), ('8k', P('p8k'), 64, 1)]
+    try:
+        for i, name in enumerate(('off', 'on', 'on', 'off')):
+            restore_gpu(); cool(); perflevel('high')
+            tag = f'SMK_{name}_{i}_' + time.strftime('%H%M')
+            q4('SMK', tag, eng='q4r', q='iq2xs', ncmoe=24, ub=2048, ctx=32768, kv=BEST_K, cache=0,
+               extra=['-ctv', BEST_V, '-C', 'FF', '--cpu-strict', '1'], env=dict(BEST_ENV, **SMK[name]), reqs=R, prep=tele(tag))
     finally:
         restore_gpu()
 if __name__ == '__main__':
