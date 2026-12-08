@@ -1059,11 +1059,11 @@ def cool(target=62, maxwait=900):
     """rest until the GPU junction is at or below target C (max maxwait s), so every run starts from the same temperature"""
     t0 = time.time()
     while time.time() - t0 < maxwait:
-        j = int(open(DEV + '/hwmon/hwmon5/temp2_input').read()) // 1000
+        j = int(open(H + '/temp2_input').read()) // 1000
         if j <= target: break
         time.sleep(10)
     time.sleep(30)
-    print('cooled to', int(open(DEV + '/hwmon/hwmon5/temp2_input').read()) // 1000, 'C after', round(time.time() - t0), 's', flush=True)
+    print('cooled to', int(open(H + '/temp2_input').read()) // 1000, 'C after', round(time.time() - t0), 's', flush=True)
 def stage_GSQ3():
     """GSQ2 again with a temperature-based rest (junction <= 62 C) instead of a fixed 2 minutes: n24 and n23 for both, 2 rounds"""
     runs = [('iq2xs_n24', 'iq2xs', 24), ('gsq2s_n24', 'gsq2s', 24), ('gsq2s_n23', 'gsq2s', 23), ('iq2xs_n23', 'iq2xs', 23)]
@@ -1129,6 +1129,42 @@ def stage_FANS2():
         restore_gpu(); cool(); perflevel('high'); tag = 'FANS_q4_high_3_' + time.strftime('%H%M'); best(tag, 'FANS', c=0, ub=2048, prep=tele(tag))
         restore_gpu(); cool(); perflevel('high'); tag = 'FANS_ink_high_4_' + time.strftime('%H%M')
         q4('FANS', tag, eng='ups2', q='ink', ncmoe=0, ub=1024, ctx=32768, kv=BEST_K, extra=['-ctv', BEST_V] + OT, env=BEST_ENV, reqs=R, prep=tele(tag))
+    finally:
+        restore_gpu()
+Q4['bon25'] = M + 'bonsai25/Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf'   # Prism ML Ternary Bonsai 2.5 27B, Q2_0 (stock llama.cpp), MTP head included
+def bon_smoke(tag):
+    def prep(port):
+        body = json.dumps({'messages': [{'role': 'system', 'content': 'You are a helpful assistant'},
+                                        {'role': 'user', 'content': 'Write a Python function that returns the n-th Fibonacci number, then say in one sentence what it does.'}],
+                           'max_tokens': 700, 'temperature': 0, 'chat_template_kwargs': {'reasoning_effort': 'medium'}}).encode()
+        try:
+            d = json.load(urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{port}/v1/chat/completions', body, {'Content-Type': 'application/json'}), timeout=900))
+            m = d['choices'][0]['message']; t = d.get('timings', {})
+            print('SMOKE', tag, 'reasoning', len(m.get('reasoning_content') or ''), 'chars; answer:', (m.get('content') or '')[:600].replace(chr(10), ' | '), 'tg', t.get('predicted_per_second'), flush=True)
+        except Exception as e:
+            print('SMOKE', tag, 'ERR', e, flush=True)
+    return prep
+def stage_BON():
+    """Ternary Bonsai 2.5 27B Q2_0 (dense, qwen35 hybrid attention, Hadamard-rotated ternary) on q4s2 Vulkan, all 65 layers on GPU.
+    Fit at 16k ctx, q4 KV, ub 512; chat smoke (reasoning medium); speed RD + 2k + 8k; fans on, governor 85/78, cool-down rest."""
+    R = RD + [('2k', P('p2k'), 64, 1), ('8k', P('p8k'), 64, 1)]
+    try:
+        for i, (ub, ctx) in enumerate(((512, 16384), (512, 16384))):
+            restore_gpu(); cool(); perflevel('high')
+            tag = f'BON_q2_ub{ub}_c{ctx // 1024}k_{i}_' + time.strftime('%H%M')
+            q4('BON', tag, eng='ups2', q='bon25', ncmoe=0, ub=ub, ctx=ctx, kv='q4_0', reqs=R, prep=bon_smoke(tag) if i == 0 else tele(tag))
+    finally:
+        restore_gpu()
+def stage_BONM():
+    """Bonsai 2.5 27B: built-in MTP draft head (draft-mtp n 2 / 3) vs none on the chat prompts (thinking off, 256 tokens), 8k ctx, q4 KV,
+    fans on, governor 85/78, cool-down rest before each, 2 rounds"""
+    cfgs = ['none', 'mtp2', 'mtp3']
+    try:
+        for rep in (1, 2):
+            for name in (cfgs if rep == 1 else cfgs[::-1]):
+                restore_gpu(); cool(); perflevel('high')
+                tag = f'BONM_{name}_r{rep}_' + time.strftime('%H%M')
+                q4('BONM', tag, eng='ups2', q='bon25', ncmoe=0, ub=512, ctx=8192, kv='q4_0', extra=['--jinja'] + SPEC_CFG[name], reqs=[], prep=spec_prep(tag))
     finally:
         restore_gpu()
 if __name__ == '__main__':
