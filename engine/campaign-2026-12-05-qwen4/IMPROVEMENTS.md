@@ -365,3 +365,38 @@ and graftable into downloaded files (`MTP/graft_mtp.py`, sha-verified in-place p
   the current main revision - the shard was re-downloaded on Dec 08, after the Dec 07 update, so the built-in head
   measured all along in sections 10-12 *is* the updated head (built-in summary acceptance 124/180 = 0.69 at n-max 2
   matches Unsloth's updated column). Nothing to patch, nothing to adopt - the gain is already in the baseline.
+
+## 14. Follow-up (2026-12-08 late): depth isolation, imatrix v3, cap diagnosis, app persistence
+
+1. **Depth recipe refined (`ALLDEPTH`): the EDGE q8 KV layers are the ring-timeout trigger.** 64k prompt at ctx 131072
+   with `LLAMA_KV_EDGE` off and ub2048 *finishes* (233.4 prefill), where EDGE-on died at ub2048 and ub1024 and
+   replay-off also died. And ub256 with EDGE on completes a 124k prompt (123.9 prefill / 17.9 decode). Recipes on
+   kernel 7.3.4: prompts to ~64k use ub2048 with EDGE off; past that use ub256. (The EDGE-off decode at 64k depth
+   reads 10.35 tok/s - attention over 62k cached tokens plus governor pauses inside the decode window.)
+2. **Imatrix-weighted Q2_K CPU experts (v3): gate passes, decode +10-12%.** Two attempts: (a) full-file
+   `llama-quantize` with Unsloth's imatrix failed catastrophically (+129% PPL) because stock IQ2_XS rules requantize
+   434 tensors UD keeps at Q8_0/Q6_K down to IQ2_XS - not a viable path for UD mixed files. (b) The clean splice
+   with a weighted quantizer: `quantize_row_q2_K_impl` copied verbatim from ggml-quants.c, fed per-expert imatrix
+   weights (`in_sum2/counts` from `imatrix_unsloth.gguf`), everything except blk0-23 experts byte-identical
+   (`harness/mixed_gguf3.py`, `harness/iq2_to_q2kw2.c`). Quality vs original (same session): prose 5.7570 vs 5.6763
+   (+1.42%), docs 3.3168 vs 3.2843 (+0.99%), code 1.5573 vs 1.5436 (+0.89%), code check 6/6 - **passes**.
+   Speed (`ALLQ2KV3`, mirrored): decode +10-12% (RD prompts 32.7-35.7 vs 29.4-31.3; 8k 32.3-33.0 vs 28.7-29.4),
+   prefill -7-10%. **Adopted for decode-heavy use**: `~/models/qwen4q2k3/Qwen4-35B-A3B-MIX3-Q2KCPU-00001-of-00002.gguf`
+   (shard 2 = UD's own). Two splice bugs found en route, both now in the scripts: parallel temp files must not live
+   on the 7.8 GB tmpfs, and IQ2_S blocks are 82 bytes (IQ2_XS 74), not 84/66 as first assumed. Also restored UD's
+   own IQ4_NL PLE shard 2 (the GSQ Q8_0 PLE it replaced measured neutral: 5.651 vs 5.676 prose) and deleted the
+   21 GB GSQ file.
+3. **Cap daemon diagnosis: boot-ordering skip, needs sudo.** `t2-zonepower` is enabled but its
+   `ConditionPathExists=/sys/module/t2smc` is evaluated before the module loads, so systemd skips it every boot
+   (journal confirms). Non-interactive start is polkit-denied and there is no passwordless sudo here; LACT accepts
+   `set_power_cap` but the sysfs cap never leaves 50 W (SMC/driver pin). To run it:
+   `sudo systemctl start t2-zonepower`, and to make it stick remove the condition (drop-in:
+   `systemctl edit t2-zonepower` with an empty `ConditionPathExists=` line - `Restart=on-failure` already retries).
+   Note the drop-in also forces fixed `--dgpu-cap-w 40` mode, which will fight harness LACT writes (section 11's
+   two-writer caution); the SMC-following mode needs that flag dropped too.
+4. **app/rust-core slot persistence.** `start_server` now passes `-np 1` and `--slot-save-path <app-support>/slots`
+   (probed via `--help` first, so older llama-server builds without the flag still start);
+   `warm_up_default_system` restores the persisted slot 0 (`system-slot.bin`) when present and skips the warm-up
+   completion, otherwise warms up as before and saves. Compile status: `cargo check` cannot run here (crates.io
+   unreachable, no local registry cache); `rustc` parse shows zero syntax errors (resolution-only). Needs one
+   `cargo build` on the Mac to confirm.

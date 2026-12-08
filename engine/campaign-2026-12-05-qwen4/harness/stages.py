@@ -1635,5 +1635,48 @@ def stage_ALLGRAFT():
                extra=['-ctv', 'q4_0', '--jinja', '--spec-type', 'draft-mtp', '--spec-draft-n-max', str(n)], reqs=[], prep=spec_prep(tag))
     finally:
         restore_gpu()
+def stage_ALLDEPTH():
+    """#1/#5 follow-up: (a) 64k prompt ub2048 with LLAMA_KV_EDGE OFF (isolate EDGE vs kernel ring timeout),
+    (b) 128k-class prompt (p124k) ub256 ctx131072 completion (the depth recipe at full depth)"""
+    try:
+        restore_gpu(); cool(); perflevel('high')
+        q9('ALLDEPTH', 'ALLDEPTH_noedge_ub2048_64k_' + time.strftime('%H%M'), ncmoe=24, ub=2048, ctx=131072,
+           env={'LLAMA_KV_EDGE': None}, reqs=[('64k', P('p64k'), 32, 1)], prep=tele('ALLDEPTH_noedge'))
+        restore_gpu(); cool(); perflevel('high')
+        q9('ALLDEPTH', 'ALLDEPTH_ub256_124k_' + time.strftime('%H%M'), ncmoe=24, ub=256, ctx=131072,
+           reqs=[('124k', P('p124k'), 32, 1)], prep=tele('ALLDEPTH_ub256_124k'))
+    finally:
+        restore_gpu()
+Q4['q2kv2'] = M + 'qwen4q2k2/Qwen4-35B-A3B-MIX2-Q2KCPU.gguf'   # imatrix-weighted requant, blk0-23 exps -> Q2_K (2026-12-08)
+def stage_ALLQ2KV2Q():
+    """#2 v2 quality gate: perplexity (3 corpora) + code check, imatrix mixed file vs original (UD shard2 PLE)"""
+    for name, (q, n) in {'mix2': ('q2kv2', 24), 'orig': ('iq2xs', 24)}.items():
+        ppl3('ALLQ2KV2Q', f'ALLQ2KV2Q_{name}', 'q4r', n, q=q, chunks=8, env=dict(EDGE), extra=['-c', '2048', '-b', '2048', '-ctk', 'q4_0', '-ctv', 'q4_0'])
+        codecheck(f'ALLQ2KV2C_{name}', 'q4r', n, q=q, kv='q4_0', extra=['-ctv', 'q4_0'], env=dict(EDGE))
+def stage_ALLQ2KV2():
+    """#2 v2 speed (only if the gate passes): imatrix mixed vs original, Dec-08 best config, mirrored 2 rounds"""
+    R = RD + [('2k', P('p2k'), 64, 1), ('8k', P('p8k'), 64, 1)]
+    try:
+        for rep in (1, 2):
+            for name, q in ((('mix2', 'q2kv2'), ('orig', 'iq2xs')) if rep == 1 else (('orig', 'iq2xs'), ('mix2', 'q2kv2'))):
+                restore_gpu(); cool(); perflevel('high')
+                q9('ALLQ2KV2', f'ALLQ2KV2_{name}_r{rep}_' + time.strftime('%H%M'), q=q, reqs=R, prep=tele(f'ALLQ2KV2_{name}'))
+    finally:
+        restore_gpu()
+Q4['q2kv3'] = M + 'qwen4q2k3/Qwen4-35B-A3B-MIX3-Q2KCPU-00001-of-00002.gguf'   # splice + imatrix-weighted Q2_K, blk0-23 exps only
+def stage_ALLQ2KV3Q():
+    """#2 v3 gate: imatrix-weighted splice file quality (orig comparators: ALLPLE today 5.6763/3.2843/1.5436, code 6/6)"""
+    ppl3('ALLQ2KV3Q', 'ALLQ2KV3Q_mix3', 'q4r', 24, q='q2kv3', chunks=8, env=dict(EDGE), extra=['-c', '2048', '-b', '2048', '-ctk', 'q4_0', '-ctv', 'q4_0'])
+    codecheck('ALLQ2KV3C_mix3', 'q4r', 24, q='q2kv3', kv='q4_0', extra=['-ctv', 'q4_0'], env=dict(EDGE))
+def stage_ALLQ2KV3():
+    """#2 v3 speed (only if gate passes): splice+imatrix mixed vs original, mirrored 2 rounds"""
+    R = RD + [('2k', P('p2k'), 64, 1), ('8k', P('p8k'), 64, 1)]
+    try:
+        for rep in (1, 2):
+            for name, q in ((('mix3', 'q2kv3'), ('orig', 'iq2xs')) if rep == 1 else (('orig', 'iq2xs'), ('mix3', 'q2kv3'))):
+                restore_gpu(); cool(); perflevel('high')
+                q9('ALLQ2KV3', f'ALLQ2KV3_{name}_r{rep}_' + time.strftime('%H%M'), q=q, reqs=R, prep=tele(f'ALLQ2KV3_{name}'))
+    finally:
+        restore_gpu()
 if __name__ == '__main__':
     globals()['stage_' + sys.argv[1]]()
