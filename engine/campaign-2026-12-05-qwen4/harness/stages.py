@@ -1401,5 +1401,16 @@ def stage_AGETQ():
     e = dict(EDGE, GGML_VK_GRAPH_REPLAY='1', GGML_SCHED_ASYNC_GET='1', GGML_VK_MMV_SMALLK='1')
     ppl3('AGETQ', 'AGETQ_on', 'q4r', 24, chunks=8, env=e, extra=['-c', '2048', '-b', '2048', '-ctk', 'q4_0', '-ctv', 'q4_0'])
     codecheck('AGETC_on', 'q4r', 24, kv='q4_0', extra=['-ctv', 'q4_0'], env=e)
+def stage_AGETS():
+    """async device->host split inputs with the suffix + MTP 2 drafters (n26 ub1024, chat prompts x2), replay on, async off/on/on/off"""
+    try:
+        for i, name in enumerate(('off', 'on', 'on', 'off')):
+            restore_gpu(); cool(); perflevel('high')
+            tag = f'AGETS_{name}_{i}_' + time.strftime('%H%M')
+            q4('AGETS', tag, eng='q4r', q='iq2xs', ncmoe=26, ub=1024, ctx=32768, kv=BEST_K, cache=0,
+               extra=['-ctv', BEST_V, '--jinja', '-C', 'FF', '--cpu-strict', '1'] + SPEC_CFG['suffix+mtp2'],
+               env=dict(BEST_ENV, GGML_VK_MMV_SMALLK='1', **RPL['on'], **AGET[name]), reqs=[], prep=spec_prep(tag))
+    finally:
+        restore_gpu()
 if __name__ == '__main__':
     globals()['stage_' + sys.argv[1]]()
