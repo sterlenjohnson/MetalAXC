@@ -18,3 +18,18 @@ busy samples, mclk 770, 40-42 W of 50, so the hardware is not throttling.
 | 10 | 128-byte lines vs IQ2_XS 74-byte blocks | Blocks straddle cache lines; a 128-byte-aligned repack of the GPU expert/attention weights. Big change, only if 2-3 show the mat-vecs are latency-bound | microbench first | large |
 
 Order: RENV (4-6, no code, queued) -> wave32 + rows sweep (2-3, env-gated patch in a new worktree) -> fusion (1).
+
+## Results 2026-12-08 (q4r branch `q4-rdna1-tune`, all env-gated, default off)
+
+Decode token anatomy (IQ2_XS, n24, pinned 8 threads): Vulkan recording 5.5-6.0 ms/token over 25 split graphs (fusion matching ~1.4, record+submit ~4.5);
+GPU->CPU split inputs read one blocking round trip each (13 ms "input copies" incl. GPU execution).
+
+| option | effect | decode chat / 2k-8k | quality |
+|---|---|---|---|
+| `GGML_VK_GRAPH_REPLAY=1` | Vulkan host time 5.8 -> 1.3 ms/token | 26.6 -> 28.8 / 26.2 -> 28.1 (+8%); drafters +3-5% | bit-exact (greedy identical, ppl identical, code 6/6) |
+| `GGML_SCHED_ASYNC_GET=1` (with replay) | input wait 13.2 -> 11.3 ms/token | 28.7 -> 30.0 / 28.7 -> 30.0 (+4.5%) | bit-exact |
+| `GGML_VK_MMV_SMALLK=1` | q6_K hc up 23.5 -> 18.1 us | ~1% | bit-exact |
+| `GGML_VK_FIRST_SUBMIT_NODES` | none | within noise, prefill slightly lower | - |
+| UD-Q2_K_XL model | CPU experts still IQ3 types | 15-20% slower | same ppl |
+
+True CPU/GPU overlap within a layer is limited to the shared expert (~0.6 ms/token): attention -> router -> CPU experts -> next layer is a strict chain.

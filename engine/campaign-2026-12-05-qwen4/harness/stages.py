@@ -1346,5 +1346,60 @@ def stage_SMK():
                extra=['-ctv', BEST_V, '-C', 'FF', '--cpu-strict', '1'], env=dict(BEST_ENV, **SMK[name]), reqs=R, prep=tele(tag))
     finally:
         restore_gpu()
+def stage_RTIME():
+    """host time inside the Vulkan graph_compute (q4r GGML_VK_REC_TIMING) next to GGML_SCHED_TIMING, decode on the IQ2_XS best config"""
+    try:
+        restore_gpu(); cool(); perflevel('high')
+        tag = 'RTIME_q4r_n24_' + time.strftime('%H%M')
+        q4('RTIME', tag, eng='q4r', q='iq2xs', ncmoe=24, ub=2048, ctx=32768, kv=BEST_K, cache=0, extra=['-ctv', BEST_V, '-C', 'FF', '--cpu-strict', '1'],
+           env=dict(BEST_ENV, GGML_SCHED_TIMING='64', GGML_VK_REC_TIMING='64', GGML_VK_MMV_SMALLK='1'), reqs=RD, prep=tele(tag))
+    finally:
+        restore_gpu()
+RPL = {'off': {}, 'on': {'GGML_VK_GRAPH_REPLAY': '1', 'GGML_VK_GRAPH_REPLAY_STATS': '1'}}
+def stage_RPL():
+    """Vulkan command-buffer replay for unchanged split graphs (q4r GGML_VK_GRAPH_REPLAY), off/on/on/off, IQ2_XS best config + pinned + SMALLK,
+    with GGML_SCHED_TIMING / GGML_VK_REC_TIMING in the logs"""
+    R = RD + [('2k', P('p2k'), 64, 1), ('8k', P('p8k'), 64, 1)]
+    try:
+        for i, name in enumerate(('off', 'on', 'on', 'off')):
+            restore_gpu(); cool(); perflevel('high')
+            tag = f'RPL_{name}_{i}_' + time.strftime('%H%M')
+            q4('RPL', tag, eng='q4r', q='iq2xs', ncmoe=24, ub=2048, ctx=32768, kv=BEST_K, cache=0, extra=['-ctv', BEST_V, '-C', 'FF', '--cpu-strict', '1'],
+               env=dict(BEST_ENV, GGML_VK_MMV_SMALLK='1', GGML_SCHED_TIMING='128', GGML_VK_REC_TIMING='512', **RPL[name]), reqs=R, prep=tele(tag))
+    finally:
+        restore_gpu()
+def stage_RPLS():
+    """graph replay with the suffix + MTP 2 drafters (n26 ub1024, chat prompts x2), off/on/on/off, q4r + pinned + SMALLK"""
+    try:
+        for i, name in enumerate(('off', 'on', 'on', 'off')):
+            restore_gpu(); cool(); perflevel('high')
+            tag = f'RPLS_{name}_{i}_' + time.strftime('%H%M')
+            q4('RPLS', tag, eng='q4r', q='iq2xs', ncmoe=26, ub=1024, ctx=32768, kv=BEST_K, cache=0,
+               extra=['-ctv', BEST_V, '--jinja', '-C', 'FF', '--cpu-strict', '1'] + SPEC_CFG['suffix+mtp2'],
+               env=dict(BEST_ENV, GGML_VK_MMV_SMALLK='1', **RPL[name]), reqs=[], prep=spec_prep(tag))
+    finally:
+        restore_gpu()
+def stage_RPLQ():
+    """quality with graph replay on (it should be bit-exact): ppl 3 corpora + code check"""
+    e = dict(EDGE, GGML_VK_GRAPH_REPLAY='1', GGML_VK_MMV_SMALLK='1')
+    ppl3('RPLQ', 'RPLQ_on', 'q4r', 24, chunks=8, env=e, extra=['-c', '2048', '-b', '2048', '-ctk', 'q4_0', '-ctv', 'q4_0'])
+    codecheck('RPLC_on', 'q4r', 24, kv='q4_0', extra=['-ctv', 'q4_0'], env=e)
+AGET = {'off': {}, 'on': {'GGML_SCHED_ASYNC_GET': '1'}}
+def stage_AGET():
+    """scheduler async device->host input reads (q4r GGML_SCHED_ASYNC_GET), off/on/on/off, replay on, IQ2_XS best config + pinned + SMALLK, timers in logs"""
+    R = RD + [('2k', P('p2k'), 64, 1), ('8k', P('p8k'), 64, 1)]
+    try:
+        for i, name in enumerate(('off', 'on', 'on', 'off')):
+            restore_gpu(); cool(); perflevel('high')
+            tag = f'AGET_{name}_{i}_' + time.strftime('%H%M')
+            q4('AGET', tag, eng='q4r', q='iq2xs', ncmoe=24, ub=2048, ctx=32768, kv=BEST_K, cache=0, extra=['-ctv', BEST_V, '-C', 'FF', '--cpu-strict', '1'],
+               env=dict(BEST_ENV, GGML_VK_MMV_SMALLK='1', GGML_SCHED_TIMING='128', **RPL['on'], **AGET[name]), reqs=R, prep=tele(tag))
+    finally:
+        restore_gpu()
+def stage_AGETQ():
+    """quality with replay + async input reads + SMALLK on: ppl 3 corpora + code check"""
+    e = dict(EDGE, GGML_VK_GRAPH_REPLAY='1', GGML_SCHED_ASYNC_GET='1', GGML_VK_MMV_SMALLK='1')
+    ppl3('AGETQ', 'AGETQ_on', 'q4r', 24, chunks=8, env=e, extra=['-c', '2048', '-b', '2048', '-ctk', 'q4_0', '-ctv', 'q4_0'])
+    codecheck('AGETC_on', 'q4r', 24, kv='q4_0', extra=['-ctv', 'q4_0'], env=e)
 if __name__ == '__main__':
     globals()['stage_' + sys.argv[1]]()
