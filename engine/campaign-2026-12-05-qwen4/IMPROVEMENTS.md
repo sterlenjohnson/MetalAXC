@@ -349,3 +349,19 @@ ALLUB64B/ALLRPLD2/ALLHCG9/ALLCACHE2` in `harness/stages.py`; rows in `harness/re
 **Net of the round:** adopted - the ub256 depth recipe (5) and the cache config (9), both launch-time only. Measured
 and not adopted: the Q2_K-CPU mixed file (2, quality gate), n23 (4), combo build (6, upstream fence). Closed by
 measurement: fusion headroom (1), replay padding (3), repack (7), cap ladder (8, driver fence).
+
+## 13. Follow-up (2026-12-08 evening): the Dec-07 updated MTP head
+
+Unsloth published an updated MTP head on Dec 07 (acceptance draft-2 0.49 -> 0.68, draft-3 0.16 -> 0.54, mean accepted
+length 2.51 -> 3.07 on their B200 table) both as separate GGUFs (`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`, downloaded here)
+and graftable into downloaded files (`MTP/graft_mtp.py`, sha-verified in-place patch of the blk.40 range).
+
+- **External Q8_0 head on q4r (`ALLNEWMTP`): no win.** Acceptance identical to the built-in head (edit 170/170,
+  summary 124/180 both) but decode 15-20% slower (edit 29.0/31.6 vs 33.8/38.8; summary 24.4-24.7 vs 30.1-30.8) -
+  the separate draft context costs more per draft step than it saves. At n-max 3 the same pattern (new3 prose
+  18.8-19.2 vs builtin3 23.1-23.9, acceptance 0.45 vs 0.47). Not used; the file stays at `~/models/qwen4/` (2.0 GB,
+  re-downloadable).
+- **Graft: already up to date.** `graft_mtp.py` ran against our UD-IQ2_XS shard 1 and reported it byte-identical to
+  the current main revision - the shard was re-downloaded on Dec 08, after the Dec 07 update, so the built-in head
+  measured all along in sections 10-12 *is* the updated head (built-in summary acceptance 124/180 = 0.69 at n-max 2
+  matches Unsloth's updated column). Nothing to patch, nothing to adopt - the gain is already in the baseline.

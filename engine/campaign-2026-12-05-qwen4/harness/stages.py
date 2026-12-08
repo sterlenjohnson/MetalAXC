@@ -1610,5 +1610,30 @@ def stage_ALLCACHE2():
         q9('ALLCACHE2', 'ALLCACHE2_load_' + time.strftime('%H%M'), extra=EX, reqs=[], prep=prep_load)
     finally:
         restore_gpu()
+NEWMTP = HOME + '/models/qwen4/mtp-Qwen4-35B-A3B-Q8_0.gguf'
+def stage_ALLNEWMTP():
+    """Dec-07 updated MTP head as external draft (-md mtp-Q8_0) vs built-in head, q4r then q4x arms via argv[2]=eng"""
+    eng = sys.argv[2] if len(sys.argv) > 2 else 'q4r'
+    CFGS = {'builtin2': ['--spec-type', 'draft-mtp', '--spec-draft-n-max', '2'],
+            'builtin3': ['--spec-type', 'draft-mtp', '--spec-draft-n-max', '3'],
+            'new2': ['--spec-type', 'draft-mtp', '--spec-draft-n-max', '2', '-md', NEWMTP, '-ngld', '99'],
+            'new3': ['--spec-type', 'draft-mtp', '--spec-draft-n-max', '3', '-md', NEWMTP, '-ngld', '99']}
+    try:
+        for name in ('builtin2', 'new2', 'new3', 'builtin3'):
+            restore_gpu(); cool(); perflevel('high')
+            tag = f'ALLNEWMTP_{eng}_{name}_' + time.strftime('%H%M')
+            q9('ALLNEWMTP', tag, eng=eng, ncmoe=26, ub=1024, extra=['-ctv', 'q4_0', '--jinja'] + CFGS[name], reqs=[], prep=spec_prep(tag))
+    finally:
+        restore_gpu()
+def stage_ALLGRAFT():
+    """post-graft built-in MTP (updated head in the UD-IQ2_XS shard): builtin n-max 2 and 3, q4r, chat prompts"""
+    try:
+        for name, n in (('b2', 2), ('b3', 3), ('b2r2', 2)):
+            restore_gpu(); cool(); perflevel('high')
+            tag = f'ALLGRAFT_{name}_' + time.strftime('%H%M')
+            q9('ALLGRAFT', tag, eng='q4r', ncmoe=26, ub=1024,
+               extra=['-ctv', 'q4_0', '--jinja', '--spec-type', 'draft-mtp', '--spec-draft-n-max', str(n)], reqs=[], prep=spec_prep(tag))
+    finally:
+        restore_gpu()
 if __name__ == '__main__':
     globals()['stage_' + sys.argv[1]]()
