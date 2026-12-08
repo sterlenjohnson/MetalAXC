@@ -1167,5 +1167,125 @@ def stage_BONM():
                 q4('BONM', tag, eng='ups2', q='bon25', ncmoe=0, ub=512, ctx=8192, kv='q4_0', extra=['--jinja'] + SPEC_CFG[name], reqs=[], prep=spec_prep(tag))
     finally:
         restore_gpu()
+def stage_FSPEC():
+    """drafters on the fans-on best config (kernel 7.3.4, macsmc fans full, perf high, governor 85/78, cool-down rest), chat prompts x2,
+    2 rounds in alternating order: none n24 ub2048 / MTP 2 n26 / MTP 2 with the MTP block's experts on CPU n24 / suffix + MTP 2 n26"""
+    cfgs = [('none', 24, 2048), ('mtp2', 26, 1024), ('mtp2ot', 24, 1024), ('suffix+mtp2', 26, 1024)]
+    try:
+        for rep in (1, 2):
+            for name, n, ub in (cfgs if rep == 1 else cfgs[::-1]):
+                restore_gpu(); cool(); perflevel('high')
+                tag = f'FSPEC_{name}_n{n}_r{rep}_' + time.strftime('%H%M')
+                best(tag, 'FSPEC', n=n, c=0, ub=ub, extra=['--jinja'] + SPEC_CFG[name], reqs=[], prep=spec_prep(tag))
+    finally:
+        restore_gpu()
+RENV = {'default': {}, 'force_mmvq': {'GGML_VK_FORCE_MMVQ': '1'}, 'no_mmvq': {'GGML_VK_DISABLE_MMVQ': '1'},
+        'no_intdot': {'GGML_VK_DISABLE_INTEGER_DOT_PRODUCT': '1'}, 'no_fusion': {'GGML_VK_DISABLE_FUSION': '1'},
+        'no_graphopt': {'GGML_VK_DISABLE_GRAPH_OPTIMIZE': '1'}}
+def stage_RENV():
+    """RDNA guide ideas, no-code A/B on the fans-on best config (n24 ub2048 32k q4 KV, perf high, no drafter, decode prompts only):
+    mat-vec path (MMVQ int-dot vs dequant), int-dot off, fusion off (how much fusion is worth), graph reorder off. 2 rounds alternating."""
+    names = list(sys.argv[2:] or RENV)
+    try:
+        for rep in (1, 2):
+            for name in (names if rep == 1 else names[::-1]):
+                restore_gpu(); cool(); perflevel('high')
+                tag = f'RENV_{name}_r{rep}_' + time.strftime('%H%M')
+                best(tag, 'RENV', c=0, ub=2048, env=RENV[name], reqs=RD, prep=tele(tag))
+    finally:
+        restore_gpu()
+BIN['q4r'] = HOME + '/llama.cpp-q4r/build/bin/'; ENV['q4r'] = VK   # q4-rdna1-tune: q4s2 + env-gated mat-vec tuning (GGML_VK_MMV_*)
+def stage_BUILDR():
+    """build ~/llama.cpp-q4r (same flags as q4s2), serialized in the GPU queue so compile heat does not skew a run"""
+    L = '/home/sterl/lin_work'
+    cfg = ['cmake', '-S', HOME + '/llama.cpp-q4r', '-B', HOME + '/llama.cpp-q4r/build', '-DCMAKE_BUILD_TYPE=Release', '-DGGML_VULKAN=ON', '-DGGML_CCACHE=ON',
+           '-DBUILD_SHARED_LIBS=ON', '-DLLAMA_BUILD_TESTS=ON', f'-DGGML_VULKAN_SHADERC_GLSLC={L}/sysroot/usr/bin/glslc', f'-DGGML_VULKAN_SHADERC_INCLUDE_DIR={L}/shaderc-dev/usr/include',
+           '-DGGML_VULKAN_SHADERC_LIBRARY=/usr/lib64/libshaderc_shared.so.1', f'-DVulkan_GLSLC_EXECUTABLE={L}/sysroot/usr/bin/glslc', f'-DVulkan_INCLUDE_DIR={L}/sysroot/usr/include', '-DVulkan_LIBRARY=/usr/lib64/libvulkan.so.1', f'-DSPIRV-Headers_DIR={L}/sysroot/usr/share/cmake/SPIRV-Headers']
+    for c in (cfg, ['cmake', '--build', HOME + '/llama.cpp-q4r/build', '-j8', '--target', 'llama-server', 'llama-perplexity', 'test-backend-ops']):
+        r = subprocess.run(c, capture_output=True, text=True)
+        print('BUILDR', c[1], 'rc', r.returncode, (r.stdout + r.stderr)[-1500:] if r.returncode else '', flush=True)
+        if r.returncode: return
+def vkprof(stage, tag, eng='ups2', env=None, ub=2048):
+    """one perf-logger run: 2k prompt then 48 decoded tokens, n24 32k q4 KV; per-op times in the log"""
+    e = dict(BEST_ENV, GGML_VK_PERF_LOGGER='1', GGML_VK_PERF_LOGGER_FREQUENCY='8', **(env or {}))
+    q4(stage, tag, eng=eng, q='iq2xs', ncmoe=24, ub=ub, ctx=32768, kv=BEST_K, cache=0, extra=['-ctv', BEST_V], env=e, reqs=[('2k', P('p2k'), 48, 1)])
+RTUNE = {'base': {}, 'large_wg': {'GGML_VK_MMV_LARGE_WG': '1'}, 'wave64': {'GGML_VK_MMV_WAVE': '64'},
+         'kq1': {'GGML_VK_MMV_RM_KQ': '1'}, 'kq4': {'GGML_VK_MMV_RM_KQ': '4'}, 'kq8': {'GGML_VK_MMV_RM_KQ': '8'},
+         'iq2': {'GGML_VK_MMV_RM_IQ': '2'}, 'iq8': {'GGML_VK_MMV_RM_IQ': '8'},
+         'std2': {'GGML_VK_MMV_RM_STDQ': '2'}, 'std4': {'GGML_VK_MMV_RM_STDQ': '4'},
+         'kqint2': {'GGML_VK_MMV_RM_KQ_INT': '2'}, 'stdint2': {'GGML_VK_MMV_RM_STDQ_INT': '2'}, 'stdint4': {'GGML_VK_MMV_RM_STDQ_INT': '4'},
+         'hcgate': {'GGML_VK_HC_POST_GATE_FIRST': '1'}, 'base2': {}}
+def stage_PROF2():
+    """per-op decode profile of the current best build (q4s2) - baseline for the fusion work"""
+    try:
+        restore_gpu(); cool(); perflevel('high'); vkprof('PROF2', 'PROF2_ups2_' + time.strftime('%H%M'))
+    finally:
+        restore_gpu()
+def stage_RTUNE():
+    """mat-vec tuning knobs on q4r, perf-logger runs (per-kernel times, not tok/s): wave size, large workgroups, rows per workgroup"""
+    names = list(sys.argv[2:] or RTUNE)
+    if not os.path.exists(BIN['q4r'] + 'llama-server'):
+        print('RTUNE: no q4r build, skipped', flush=True); return
+    try:
+        for name in names:
+            restore_gpu(); cool(); perflevel('high')
+            vkprof('RTUNE', f'RTUNE_{name}_' + time.strftime('%H%M'), eng='q4r', env=RTUNE[name])
+    finally:
+        restore_gpu()
+HCG = {'off': {}, 'on': {'GGML_VK_HC_POST_GATE_FIRST': '1'}}
+def stage_HCGQ():
+    """quality of GGML_VK_HC_POST_GATE_FIRST (sigmoid*2 computed inside the HC_POST shader): ppl 3 corpora + code check, off vs on, q4r"""
+    for name, env in HCG.items():
+        e = dict(EDGE, **env)
+        ppl3('HCGQ', f'HCGQ_{name}', 'q4r', 24, chunks=8, env=e, extra=['-c', '2048', '-b', '2048', '-ctk', 'q4_0', '-ctv', 'q4_0'])
+        codecheck(f'HCGC_{name}', 'q4r', 24, kv='q4_0', extra=['-ctv', 'q4_0'], env=e)
+def stage_HCG():
+    """end-to-end decode/prefill, HC_POST gate fusion off/on/on/off on q4r, fans-on best config, cool-down rest"""
+    R = RD + [('2k', P('p2k'), 64, 1), ('8k', P('p8k'), 64, 1)]
+    try:
+        for i, name in enumerate(('off', 'on', 'on', 'off')):
+            restore_gpu(); cool(); perflevel('high')
+            tag = f'HCG_{name}_{i}_' + time.strftime('%H%M')
+            q4('HCG', tag, eng='q4r', q='iq2xs', ncmoe=24, ub=2048, ctx=32768, kv=BEST_K, cache=0, extra=['-ctv', BEST_V],
+               env=dict(BEST_ENV, **HCG[name]), reqs=R, prep=tele(tag))
+    finally:
+        restore_gpu()
+def stage_STIME():
+    """where a decode token's wall time goes on the host: GGML_SCHED_TIMING (q4r patch) per graph = CPU expert splits vs Vulkan submit vs waits"""
+    try:
+        restore_gpu(); cool(); perflevel('high')
+        tag = 'STIME_q4r_n24_' + time.strftime('%H%M')
+        q4('STIME', tag, eng='q4r', q='iq2xs', ncmoe=24, ub=2048, ctx=32768, kv=BEST_K, cache=0, extra=['-ctv', BEST_V],
+           env=dict(BEST_ENV, GGML_SCHED_TIMING='16'), reqs=RD, prep=tele(tag))
+    finally:
+        restore_gpu()
+CPUX = {'base': [], 'poll0': ['--poll', '0'], 'poll100': ['--poll', '100'], 'pin8': ['-C', 'FF', '--cpu-strict', '1'],
+        'tb16': ['-tb', '16'], 'tb12': ['-tb', '12'], 'prio2': ['--prio', '2']}
+def stage_CPUX():
+    """CPU-side knobs for the 24 CPU expert layers (q4s2 best config + HC_POST off): polling, pinning to the 8 physical cores (CPUs 0-7,
+    siblings 8-15), batch threads for prefill, priority. Decode prompts + 2k + 8k, 2 rounds alternating, cool-down rest."""
+    names = list(sys.argv[2:] or CPUX)
+    R = RD + [('2k', P('p2k'), 64, 1), ('8k', P('p8k'), 64, 1)]
+    try:
+        for rep in (1, 2):
+            for name in (names if rep == 1 else names[::-1]):
+                restore_gpu(); cool(); perflevel('high')
+                tag = f'CPUX_{name}_r{rep}_' + time.strftime('%H%M')
+                best(tag, 'CPUX', c=0, ub=2048, extra=CPUX[name], reqs=R, prep=tele(tag))
+    finally:
+        restore_gpu()
+TTH = {'t8': [], 't12': ['-t', '12'], 't16': ['-t', '16'], 't8pin': ['-C', 'FF', '--cpu-strict', '1']}
+def stage_TTH():
+    """decode threads: IQ3_XXS down gains 13% from hyperthreads in the kernel bench (16.7 -> 18.9 GB/s); -t 12 / 16 vs 8 (+ pinned 8), 2 rounds"""
+    names = list(sys.argv[2:] or TTH)
+    R = RD + [('2k', P('p2k'), 64, 1), ('8k', P('p8k'), 64, 1)]
+    try:
+        for rep in (1, 2):
+            for name in (names if rep == 1 else names[::-1]):
+                restore_gpu(); cool(); perflevel('high')
+                tag = f'TTH_{name}_r{rep}_' + time.strftime('%H%M')
+                best(tag, 'TTH', c=0, ub=2048, extra=TTH[name], reqs=R, prep=tele(tag))
+    finally:
+        restore_gpu()
 if __name__ == '__main__':
     globals()['stage_' + sys.argv[1]]()
