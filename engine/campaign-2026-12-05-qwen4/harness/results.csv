@@ -2827,3 +2827,32 @@ ts,stage,tag,engine,model,ctx_alloc,label,rep,prompt_n,pp,tg,gen_n,wall_s,vram_m
 2026-12-08 17:23:09,ALLQ2KV3,ALLQ2KV3_mix3_r2_1723,q4r,Qwen4-35B-A3B-MIX3-Q2KCPU-00001-of-00002.gguf,32768,d2k_c,1,2059,318.0,33.39,256,14,7114,96,1,2,90,33,ALLQ2KV3_mix3_r2_1723,/home/sterl/llama.cpp-q4r/build/bin/llama-server -m /home/sterl/models/qwen4q2k3/Qwen4-35B-A3B-MIX3-Q2KCPU-00001-of-00002.gguf -ngl 99 -fa 1 -ctk q4_0 -ctv q4_0 -c 32768 -b 2048 -ub 2048 -t 8 --host 127.0.0.1 --port --n-cpu-moe 24 -np 1 --load-mode none -ctv q4_0 -C FF --cpu-strict 1
 2026-12-08 17:23:09,ALLQ2KV3,ALLQ2KV3_mix3_r2_1723,q4r,Qwen4-35B-A3B-MIX3-Q2KCPU-00001-of-00002.gguf,32768,2k,1,1973,236.7,33.36,64,10,7114,99,1,4,90,30,ALLQ2KV3_mix3_r2_1723,/home/sterl/llama.cpp-q4r/build/bin/llama-server -m /home/sterl/models/qwen4q2k3/Qwen4-35B-A3B-MIX3-Q2KCPU-00001-of-00002.gguf -ngl 99 -fa 1 -ctk q4_0 -ctv q4_0 -c 32768 -b 2048 -ub 2048 -t 8 --host 127.0.0.1 --port --n-cpu-moe 24 -np 1 --load-mode none -ctv q4_0 -C FF --cpu-strict 1
 2026-12-08 17:23:09,ALLQ2KV3,ALLQ2KV3_mix3_r2_1723,q4r,Qwen4-35B-A3B-MIX3-Q2KCPU-00001-of-00002.gguf,32768,8k,1,7513,276.8,32.34,64,29,7136,98,1,10,90,31,ALLQ2KV3_mix3_r2_1723,/home/sterl/llama.cpp-q4r/build/bin/llama-server -m /home/sterl/models/qwen4q2k3/Qwen4-35B-A3B-MIX3-Q2KCPU-00001-of-00002.gguf -ngl 99 -fa 1 -ctk q4_0 -ctv q4_0 -c 32768 -b 2048 -ub 2048 -t 8 --host 127.0.0.1 --port --n-cpu-moe 24 -np 1 --load-mode none -ctv q4_0 -C FF --cpu-strict 1
+2026-12-08 19:21:28,ALLBASE2,ALLBASE2_q4base_1921,q4base,Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf,32768,d2k_a,1,1517,393.4,29.15,256,13,7095,74,1,0,68,31,ALLBASE2_q4base_1921,/home/sterl/llama.cpp-q4base/build/bin/llama-server -m /home/sterl/models/qwen4/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf -ngl 99 -fa 1 -ctk q4_0 -ctv q4_0 -c 32768 -b 2048 -ub 2048 -t 8 --host 127.0.0.1 --port --n-cpu-moe 24 -np 1 --load-mode none -ctv q4_0 -C FF --cpu-strict 1
+2026-12-08 19:21:28,ALLBASE2,ALLBASE2_q4base_1921,q4base,Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf,32768,d2k_b,1,1752,453.7,31.15,256,12,7106,85,1,0,80,33,ALLBASE2_q4base_1921,/home/sterl/llama.cpp-q4base/build/bin/llama-server -m /home/sterl/models/qwen4/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf -ngl 99 -fa 1 -ctk q4_0 -ctv q4_0 -c 32768 -b 2048 -ub 2048 -t 8 --host 127.0.0.1 --port --n-cpu-moe 24 -np 1 --load-mode none -ctv q4_0 -C FF --cpu-strict 1
+2026-12-08 19:21:28,ALLBASE2,ALLBASE2_q4base_1921,q4base,Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf,32768,d2k_c,1,2059,397.9,30.18,256,14,7113,95,1,1,88,33,ALLBASE2_q4base_1921,/home/sterl/llama.cpp-q4base/build/bin/llama-server -m /home/sterl/models/qwen4/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf -ngl 99 -fa 1 -ctk q4_0 -ctv q4_0 -c 32768 -b 2048 -ub 2048 -t 8 --host 127.0.0.1 --port --n-cpu-moe 24 -np 1 --load-mode none -ctv q4_0 -C FF --cpu-strict 1
+2026-12-08 19:21:28,ALLBASE2,ALLBASE2_q4base_1921,q4base,Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf,32768,2k,1,1973,300.5,30.04,64,9,7113,97,1,3,89,28,ALLBASE2_q4base_1921,/home/sterl/llama.cpp-q4base/build/bin/llama-server -m /home/sterl/models/qwen4/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf -ngl 99 -fa 1 -ctk q4_0 -ctv q4_0 -c 32768 -b 2048 -ub 2048 -t 8 --host 127.0.0.1 --port --n-cpu-moe 24 -np 1 --load-mode none -ctv q4_0 -C FF --cpu-strict 1
+2026-12-08 19:21:28,ALLBASE2,ALLBASE2_q4base_1921,q4base,Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf,32768,8k,1,7513,329.6,29.29,64,25,7135,97,1,7,90,33,ALLBASE2_q4base_1921,/home/sterl/llama.cpp-q4base/build/bin/llama-server -m /home/sterl/models/qwen4/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf -ngl 99 -fa 1 -ctk q4_0 -ctv q4_0 -c 32768 -b 2048 -ub 2048 -t 8 --host 127.0.0.1 --port --n-cpu-moe 24 -np 1 --load-mode none -ctv q4_0 -C FF --cpu-strict 1
+2026-12-08 19:24:12,SPEC,ALLCOMBO2_mtp2_1923,upf,,,edit,1,846,225.1,34.49,256,11,,,1,,,,draft 170 accepted 170,
+2026-12-08 19:24:18,SPEC,ALLCOMBO2_mtp2_1923,upf,,,edit,2,4,23.4,38.71,256,7,,,1,,,,draft 170 accepted 170,
+2026-12-08 19:24:30,SPEC,ALLCOMBO2_mtp2_1923,upf,,,summary,1,1343,289.4,30.07,224,12,,,1,,,,draft 190 accepted 128,
+2026-12-08 19:24:38,SPEC,ALLCOMBO2_mtp2_1923,upf,,,summary,2,4,24.3,30.78,224,7,,,1,,,,draft 190 accepted 128,
+2026-12-08 19:24:49,SPEC,ALLCOMBO2_mtp2_1923,upf,,,prose,1,33,40.9,25.35,256,11,,,1,,,,draft 240 accepted 134,
+2026-12-08 19:24:59,SPEC,ALLCOMBO2_mtp2_1923,upf,,,prose,2,4,20.7,26.09,256,10,,,1,,,,draft 240 accepted 134,
+2026-12-08 19:26:34,SPEC,ALLCOMBO2_df5p6_1926,upf,,,edit,1,846,229.8,23.26,256,15,,,1,,,,draft 229 accepted 163,
+2026-12-08 19:26:43,SPEC,ALLCOMBO2_df5p6_1926,upf,,,edit,2,4,25.0,29.41,256,9,,,1,,,,draft 229 accepted 163,
+2026-12-08 19:26:59,SPEC,ALLCOMBO2_df5p6_1926,upf,,,summary,1,1343,289.5,21.93,244,16,,,1,,,,draft 193 accepted 107,
+2026-12-08 19:27:10,SPEC,ALLCOMBO2_df5p6_1926,upf,,,summary,2,4,23.0,22.39,244,11,,,1,,,,draft 193 accepted 107,
+2026-12-08 19:27:21,SPEC,ALLCOMBO2_df5p6_1926,upf,,,prose,1,33,38.5,20.64,222,12,,,1,,,,draft 130 accepted 78,
+2026-12-08 19:27:33,SPEC,ALLCOMBO2_df5p6_1926,upf,,,prose,2,4,24.6,20.18,222,11,,,1,,,,draft 130 accepted 78,
+2026-12-08 19:29:06,SPEC,ALLCOMBO2_combo3_1928,upf,,,edit,1,846,184.7,32.35,256,12,,,1,,,,draft 191 accepted 191,
+2026-12-08 19:29:13,SPEC,ALLCOMBO2_combo3_1928,upf,,,edit,2,4,24.9,37.89,256,7,,,1,,,,draft 191 accepted 191,
+2026-12-08 19:29:28,SPEC,ALLCOMBO2_combo3_1928,upf,,,summary,1,1343,244.1,22.9,213,15,,,1,,,,draft 156 accepted 123,
+2026-12-08 19:29:36,SPEC,ALLCOMBO2_combo3_1928,upf,,,summary,2,4,25.1,27.13,213,8,,,1,,,,draft 156 accepted 123,
+2026-12-08 19:29:48,SPEC,ALLCOMBO2_combo3_1928,upf,,,prose,1,33,38.6,22.46,256,12,,,1,,,,draft 203 accepted 127,
+2026-12-08 19:29:59,SPEC,ALLCOMBO2_combo3_1928,upf,,,prose,2,4,24.7,22.73,256,11,,,1,,,,draft 203 accepted 127,
+2026-12-08 19:31:34,SPEC,ALLCOMBO2_combo5_1931,upf,,,edit,1,846,185.6,28.35,256,14,,,1,,,,draft 213 accepted 211,
+2026-12-08 19:31:40,SPEC,ALLCOMBO2_combo5_1931,upf,,,edit,2,4,21.5,39.67,256,7,,,1,,,,draft 213 accepted 211,
+2026-12-08 19:31:56,SPEC,ALLCOMBO2_combo5_1931,upf,,,summary,1,1343,245.7,21.59,222,16,,,1,,,,draft 201 accepted 139,
+2026-12-08 19:32:05,SPEC,ALLCOMBO2_combo5_1931,upf,,,summary,2,4,24.0,25.4,222,9,,,1,,,,draft 201 accepted 139,
+2026-12-08 19:32:18,SPEC,ALLCOMBO2_combo5_1931,upf,,,prose,1,33,38.0,20.16,249,13,,,1,,,,draft 222 accepted 122,
+2026-12-08 19:32:31,SPEC,ALLCOMBO2_combo5_1931,upf,,,prose,2,4,21.5,20.16,249,13,,,1,,,,draft 222 accepted 122,

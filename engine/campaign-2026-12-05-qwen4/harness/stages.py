@@ -1678,5 +1678,27 @@ def stage_ALLQ2KV3():
                 q9('ALLQ2KV3', f'ALLQ2KV3_{name}_r{rep}_' + time.strftime('%H%M'), q=q, reqs=R, prep=tele(f'ALLQ2KV3_{name}'))
     finally:
         restore_gpu()
+BIN['q4base'] = HOME + '/llama.cpp-q4base/build/bin/'; ENV['q4base'] = VK   # rebased onto current master: PR33412 + suffix + our tuning/replay/KV_EDGE + PR27897 + combo fix
+def stage_ALLBASE2():
+    """rebased-tree sanity: plain decode/prefill on the Dec-08 best config (expect ~ALLBASE numbers)"""
+    R = RD + [('2k', P('p2k'), 64, 1), ('8k', P('p8k'), 64, 1)]
+    try:
+        restore_gpu(); cool(); perflevel('high')
+        q9('ALLBASE2', 'ALLBASE2_q4base_' + time.strftime('%H%M'), eng='q4base', reqs=R, prep=tele('ALLBASE2_q4base'))
+    finally:
+        restore_gpu()
+def stage_ALLCOMBO2():
+    """combo fix validation on q4base: mtp2 / df5p6 / combo3 / combo5 chat A/B (combo arms previously HTTP 500)"""
+    CFGS = {'mtp2': ['--spec-type', 'draft-mtp', '--spec-draft-n-max', '2'],
+            'df5p6': DF5,
+            'combo3': ['--spec-type', 'draft-mtp,draft-dflash2', '-md', HOME + '/models/qwen4/Qwen4-35B-A3B-DFlash2-Q8_0.gguf', '-ngld', '99', '--spec-draft-n-max', '3', '--spec-draft-p-min', '0.6'],
+            'combo5': ['--spec-type', 'draft-mtp,draft-dflash2', '-md', HOME + '/models/qwen4/Qwen4-35B-A3B-DFlash2-Q8_0.gguf', '-ngld', '99', '--spec-draft-n-max', '5', '--spec-draft-p-min', '0.6']}
+    try:
+        for name in ('mtp2', 'df5p6', 'combo3', 'combo5'):
+            restore_gpu(); cool(); perflevel('high')
+            tag = f'ALLCOMBO2_{name}_' + time.strftime('%H%M')
+            q9('ALLCOMBO2', tag, eng='q4base', ncmoe=26, ub=1024, extra=['-ctv', 'q4_0', '--jinja'] + CFGS[name], reqs=[], prep=spec_prep(tag))
+    finally:
+        restore_gpu()
 if __name__ == '__main__':
     globals()['stage_' + sys.argv[1]]()

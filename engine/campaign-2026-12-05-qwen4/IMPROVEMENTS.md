@@ -397,6 +397,35 @@ and graftable into downloaded files (`MTP/graft_mtp.py`, sha-verified in-place p
 4. **app/rust-core slot persistence.** `start_server` now passes `-np 1` and `--slot-save-path <app-support>/slots`
    (probed via `--help` first, so older llama-server builds without the flag still start);
    `warm_up_default_system` restores the persisted slot 0 (`system-slot.bin`) when present and skips the warm-up
-   completion, otherwise warms up as before and saves. Compile status: `cargo check` cannot run here (crates.io
-   unreachable, no local registry cache); `rustc` parse shows zero syntax errors (resolution-only). Needs one
-   `cargo build` on the Mac to confirm.
+   completion, otherwise warms up as before and saves. Compile status: `cargo build` succeeded on this box once
+   crates.io DNS recovered (18 s, clean); the Mac build should be identical (portable code), still worth one
+   confirm there.
+
+## 15. Follow-up (2026-12-08 late): rebase + combo fix (item 6)
+
+**Rebase.** q4r's stack was ported onto current upstream master (`0a59041a3`, ~100 commits past the Dec-05 base) in
+`~/llama.cpp-q4base` (branch `q4-rebase`): density gate, KV_EDGE, matvec tuning + HC_POST_GATE_FIRST, SCHED_TIMING,
+SMALLK, graph replay + async-get, and suffix drafting (b40c693e9) cherry-picked cleanly; PR #33412 (generated
+epilogue fusion) cherry-picked with one shader conflict (upstream's new floor/ceil ops duplicated in
+`unary_ops.glsl` - dropped the copies in unary.comp); the hc_post_sigmoid_gate pattern/helpers ported from q4r
+(upstream lacks them). Skipped as upstream-present or measured-null: #33710, #33745, #33170, #33698, hexagon.
+Plain sanity (`ALLBASE2`): decode 29.2-31.2 tok/s matches q4r's 27.7-29.6, but prefill at 2k/8k prompts reads
+300/330 vs q4r's 471/429 - an upstream delta in the intervening ~100 commits (fused-QKV fix 218c576c8 is a suspect),
+unisolated. q4r stays the prefill reference; q4base is the tree to carry forward once that is understood.
+
+**Combo fix (the section-12 fence, now fixed).** Root cause, traced: with PR #27897's separate `ctx_mtp`, the
+server's post-verify cleanup (checkpoint load + `seq_rm`) only ever cleans `ctx_dft`; the MTP context keeps the
+draft-region KV written by `draft()`, so the next MTP `process()` catch-up re-feeds positions 33..35 into a KV
+already ending at 35. Fix (13 lines, `common/speculative.cpp`): in MTP `process()`, `seq_rm` the draft context
+from this batch's first position before catch-up - a no-op on the single-drafter path where the server already
+cleaned the same context. Validated on q4base (`ALLCOMBO2`): combo3/combo5 run to completion (previously HTTP 500
+on every request), single-MTP numbers unchanged (edit 34.5/38.7, summary 30.1/30.8, prose 25.4/26.1). The combo
+itself shows no stacking gain - impls are tried in priority order (ngram > MTP > DFlash2), so combo ≈ MTP with
+DFlash2 fallback, slightly slower than MTP-2 alone on summary/prose. (DFlash2 alone also reads lower on this tree -
+edit acceptance 163/229 vs 211/213 on q4x - an upstream DFlash2 delta, separate from the fix.) Worktree
+`~/llama.cpp-q4x` has the same fix uncommitted; the canonical copy is q4-rebase commit 87e0394bc.
+
+**Prologue fusion: fenced on arithmetic.** RMS_NORM+MUL is already one dispatch (124/token at ~6 us);
+folding it into the following matvec saves at most ~0.7 ms/token (~2%) and requires a new matvec shader variant
+with a norm prologue (row norms recomputed per workgroup or a persistent scale buffer). Days of shader work and
+correctness risk for ~2% - not built. If item 6 is revisited, the combo fix above is the upstreamable piece.
