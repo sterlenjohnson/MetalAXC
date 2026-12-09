@@ -1753,5 +1753,37 @@ def stage_ALLBASE2C():
                 q9('ALLBASE2C', f'ALLBASE2C_{name}_r{rep}_' + time.strftime('%H%M'), eng='q4base', env=env, reqs=R, prep=tele(f'ALLBASE2C_{name}'))
     finally:
         restore_gpu()
+UP_R = RD + [('2k', P('p2k'), 64, 1), ('8k', P('p8k'), 64, 1), ('32k', P('p32k'), 64, 1)]
+def stage_ALLUP0():
+    """rebased q4base (upstream 3a4d30417, hc port dropped) plain sanity + 32k prefill anchor"""
+    try:
+        restore_gpu(); cool(); perflevel('high')
+        q9('ALLUP0', 'ALLUP0_q4base_rb_' + time.strftime('%H%M'), eng='q4base', reqs=UP_R, prep=tele('ALLUP0'))
+    finally:
+        restore_gpu()
+def stage_ALLUPFA():
+    """rebased q4base + PR34153 (scalar FA discrete RDNA) + PR28507 (FA shmem staging RDNA): same reqs as ALLUP0"""
+    try:
+        restore_gpu(); cool(); perflevel('high')
+        q9('ALLUPFA', 'ALLUPFA_q4base_fa_' + time.strftime('%H%M'), eng='q4base', reqs=UP_R, prep=tele('ALLUPFA'))
+    finally:
+        restore_gpu()
+def stage_ALLUPLOAD():
+    """rebased q4base + FA PRs + PR34104 (LOAD_VEC_A=8 IQ3 packed16): same reqs as ALLUP0"""
+    try:
+        restore_gpu(); cool(); perflevel('high')
+        q9('ALLUPLOAD', 'ALLUPLOAD_q4base_ld_' + time.strftime('%H%M'), eng='q4base', reqs=UP_R, prep=tele('ALLUPLOAD'))
+    finally:
+        restore_gpu()
+def stage_ALLMOE2():
+    """moe-cache retest on rebased tree (new in-graph impl #33963): cache off/on interleaved, 2k/8k"""
+    R = [('2k', P('p2k'), 64, 1), ('8k', P('p8k'), 64, 1)]
+    try:
+        for name, extra in (('off1', []), ('c512a', ['--moe-cache-mib', '512']), ('c512b', ['--moe-cache-mib', '512']), ('off2', [])):
+            restore_gpu(); cool(); perflevel('high')
+            q9('ALLMOE2', f'ALLMOE2_{name}_' + time.strftime('%H%M'), eng='q4base',
+               extra=['-ctv', 'q4_0', '-C', 'FF', '--cpu-strict', '1'] + extra, reqs=R, prep=tele(f'ALLMOE2_{name}'))
+    finally:
+        restore_gpu()
 if __name__ == '__main__':
     globals()['stage_' + sys.argv[1]]()

@@ -472,3 +472,32 @@ needs RADV feature enablement plus ggml gating work - not a flag. Prefill stays 
 **Net:** production config unchanged (q4r or q4base - now known prefill-equal - with v3 for decode-heavy use,
 replay on, EDGE on to 64k / EDGE-off ub2048 past it). The two outside-box candidates both measured out: one
 quality-gated, one driver-gated.
+
+## 17. Follow-up (2026-12-09): upstream rebase + candidate PR tests
+
+**Rebase.** q4base was rebased from `0a59041a3` onto current master `3a4d30417` (36 commits; the only ones
+touching this stack: #33710 hc_post sigmoid-gate fusion merged, #33170 topk_moe, #33963 moe-cache in-graph
+rework, #33256 split host copies). The local hc_post_sigmoid_gate port (7a3be9169) was dropped - upstream
+#33710 landed identical pattern/edges/can_fuse helpers. One conflict only, in the #33412/#33710 graph-code
+intersection, resolved per section 3 (fused_hc_post_gate branch first, then the `&& !ctx->epilogue` guard).
+New tip `37b44ca76`; pre-rebase tip preserved as `q4-rebase-backup-dec08`. Baseline (`ALLUP0`, RD + 2k/8k/32k):
+decode 30.3-31.3 tok/s clean - matches or beats q4r's best; late prefill again pause-limited. PRs we carry are
+still open upstream (#33412 updated today but conflicted, #33745, #27897 untouched since Nov 16, #33352 and
+#27332 mergeable, #27973 stale) - all remain local cherry-picks.
+
+**Candidate PRs tested, all neutral-to-negative - none adopted** (picks preserved on branch
+`q4-rebase-testarms`, dropped from `q4-rebase`):
+- **#34153 + #28507** (scalar flash_attn optimization + shmem staging for discrete RDNA, `ALLUPFA`): RD decode
+  29.9-31.7 vs baseline 30.3-31.3; prefill within pause noise (32k 276.5 @36 paused s vs 273.8 @32 s). No gain -
+  attention is not the bottleneck even on the scalar path at these sizes.
+- **#34104** (LOAD_VEC_A=8 packed16 dequant for IQ3_S/IQ3_XXS, `ALLUPLOAD`): RD decode 30.2-31.6, 32k 271.1 -
+  identical to baseline. The GPU-side IQ3_XXS down matvec (only 16 layers) is not measurable here.
+- **moe-cache retest** (new in-graph impl from #33963, `--moe-cache-mib 512`, interleaved off/on/on/off,
+  `ALLMOE2`): the old prefill collapse is *fixed* (2k 439.9 off vs 441.3/442.5 on; 8k 437.5 vs 444.6/444.7,
+  all paused=0) - but decode drops a consistent ~10% (2k tg 25.3 -> 22.6/22.8, 8k tg 28.9 -> 25.9/25.5, and
+  the final off arm recovers exactly), at +512 MiB VRAM. Still not adopted; the section-7 verdict stands on
+  decode grounds.
+
+**Net:** q4base is now current-master-based with all local features intact; nothing from the candidate round
+survives measurement. Not tested (deferred): #34011 upstream command-buffer reuse (vs our replay), #33912
+FP8 KV, #33537/#33879 DFlash fixes. Production recommendation unchanged from section 16.
