@@ -1700,5 +1700,58 @@ def stage_ALLCOMBO2():
             q9('ALLCOMBO2', tag, eng='q4base', ncmoe=26, ub=1024, extra=['-ctv', 'q4_0', '--jinja'] + CFGS[name], reqs=[], prep=spec_prep(tag))
     finally:
         restore_gpu()
+def stage_ALLBASE2B():
+    """q4base prefill regression isolation: same session config as ALLBASE2 but graph replay OFF (and stats off)"""
+    R = RD + [('2k', P('p2k'), 64, 1), ('8k', P('p8k'), 64, 1)]
+    try:
+        restore_gpu(); cool(); perflevel('high')
+        q9('ALLBASE2B', 'ALLBASE2B_q4base_noreplay_' + time.strftime('%H%M'), eng='q4base',
+           env={'GGML_VK_GRAPH_REPLAY': None, 'GGML_VK_GRAPH_REPLAY_STATS': None}, reqs=R, prep=tele('ALLBASE2B'))
+    finally:
+        restore_gpu()
+def stage_ALLDEPTH2():
+    """128k-class prompt (p124k) ub2048 EDGE-off completion test on q4r (recipe extrapolation check)"""
+    try:
+        restore_gpu(); cool(); perflevel('high')
+        q9('ALLDEPTH2', 'ALLDEPTH2_noedge_ub2048_124k_' + time.strftime('%H%M'), ncmoe=24, ub=2048, ctx=131072,
+           env={'LLAMA_KV_EDGE': None}, reqs=[('124k', P('p124k'), 32, 1)], prep=tele('ALLDEPTH2'))
+    finally:
+        restore_gpu()
+def stage_ALLQ8KV():
+    """q8_0 KV (no EDGE) at ctx131072: fit screen n27 ub1024 on 8k, then 32k prefill if it runs"""
+    try:
+        restore_gpu(); cool(); perflevel('high')
+        q9('ALLQ8KV', 'ALLQ8KV_q8_n27_' + time.strftime('%H%M'), ncmoe=27, ub=1024, ctx=131072, kv='q8_0',
+           env={'LLAMA_KV_EDGE': None}, extra=['-ctv', 'q8_0', '-C', 'FF', '--cpu-strict', '1'],
+           reqs=[('8k', P('p8k'), 64, 1), ('32k', P('p32k'), 64, 1)], prep=tele('ALLQ8KV'))
+    finally:
+        restore_gpu()
+Q4['tq2cpu'] = M + 'qwen4tq2/Qwen4-35B-A3B-MIX4-TQ2CPU-00001-of-00002.gguf'   # splice + imatrix-weighted TQ2_0, blk0-23 exps only (outside-box candidate)
+def stage_ALLTQ2Q():
+    """v4 (TQ2_0 CPU experts) quality gate: PPL+code vs original, same session (gate ~+1.5% PPL, code 6/6)"""
+    for name, q in (('mix4', 'tq2cpu'), ('orig', 'iq2xs')):
+        ppl3(f'ALLTQ2Q_{name}', f'ALLTQ2Q_{name}', 'q4r', 24, q=q, chunks=8, env=dict(EDGE), extra=['-c', '2048', '-b', '2048', '-ctk', 'q4_0', '-ctv', 'q4_0'])
+        codecheck(f'ALLTQ2QC_{name}', 'q4r', 24, q=q, kv='q4_0', extra=['-ctv', 'q4_0'], env=dict(EDGE))
+def stage_ALLTQ2():
+    """v4 speed (only if gate passes): TQ2_0 splice vs adopted v3 (Q2_K), mirrored 2 rounds"""
+    R = RD + [('2k', P('p2k'), 64, 1), ('8k', P('p8k'), 64, 1)]
+    try:
+        for rep in (1, 2):
+            for name, q in ((('mix4', 'tq2cpu'), ('mix3', 'q2kv3')) if rep == 1 else (('mix3', 'q2kv3'), ('mix4', 'tq2cpu'))):
+                restore_gpu(); cool(); perflevel('high')
+                q9('ALLTQ2', f'ALLTQ2_{name}_r{rep}_' + time.strftime('%H%M'), q=q, reqs=R, prep=tele(f'ALLTQ2_{name}'))
+    finally:
+        restore_gpu()
+def stage_ALLBASE2C():
+    """q4base replay on/off prefill isolation, mirrored, 2k/8k prompts only (no decode warmup), cooled each arm"""
+    R = [('2k', P('p2k'), 64, 1), ('8k', P('p8k'), 64, 1)]
+    try:
+        for rep in (1, 2):
+            for name, env in ((('on', {}), ('off', {'GGML_VK_GRAPH_REPLAY': None, 'GGML_VK_GRAPH_REPLAY_STATS': None})) if rep == 1 else
+                              (('off', {'GGML_VK_GRAPH_REPLAY': None, 'GGML_VK_GRAPH_REPLAY_STATS': None}), ('on', {}))):
+                restore_gpu(); cool(); perflevel('high')
+                q9('ALLBASE2C', f'ALLBASE2C_{name}_r{rep}_' + time.strftime('%H%M'), eng='q4base', env=env, reqs=R, prep=tele(f'ALLBASE2C_{name}'))
+    finally:
+        restore_gpu()
 if __name__ == '__main__':
     globals()['stage_' + sys.argv[1]]()

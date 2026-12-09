@@ -429,3 +429,46 @@ edit acceptance 163/229 vs 211/213 on q4x - an upstream DFlash2 delta, separate 
 folding it into the following matvec saves at most ~0.7 ms/token (~2%) and requires a new matvec shader variant
 with a norm prologue (row norms recomputed per workgroup or a persistent scale buffer). Days of shader work and
 correctness risk for ~2% - not built. If item 6 is revisited, the combo fix above is the upstreamable piece.
+
+## 16. Follow-up (2026-12-08 late): prefill-regression verdict, depth recipe extended, outside-box round
+
+**q4base prefill "regression" - retracted (was thermal, not replay, not upstream).** `ALLBASE2B` (replay off)
+read 471.7/427.9 at 2k/8k, matching q4r - but its late prompts also had 0 governor pauses against `ALLBASE2`'s
+3/7 s at JCT 97 after 768 decode tokens of warmup, so the first isolation was confounded. The mirrored
+`ALLBASE2C` (on/off/off/on, cooled each arm, 2k/8k only) settles it: at 2k with 0 pauses in every arm,
+replay-on reads 436.4/436.7 vs replay-off 424.4/432.2 - on is equal or ahead. At 8k the spread tracks pause
+seconds exactly (on 429.9 @0 s, 380.5 @3 s; off 322.1 @7 s, 304.6 @9 s; the off arms also ran during a
+concurrent CPU build, when `cool()` needed 930 s twice). Section 15's "upstream delta" suspicion is withdrawn:
+q4base prefill matches q4r when the card is cool and unpaused (2k 436-472, 8k 428-430). Replay stays on.
+
+**Depth recipes finalized (`ALLDEPTH2`, `ALLQ8KV`).**
+- ub2048 with EDGE off finishes a 124k prompt, not just 64k: 130.3 prefill (vs ub256 EDGE-on 123.9); its 4.59
+  decode is pause-corrupted (61 paused s inside 32 tokens) and not a recipe property. On kernel 7.3.4 the
+  ring-timeout rule is now simply: EDGE off + ub2048 to ~124k; ub256 remains the fallback.
+- q8_0 KV (no EDGE) at ctx 131072, n27/ub1024: loads (7,825 MiB) and finishes 8k (354.8 pp), but device-lost
+  at ~29.7k tokens into a 32k prompt - the same ring timeout. q8 KV is dead at 131k depth; keep q4_0 + EDGE
+  there, q8 only at <=64k context (section 11).
+
+**Outside box 1: TQ2_0 CPU experts - kernel yes, quality no.** `mt.c` method on q4base libs (cpu-docs):
+TQ2_0 vec_dot runs 31.1 GB/s at 8 threads vs Q2_K's 30.8 - RAM-bound equal - but its row is 528 B vs 672 B
+per 2048 elements, so a TQ2_0 expert set would read ~156 MB/token (~5.0 ms) vs v3's ~198 MB (~6.4 ms) and the
+IQ original's ~206 MB (~11.2 ms). A weighted splice v4 was built (`harness/iq2_to_tq2w.c`: per-256-block
+ternary scale chosen to minimize imatrix-weighted MSE by alternating assignment/optimal-scale steps from five
+initial scales; `harness/mixed_gguf4.py`, 72 tensors, blk0-23 experts only, 12.1 GB). The gate fails by an
+order of magnitude: prose 6.8973 vs 5.6763 (+21.5%), docs 3.9235 vs 3.2843 (+19.5%), code 1.6377 vs 1.5436
+(+6.1%), same session; code check 6/6 and code-check decode was ~28% faster than the IQ original, so the
+speed is real and irrelevant. One scale per 256 ternary values is too lossy next to Q2_K's sixteen subblock
+scale/min pairs, even with an optimal weighted scale. **Not adopted; v4 file deleted.** v3 (weighted Q2_K)
+remains the adopted decode-heavy file.
+
+**Outside box 2: coopmat/MFMA for prefill GEMMs - driver dead end.** RADV's loader answers a
+16x16x16 cooperative-matrix shape query (including f16->f32) on the 5600M, but the feature itself is not
+present: `vkGetPhysicalDeviceFeatures2` reports `cooperativeMatrix=0`, device creation with it fails
+`VK_ERROR_FEATURE_NOT_PRESENT`, the 5600M section of `vulkaninfo` has no cooperative-matrix extension or
+feature (the ones in a full dump belong to llvmpipe), and ggml logs `matrix cores: none` for the card in
+both trees. There is no force-enable env (`GGML_VK_DISABLE_COOPMAT` only disables). Using Navi 12's MFMA
+needs RADV feature enablement plus ggml gating work - not a flag. Prefill stays on the MMQ path.
+
+**Net:** production config unchanged (q4r or q4base - now known prefill-equal - with v3 for decode-heavy use,
+replay on, EDGE on to 64k / EDGE-off ub2048 past it). The two outside-box candidates both measured out: one
+quality-gated, one driver-gated.

@@ -26,6 +26,13 @@ Measured 2026-12-07 (`bw.c`, AVX2 streaming read, 1 GiB): RAM read 21.8 GB/s wit
 | IQ3_XXS (expert down) | 3.1 | 6.0 | 10.3 | 16.7 | 18.9 |
 | Q2_K | 10.3 | 18.3 | 26.7 | 31.7 | 33.4 |
 | Q3_K | 9.1 | 16.2 | 26.7 | 30.1 | 33.1 |
+| TQ2_0 (measured 2026-12-08, same method, q4base libs) | 11.3 | 21.3 | 29.3 | 31.1 | 32.5 |
+
+TQ2_0 is RAM-bound like Q2_K (31.1 vs 30.8 GB/s at 8 threads) but its row is 528 B vs Q2_K's 672 B
+per 2048 elements - 21% fewer bytes for the same element count - so a TQ2_0 expert set would read
+~156 MB/token (~5.0 ms at 8t) vs Q2_K's ~198 MB (~6.4 ms) and IQ2_S/IQ3_XXS's ~206 MB (~11.2 ms).
+Whether the ternary single-scale-per-256-block format survives the quality gate is the open question
+(weighted optimal-scale splice v4, section 16 of the campaign report).
 
 Qwen4 UD-IQ2_XS decode, 24 CPU expert layers: 129 MB IQ2_S + 77 MB IQ3_XXS per token -> 6.6 + 4.6 = 11.2 ms at 8 threads,
 matching the 10.8 ms that `GGML_SCHED_TIMING` measured. The IQ kernels are compute-bound (lookup-table decode); K-quants reach RAM bandwidth.
