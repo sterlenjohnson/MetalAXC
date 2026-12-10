@@ -735,4 +735,9 @@ source - but the patched own-kernel path is 6.40x prefill / 1.58x decode faster 
 stays the recommended PolyStrata configuration; the native library is the correctness/portability
 fallback (and the 699.8/52.2 figure above was the patched binary with native rocBLAS carrying the
 remaining GEMMs, not a pristine binary). Logs script: `~/t2-zone-fix/poly-ab.sh`, logs copied to
-`~/t2-zone-fix/poly-ab-20261210/`.
+`~/t2-zone-fix/poly-ab-20261210/`. Note on B's decode: the A/B ran B immediately after A with no
+cooldown, starting heat-soaked (junction 104 C) - that trimmed B's decode to 48.13. A standalone
+cooled rerun of the identical B command (start 60 C) gives 1019.4 pp / **57.20 tg** with
+token-identical output and the same 186/189 acceptance, above even the first alias-dir runs
+(52.0-52.8): the dip was thermal sequencing, not MTP or the native library (log
+`ab_B2_cooled.log`). The A/B's like-for-like ratios therefore understate B's cooled decode.
