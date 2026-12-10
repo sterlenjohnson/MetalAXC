@@ -1856,5 +1856,20 @@ def stage_ALLCM7():
            reqs=UP_R, prep=tele('ALLCM7'))
     finally:
         restore_gpu()
+def stage_ALLCPUT():
+    """CPU thread-count A/B end-to-end: -t 8 (mask FF, 1 thread/physical core) vs -t 16 (mask FFFF), mirrored"""
+    R = RD + [('8k', P('p8k'), 64, 1)]
+    try:
+        for name, t, extra in (
+            ('t8a', 8, ['-ctv', 'q4_0', '-C', 'FF', '--cpu-strict', '1']),
+            ('t16a', 16, ['-ctv', 'q4_0', '-C', 'FFFF', '--cpu-strict', '1']),
+            ('t16b', 16, ['-ctv', 'q4_0', '-C', 'FFFF', '--cpu-strict', '1']),
+            ('t8b', 8, ['-ctv', 'q4_0', '-C', 'FF', '--cpu-strict', '1']),
+        ):
+            restore_gpu(); cool(); perflevel('high')
+            q9('ALLCPUT', f'ALLCPUT_{name}_' + time.strftime('%H%M'), eng='q4base', t=t, extra=extra,
+               reqs=R, prep=tele(f'ALLCPUT_{name}'))
+    finally:
+        restore_gpu()
 if __name__ == '__main__':
     globals()['stage_' + sys.argv[1]]()

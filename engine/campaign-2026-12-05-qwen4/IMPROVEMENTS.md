@@ -580,3 +580,19 @@ load thermally kills the machine in minutes. RADV remains the production driver;
 split flag stay in q4base (both inert under RADV) and `~/amdvlk-probe/` + `ALLCM0/1/5/6/7` stages remain
 for reproduction. Untested residue (f16-accum preference, MMV wave knobs under LLPC, s-tile-only coopmat)
 is fenced by the measured ceilings above, not by lack of ideas.
+
+## 20. Follow-up (2026-12-10): CPU micro-levers closed - no change
+
+- **Thread pinning: already optimal.** `lscpu` topology: CPUs 0-7 are the first thread of each physical
+  core (SMT siblings are 8-15), and the production config already passes `-C FF --cpu-strict 1` - one thread
+  per physical core, pinned. Nothing to gain.
+- **`-t 16` end-to-end (`ALLCPUT`, mirrored t8/t16/t16/t8): worse.** RD decode 27.0-30.0 tok/s at 16 threads
+  vs 29.7-31.3 at 8 (both rounds, ~-5%, SMT contention + heat), prefill equal (391-395 / 451-458 pp early).
+  The kernel bench plateau (Q2_K 31.7 -> 33.4 GB/s) does not survive end-to-end. Keep `-t 8`.
+- **`mitigations=off`: assessed, not pursued.** `gather_data_sampling` shows the Downfall microcode
+  mitigation on, but the hot paths don't gather: the only `_mm256_i32gather` in the x86 quant kernels is in
+  the F8_E4M3 dequant (unused by this model), and the IQ3 grid gathers are commented out as slower. Expected
+  gain ~0 at a real security cost; would also need a reboot. Skip.
+
+**Net:** CPU configuration unchanged (-t 8, mask FF, mitigations on, v3 Q2_K experts for decode). The CPU
+levers are closed; remaining headroom on this machine is thermal (section 16) only.
