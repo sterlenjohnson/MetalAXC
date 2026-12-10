@@ -741,3 +741,13 @@ cooled rerun of the identical B command (start 60 C) gives 1019.4 pp / **57.20 t
 token-identical output and the same 186/189 acceptance, above even the first alias-dir runs
 (52.0-52.8): the dip was thermal sequencing, not MTP or the native library (log
 `ab_B2_cooled.log`). The A/B's like-for-like ratios therefore understate B's cooled decode.
+**Native vs alias libpath, controlled (2026-12-10):** ABBA interleaved, cooled (<=65 C starts),
+identical patched FP32/q8 command, only `ROCBLAS_TENSILE_LIBPATH` differs: native
+(`~/rocblas-native4`) 1020.1/58.07 + 996.1/56.18 (means 1008.1 pp / 57.13 tg) vs alias
+(`~/rocblas-tensile`, gfx1010 dat symlinked under gfx1011 names) 1004.8/56.26 + 1004.5/56.38
+(means 1004.7 pp / 56.32 tg) - +0.3% / +1.4%, inside run variance, outputs token-identical
+(256/256 all arms). As expected: on the FP32 path no rocBLAS GEMM executes (projections rerouted
+to own tiles), so either library only satisfies startup init - the alias-era ~52 vs
+cooled-native ~57 gap was thermal history, not the library. The two differ only where rocBLAS
+GEMMs actually run (the default FP16 path): alias launches fail there, native executes. Logs:
+`~/t2-zone-fix/poly-native-vs-alias-20261210/`.
