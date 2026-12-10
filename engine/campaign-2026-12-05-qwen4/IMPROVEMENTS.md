@@ -596,3 +596,25 @@ is fenced by the measured ceilings above, not by lack of ideas.
 
 **Net:** CPU configuration unchanged (-t 8, mask FF, mitigations on, v3 Q2_K experts for decode). The CPU
 levers are closed; remaining headroom on this machine is thermal (section 16) only.
+
+## 21. Follow-up (2026-12-10): why the cap range collapsed to 50-50 (kernel-source root cause)
+
+The binding fix worked (t2smc owns APP0001:00 again, daemon active with 0 restarts), but `power1_cap`
+stays 50 W and direct writes are rejected (`Invalid argument`). Traced in current amdgpu source
+(torvalds/linux, sparse clone): `smu_get_ppt_limit`/`smu_set_ppt_limit` derive the range from the vbios
+PPTABLE in `navi10_get_ppt_limit` - `min = default * (100 - od_percent_lower)/100`,
+`od_min = min`, `od_max = default * (100 + od_percent_upper)/100`, where the percents come from the
+vbios overdrive table **only if `SMU_11_0_ODCAP_POWER_LIMIT` is set**. This vbios has no OD power
+entries, so both percents are 0 and min=max=od_min=od_max=50 W by construction; the setter rejects
+anything outside. Overdrive was already enabled (`PP_OVERDRIVE_MASK` bit 14 is set in the stock
+`0xfff7ffff` mask; flipping bit 19 `PP_GFX_DCS_MASK` via `amdgpu.ppfeaturemask=0xffffffff` changed
+nothing - `OD_RANGE` stays empty). Upstream history names the change: `25f4a46b0c` "derive stable PPT
+limits from PPTable" (2026-07-30) + `6c9e0328d1` refactor, present in the 7.2.15+ .t2 kernels; the
+7.2.8/7.2.9 builds reported the old 20-50 W range. The daemon's own clamp to sysfs min/max is not the
+blocker - the driver validation is.
+
+**Verdict:** on 7.3.4 there is no knob that reopens the range short of a patched kernel (one-line
+change in `navi10_get_ppt_limit`, full kernel rebuild - not attempted) or raw SMU mailbox writes
+(rejected as unsafe here). The cmdline bit-19 experiment should be reverted
+(`grubby --update-kernel=ALL --remove-args="amdgpu.ppfeaturemask=0xffffffff"`). Cap stays pinned at
+50 W on current kernels; 7.2.9 remains the only known-good ladder kernel.
