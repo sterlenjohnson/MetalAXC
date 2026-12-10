@@ -703,9 +703,16 @@ PolyStrata as the measured-fast alternative pending a quality gate.
 **Native gfx1011 rocBLAS library - attempted, not viable in reasonable scope (2026-12-10).**
 rocBLAS's own target lists (5.6 through 6.5, CMakeLists) never include gfx1011, and 7.2 moved the
 Tensile tool into the ROCm monorepo (`shared/tensile`) with no per-arch solution YAMLs left in the
-rocBLAS tree to port from gfx1010. Generating a native library would mean monorepo Tensile checkout +
-solution porting + a TensileCreateLib run - hours of build, version-matching hazards (the amdgpu saga
-above), for the single-digit percent left in the already-rerouted BLAS paths. Not pursued further;
-guides downloaded to `~/t2-zone-fix/guides/` (PolyStrata AMD_HIP/OLDER_GPUS, rocBLAS install and
-programmers guides) if anyone picks it up. The gfx1012-alias libpath remains the practical startup
-mechanism, and with the patches above no rocBLAS GEMM executes in the measured configuration.
+rocBLAS tree to port from gfx1010. The library was nevertheless generated: rocBLAS 7.2's generic
+asm_lite/hip_lite fallback YAMLs were staged, their `gfx000` stub tags rewritten to `fallback` for
+the current Tensile validator, and `TensileCreateLibrary --architecture=gfx1011
+--code-object-version=V4 --lazy-library-loading --merge-files --separate-architectures` (Tensile
+develop, toolchain from `/usr/lib64/rocm/llvm/bin`) produced a real
+`TensileLibrary_lazy_gfx1011.dat` + `Kernels.so-000-gfx1011.hsaco` in ~90 s. With
+`ROCBLAS_TENSILE_LIBPATH` pointed at the staged native directory (`~/rocblas-native/`, system files
+symlinked + generated gfx1011 files real), rocBLAS initializes natively with no alias - but the
+FP16 batched attention GEMM still fails with `cuBLAS status 6` (EXECUTION_FAILED): the generated
+fallback kernels fault on gfx1011 silicon. So a native library is buildable but does not unlock the
+BLAS paths; the own-kernel FP32 prefill path above remains the operative route, and with the patches
+in this section no rocBLAS GEMM executes in the measured configuration. Guides:
+`~/t2-zone-fix/guides/` (PolyStrata AMD_HIP / OLDER_GPUS, rocBLAS install and programmers guides).
