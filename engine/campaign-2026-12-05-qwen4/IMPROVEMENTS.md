@@ -693,9 +693,10 @@ decode ~1.2x without MTP and ~1.7x with it** - the fastest engine measured on th
 reroute can move last-bit results vs rocBLAS - outputs were coherent continuations, nothing stricter
 claimed); wikitext acceptance rates flatter MTP; sustained HIP load equilibrates at 101-105 C junction
 at 40 W (SMC throttles rather than dies - no watchdog kill observed, but there is no headroom, and
-the harness watchdog at 102 C would kill it in staged runs); the rocBLAS alias dir is still required
-at startup. Binary kept at `~/PolyStrata/build-hip-poly/strata-poly`; run it with
-`ROCBLAS_TENSILE_LIBPATH=~/rocblas-tensile STRATA_HIP_PREFILL_FP32=2 ... --kv q8_0`
+the harness watchdog at 102 C would kill it in staged runs); startup needs a rocBLAS library that
+resolves gfx1011 - the old gfx1012-alias dir works for init only, the generated native library
+(below) replaces it. Binary kept at `~/PolyStrata/build-hip-poly/strata-poly`; run it with
+`ROCBLAS_TENSILE_LIBPATH=~/rocblas-native4 STRATA_HIP_PREFILL_FP32=2 ... --kv q8_0`
 (scripts: `~/t2-zone-fix/poly-smoke*.sh`, `poly-bench*.sh`).
 Production recommendation is unchanged for now (Vulkan llama.cpp: certified quality, cooler), with
 PolyStrata as the measured-fast alternative pending a quality gate.
@@ -717,3 +718,21 @@ for the own-kernel FP32 path - native rocBLAS works, own kernels still win prefi
 generated set is persisted at `~/t2-zone-fix/rocblas-gfx1011-native/` (119 files, 14 MB) and
 staged for use at `~/rocblas-native4/` via `ROCBLAS_TENSILE_LIBPATH`. Guides:
 `~/t2-zone-fix/guides/` (PolyStrata AMD_HIP / OLDER_GPUS, rocBLAS install and programmers guides).
+
+**Fully-native double-check + A/B (2026-12-10).** Audit of the staged native set: the gfx1011
+`.dat`/`.hsaco` are regular generated files (md5 `a744e54a...` / `dfc2c4f4...`, ELF `gfx1011, xnack
+any`, ABI 4, identical to the persisted set); hiding the lazy `.dat` makes rocBLAS fail with
+`Cannot read ... for GPU arch: gfx1011`, restoring it makes the probe pass - the runtime loads this
+library, no alias. A pristine PolyStrata worktree (`ba4ff36`, no local patches) built for gfx1011
+also generates on it. Same workload both arms (1973-token prompt + 256 generated, 40 W cap held,
+junction peak 105/104 C): **A** pristine + native library, default path - 148.8 pp / 30.42 tg,
+wall 32.7 s, 87.9% experts in VRAM, router wait 6.1 ms/token, 92/115 guessed tokens right;
+**B** patched binary + `STRATA_HIP_PREFILL_FP32=2 --kv q8_0` + native library - 952.4 pp /
+48.13 tg, wall 15.3 s, 92.0% in VRAM, router wait 2.0 ms/token, 186/189 right. Verdict: a fully
+native stack (unpatched engine + generated gfx1011 rocBLAS, no alias, no env workarounds) is
+functional - that closes the `Cannot read TensileLibrary.dat for GPU arch: gfx1011` blocker at the
+source - but the patched own-kernel path is 6.40x prefill / 1.58x decode faster in this A/B, so it
+stays the recommended PolyStrata configuration; the native library is the correctness/portability
+fallback (and the 699.8/52.2 figure above was the patched binary with native rocBLAS carrying the
+remaining GEMMs, not a pristine binary). Logs script: `~/t2-zone-fix/poly-ab.sh`, logs copied to
+`~/t2-zone-fix/poly-ab-20261210/`.
