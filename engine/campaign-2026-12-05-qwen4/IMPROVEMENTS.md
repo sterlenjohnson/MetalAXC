@@ -699,3 +699,13 @@ at startup. Binary kept at `~/PolyStrata/build-hip-poly/strata-poly`; run it wit
 (scripts: `~/t2-zone-fix/poly-smoke*.sh`, `poly-bench*.sh`).
 Production recommendation is unchanged for now (Vulkan llama.cpp: certified quality, cooler), with
 PolyStrata as the measured-fast alternative pending a quality gate.
+
+**Native gfx1011 rocBLAS library - attempted, not viable in reasonable scope (2026-12-10).**
+rocBLAS's own target lists (5.6 through 6.5, CMakeLists) never include gfx1011, and 7.2 moved the
+Tensile tool into the ROCm monorepo (`shared/tensile`) with no per-arch solution YAMLs left in the
+rocBLAS tree to port from gfx1010. Generating a native library would mean monorepo Tensile checkout +
+solution porting + a TensileCreateLib run - hours of build, version-matching hazards (the amdgpu saga
+above), for the single-digit percent left in the already-rerouted BLAS paths. Not pursued further;
+guides downloaded to `~/t2-zone-fix/guides/` (PolyStrata AMD_HIP/OLDER_GPUS, rocBLAS install and
+programmers guides) if anyone picks it up. The gfx1012-alias libpath remains the practical startup
+mechanism, and with the patches above no rocBLAS GEMM executes in the measured configuration.
