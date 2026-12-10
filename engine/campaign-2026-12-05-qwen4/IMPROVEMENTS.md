@@ -773,3 +773,15 @@ remaining rocBLAS GEMMs are minor at 2k. Verdict: the tuned port gains nothing u
 tiles tuned for 80-CU RDNA2 do not transfer to 36-CU RDNA1 where it matters); the generic native
 library stands as correctness/portability, alias as init-only shim. Logs:
 `~/t2-zone-fix/poly-tuned-bench-20261210/`.
+**Upstream PR + fork README (2026-12-10).** The gfx1011 patches were submitted upstream as
+simplexai-labs/PolyStrata#638 (fork `sterlenjohnson/PolyStrata`, branch `gfx1011-rdna1-support`,
+base `ba4ff36`): (1) int8 gate widened to gfx1010|gfx1011|gfx1012; (2) projection reroute scoped
+to gfx1011 - a compile-time `__gfx1011__` guard compiled OUT on the host side of `kernels.cu`
+(first scoped build: prefill fell to 736/655 pp via generic rocBLAS, tokens diverged - caught by
+token-identity smoke), so the PR matches `gcnArchName` at runtime via the existing
+`strata/kernels/gfx_arch.hpp` helper; the corrected scoped build is token-identical to the
+locally-patched binary on both paths (FP32 1016.9 pp / 54.51 tg, 186/189; default 944.3 / 58.26,
+190/192); (3) OLDER_GPUS docs entry with the native rocBLAS recipe and reporter numbers, quality
+limits stated (no PPL gate run; gfx1012 hardware untested). Separately, the fork's own README
+(`main` @ `31f5492`) carries a fork-note section comparing this card's PolyStrata numbers against
+best llama.cpp Vulkan (prompt 956-1,020 vs 356-395 tok/s, decode 56-59 vs 30.4-31.5 at 40 W).
