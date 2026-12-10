@@ -703,18 +703,17 @@ PolyStrata as the measured-fast alternative pending a quality gate.
 **Native gfx1011 rocBLAS library - attempted, not viable in reasonable scope (2026-12-10).**
 rocBLAS's own target lists (5.6 through 6.5, CMakeLists) never include gfx1011, and 7.2 moved the
 Tensile tool into the ROCm monorepo (`shared/tensile`) with no per-arch solution YAMLs left in the
-rocBLAS tree to port from gfx1010. The library was nevertheless generated: rocBLAS 7.2's generic
-asm_lite/hip_lite fallback YAMLs were staged, their `gfx000` stub tags rewritten to `fallback` for
-the current Tensile validator, and `TensileCreateLibrary --architecture=gfx1011
---code-object-version=V4 --lazy-library-loading --merge-files --separate-architectures` (Tensile
-develop, toolchain from `/usr/lib64/rocm/llvm/bin`) produced a real
-`TensileLibrary_lazy_gfx1011.dat` + `Kernels.so-000-gfx1011.hsaco` in ~90 s. With
-`ROCBLAS_TENSILE_LIBPATH` pointed at the staged native directory (`~/rocblas-native/`, system files
-symlinked + generated gfx1011 files real), rocBLAS initializes natively with no alias - but GEMMs
-still fail: a minimal hipBLAS probe (128x64x256 SGEMM and FP16 GEMM) returns status 6 with a clean
-device sync, i.e. rocBLAS launches nothing for gfx1011 from the generated fallback set (solution
-coverage/launch-config issue in the generated library, not a kernel fault). So a native library is
-buildable but does not unlock the
-BLAS paths; the own-kernel FP32 prefill path above remains the operative route, and with the patches
-in this section no rocBLAS GEMM executes in the measured configuration. Guides:
+rocBLAS tree to port from gfx1010. The library was nevertheless generated and made to work:
+rocBLAS 7.2's generic Logic YAMLs (asm_lite + hip_lite + hip_full + asm_full/hip, 345 files) were
+staged with their `gfx000` stub tags rewritten to `fallback`, and
+`TensileCreateLibrary --architecture=gfx1011 --code-object-version=V4 --lazy-library-loading
+--merge-files --separate-architectures` produced a real gfx1011 library. Two lessons: the
+develop-branch Tensile's dat is silently incompatible with the installed rocBLAS 7.2.0 runtime
+(initializes, launches nothing - minimal SGEMM/HGEMM probe status 6, clean sync); the matched
+Tensile `rocm-7.2.0` tag (plus a local guard for empty lazy groups in its merge) generates a
+library that actually executes: probe SGEMM/HGEMM return 0 with correct results, and PolyStrata's
+default FP16 path generates end-to-end on it (699.8 pp / 52.2 tg on the 2k smoke, vs 874.8/52.0
+for the own-kernel FP32 path - native rocBLAS works, own kernels still win prefill). The working
+generated set is persisted at `~/t2-zone-fix/rocblas-gfx1011-native/` (119 files, 14 MB) and
+staged for use at `~/rocblas-native4/` via `ROCBLAS_TENSILE_LIBPATH`. Guides:
 `~/t2-zone-fix/guides/` (PolyStrata AMD_HIP / OLDER_GPUS, rocBLAS install and programmers guides).
