@@ -710,9 +710,11 @@ the current Tensile validator, and `TensileCreateLibrary --architecture=gfx1011
 develop, toolchain from `/usr/lib64/rocm/llvm/bin`) produced a real
 `TensileLibrary_lazy_gfx1011.dat` + `Kernels.so-000-gfx1011.hsaco` in ~90 s. With
 `ROCBLAS_TENSILE_LIBPATH` pointed at the staged native directory (`~/rocblas-native/`, system files
-symlinked + generated gfx1011 files real), rocBLAS initializes natively with no alias - but the
-FP16 batched attention GEMM still fails with `cuBLAS status 6` (EXECUTION_FAILED): the generated
-fallback kernels fault on gfx1011 silicon. So a native library is buildable but does not unlock the
+symlinked + generated gfx1011 files real), rocBLAS initializes natively with no alias - but GEMMs
+still fail: a minimal hipBLAS probe (128x64x256 SGEMM and FP16 GEMM) returns status 6 with a clean
+device sync, i.e. rocBLAS launches nothing for gfx1011 from the generated fallback set (solution
+coverage/launch-config issue in the generated library, not a kernel fault). So a native library is
+buildable but does not unlock the
 BLAS paths; the own-kernel FP32 prefill path above remains the operative route, and with the patches
 in this section no rocBLAS GEMM executes in the measured configuration. Guides:
 `~/t2-zone-fix/guides/` (PolyStrata AMD_HIP / OLDER_GPUS, rocBLAS install and programmers guides).
