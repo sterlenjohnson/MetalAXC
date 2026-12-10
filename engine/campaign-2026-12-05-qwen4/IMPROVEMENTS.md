@@ -656,3 +656,46 @@ binds there), but **zero governor pauses** across the whole session (junction <=
 50 W) and the 32k prompt completes *faster* wall-clock (288.1 pp clean vs 273.8 pp with 32 s paused).
 Report workloads are pause-dominated past ~8k, so 40 W fixed is the better sustained regime on this
 chassis; short-burst prefill trades ~12% for it. Repasting remains the other thermal lever.
+
+## 23. Follow-up (2026-12-10): PolyStrata HIP on gfx1011 - works, and it's the fastest engine here
+
+Avalon under the cap completes some configs and watchdog-dies at 102 C in others (continuous HIP load
+runs hotter than Vulkan at the same watts); the original Strata was not retested (trunk deleted).
+**PolyStrata** (simplexai-labs/PolyStrata, Strata's successor) was built and run instead - upstream
+states its Qwen4 HIP path "has not yet been measured on physical AMD GPU hardware"; this box is now
+that measurement. It reads our existing UD-IQ2_XS shards directly (mmap, no repack).
+
+**Blockers found and patched** (diff: `~/t2-zone-fix/polystrata-gfx1011.patch`, 2 files, +14/-1):
+1. rocBLAS ships no Tensile library for gfx1011 (Apple-only SKU; gfx1010/gfx1012 exist) - startup
+   abort. Workaround: `ROCBLAS_TENSILE_LIBPATH=~/rocblas-tensile/` with the gfx1012 dat symlinked
+   under gfx1011 names (initializes; any actual rocBLAS GEMM launch still fails, see 3).
+2. The int8 prompt kernel is gated by an exact `gfx1010` arch-string match - gfx1011 (same RDNA1
+   ISA) was excluded, forcing Q8_0 prompt products into the rocBLAS loop. Gate widened to
+   gfx1010/1011/1012.
+3. Large single-group projections route to `cublasSgemm` (rocBLAS) - rerouted to the engine's own
+   `gemm_tile` kernels under HIP.
+4. Prefill attention takes the own-kernel FP32 path only with `STRATA_HIP_PREFILL_FP32=2` and a q8
+   cache (`--kv q8_0`); the default FP16 path is rocBLAS-batched and dead on this arch.
+With (1) for startup plus (2)-(4), generation works end-to-end. Build: cmake preset-style flags,
+`-DSTRATA_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1011`, target `strata-poly` (their docs list
+this exact card as "builds with 0 errors, untested on hardware").
+
+**Measured (UD-IQ2_XS, 40 W cap held, wikitext prompts, embedded MTP on unless noted):**
+2k prompt: prefill 874.8 tok/s, decode 52.0 tok/s (MTP 178/181 accepted - counting text, inflated);
+8k: prefill 826.0, decode 52.8 (512 tokens sustained, junction peak 94 C);
+8k `--no-draft`: prefill 963.1, decode 36.8 (lookup drafting still on);
+32k: prefill 921.7, decode 39.7 at ctx 32768, junction peak 101 C (105 C in the back-to-back
+no-draft run). Experts 87-96% from VRAM, CPU experts <=0.4 ms/token, router wait 1-2 ms/token.
+Against the 40 W Vulkan llama.cpp baseline (prefill 356-395, decode 30.4-31.5): **prefill ~2.4x,
+decode ~1.2x without MTP and ~1.7x with it** - the fastest engine measured on this machine.
+
+**Caveats, plainly:** quality is uncertified (no PPL/code gate run; int8 prompt path and the tile
+reroute can move last-bit results vs rocBLAS - outputs were coherent continuations, nothing stricter
+claimed); wikitext acceptance rates flatter MTP; sustained HIP load equilibrates at 101-105 C junction
+at 40 W (SMC throttles rather than dies - no watchdog kill observed, but there is no headroom, and
+the harness watchdog at 102 C would kill it in staged runs); the rocBLAS alias dir is still required
+at startup. Binary kept at `~/PolyStrata/build-hip-poly/strata-poly`; run it with
+`ROCBLAS_TENSILE_LIBPATH=~/rocblas-tensile STRATA_HIP_PREFILL_FP32=2 ... --kv q8_0`
+(scripts: `~/t2-zone-fix/poly-smoke*.sh`, `poly-bench*.sh`).
+Production recommendation is unchanged for now (Vulkan llama.cpp: certified quality, cooler), with
+PolyStrata as the measured-fast alternative pending a quality gate.
