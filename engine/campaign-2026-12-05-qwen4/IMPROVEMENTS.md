@@ -751,3 +751,25 @@ to own tiles), so either library only satisfies startup init - the alias-era ~52
 cooled-native ~57 gap was thermal history, not the library. The two differ only where rocBLAS
 GEMMs actually run (the default FP16 path): alias launches fail there, native executes. Logs:
 `~/t2-zone-fix/poly-native-vs-alias-20261210/`.
+**Tuned-port experiment (2026-12-10) - nothing to gain.** Sourcing check first: no gfx1010-tuned
+asm_full set exists upstream in rocBLAS 5.7.1, 6.4.3, or 7.2.0 (all three Logic trees checked;
+RDNA1 always builds from the generic asm_lite/hip_lite/hip_full/asm_full-hip sets - native4
+already equals upstream's gfx1010 inputs). The nearest tuned RDNA set is navi21 (gfx1030): its 32
+YAMLs were retagged (ScheduleName navi21->navi12, ArchitectureName gfx1030->gfx1011, filenames
+`navi12_*` - TensileCreateLibrary's `findLogicFiles` only matches stems containing the codename
+or `hip`) and generated merged with the generic sets (matched Tensile 7.2.0, V4): 348 logic
+files, 5,071 kernel tasks, 818 s build, probe-correct, persisted at
+`~/t2-zone-fix/rocblas-gfx1011-native5-tuned/` (151 files, 28 MB; arch-specific gfx1011 dats add
+SS 1,913 + HH 2,202 solutions over the generic fallback-only 54/375), staged at
+`~/rocblas-native5/`. Benchmarks (default FP16 path, cooled <=65 C starts, 40 W): patched binary
+ABBA tuned 956.9/59.03 + 984.4/58.79 (means 970.7 pp / 58.91 tg) vs generic 962.8/58.80 +
+961.3/59.01 (962.1 / 58.91), outputs token-identical - +0.9% / +0.0%. Pristine binary singles:
+tuned 159.2/36.91 vs generic 158.2/35.01 (+0.6% / +5.4%, single-run noise; both ~6x behind
+patched prefill regardless). Neither beats the patched FP32/q8 path (cooled means 1008.1/57.13).
+Note the earlier 699.8/52.18 default-path point was a warm-start single run (no cooldown,
+junction peaked 92 C); cooled interleaved default-path runs on either library give ~960-985 pp -
+the patched binary's prefill is carried by its own int8-prompt/projection kernels, so the
+remaining rocBLAS GEMMs are minor at 2k. Verdict: the tuned port gains nothing usable (navi21
+tiles tuned for 80-CU RDNA2 do not transfer to 36-CU RDNA1 where it matters); the generic native
+library stands as correctness/portability, alias as init-only shim. Logs:
+`~/t2-zone-fix/poly-tuned-bench-20261210/`.
