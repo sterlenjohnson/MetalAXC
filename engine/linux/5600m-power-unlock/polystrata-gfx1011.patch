@@ -1,0 +1,37 @@
+diff --git a/engine/src/kernels/cuda/i8_mma.cuh b/engine/src/kernels/cuda/i8_mma.cuh
+index 135a738..9c55438 100644
+--- a/engine/src/kernels/cuda/i8_mma.cuh
++++ b/engine/src/kernels/cuda/i8_mma.cuh
+@@ -1348,7 +1348,10 @@ std::atomic<bool> i8m_turing{false};
+ // UD-IQ4_XS, a 6,000-token prompt: 206 -> 451 tokens/s.  With STRATA_AMD_COMMUNITY_TUNING (whose change 1 is the SDWA
+ // dot product this body runs on); STRATA_PF_I8MMA=0 keeps the halves, as on every card.
+ static bool i8m_gfx1010(const char* gcn) {
+-    return strata::amd_community::tuning_on() && strata::kernels::gfx_arch_is(gcn, "gfx1010");
++    // LOCAL PATCH: Navi 12 (5600M) reports gfx1011; same RDNA1 ISA/dot4 path as gfx1010.
++    return strata::amd_community::tuning_on() &&
++           (strata::kernels::gfx_arch_is(gcn, "gfx1010") || strata::kernels::gfx_arch_is(gcn, "gfx1011") ||
++            strata::kernels::gfx_arch_is(gcn, "gfx1012"));
+ }
+ #endif
+ 
+diff --git a/engine/src/poly/kernels.cu b/engine/src/poly/kernels.cu
+index 25048b8..c84b745 100644
+--- a/engine/src/poly/kernels.cu
++++ b/engine/src/poly/kernels.cu
+@@ -3723,6 +3723,16 @@ void gemm_f32(void* blas, const float* w, const float* x, float* y, int n_in, in
+                                 SMALL_TOK * WARP, 0, stream>>>(w, x, y, n_in, n_out, rows);
+         return;
+     }
++#if defined(STRATA_USE_HIP)
++    // LOCAL PATCH (gfx1011): rocBLAS ships no gfx1011 library (1010/1012 aliases fail at launch),
++    // so large single-group projections take the tile path instead of cublasSgemm.
++    if (groups == 1) {
++        cudaStream_t stream = nullptr;
++        blas_ck(cublasGetStream(h, &stream), "cublasGetStream");
++        gemm_tile<64, 128, 4, 4>(w, x, y, n_in, n_out, rows, stream);
++        return;
++    }
++#endif
+     if (groups == 1) {
+         blas_ck(cublasSgemm(h, CUBLAS_OP_T, CUBLAS_OP_N, n_out, rows, n_in, &one, w, n_in, x, n_in, &zero, y, n_out),
+                 "a batch's projection");
