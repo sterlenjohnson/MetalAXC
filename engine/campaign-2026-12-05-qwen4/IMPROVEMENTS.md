@@ -785,3 +785,26 @@ locally-patched binary on both paths (FP32 1016.9 pp / 54.51 tg, 186/189; defaul
 limits stated (no PPL gate run; gfx1012 hardware untested). Separately, the fork's own README
 (`main` @ `31f5492`) carries a fork-note section comparing this card's PolyStrata numbers against
 best llama.cpp Vulkan (prompt 956-1,020 vs 356-395 tok/s, decode 56-59 vs 30.4-31.5 at 40 W).
+**gfx1011 tuning sweep (2026-12-10).** Scoped PR binary, cooled <=65 C starts, 40 W; wikitext ids
+1973+256 (acceptance ~98% there and on the second prompt - both repetitive; gains may shrink on
+ordinary text). Single-factor vs BASE (FP32=2 --kv q8_0): FP32=1 (hipBLAS SGEMM, now viable with
+the native library) 986.9/56.91 token-identical = parity; STRATA_BLOCK_GUESS=1 930.6/55.30
+token-identical = worse; --prompt-batch 4096 1077.9/52.19 diverges at token 0 and is slower
+end-to-end (6.74 s vs 6.42 s generation time) - rejected; --expert-swaps 0 1018.6/53.30 identical
+(decode -8%: router wait halves but CPU-expert time dominates), 256 = parity; --lookup 0
+1023.8/50.32 identical (lookup extends verify windows; keep on); --no-draft diagnostic 1054.5/35.63
+(lookup alone offered 6 guesses, 0 right - the MTP block is the drafter that matters);
+--tail-skip 6 1024.5/40.15 diverges, 3,620 experts left out, acceptance 74% - rejected;
+--draft-vocab-file 952.6/52.40 diverges at token 2 - rejected; --window caps at 8 (12 is a hard
+error). Two answer-changing levers, ABBA-confirmed (prompt1) then cross-checked on prompt2
+(AMD_HIP.md tokenized, 1973+256): --draft-head-q4 decode +12% (sweep), +14.6% (ABBA means 61.59
+vs BASE 53.76), +10.5% (prompt2 60.52 vs BASE pair mean 54.77), prefill within pair variance -
+but output diverges from BASE at token 2 (prompt1) / token 0 (prompt2): draft-head numerics leak
+into accepted tokens in this build despite upstream bit-exact tests on their suite, so it is a
+speed mode with a quality flag, not a default. --dense-requant q4_0: prompt1 ABBA decode +14.9%
+(61.76 vs 53.76), prefill +2.1% means; prompt2 decode -3.8% (does not replicate), prefill +9.7%
+against a noisy pair (identical BASE reruns spanned 901.9-1,025.7 pp); weights change by design
+(answers move from token 0) - inconsistent, not recommended. DHQ4+DENSEQ4 combo conflicts
+(50.23 tg, 2,636 swaps) - rejected. Verdict: production stays BASE (cooled ABBA means 1008.1 pp /
+57.13 tg); the only replicated gain is DHQ4 decode, at the cost of changed answers. Scripts/logs:
+`~/t2-zone-fix/poly-tune1.sh`, `poly-tune2.sh`, `poly-tune-20261210/`.
