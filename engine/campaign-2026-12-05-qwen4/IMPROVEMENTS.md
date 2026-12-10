@@ -501,3 +501,36 @@ still open upstream (#33412 updated today but conflicted, #33745, #27897 untouch
 **Net:** q4base is now current-master-based with all local features intact; nothing from the candidate round
 survives measurement. Not tested (deferred): #34011 upstream command-buffer reuse (vs our replay), #33912
 FP8 KV, #33537/#33879 DFlash fixes. Production recommendation unchanged from section 16.
+
+## 18. Follow-up (2026-12-09): exposing MFMA - AMDVLK coopmat works, and is slow
+
+Section 16 closed coopmat as a driver dead end *on RADV*. The follow-up asked whether the RDNA1 MFMA
+instructions themselves are reachable another way. They are - through AMD's proprietary ICD.
+
+**Why RADV can never do it.** Mesa main gates the feature in one line
+(`radv_cooperative_matrix_enabled`: `gfx_level >= GFX11 && !use_llvm`, src/amd/vulkan/radv_physical_device.c) -
+AMD/Navi 12 is GFX10, and there is no env override. The 16x16x16 shapes the loader answers for this card are
+the generic table, not a support promise.
+
+**The AMDVLK route.** The prebuilt `amdvlk-2025.Q2.1.x86_64.rpm` from GPUOpen-Drivers/AMDVLK releases was
+extracted (not installed) to `~/amdvlk-probe/` with its ICD json pointed at the local `amdvlk64.so`, selected
+via `VK_ICD_FILENAMES`. Probe on the 5600M: `cooperativeMatrix=1`, device creation with the feature succeeds,
+and the shape table includes 16x16x16 f16xf16->f32 (subgroup scope) - exactly what ggml's cm1 kernels need.
+Two ggml-side changes were required: none for the driver dance (AMDVLK enumerates the card as device 0 under
+a single-ICD loader), but ggml's own gate (`ggml_vk_khr_cooperative_matrix_support`) allowed AMD-open-source
+drivers only on RDNA3/4 (the Windows proprietary driver reports support everywhere, hence the gate). Local
+patch `bbe0fefb3` on q4-rebase allows RDNA1/2 for `eAmdOpenSource` only; inert under RADV. Result:
+`matrix cores: KHR_coopmat`, and **test-backend-ops MUL_MAT passes 6966/6966 on Vulkan0 under AMDVLK** -
+LLPC lowers the coopmat shaders to RDNA1 MFMA (K=16 decomposed into K=4 MFMA sequences) *correctly*.
+
+**Performance: decisively negative (`ALLCM0` vs the `ALLUP0` RADV baseline, same reqs).** Prefill 60-80 tok/s
+vs 396-453 (~6x slower), decode 15.4-17.5 vs 30.3-31.3 tok/s (~1.8x slower - matvec costlier too, LLPC vs ACO
+codegen generally), junction pegged at 100 C with long governor pauses, and the 32k prompt device-lost at
+20,480 tokens. Contributing factors visible in the device line: AMDVLK reports 32 KiB shared memory vs RADV's
+64 KiB, forcing smaller tiles; ggml's coopmat tile choices assume RDNA3-class shapes.
+
+**Verdict:** the MFMA path is *exposed and correct* via AMDVLK + the gate patch (kept in q4base; the probe
+tree stays at `~/amdvlk-probe/`, harness stage `ALLCM0`), but at current tuning it is a 2-6x pessimization
+and thermally untenable. Not adopted for serving; RADV remains the driver. Making MFMA pay here would need
+RDNA1-shaped coopmat tiles (K=4 MFMA-native) in ggml - a research project whose starting point is now
+measured, not conjectured.

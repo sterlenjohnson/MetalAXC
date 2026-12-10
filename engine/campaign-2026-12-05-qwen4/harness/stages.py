@@ -1785,5 +1785,15 @@ def stage_ALLMOE2():
                extra=['-ctv', 'q4_0', '-C', 'FF', '--cpu-strict', '1'] + extra, reqs=R, prep=tele(f'ALLMOE2_{name}'))
     finally:
         restore_gpu()
+def stage_ALLCM0():
+    """AMDVLK ICD (LLPC) + KHR coopmat on 5600M (RDNA1): same reqs as ALLUP0. Single-ICD enumeration -> device 0."""
+    try:
+        restore_gpu(); cool(); perflevel('high')
+        q9('ALLCM0', 'ALLCM0_amdvlk_cm_' + time.strftime('%H%M'), eng='q4base',
+           env={'VK_ICD_FILENAMES': HOME + '/amdvlk-probe/amd_icd64.json', 'GGML_VK_VISIBLE_DEVICES': '0',
+                'DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1': '1'},
+           reqs=UP_R, prep=tele('ALLCM0'))
+    finally:
+        restore_gpu()
 if __name__ == '__main__':
     globals()['stage_' + sys.argv[1]]()
