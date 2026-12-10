@@ -1795,5 +1795,66 @@ def stage_ALLCM0():
            reqs=UP_R, prep=tele('ALLCM0'))
     finally:
         restore_gpu()
+def stage_ALLCM1():
+    """AMDVLK with coopmat DISABLED (scalar path): isolates LLPC-generally-slow vs coopmat-kernels-slow"""
+    try:
+        restore_gpu(); cool(); perflevel('high')
+        q9('ALLCM1', 'ALLCM1_amdvlk_nocoop_' + time.strftime('%H%M'), eng='q4base',
+           env={'VK_ICD_FILENAMES': HOME + '/amdvlk-probe/amd_icd64.json', 'GGML_VK_VISIBLE_DEVICES': '0',
+                'DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1': '1', 'GGML_VK_DISABLE_COOPMAT': '1'},
+           reqs=UP_R, prep=tele('ALLCM1'))
+    finally:
+        restore_gpu()
+CMV = {'VK_ICD_FILENAMES': HOME + '/amdvlk-probe/amd_icd64.json', 'GGML_VK_VISIBLE_DEVICES': '0',
+       'DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1': '1'}
+def stage_ALLCM2P():
+    """per-op profile under AMDVLK coopmat ON (2k prompt + 48 decode, perf logger)"""
+    try:
+        restore_gpu(); cool(); perflevel('high')
+        vkprof('ALLCM2P', 'ALLCM2P_amdvlk_cm_' + time.strftime('%H%M'), eng='q4base', env=dict(CMV))
+    finally:
+        restore_gpu()
+def stage_ALLCM3P():
+    """per-op profile under AMDVLK coopmat OFF"""
+    try:
+        restore_gpu(); cool(); perflevel('high')
+        vkprof('ALLCM3P', 'ALLCM3P_amdvlk_scalar_' + time.strftime('%H%M'), eng='q4base',
+               env=dict(CMV, GGML_VK_DISABLE_COOPMAT='1'))
+    finally:
+        restore_gpu()
+def stage_ALLCM4P():
+    """per-op profile under RADV (reference for the AMDVLK coopmat campaign)"""
+    try:
+        restore_gpu(); cool(); perflevel('high')
+        vkprof('ALLCM4P', 'ALLCM4P_radv_' + time.strftime('%H%M'), eng='q4base')
+    finally:
+        restore_gpu()
+def stage_ALLCM5():
+    """AMDVLK split path: scalar MUL_MAT/MUL_MAT_ID + coopmat FLASH_ATTN (GGML_VK_DISABLE_COOPMAT_MM=1)"""
+    try:
+        restore_gpu(); cool(); perflevel('high')
+        q9('ALLCM5', 'ALLCM5_amdvlk_split_' + time.strftime('%H%M'), eng='q4base',
+           env=dict(CMV, GGML_VK_DISABLE_COOPMAT_MM='1'),
+           reqs=UP_R, prep=tele('ALLCM5'))
+    finally:
+        restore_gpu()
+def stage_ALLCM6():
+    """AMDVLK split path + EDGE off (depth-stability test vs ALLCM5's 32k device-lost)"""
+    try:
+        restore_gpu(); cool(); perflevel('high')
+        q9('ALLCM6', 'ALLCM6_amdvlk_split_noedge_' + time.strftime('%H%M'), eng='q4base',
+           env=dict(CMV, GGML_VK_DISABLE_COOPMAT_MM='1', LLAMA_KV_EDGE=None),
+           reqs=UP_R, prep=tele('ALLCM6'))
+    finally:
+        restore_gpu()
+def stage_ALLCM7():
+    """AMDVLK split path + EDGE off + ub1024"""
+    try:
+        restore_gpu(); cool(); perflevel('high')
+        q9('ALLCM7', 'ALLCM7_amdvlk_split_noedge_ub1024_' + time.strftime('%H%M'), eng='q4base', ub=1024,
+           env=dict(CMV, GGML_VK_DISABLE_COOPMAT_MM='1', LLAMA_KV_EDGE=None),
+           reqs=UP_R, prep=tele('ALLCM7'))
+    finally:
+        restore_gpu()
 if __name__ == '__main__':
     globals()['stage_' + sys.argv[1]]()

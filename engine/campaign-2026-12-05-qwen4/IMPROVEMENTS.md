@@ -534,3 +534,49 @@ tree stays at `~/amdvlk-probe/`, harness stage `ALLCM0`), but at current tuning 
 and thermally untenable. Not adopted for serving; RADV remains the driver. Making MFMA pay here would need
 RDNA1-shaped coopmat tiles (K=4 MFMA-native) in ggml - a research project whose starting point is now
 measured, not conjectured.
+
+## 19. Follow-up (2026-12-09): AMDVLK tuning campaign - split path recovers prefill, thermals foreclose
+
+A tuning campaign on the section-18 path (AMDVLK/LLPC): isolate, attribute per-op, then split the coopmat
+usage by op class. ~1.5 h of the requested 7 h budget was spent; the remaining ideas all sit under hard
+ceilings measured below, and the campaign stopped at the thermals rather than re-measuring them.
+
+**Isolation (`ALLCM1`, AMDVLK scalar):** prefill 187-256 pp, decode 15.6-16.1 tok/s - i.e. LLPC generally
+runs ggml's shaders at ~55% of ACO/RADV speed on this card, and device-lost at the 8k prompt. Coopmat decode
+was the same 15-17, so the decode gap is LLPC codegen, not coopmat.
+
+**Attribution (perf-logger profiles, same 2,021-token workload; GPU ms):**
+
+| op | RADV | AMDVLK scalar | AMDVLK coopmat |
+|---|---|---|---|
+| total | 3,816 | 7,684 | 19,593 |
+| MUL_MAT | 1,466 | 2,039 | 11,308 (5.5x scalar) |
+| MUL_MAT_ID | 1,105 | 1,166 | 5,283 (4.5x) |
+| FLASH_ATTN_EXT | 181 | 2,197 | 618 (3.5x *faster* than scalar) |
+| MUL_MAT_VEC (decode) | 327 | 524 | 509 |
+
+ggml's cm1 matmul kernels under LLPC on RDNA1 are catastrophic (K=16 coopmat decomposed to K=4 MFMA with
+layout conversions; 32 KiB shmem forces the medium tile at ~26.6 KiB + LUT, one workgroup resident), while
+cm1 FLASH_ATTN is a genuine win over LLPC's scalar FA (which is 12x RADV). Upstream context: ggml already
+knows AMD's proprietary driver had a "large tile much slower than medium" bug (#31587, fixed Adrenalin
+26.10.1); on Linux AMDVLK the large tile here is shmem-disabled anyway. No LLPC-side mfma tuning env exists
+(`amdgpu-mfma-padding-ratio` is a compile-time LLVM opt; strings-mined).
+
+**Split patch (q4-rebase `19e5fef64`):** `coopmat_mm_support` split from `coopmat_support`, env
+`GGML_VK_DISABLE_COOPMAT_MM=1` keeps scalar MUL_MAT/MUL_MAT_ID pipelines with coopmat FA retained (all MM
+tuning/shmem sites follow the MM flag; FA sites untouched; inert under RADV). Spot correctness passed.
+**`ALLCM5` (split):** early prefill 329/367 pp - recovers most of the coopmat damage and beats scalar-AMDVLK
+by ~50% (the FA win), i.e. ~85% of RADV's early prefill; decode unchanged ~17 tok/s (LLPC vec ceiling);
+32k prompt still device-lost.
+
+**Depth/stability variants (`ALLCM6` EDGE-off, `ALLCM7` EDGE-off + ub1024):** neither helps - both die by
+harness watchdog at JCT 102 C within three prompts (LLPC's inefficiency turns into sustained power the
+chassis cannot shed; RADV sessions peak at 97-99 C and survive). AMDVLK also device-lost at 8k scalar and
+32k split where RADV completes the same sessions.
+
+**Verdict:** MFMA execution via AMDVLK is proven correct and, split-tuned, prefill-competitive-ish (~85%
+early, before thermals). It is still not adoptable: decode caps at ~55% of RADV (LLPC), and sustained AMDVLK
+load thermally kills the machine in minutes. RADV remains the production driver; the gate patch and the
+split flag stay in q4base (both inert under RADV) and `~/amdvlk-probe/` + `ALLCM0/1/5/6/7` stages remain
+for reproduction. Untested residue (f16-accum preference, MMV wave knobs under LLPC, s-tile-only coopmat)
+is fenced by the measured ceilings above, not by lack of ideas.
