@@ -618,3 +618,41 @@ change in `navi10_get_ppt_limit`, full kernel rebuild - not attempted) or raw SM
 (rejected as unsafe here). The cmdline bit-19 experiment should be reverted
 (`grubby --update-kernel=ALL --remove-args="amdgpu.ppfeaturemask=0xffffffff"`). Cap stays pinned at
 50 W on current kernels; 7.2.9 remains the only known-good ladder kernel.
+
+## 22. Follow-up (2026-12-10): cap control restored on 7.3.4 - patched amdgpu, 40 W held
+
+Two independent blockers, both fixed and verified end-to-end:
+
+**1. SMC binding (the daemon).** Upstream `macsmc-*` drivers in the 7.2.15+ .t2 kernels claim APP0001:00
+at boot, orphaning DKMS `t2smc` (loaded, bound to nothing - no `t2smc` hwmon, no `smc_plimit_raw`).
+Fix installed from `~/t2-zone-fix/install.sh`: blacklist upstream macsmc modules, autoload `t2smc`,
+patched daemon (also accepts `macsmc_hwmon`), boot-condition drop-in. After reboot: `t2smc APP0001:00
+initialized: keys=1161 ... PLimit data version 3`, daemon active. A boot race remained (daemon's
+one-shot fixed write ran before the amdgpu hwmon registered); the daemon now re-asserts the fixed cap
+every 10 s until readback matches, self-healing the race and any external resets.
+
+**2. Cap range (the driver).** Section 21's root cause stands, so amdgpu itself was patched: one hunk
+in `navi10_init_ppt_limits` - when the vbios has no OD power table, fall back to `od_percent_lower = 60`
+(the pre-refactor 20 W floor). Patch: `~/t2-zone-fix/amdgpu-navi10-ppt-min.patch`. Build saga, each
+failure diagnostic: torvalds v7.3.0 base gave `__this_module` 1280 B vs stock 1344 B (config delta:
+`DEBUG_INFO_BTF_MODULES` guards extra struct-module fields - pahole fetched via `dnf download` to
+enable BTF exactly as stock) and a CRC64 xz the kernel decompressor rejects (status 6; recompress
+`--check=crc32`); v7.3.0-based module loaded but oopsed in `amdgpu_vm_set_task_info` (ABI drift vs the
+7.3.4-based running kernel); v7.3.4-based module oopsed in `kfd_create_process` (`task_struct` layout:
+stock config has `CONFIG_SCHED_CLASS_EXT=y`, ours had dropped it - enabling it fixed the layout).
+Final build: gregkh v7.3.4 + patch + stock config verbatim (BTF on, SCX on), `M=drivers/gpu/drm/amd/amdgpu`,
+`__this_module` = 1344 B, vermagic exact, loads clean with zero oops. Installed at the stock module path
+(md5 `5e173311...`); stock backup at `~/amdgpu.ko.xz.stock-backup` (rollback = restore + depmod + reboot).
+Rebuild recipe: clone gregkh/linux v7.3.4, apply patch, `SUBLEVEL=4 EXTRAVERSION=-310.t2.fc45`,
+`/boot/config` + PAHOLE on PATH, `LOCALVERSION=.x86_64`, build amdgpu only, strip, `xz --check=crc32`.
+Build trees were removed after verification (patch + artifact + this recipe are the durable record);
+a future kernel upgrade overwrites amdgpu with stock and the range collapses again until repatched.
+
+**Result - 40 W held, range restored.** `power1_cap_min/max/current` = 20/50/40 W; LACT reports
+"40W (Configurable Range: 20W to 50W)"; daemon log: `fixed dGPU cap at 40 W`. 40 W re-baseline
+(`ALLUP0`, same sequence as the 50 W baseline): decode unchanged (30.4-31.5 vs 30.3-31.3 tok/s -
+decode bursts don't bind against the cap), early prefill ~12% lower (356-395 vs 396-453 pp - the cap
+binds there), but **zero governor pauses** across the whole session (junction <=93 C vs 97-98 C at
+50 W) and the 32k prompt completes *faster* wall-clock (288.1 pp clean vs 273.8 pp with 32 s paused).
+Report workloads are pause-dominated past ~8k, so 40 W fixed is the better sustained regime on this
+chassis; short-burst prefill trades ~12% for it. Repasting remains the other thermal lever.
