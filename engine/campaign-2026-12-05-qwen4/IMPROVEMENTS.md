@@ -877,3 +877,12 @@ above both plains), 186/193 guessed both runs, end-to-end wash (6.49 s vs 6.53 s
 diverge from plain at token 4 (draft-path numerics, as with DHQ4). DFlash2 at 131k untested -
 draft rounds attend the full KV (cf. DHQ4's depth collapse to 4.30 tg), so treat the 2k decode
 gain as short-context only until measured.
+**sel4 pack / CB_Q4 draft (2026-12-11).** `dflash2-q4_0-sel4.pack` (222,655,488 B, alesha-pro
+repo) is a pre-packed Q4_0+selector DFlash2 for alesha-pro's CUDA Strata fork (sm_86), not
+upstream PolyStrata: the loader has no `.pack` path and rejects it (`not a GGUF file (bad
+magic)`, rc=1) - downloaded, tried, deleted as dead weight here (redownloadable). Upstream's
+in-tree Q4 draft equivalent, `STRATA_POLY_DF2_CB_Q4=1` (codebook_q4 at load), tested on the
+RadixArk safetensors at 2k: draft VRAM 542.3 -> 368.0 MiB but acceptance collapses 186/193 ->
+**46/187**, rounds 48 -> 97, decode 57.85 -> **28.00 tg** (prefill 925.8; output token-identical
+to plain - verification rejects the bad drafts). Rejected: the RadixArk safetensors loaded as
+Q8_0 (+4.4% decode at 2k) remains the DFlash2 to use on this engine.
