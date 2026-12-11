@@ -823,3 +823,13 @@ L6 36.44 with 0/0 offered - alone the policy learns q~0 and stops proposing, so 
 drafter's value is only as mixed-mode window extension (lookup-off cost -13% decode in the
 tuning sweep). Verdict: keep defaults (lookup 3; anywhere 4-12 is equivalent), threads 8.
 Scripts/logs: `~/t2-zone-fix/poly-cputhreads.sh`, `poly-suffix.sh`, `poly-suffix-20261210/`.
+**131k depth (2026-12-10).** Scoped PR binary, FP32/q8, threads 8, `--max-context 131072`, native
+libpath; prompt = 130,816 tokens of tokenized in-tree docs (no tiling), +256 generated = 131,072
+total. Completes clean (rc=0, wall 226.1 s, junction peak 105 C, cap held 40 W): **prefill
+613.6 tok/s averaged over the full depth, decode 26.29 tok/s** (182/186 guessed right on this
+repetitive technical text; experts 83.8% VRAM during decode, CPU experts 0.0 ms/token, router
+wait 1.3 ms/token). Against llama.cpp Vulkan's depth record (124k finishing at ~124-130 pp,
+17.9 tg ub256), PolyStrata at 131k is ~4.8x prefill and ~1.5x decode - and it is the first engine
+here to complete a full 131,072-token context (llama.cpp q8_0 KV device-lost at ~29.7k tokens in
+section 16; the 124k finishes were the ub256/EDGE-off recipes). Log:
+`~/t2-zone-fix/poly-131k-20261210/run131k.log`.
