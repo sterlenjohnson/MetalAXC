@@ -860,3 +860,20 @@ N-gram interchange works: PolyStrata `--ple-gguf` takes the PLE table from the U
 131k (613.6/26.29) and above the 20 tok/s floor, so per the standing rule there is no switch to
 Q2_K_XL: IQ3_XXS stays as the quality-leaning alternative (upstream claims 100.2% task recovery
 at 3.25 bpw) at a modest speed cost. Single-run caveat applies (session drift above).
+**GSQ warm-pair thrash + DFlash2 (2026-12-11).** A warm 2k GSQ-vs-UD pair is invalid as a
+comparison: GSQ read 266.8 pp (itself worse than the cold smoke's 449.2) and the UD run right
+after collapsed to 25.9 pp / 22.46 tg with 2.9 ms/token CPU experts - the two 15-24 GB mmaps
+evict each other from 15 GB RAM, so alternating models back-to-back measures disk thrash, not
+engines. (Same-session 131k UD-vs-GSQ ABBA would need blocked warm runs, not alternation.)
+Space: deleted the kept Ternary-Bonsai-2.5-27B (7.37 GiB) at the user's selection - free space
+10.74 GB; no GSQ models existed to delete before that (dir was empty). DFlash2 room was never
+actually a problem: the canonical safetensors drafter (RadixArk/Qwen4-35B-A3B-Dflash2,
+790,326,352 B + config.json) fits the pre-deletion free space too; downloaded to
+`~/models/dflash2/`. PolyStrata consumes it via `--draft-model <dir>` (the local Qwen4
+DFlash2-Q8_0 GGUF is llama.cpp-format and rejected by this loader path). Warm-cache ABBA at 2k
+(plain / DFlash2 interleaved, token checks): plain pp 1034.3 tg 55.41 means; DFlash2 pp 954.0
+(-7.8%, draft reserves 542 MiB VRAM, 3,639 vs 4,360 experts cached) tg 57.85 (+4.4%, both runs
+above both plains), 186/193 guessed both runs, end-to-end wash (6.49 s vs 6.53 s); answers
+diverge from plain at token 4 (draft-path numerics, as with DHQ4). DFlash2 at 131k untested -
+draft rounds attend the full KV (cf. DHQ4's depth collapse to 4.30 tg), so treat the 2k decode
+gain as short-context only until measured.
