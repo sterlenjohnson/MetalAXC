@@ -825,7 +825,9 @@ tuning sweep). Verdict: keep defaults (lookup 3; anywhere 4-12 is equivalent), t
 Scripts/logs: `~/t2-zone-fix/poly-cputhreads.sh`, `poly-suffix.sh`, `poly-suffix-20261210/`.
 **131k depth (2026-12-10).** Scoped PR binary, FP32/q8, threads 8, `--max-context 131072`, native
 libpath; prompt = 130,816 tokens of tokenized in-tree docs (no tiling), +256 generated = 131,072
-total. Completes clean (rc=0, wall 226.1 s, junction peak 105 C, cap held 40 W): **prefill
+total. Completes clean (rc=0, wall 226.1 s, junction peak 105 C, cap held 40 W; no thermal
+pause - load+prefill+decode segments sum to 225.4 s of the wall, the 105 C peak absorbed as
+clock trim inside the averaged rates rather than governor stalls): **prefill
 613.6 tok/s averaged over the full depth, decode 26.29 tok/s** (182/186 guessed right on this
 repetitive technical text; experts 83.8% VRAM during decode, CPU experts 0.0 ms/token, router
 wait 1.3 ms/token). Against llama.cpp Vulkan's depth record (124k finishing at ~124-130 pp,
