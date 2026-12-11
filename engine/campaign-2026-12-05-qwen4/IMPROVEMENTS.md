@@ -835,3 +835,28 @@ wait 1.3 ms/token). Against llama.cpp Vulkan's depth record (124k finishing at ~
 here to complete a full 131,072-token context (llama.cpp q8_0 KV device-lost at ~29.7k tokens in
 section 16; the 124k finishes were the ub256/EDGE-off recipes). Log:
 `~/t2-zone-fix/poly-131k-20261210/run131k.log`.
+**131k campaign phase 1 + GSQ (2026-12-10/11).** Seventeen configs at full 131k (same prompt,
+cooled <=65 C starts, 40 W; incremental CSV in `~/t2-zone-fix/poly-131k-campaign/`). Headline
+caveat first: the bookends drift badly - BASE (439.1 pp / 27.61 tg) vs BASE2 identical config
+(707.7 pp / 6.80 tg) - prefill rises through the session (cache warm-up) while decode falls
+(sustained-load state), so late-run decode numbers are depressed by drift and only early-window
+comparisons are trustworthy. Early-window results vs BASE 439.1/27.61: PB2048 528.0/32.35 (best
+decode), DEFFF16 (default FP16 path) 632.2/30.81, DENSEQ4 765.1/30.12 - candidate levers needing
+fresh-session ABBA confirmation. Clear negatives: DHQ4 decode collapses at depth (492.9 pp /
+**4.30 tg**, run 2 adjacent to BASE - the 2k decode lever inverts at 131k), STAGE4K 608.6/11.33
+and Q4KV 552.1/12.31 roughly halve decode, FP32=1 crashes at depth (`attention values: cuBLAS
+status 3` after load - the SGEMM-dequant path does not survive 131k), DFLASH arm invalid
+(PolyStrata's DFlash2 wants a safetensors dir + config.json; the local GGUF draft is for
+llama.cpp - untested here, and the download is space-blocked, see below). NODRAFT at depth:
+585.8/8.92 with lookup offering 135/148 - suffix drafting works at depth on this prompt when
+alone but plain-window decode is the floor. THREAD11 posts the best prefill (779.1) late-session.
+**GSQ leg:** freed space by removing the Qwen3.6 DFlash draft and Qwen3.5-4B (Flint was never
+present; one Bonsai - the 27B - kept, three deleted), downloaded GSQ-RCO-IQ3_XXS file 1
+(15,537,914,144 B exact; disk now 99% full, 2.83 GB free - no further model downloads fit).
+N-gram interchange works: PolyStrata `--ple-gguf` takes the PLE table from the UD shard 2
+(IQ4_NL mmap), no separate n-gram download needed. GSQ-IQ3_XXS 2k smoke read anomalously low
+(449.2 pp / 45.58 tg, cold-cache right after the download); at 131k it measures **567.9 pp /
+24.36 tg** (rc=0, wall 251.3 s, peak 105 C, 174/180 guessed) - within ~7% of UD's standalone
+131k (613.6/26.29) and above the 20 tok/s floor, so per the standing rule there is no switch to
+Q2_K_XL: IQ3_XXS stays as the quality-leaning alternative (upstream claims 100.2% task recovery
+at 3.25 bpw) at a modest speed cost. Single-run caveat applies (session drift above).
