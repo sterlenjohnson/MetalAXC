@@ -902,3 +902,16 @@ No trustworthy GSQ kernel-knob effect is measurable without freezing the expert 
 43-52 tg) - draft VRAM reservation drops cached experts to 3,068, CPU experts jump to 2.3
 ms/token, acceptance falls to 130/158; rejected for GSQ. Logs:
 `~/t2-zone-fix/poly-kernel-tune-20261210/`.
+**Frozen-split GSQ kernel retest (2026-12-11).** With `STRATA_FREEZE_EXPERTS=1` GSQ greedy
+output becomes bit-deterministic (plain/IQ8/tiles/swaps0/stage4k repeats all token-identical;
+only cold-LUT and prompt-batch 2048 diverge, as before). Under freeze (no swap promotion,
+experts 31.8% VRAM, CPU experts 1.3-1.4 ms/token): plain 650.1/48.39 -> bookend plain2
+816.6/51.59 (prefill warm-up drift persists via page cache even frozen); +CPU_IQ8 697.7/50.07
+with CPU-expert time unchanged at 1.4 ms - the 8-row dispatch does not cover GSQ's mixed types,
+no-op; +expert-tiles 758.9/49.50 likewise on the warm-up curve, no-op; --cold-lut catastrophic
+(repack 52 s at load, 6,796 experts, RAM 7.58 -> 8.75 GiB, prefill 12.7 tok/s, answers change) -
+rejected; --prompt-batch 2048 (590.1/34.55, diverges) and --stage-mib 4096 (321.3/46.36) no
+benefit. Freeze itself is ~free (tg 48-52 frozen vs 43-52 unfrozen warm) and buys repeatability.
+Verdict: no existing knob speeds GSQ expert kernels; the generic default path stands for both
+quants, and a real GSQ kernel win needs new dispatch work for its per-tensor types. Logs:
+`~/t2-zone-fix/poly-gsq-kernel-20261210/`.
