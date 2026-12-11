@@ -915,3 +915,12 @@ benefit. Freeze itself is ~free (tg 48-52 frozen vs 43-52 unfrozen warm) and buy
 Verdict: no existing knob speeds GSQ expert kernels; the generic default path stands for both
 quants, and a real GSQ kernel win needs new dispatch work for its per-tensor types. Logs:
 `~/t2-zone-fix/poly-gsq-kernel-20261210/`.
+**34 W fill-in + fork README restructure (2026-12-11).** The knee fill-ins are complete: 33 W
+519.2 pp / 30.58 tg (eq 90.0 C, residual 0.8 s), **34 W 505.8 pp / 24.78 tg (peak 104 C, eq
+101.7 C, residual 0.7 s, CPU avg 3,691 MHz / min 1,616 / 12.7% under 3,000 MHz)**, 37 W
+620.2/15.13 (eq 92.6 C) - decode saturation really begins at 33 W; the 37 W halving with
+identical CPU-MHz profile to 33 W (avg 3,066 vs 3,043 MHz) and identical acceptance (193/197)
+is session drift, recorded as such. Set-cap helper generalized to any integer 20-50 W
+(passwordless, range-validated). Fork README restructured per user direction: highlight summary,
+then the full fork-note (machine specs, scaling tables + chart, watt table incl. 33/34/37 rows,
+pause + CPU-MHz notes), then the upstream base content - pushed to fork main.
