@@ -886,3 +886,19 @@ RadixArk safetensors at 2k: draft VRAM 542.3 -> 368.0 MiB but acceptance collaps
 **46/187**, rounds 48 -> 97, decode 57.85 -> **28.00 tg** (prefill 925.8; output token-identical
 to plain - verification rejects the bad drafts). Rejected: the RadixArk safetensors loaded as
 Q8_0 (+4.4% decode at 2k) remains the DFlash2 to use on this engine.
+**Kernel-path tuning: IQ8/tiles no-ops on UD, GSQ nondeterministic, DFlash2-on-GSQ harmful
+(2026-12-11).** Blocked 2k runs (warmup discarded, threads 8, FP32/q8). UD IQ2_XS: PLAIN
+762.5/53.56, +STRATA_POLY_CPU_IQ8 859.9/53.78, +STRATA_POLY_EXPERT_TILES 876.4/54.35, PLAIN2
+874.7/54.45 - all token-identical, and the no-knob bookend matches the knob runs: both knobs are
+no-ops on UD (the apparent prefill gains are cache warm-up; load times 11-15 s this session vs
+3-4 s in the earlier clean ABBA at 1034 pp show the page cache is still polluted by the GSQ
+download). GSQ IQ3_XXS: pp climbs monotonically through the block (52.8 warm -> 268.3 -> 566.6
++IQ8 -> 630.0 plain2 -> 731.6 +tiles) = warm-up curve, not knob effects; **every GSQ run's
+tokens differ from every other run's, including same-config plain vs plain** (acceptance counts
+163-204 offered vary run to run; swaps 1,752-3,091) - GSQ's mixed per-tensor expert types plus
+async staging make greedy output run-dependent on this engine, unlike UD which is bit-stable.
+No trustworthy GSQ kernel-knob effect is measurable without freezing the expert split
+(STRATA_FREEZE_EXPERTS) first. DFlash2 on GSQ: 517.9 pp / **26.31 tg** (vs plain neighbors
+43-52 tg) - draft VRAM reservation drops cached experts to 3,068, CPU experts jump to 2.3
+ms/token, acceptance falls to 130/158; rejected for GSQ. Logs:
+`~/t2-zone-fix/poly-kernel-tune-20261210/`.
