@@ -92,6 +92,78 @@ No viable AMD SYCL stack on macOS for this card; not pursued.
 - RAM pressure: 16 GB total with a 15.5 GB GSQ file also in play — expert cache sizing under
   macOS memory pressure needs empirical answers.
 
+## Build plan (ground-first, expectations set low)
+
+Stance: **the Intel-Mac llama.cpp numbers are the ground; PolyStrata-on-macOS is not expected
+to beat them, let alone Linux.** Less free RAM under macOS, translation penalties on any
+Vulkan/MoltenVK route, and Metal on Intel AMD being slow already (ggml-Metal experience) all
+point one way. The goal of this plan is therefore feasibility + a quantified penalty, not a win:
+know exactly what macOS-on-this-chassis costs, in RAM and in tok/s, before deciding it stays
+Linux-only. Qwen4 will need patching either way — the Linux gfx1011 patches (int8 gate,
+projection routing) do not transfer to Metal; equivalents must be found in the Metal backend.
+
+### Step 0 — Ground: Intel-Mac llama.cpp baseline (record before touching PolyStrata)
+
+On macOS 26, same machine, same UD-IQ2_XS shards (mmap from the Linux side's files if the
+volume is readable, else copy):
+
+1. llama.cpp Metal backend (default ggml Metal), 2K + 32K prompts: record load time, pp, tg,
+   TTFT, peak GPU temp/memory (Activity Monitor / `top` footprint).
+2. If Metal is unusable, llama.cpp via MoltenVK (Vulkan ICD): same numbers — this also prices
+   the translation tax on a known-good engine, the reference for any MoltenVK discussion.
+3. Record free RAM at idle on macOS (the real budget PolyStrata would get).
+
+Gate: baseline table exists. Everything after is measured against it, not against Linux.
+
+### Step 1 — PolyStrata Metal build attempt (x86_64 macOS 26)
+
+1. Clone upstream PolyStrata; configure the Metal build (`STRATA_GPU_METAL`) for x86_64.
+2. Log every compile breakage verbatim — Apple-Silicon-isms (simdgroup matrix intrinsics,
+   unified-memory assumptions, TBDR tile memory, `__APPLE__` guards that assume Apple GPUs)
+   are the patch list. Expect the `PC paths stay separate` seams in `MAC.md` to be where AMD
+   fallbacks belong.
+3. Device pick: force/confirm the 5600M over UHD 630; confirm discrete-VRAM accounting
+   (8 GB) rather than unified-pool reporting.
+
+### Step 2 — Qwen4 patching on Metal
+
+Port the *intent* of the Linux gfx1011 patches to the Metal backend, as separate reviewable
+hunks (mirroring PR #638's structure):
+
+- RDNA1-class kernel selection: wherever Metal kernels gate on Apple-Silicon capabilities,
+  add the AMD wave32 path or a portable simd fallback; verify against the Linux numbers.
+- Expert staging/cache sizing for discrete VRAM + 16 GB RAM (smaller resident set by design;
+  measure page-out thrash — the Linux UD/GSQ alternation thrash will be worse here).
+- KV formats: start q8_0-equivalent; fp16 KV only if RAM/VRAM accounting allows.
+
+### Step 3 — Smoke + dispatch tax
+
+1. 2K smoke (UD-IQ2_XS, +256): coherent output? pp/tg/TTFT vs Step-0 ground.
+2. Only if Metal kernels block: null-dispatch microbenchmark (10k empty dispatches,
+   Metal-native vs MoltenVK) to price translation before considering any Vulkan route.
+3. 32K, then 131K spot checks: thermals (pause-residual method from the Linux watt sweep),
+   CPU MHz sag logging (same 5 s logger approach; macOS via `powermetrics` if sysfs-style
+   counters unavailable).
+
+### Step 4 — Decision gates
+
+- **Adopt**: runs at ≥~50% of the Step-0 llama.cpp ground at 2K and completes 32K without
+  RAM meltdown → keep as a secondary, documented path.
+- **Shelve**: Metal build needs deep kernel surgery, or lands <~25% of ground, or page-out
+  thrash makes it unusable → record numbers, stay Linux-only on this chassis, revisit only if
+  upstream adds Intel-AMD Metal support.
+- Either way the numbers (ground + PolyStrata-mac) get written into this doc — the penalty
+  quantification is a deliverable even if the answer is "don't".
+
+### RAM budget reality check (measure in Step 0, plan around it)
+
+16 GB total. macOS idle footprint eats several GB before any model loads. UD shards are
+24.5 GB mmap (pages evictable, but expert staging reads them per layer — under pressure this
+is disk-thrash territory, as measured on Linux when UD/GSQ alternated). GSQ file 1 is
+15.5 GB with the PLE interchange trick (UD shard 2 mmap for the table) — smaller file, same
+PLE working set. Whichever model the smoke uses, watch `vm_pressure` footprints, not just
+tok/s.
+
 ## References
 
 - Linux measurements, watt sweep, scaling tables + chart: `IMPROVEMENTS.md` §23 in this repo;
