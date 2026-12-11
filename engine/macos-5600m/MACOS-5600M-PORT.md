@@ -21,6 +21,47 @@ macOS 26 is the last macOS line supporting Intel Macs, so this chassis has a clo
 remain a usable PolyStrata machine. The question this doc scopes: **what does it take to run
 PolyStrata under macOS 26 on the 5600M, and what will it cost?**
 
+## Prior work (read first — `engine/linux/ORDER_OF_EVENTS.md`, `IMPROVEMENTS.md` §6)
+
+This machine's macOS side is not unmeasured territory; the autumn campaigns ran llama.cpp on
+macOS 26 (MoltenVK and native Metal with patched attention kernels) against Linux RADV at
+identical flags (`-ngl 99 -fa 0 -p 512 -n 128 -b 512 -ub 512 -t 2`). Headline ratios
+(Linux pp512 / tg128 vs macOS):
+
+| Model | Linux pp / macOS pp | Linux tg / macOS tg |
+| --- | --- | --- |
+| OLMoE-1B-7B Q4_K_M | 1715 / 244 (7.0×) | 171 / ~121 (1.4×) |
+| LFM2.5-8B-A1B Q5_K_M | 1124 / 183 (6.1×) | 127 / 97 (1.3×) |
+| LFM2.5-24B-A2B IQ2_XXS | 609 / 165 (3.7×) | 100.6 / ~37 (2.7×) |
+| Ornith 1.0 9B Q4_K_M | ~378 / 55 (7.0×) | ~35 / ~30 (1.2×) |
+| **Gemma 4 12B IT UD-Q4_K_XL** | **313.26 / 10.64 (29.4×)** | 34.75 / 17.76 (2.0×) |
+| Bonsai 8B Q1_0 | 333.94 / 16.33 (20.4×) | 106.4 / 39.09 (2.7×) |
+| Ternary Bonsai 27B Q2_0 | 123.7 / 4.00 (30.9×) | 28.6 / 10.58 (2.7×) |
+
+Depth series (OLMoE decode at 512/2k/4k): Linux RADV+p021 158/143/124, macOS patched-attn
+104/102/92.6, macOS upstream 70.4/51.0/39.0 — patched macOS Metal kernels nearly match Linux
+at 2k on small models, upstream falls off a cliff by 4k. RPC replay (Event 18, 13,213-token
+prompt): prefill 182.69 Linux vs 11.7 macOS/MoltenVK (15.6×), decode 15.03 vs 11.3 (1.4×).
+VRAM at depth was comparable (OLMoE 4.67 GiB macOS vs 4.77 Linux @512). Quality convention:
+Linux PPL gates were set within 1.5% of the macOS reference (wikitext-2, ctx 512) — macOS was
+the correctness anchor. Event 64's "union tax" (verify windows touching the union of experts
+per pass, fatal for block drafts in a byte-bound regime) was inherited from the macOS era and
+reproduced on Linux RDNA1.
+
+For PolyStrata specifically there is **no** prior Intel-Mac attempt; the nearest precedents are
+Linux HIP: Avalon (decode collapse 1.7–2.8 tok/s with its expert cache; HIP runs hotter than
+Vulkan, 103–105 °C kills) and Strata v0.2.28 on gfx1010 (decode 5.3–8.0; verify window
+82–147 ms/round on RDNA1 was its bottleneck, plus three porting patches: sdot4 byte fallback,
+IQ2_XS down-format, own-CPU-quant off at 1.5 GB/s vs ggml-cpu 15 GB/s). PolyStrata's Linux
+numbers above are what replaced those.
+
+**Adjusted expectations for Qwen4-35B on macOS 26:** no macOS numbers exist yet for this model
+(Step 0 fills that), but the measured cross-model pattern says prefill will pay roughly
+4–30× and decode roughly 1.2–2.7× versus Linux — with Gemma-4-12B (29.4× prefill!) as the
+cautionary tail for models whose Metal kernels miss. That is the quantitative form of "less
+free RAM, translation penalties, Metal already slow": the plan below therefore treats
+*not losing badly* as success.
+
 ## Paths
 
 ### A. Native Metal backend (the realistic path)
@@ -105,7 +146,8 @@ projection routing) do not transfer to Metal; equivalents must be found in the M
 ### Step 0 — Ground: Intel-Mac llama.cpp baseline (record before touching PolyStrata)
 
 On macOS 26, same machine, same UD-IQ2_XS shards (mmap from the Linux side's files if the
-volume is readable, else copy):
+volume is readable, else copy). Small-model ground already exists (Prior work above, incl. the
+patched-attention-kernel Metal series); the missing rows are Qwen4-35B UD-IQ2_XS specifically:
 
 1. llama.cpp Metal backend (default ggml Metal), 2K + 32K prompts: record load time, pp, tg,
    TTFT, peak GPU temp/memory (Activity Monitor / `top` footprint).
