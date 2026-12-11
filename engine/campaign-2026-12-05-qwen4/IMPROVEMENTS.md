@@ -808,3 +808,18 @@ against a noisy pair (identical BASE reruns spanned 901.9-1,025.7 pp); weights c
 (50.23 tg, 2,636 swaps) - rejected. Verdict: production stays BASE (cooled ABBA means 1008.1 pp /
 57.13 tg); the only replicated gain is DHQ4 decode, at the cost of changed answers. Scripts/logs:
 `~/t2-zone-fix/poly-tune1.sh`, `poly-tune2.sh`, `poly-tune-20261210/`.
+**CPU pool 7 vs 8, suffix-drafter min-match (2026-12-10).** `--threads` 7 vs 8 (i9-9880H, 8
+physical cores; engine default pool is 11), alternating cooled x3 each, BASE config: decode means
+54.05 (7) vs 56.10 (8) tok/s = 8 is +3.8%; prefill 976.4 vs 984.3 (+0.8%, noise - the first run
+of each was cold-cache slow); CPU-expert time 0.3 ms/token both arms, outputs token-identical.
+8 (one thread per physical core) adopted for the pool; note gains are decode-round noise-adjacent
+(paired diffs +3.77/+2.90/-0.52 tok/s). Suffix (lookup) drafter: `--lookup N` is min-match
+(clamped >=3 in Session; 1 and 2 are identical to 3), max-match hard-coded 64, DraftPolicy picks
+lookup vs MTP windows online by expected tokens/ms. Mixed-mode sweep (threads 8, bookended L3
+55.41/55.92): L4 56.06, L5 56.36, L6 56.27, L8 56.38, L12 56.40 = +0.7..+1.3% over L3, all
+token-identical (higher min-match only filters the 1-3 rejected short-match guesses: L3 missed
+3/189, L4+ missed 0-1). Suffix-only diagnostics (--no-draft): L3 35.08 tg with 0/7 guesses right,
+L6 36.44 with 0/0 offered - alone the policy learns q~0 and stops proposing, so the suffix
+drafter's value is only as mixed-mode window extension (lookup-off cost -13% decode in the
+tuning sweep). Verdict: keep defaults (lookup 3; anywhere 4-12 is equivalent), threads 8.
+Scripts/logs: `~/t2-zone-fix/poly-cputhreads.sh`, `poly-suffix.sh`, `poly-suffix-20261210/`.
