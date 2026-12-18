@@ -738,9 +738,13 @@ typedef struct {
 typedef struct {
     uint32_t cls, il, n_plan;
     ml_swap_plan plan[ML_CACHE_BATCH];
+    // misses not admitted to VRAM (SG_COLD): computed straight from the Shared
+    // stage buffer at record index n_plan + i, no arena write, no writeback
+    uint32_t n_cold;
+    uint32_t cold[ML_CACHE_BATCH];
 } ml_cache_plan;
 static bool ml_cache_plan_build(ml_store *S, uint32_t il, const uint32_t *experts,
-                                uint32_t n, ml_cache_plan *P);
+                                uint32_t n, ml_cache_plan *P, bool allow_cold);
 static void ml_cache_encode_blits(ml_store *S, const ml_cache_plan *P, id<MTLCommandBuffer> cb);
 static void ml_cache_commit_plan(ml_store *S, ml_cache_plan *P);
 static void ml_store_poison(ml_store *S, uint32_t il, const char *where);
@@ -1654,6 +1658,15 @@ typedef struct ml_store {
     // (committed or not). Every later plan is refused instead of computing on
     // records that may be half-copied.
     bool poisoned;
+    // Frequency admission (SG_COLD=1): a decayed use count per (layer, expert),
+    // bumped on every routing (prefill and decode). A decode miss is promoted
+    // only if its count beats the coldest resident's; otherwise it runs cold
+    // from the stage buffer. Victims are the lowest count, LRU on ties.
+    bool cold_on;
+    uint16_t *freq;               // n_layer * 256
+    uint32_t n_layer;
+    uint64_t visits, decay_every;
+    uint64_t cold_runs, bytes_cold;
     uint64_t gen;
     uint64_t hits, misses, evictions, bytes_h2d, bytes_d2h;
     uint32_t miss_cls[3];
@@ -1710,7 +1723,7 @@ static bool ml_ffn_compute(ml_ctx *C, ml_layer *L, ml_act *A) {
         const double tp0 = now_s();
         ml_cache_plan P;
         P.n_plan = 0;
-        if (use_store && !ml_cache_plan_build(L->store, L->il, topk + w0, w1 - w0, &P)) {
+        if (use_store && !ml_cache_plan_build(L->store, L->il, topk + w0, w1 - w0, &P, false)) {
             return false;
         }
         const double tp1 = now_s();
@@ -1827,13 +1840,22 @@ typedef struct {
     uint32_t x_stride;
 } ml_group_args;
 
+// The experts of one routing, as up to two subsets that differ only in which
+// buffer holds their records: VRAM-resident ones in the arena, cold ones in
+// the Shared stage buffer. Subset k covers expert indices [e0, e0 + n) of
+// eh1/eh2/eout, so the silu_mul and the weighted sum still run once over all
+// of them, and the result is the same as with every record in one buffer.
+typedef struct {
+    id<MTLBuffer> buf;
+    uint32_t e0, n;
+    uint64_t off[3][8];   // gate, up, down record offsets within buf
+} ml_exp_subset;
+
 static void ml_enc_experts_group(ml_ctx *C, id<MTLComputeCommandEncoder> enc,
-                                 ml_layer *L, ml_act *A, id<MTLBuffer> wbuf,
-                                 const uint64_t *wg, const uint64_t *wu, const uint64_t *wd,
-                                 const float *probs, uint32_t n_exp) {
+                                 ml_layer *L, ml_act *A, const ml_exp_subset *sub,
+                                 uint32_t n_sub, const float *probs, uint32_t n_exp) {
     const sg_hparams *h = C->h;
     const uint32_t n = h->n_embd, ff = h->n_ff_exp;
-    const ml_mat *g = &L->geom[0], *u = &L->geom[1], *d = &L->geom[2];
     const char *gm = getenv("SG_GRP");   // diagnostic bisection of the grouped stages
     const int gmode = gm != NULL ? atoi(gm) : 4;
     if (gmode < 0) return;
@@ -1841,23 +1863,29 @@ static void ml_enc_experts_group(ml_ctx *C, id<MTLComputeCommandEncoder> enc,
         if (pass == 0 && gmode < 1) continue;
         if (pass == 1 && gmode < 2) continue;
         if (pass == 2 && gmode < 3) continue;
-        const ml_mat *w = pass == 0 ? g : pass == 1 ? u : d;
-        const uint64_t *wo = pass == 0 ? wg : pass == 1 ? wu : wd;
-        ml_group_args ga;
-        memset(&ga, 0, sizeof(ga));
-        for (uint32_t e = 0; e < n_exp; e++) ga.off[e] = wo[e];
-        ga.x_stride = pass == 2 ? ff : 0;
-        [enc setComputePipelineState:C->mvg];
-        [enc setBuffer:wbuf offset:0 atIndex:0];
-        [enc setBuffer:(pass == 0 ? A->mixed : pass == 1 ? A->mixed : A->eh1) offset:0 atIndex:1];
-        [enc setBuffer:(pass == 0 ? A->eh1 : pass == 1 ? A->eh2 : A->eout) offset:0 atIndex:2];
-        [enc setBytes:&w->type length:sizeof(w->type) atIndex:3];
-        [enc setBytes:&w->n_in length:sizeof(w->n_in) atIndex:4];
-        [enc setBytes:&w->n_out length:sizeof(w->n_out) atIndex:5];
-        [enc setBytes:&w->row_bytes length:sizeof(w->row_bytes) atIndex:6];
-        [enc setBytes:&ga length:sizeof(ga) atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake(n_exp * w->n_out, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        const ml_mat *w = &L->geom[pass];
+        for (uint32_t k = 0; k < n_sub; k++) {
+            const ml_exp_subset *ss = &sub[k];
+            if (ss->n == 0) continue;
+            ml_group_args ga;
+            memset(&ga, 0, sizeof(ga));
+            for (uint32_t e = 0; e < ss->n; e++) ga.off[e] = ss->off[pass][e];
+            ga.x_stride = pass == 2 ? ff : 0;
+            // x: mixed for gate/up, this subset's rows of eh1 for down
+            const NSUInteger xoff = pass == 2 ? (NSUInteger)ss->e0 * ff * sizeof(float) : 0;
+            const NSUInteger yoff = (NSUInteger)ss->e0 * w->n_out * sizeof(float);
+            [enc setComputePipelineState:C->mvg];
+            [enc setBuffer:ss->buf offset:0 atIndex:0];
+            [enc setBuffer:(pass == 2 ? A->eh1 : A->mixed) offset:xoff atIndex:1];
+            [enc setBuffer:(pass == 0 ? A->eh1 : pass == 1 ? A->eh2 : A->eout) offset:yoff atIndex:2];
+            [enc setBytes:&w->type length:sizeof(w->type) atIndex:3];
+            [enc setBytes:&w->n_in length:sizeof(w->n_in) atIndex:4];
+            [enc setBytes:&w->n_out length:sizeof(w->n_out) atIndex:5];
+            [enc setBytes:&w->row_bytes length:sizeof(w->row_bytes) atIndex:6];
+            [enc setBytes:&ga length:sizeof(ga) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(ss->n * w->n_out, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        }
         if (pass == 1 && gmode >= 2) ml_un(enc, C->silumul, A->eh1, A->eh2, n_exp * ff);
     }
     if (gmode >= 4) {
@@ -1886,7 +1914,7 @@ static bool ml_ffn_begin(ml_ctx *C, ml_layer *L, ml_act *A, ml_ffn_pend *pd) {
     if (!ml_topk_ok(topk, h->n_expert_used, h->n_expert, L->il)) return false;
     const double tp0 = now_s();
     pd->P.n_plan = 0;
-    if (use_store && !ml_cache_plan_build(L->store, L->il, topk, h->n_expert_used, &pd->P)) {
+    if (use_store && !ml_cache_plan_build(L->store, L->il, topk, h->n_expert_used, &pd->P, true)) {
         return false;
     }
     const double tp1 = now_s();
@@ -1898,9 +1926,24 @@ static bool ml_ffn_begin(ml_ctx *C, ml_layer *L, ml_act *A, ml_ffn_pend *pd) {
         ml_store *S = L->store;
         const uint32_t c = pd->P.cls;
         const uint64_t rec = S->cls[c].slot_bytes;
-        uint64_t wg[8], wu[8], wd[8];
-        float probs8[8];
+        // subset 0: arena (resident + promoted), subset 1: stage (cold)
+        ml_exp_subset sub[2];
+        memset(sub, 0, sizeof(sub));
+        sub[0].buf = S->arena;
+        sub[1].buf = S->stage;
+        float pr[2][8];
         for (uint32_t i = 0; i < h->n_expert_used; i++) {
+            int32_t ci = -1;
+            for (uint32_t b = 0; b < pd->P.n_cold; b++) {
+                if (pd->P.cold[b] == topk[i]) ci = (int32_t)b;
+            }
+            if (ci >= 0) {
+                const uint64_t base = (uint64_t)(pd->P.n_plan + (uint32_t)ci) * rec;
+                ml_exp_subset *ss = &sub[1];
+                for (int t = 0; t < 3; t++) ss->off[t][ss->n] = base + L->proj_off[t];
+                pr[1][ss->n++] = probs[i];
+                continue;
+            }
             const ml_loc *l = &S->loc[(size_t)L->il * 256 + topk[i]];
             bool resident = l->tier == 1 && l->slot < S->cls[c].n_slots;
             uint32_t slot = l->slot;
@@ -1920,12 +1963,15 @@ static bool ml_ffn_begin(ml_ctx *C, ml_layer *L, ml_act *A, ml_ffn_pend *pd) {
                 }
             }
             const uint64_t base = (uint64_t)S->cls[c].base + (uint64_t)slot * rec;
-            wg[i] = base + L->proj_off[0];
-            wu[i] = base + L->proj_off[1];
-            wd[i] = base + L->proj_off[2];
-            probs8[i] = probs[i];
+            ml_exp_subset *ss = &sub[0];
+            for (int t = 0; t < 3; t++) ss->off[t][ss->n] = base + L->proj_off[t];
+            pr[0][ss->n++] = probs[i];
         }
-        ml_enc_experts_group(C, enc, L, A, S->arena, wg, wu, wd, probs8, h->n_expert_used);
+        sub[1].e0 = sub[0].n;
+        float probs8[8];
+        for (uint32_t i = 0; i < sub[0].n; i++) probs8[i] = pr[0][i];
+        for (uint32_t i = 0; i < sub[1].n; i++) probs8[sub[0].n + i] = pr[1][i];
+        ml_enc_experts_group(C, enc, L, A, sub, 2, probs8, h->n_expert_used);
     }
     // shared expert with its sigmoid gate
     ml_mv_fast(C, enc, &L->sg, A->mixed, 0, A->h1, 0);
@@ -2465,11 +2511,28 @@ static void ml_store_poison(ml_store *S, uint32_t il, const char *where) {
     S->poisoned = true;
 }
 
+// One routing of expert e at layer il; halves every count each decay_every.
+static void ml_freq_bump(ml_store *S, uint32_t il, uint32_t e) {
+    if (S->freq == NULL) return;
+    uint16_t *f = &S->freq[(size_t)il * 256 + e];
+    if (*f < UINT16_MAX) (*f)++;
+    if (++S->visits % S->decay_every == 0) {
+        for (size_t i = 0; i < (size_t)S->n_layer * 256; i++) S->freq[i] >>= 1;
+    }
+}
+
+static uint32_t ml_freq_of(const ml_store *S, ml_owner o) {
+    return S->freq != NULL ? S->freq[(size_t)o.layer * 256 + o.expert] : 0;
+}
+
 static bool ml_cache_plan_build(ml_store *S, uint32_t il, const uint32_t *experts,
-                                uint32_t n, ml_cache_plan *P) {
+                                uint32_t n, ml_cache_plan *P, bool allow_cold) {
+    P->n_cold = 0;
     if (S->poisoned) {
         return false;
     }
+    const bool cold = allow_cold && S->cold_on;
+    for (uint32_t j = 0; j < n; j++) ml_freq_bump(S, il, experts[j]);
     if (n > ML_CACHE_BATCH) {
         fprintf(stderr, "cache: fetch batch %u > %u\n", n, (uint32_t)ML_CACHE_BATCH);
         return false;
@@ -2520,13 +2583,25 @@ static bool ml_cache_plan_build(ml_store *S, uint32_t il, const uint32_t *expert
         }
         int32_t victim = -1;
         uint64_t best = UINT64_MAX;
+        uint32_t best_f = UINT32_MAX;
         for (uint32_t i = 0; i < span; i++) {
             const ml_slot *sl = &S->slots[c][i];
             if (!sl->valid || sl->pinned) continue;
             bool used = false;
             for (uint32_t k = 0; k < n_taken; k++) if (taken[k] == i) used = true;
             if (used) continue;
-            if (sl->use_gen < best) { best = sl->use_gen; victim = (int32_t)i; }
+            const uint32_t f = cold ? ml_freq_of(S, sl->own) : 0;
+            if (f < best_f || (f == best_f && sl->use_gen < best)) {
+                best_f = f;
+                best = sl->use_gen;
+                victim = (int32_t)i;
+            }
+        }
+        if (cold && victim >= 0 && P->n_cold < ML_CACHE_BATCH &&
+            S->freq[(size_t)il * 256 + e] <= best_f) {
+            // not hotter than the coldest resident: run it from host memory
+            P->cold[P->n_cold++] = e;
+            continue;
         }
         if (free_slot < 0 && victim < 0) {
             fprintf(stderr, "cache: nothing to fill or evict in class %u\n", c);
@@ -2552,7 +2627,7 @@ static bool ml_cache_plan_build(ml_store *S, uint32_t il, const uint32_t *expert
 // (victims -> bounce) must finish before H2D overwrites an in-place slot, and
 // H2D must finish before the compute encoder reads the new records.
 static void ml_cache_encode_blits(ml_store *S, const ml_cache_plan *P, id<MTLCommandBuffer> cb) {
-    if (P->n_plan == 0) return;
+    if (P->n_plan == 0 && P->n_cold == 0) return;
     const uint32_t c = P->cls;
     const uint64_t rec = S->cls[c].slot_bytes;
     const uint64_t bounce_stride = S->cls[2].slot_bytes;
@@ -2579,22 +2654,29 @@ static void ml_cache_encode_blits(ml_store *S, const ml_cache_plan *P, id<MTLCom
         // One record (~1 MB) per GCD worker: a single thread copies at
         // ~7.7 GB/s on this CPU, well under DDR4's bandwidth.
         // SG_SERIAL_STAGE=1 keeps the single-threaded copy for A/B runs.
+        // Cold records follow the promoted ones (stage index n_plan + i); the
+        // expert kernels read those straight from stage.
         const double ts0 = now_s();
         uint8_t *st = (uint8_t *)[S->stage contents];
-        const uint8_t *src[ML_CACHE_BATCH];
-        for (uint32_t b = 0; b < P->n_plan; b++) {
-            const ml_loc *l = &S->loc[(size_t)P->il * 256 + P->plan[b].expert];
+        const uint8_t *src[2 * ML_CACHE_BATCH];
+        const uint32_t n_src = P->n_plan + P->n_cold;
+        for (uint32_t b = 0; b < n_src; b++) {
+            const uint32_t e = b < P->n_plan ? P->plan[b].expert : P->cold[b - P->n_plan];
+            const ml_loc *l = &S->loc[(size_t)P->il * 256 + e];
             src[b] = ml_host_ptr(S, l->host_off);
         }
-        if (ml_parallel_copy() && P->n_plan > 1) {
+        if (ml_parallel_copy() && n_src > 1) {
             const uint8_t *const *srcp = src;   // blocks cannot capture arrays
-            dispatch_apply(P->n_plan, DISPATCH_APPLY_AUTO, ^(size_t b) {
+            dispatch_apply(n_src, DISPATCH_APPLY_AUTO, ^(size_t b) {
                 memcpy(st + b * rec, srcp[b], (size_t)rec);
             });
         } else {
-            for (uint32_t b = 0; b < P->n_plan; b++) memcpy(st + (size_t)b * rec, src[b], (size_t)rec);
+            for (uint32_t b = 0; b < n_src; b++) memcpy(st + (size_t)b * rec, src[b], (size_t)rec);
         }
         S->stage_time += now_s() - ts0;
+        S->cold_runs += P->n_cold;
+        S->bytes_cold += (uint64_t)P->n_cold * rec;
+        if (P->n_plan == 0) return;
         id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
         if (any_victim) [be waitForFence:S->fence];
         for (uint32_t b = 0; b < P->n_plan; b++) {
@@ -2673,7 +2755,7 @@ static bool ml_cache_fetch_many(ml_store *S, id<MTLCommandQueue> q, uint32_t il,
     while (count > 0) {
         const uint32_t n = count > ML_CACHE_BATCH ? ML_CACHE_BATCH : count;
         ml_cache_plan P;
-        if (!ml_cache_plan_build(S, il, experts, n, &P)) return false;
+        if (!ml_cache_plan_build(S, il, experts, n, &P, false)) return false;
         if (P.n_plan > 0) {
             id<MTLCommandBuffer> cb = [q commandBuffer];
             ml_cache_encode_blits(S, &P, cb);
@@ -2821,6 +2903,7 @@ static bool ml_ffn_batch(ml_ctx *C, ml_layer *L, ml_store *S, ml_batch *B, uint3
     const uint32_t *tk = (const uint32_t *)[B->topk_i contents];
     const float *tp = (const float *)[B->topk_p contents];
     if (!ml_topk_ok(tk, m, ne, L->il)) return false;
+    for (uint32_t i = 0; i < m; i++) ml_freq_bump(S, L->il, tk[i]);   // prompt routing counts too
     uint32_t counts[256] = {0}, off[257], cur[256];
     for (uint32_t i = 0; i < m; i++) counts[tk[i]]++;
     off[0] = 0;
@@ -3589,6 +3672,19 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
 
     const uint64_t ssd0 = S->sync_ssd_expert_reads;
     const uint64_t hits0 = S->hits, miss0 = S->misses, ev0 = S->evictions;
+    const uint64_t cold0 = S->cold_runs, coldb0 = S->bytes_cold;
+    // SG_SWAP_FRAC=f (diagnostic): only the first f of each class's slots take
+    // part in swaps, the rest stay fixed residents. Simulates a smaller expert
+    // cache (as a long-context KV would leave) without wiring more host RAM.
+    if (getenv("SG_SWAP_FRAC") != NULL) {
+        const double f = atof(getenv("SG_SWAP_FRAC"));
+        for (int c = 0; c < 3; c++) {
+            uint32_t lim = (uint32_t)((double)S->cls[c].n_slots * f);
+            if (lim < 2) lim = 2;
+            if (lim < S->cls[c].n_slots) S->limit[c] = lim;
+        }
+        printf("cache: %.0f%% of slots swap (SG_SWAP_FRAC)\n", f * 100.0);
+    }
     const uint64_t h2d0 = S->bytes_h2d, d2h0 = S->bytes_d2h;
     // ---- prompt through the grouped prefill path ----
     const double t_pre = now_s();
@@ -3653,7 +3749,13 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
         fflush(stdout);
         if (best != expect) mism++;
         if (i + 1 < n_gen) {
-            if (!sg_dequant_row(te->type, emb_tab + (size_t)expect * row_bytes, embd, n)) {
+            // SG_FREE_RUN=1 feeds back the GPU's own token instead of the
+            // oracle's: long decodes then follow natural routing, and runs are
+            // compared to each other rather than to the oracle ids
+            static int free_run = -1;
+            if (free_run < 0) free_run = getenv("SG_FREE_RUN") != NULL;
+            const uint32_t next = free_run ? best : expect;
+            if (!sg_dequant_row(te->type, emb_tab + (size_t)next * row_bytes, embd, n)) {
                 failures++;
                 break;
             }
@@ -3783,6 +3885,14 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
            (double)(S->bytes_d2h - d2h0) / 1073741824.0,
            (double)pre_store_d2h / 1073741824.0,
            (unsigned long long)ssd_reads, io_ok ? "OK" : "FAIL");
+    printf("gen: decode cold runs %llu (%.2f GiB read from host by the GPU), "
+           "%.1f%% of routings served without a swap\n",
+           (unsigned long long)(S->cold_runs - cold0),
+           (double)(S->bytes_cold - coldb0) / 1073741824.0,
+           (S->hits - hits0 + S->misses - miss0 + S->cold_runs - cold0)
+               ? 100.0 * (double)(S->hits - hits0 + S->cold_runs - cold0) /
+                     (double)(S->hits - hits0 + S->misses - miss0 + S->cold_runs - cold0)
+               : 0.0);
     if (keepalive) {
         C->ka_run = 0;
         pthread_join(C->ka_thread, NULL);
@@ -4164,6 +4274,13 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
                                  options:MTLResourceStorageModeShared];
         S.fence = [dev newFence];
         ml_hold(S.fence);
+        S.n_layer = h->n_layer;
+        S.freq = calloc((size_t)h->n_layer * 256, sizeof(uint16_t));
+        S.decay_every = (uint64_t)h->n_layer * h->n_expert_used * 32;   // ~32 tokens
+        S.cold_on = getenv("SG_COLD") != NULL && atoi(getenv("SG_COLD")) != 0;
+        printf("cache: decode misses %s\n", S.cold_on
+               ? "promoted only when hotter than the coldest resident, else run from host (SG_COLD=1)"
+               : "always promoted (exclusive swap)");
         {
             uint32_t max_rec = 0;
             for (int c = 0; c < 3; c++) if (slot_bytes[c] > max_rec) max_rec = slot_bytes[c];
@@ -4209,6 +4326,9 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
                (unsigned long long)S.evictions, (double)S.bytes_h2d / 1073741824.0,
                (double)S.bytes_d2h / 1073741824.0, pin_ok ? "held" : "LOST");
         printf("cache exercise %.1f s\n", now_s() - t_ex);
+        // the exercise's forced swaps are not routing: start the counts clean
+        memset(S.freq, 0, (size_t)S.n_layer * 256 * sizeof(uint16_t));
+        S.visits = 0;
         for (int c = 0; c < 3; c++) {
             printf("  class %d: %u misses, avg H2D %.3f MiB (slot %.3f), D2H %.2f GiB\n", c,
                    S.miss_cls[c],
