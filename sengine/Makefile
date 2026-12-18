@@ -58,9 +58,19 @@ build/test_dequant: tests/test_dequant.c src/dequant.c src/dequant.h | build
 test-dequant: build/test_dequant
 	./build/test_dequant
 
+PLE_TEST_SRCS := src/ple_cache.c src/model.c src/gguf.c src/dequant.c src/cpu.c
+build/test_ple_cache: tests/test_ple_cache.c $(PLE_TEST_SRCS) src/ple_cache.h | build
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/test_ple_cache.c $(PLE_TEST_SRCS)
+
+test-ple-cache: build/test_ple_cache
+	./build/test_ple_cache
+
+# Host-only tests: no model file, no GPU.
+test: test-ple-cache
+
 clean:
 	rm -rf build
 
 -include $(wildcard build/*.d)
 
-.PHONY: all clean test-dequant
+.PHONY: all clean test test-dequant test-ple-cache

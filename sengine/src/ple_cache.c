@@ -146,7 +146,9 @@ static uint32_t ple_page_get(sg_ple_cache *pc, uint64_t page) {
                 v = i;
             }
         }
-        ple_tab_remove(pc, pc->key[v]);
+        if (pc->key[v] != 0) {   // 0: a slot dropped after a failed read
+            ple_tab_remove(pc, pc->key[v]);
+        }
         pc->key[v] = 0;
         s = v;
     } else {
@@ -228,6 +230,20 @@ static void *ple_io(void *arg) {
             pc->c_read += pc->n_reads;
             pc->c_bytes += bytes;
         } else {
+            // The request's pages were entered in the table when it was
+            // planned. Their bytes are garbage now, so take them out again;
+            // otherwise every later lookup would be a "hit" on bad data. The
+            // main thread only touches the table after seeing seq_done move,
+            // which happens below under the same mutex. Stamp 0 makes the
+            // slots the first eviction victims.
+            for (uint32_t i = 0; i < pc->n_reads; i++) {
+                const uint32_t slot = pc->reads[i].slot;
+                if (pc->key[slot] != 0) {
+                    ple_tab_remove(pc, pc->key[slot]);
+                    pc->key[slot] = 0;
+                }
+                pc->stamp[slot] = 0;
+            }
             pc->io_error = true;
         }
         pc->seq_done = pc->seq_req;
@@ -278,6 +294,7 @@ bool sg_ple_cache_fetch_rows(sg_ple_cache *pc, const uint64_t *rows, uint32_t n)
     pc->n_rows = n;
     pc->n_reads = 0;
     pc->io_error = false;
+    pc->has_key = false;   // explicit rows replace whatever the prefetch key named
     for (uint32_t i = 0; i < n; i++) {
         pc->rows[i] = rows[i];
         const uint64_t off = pc->base_off + rows[i] * pc->row_bytes;
@@ -354,6 +371,10 @@ bool sg_ple_wait(sg_ple_cache *pc, const uint8_t *rows[SG_MAX_PLE_HEADS]) {
     }
     const bool ok = !pc->io_error;
     pthread_mutex_unlock(&pc->mu);
+    if (!ok) {
+        pc->has_key = false;   // a retry with the same token must read again
+        return false;          // the row bytes are not valid
+    }
     for (uint32_t i = 0; i < pc->n_rows; i++) {
         const uint8_t *p = pc->pages + (size_t)pc->row_slot[i] * PLE_PAGE + pc->row_off[i];
         if (!pc->row_split[i]) {
@@ -472,6 +493,8 @@ void sg_ple_cache_free(sg_ple_cache *pc) {
 }
 
 void sg_ple_cache_stats(const sg_ple_cache *pc, sg_ple_stats *st) {
+    // c_read/c_bytes/c_calls are written by the io thread under mu
+    pthread_mutex_lock((pthread_mutex_t *)&pc->mu);
     st->req = pc->c_req;
     st->hit = pc->c_hit;
     st->read = pc->c_read;
@@ -479,6 +502,7 @@ void sg_ple_cache_stats(const sg_ple_cache *pc, sg_ple_stats *st) {
     st->calls = pc->c_calls;
     st->row_hit = pc->c_row_hit;
     st->row_miss = pc->c_row_miss;
+    pthread_mutex_unlock((pthread_mutex_t *)&pc->mu);
 }
 
 const uint64_t *sg_ple_cache_rows(const sg_ple_cache *pc, uint32_t *n) {

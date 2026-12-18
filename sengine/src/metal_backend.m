@@ -735,6 +735,7 @@ static bool ml_cache_plan_build(ml_store *S, uint32_t il, const uint32_t *expert
                                 uint32_t n, ml_cache_plan *P);
 static void ml_cache_encode_blits(ml_store *S, const ml_cache_plan *P, id<MTLCommandBuffer> cb);
 static void ml_cache_commit_plan(ml_store *S, ml_cache_plan *P);
+static void ml_store_poison(ml_store *S, uint32_t il, const char *where);
 static bool ml_cache_fetch(ml_store *S, id<MTLCommandQueue> q, uint32_t il, uint32_t e);
 static bool ml_cache_fetch_many(ml_store *S, id<MTLCommandQueue> q, uint32_t il,
                                 const uint32_t *experts, uint32_t n);
@@ -1121,7 +1122,37 @@ static bool ml_diff_ok(const char *name, const ml_diff *d, uint32_t n) {
 }
 
 // Creates every kernel pipeline the layer harness needs.
+// The kernels and host tables bake in this model's routing shape: router_topk
+// gives each of 32 lanes at most 8 logits and keeps 8 selections, the grouped
+// expert args carry 8 offsets, and loc/counts tables are sized for 256 experts.
+// A model outside that shape would make kernels return early (stale outputs)
+// or overflow host arrays, so refuse it up front.
+static bool ml_shape_ok(const sg_hparams *h) {
+    if (h->n_expert == 0 || h->n_expert > 256 || h->n_expert % 32 != 0 ||
+        h->n_expert_used == 0 || h->n_expert_used > 8 || h->n_expert_used > h->n_expert) {
+        fprintf(stderr, "metal: unsupported routing shape %u experts / %u used "
+                        "(need n_expert %% 32 == 0, <= 256, used <= 8)\n",
+                h->n_expert, h->n_expert_used);
+        return false;
+    }
+    return true;
+}
+
+// Router indices come back from the GPU. A NaN logit makes router_topk emit
+// 0xFFFFFFFF, which the host would use as a table index; reject it instead.
+static bool ml_topk_ok(const uint32_t *topk, uint32_t n, uint32_t n_expert, uint32_t il) {
+    for (uint32_t i = 0; i < n; i++) {
+        if (topk[i] >= n_expert) {
+            fprintf(stderr, "router: layer %u slot %u returned expert %u (>= %u) - "
+                            "non-finite router logits?\n", il, i, topk[i], n_expert);
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
+    if (!ml_shape_ok(C->h)) return false;
     NSError *err = nil;
     C->mv     = ml_pipe(dev, lib, @"matvec", &err);
     C->silu   = ml_pipe(dev, lib, @"silu", &err);
@@ -1549,6 +1580,12 @@ typedef struct ml_store {
     uint64_t pre_assign, pre_groups, pre_hits, pre_h2d;
     double stage_time;               // CPU time copying records into the staging buffer
     uint64_t sync_ssd_expert_reads;   // must stay 0: experts are RAM/VRAM resident
+    // Set when a command buffer carrying cache blits fails. The cache is
+    // exclusive: an in-place promote overwrites the victim's only VRAM copy, so
+    // after a failed buffer the slot map can no longer be trusted either way
+    // (committed or not). Every later plan is refused instead of computing on
+    // records that may be half-copied.
+    bool poisoned;
     uint64_t gen;
     uint64_t hits, misses, evictions, bytes_h2d, bytes_d2h;
     uint32_t miss_cls[3];
@@ -1589,6 +1626,7 @@ static bool ml_ffn_compute(ml_ctx *C, ml_layer *L, ml_act *A) {
     const uint32_t *topk = (const uint32_t *)[A->topk_i contents];
     const float *probs = (const float *)[A->topk_p contents];
     const bool use_store = L->store != NULL;
+    if (!ml_topk_ok(topk, h->n_expert_used, h->n_expert, L->il)) return false;
     memset([A->moe contents], 0, n * sizeof(float));   // once, accumulates across waves
     const uint32_t W = L->wave ? L->wave : h->n_expert_used;
     for (uint32_t w0 = 0; w0 < h->n_expert_used; w0 += W) {
@@ -1679,7 +1717,10 @@ static bool ml_ffn_compute(ml_ctx *C, ml_layer *L, ml_act *A) {
         [cb commit];
         [cb waitUntilCompleted];
         const double tp3 = now_s();
-        if (cb.status == MTLCommandBufferStatusError) return false;
+        if (cb.status == MTLCommandBufferStatusError) {
+            if (use_store && P.n_plan > 0) ml_store_poison(L->store, L->il, "ffn command buffer");
+            return false;
+        }
         const double gpu = cb.GPUEndTime > cb.GPUStartTime
                                ? (cb.GPUEndTime - cb.GPUStartTime) : 0.0;
         C->prof_gpu_ffn += gpu;
@@ -1763,6 +1804,8 @@ static bool ml_ffn_begin(ml_ctx *C, ml_layer *L, ml_act *A, ml_ffn_pend *pd) {
     const bool use_store = L->store != NULL;
     const uint32_t W = L->wave ? L->wave : h->n_expert_used;
     if (W < h->n_expert_used) return false;   // deferred form is single-wave
+    if (!use_store) return false;   // grouped form resolves slots from the store
+    if (!ml_topk_ok(topk, h->n_expert_used, h->n_expert, L->il)) return false;
     const double tp0 = now_s();
     pd->P.n_plan = 0;
     if (use_store && !ml_cache_plan_build(L->store, L->il, topk, h->n_expert_used, &pd->P)) {
@@ -1773,7 +1816,6 @@ static bool ml_ffn_begin(ml_ctx *C, ml_layer *L, ml_act *A, ml_ffn_pend *pd) {
     if (use_store) ml_cache_encode_blits(L->store, &pd->P, cb);
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (use_store && pd->P.n_plan > 0) [enc waitForFence:L->store->fence];
-    if (!use_store) return false;   // grouped form resolves slots from the store
     {
         ml_store *S = L->store;
         const uint32_t c = pd->P.cls;
@@ -1793,7 +1835,11 @@ static bool ml_ffn_begin(ml_ctx *C, ml_layer *L, ml_act *A, ml_ffn_pend *pd) {
                 for (uint32_t b = 0; b < pd->P.n_plan; b++) {
                     if (pd->P.plan[b].expert == topk[i]) { slot = pd->P.plan[b].dest; break; }
                 }
-                if (slot == UINT32_MAX) return false;
+                if (slot == UINT32_MAX) {
+                    // close the encoder: an open one on a dropped buffer asserts
+                    [enc endEncoding];
+                    return false;
+                }
             }
             const uint64_t base = (uint64_t)S->cls[c].base + (uint64_t)slot * rec;
             wg[i] = base + L->proj_off[0];
@@ -1851,7 +1897,10 @@ static bool ml_ffn_end(ml_ctx *C, ml_ffn_pend *pd) {
         fprintf(stderr, "ffn_end: layer %u command buffer error after %.2f s: %s\n",
                 pd->L->il, t1 - t0, [[pd->cb error] description].UTF8String);
     }
-    if (pd->L->store != NULL) ml_cache_commit_plan(pd->L->store, &pd->P);
+    if (pd->L->store != NULL) {
+        if (ok) ml_cache_commit_plan(pd->L->store, &pd->P);
+        else if (pd->P.n_plan > 0) ml_store_poison(pd->L->store, pd->L->il, "deferred ffn command buffer");
+    }
     C->prof_wait += t1 - t0;
     C->prof_commit += now_s() - t1;
     return ok;
@@ -2320,8 +2369,19 @@ static bool ml_store_expert_mats(ml_store *S, ml_layer *L, uint32_t e, ml_mat ou
 // built on the host, blits are encoded into the caller's command buffer (so
 // decode can run fetch + expert compute under one wait), and the writebacks /
 // map updates commit only after that command buffer completes.
+static void ml_store_poison(ml_store *S, uint32_t il, const char *where) {
+    if (!S->poisoned) {
+        fprintf(stderr, "cache: %s failed at layer %u - expert cache poisoned, "
+                        "refusing further plans\n", where, il);
+    }
+    S->poisoned = true;
+}
+
 static bool ml_cache_plan_build(ml_store *S, uint32_t il, const uint32_t *experts,
                                 uint32_t n, ml_cache_plan *P) {
+    if (S->poisoned) {
+        return false;
+    }
     if (n > ML_CACHE_BATCH) {
         fprintf(stderr, "cache: fetch batch %u > %u\n", n, (uint32_t)ML_CACHE_BATCH);
         return false;
@@ -2389,6 +2449,12 @@ static bool ml_cache_plan_build(ml_store *S, uint32_t il, const uint32_t *expert
         p.victim = victim;
         p.dest = (uint32_t)(free_slot >= 0 ? free_slot : victim);
         taken[n_taken++] = p.dest;
+        // A free-slot fill still evicts a victim (into the incoming record's
+        // host hole, since the host pool has no free list). That victim must
+        // not be picked again by a later miss of this batch: a second eviction
+        // of the same record would orphan the first host copy and use up the
+        // spare slots for good. hits + dest + victim <= 2 * batch fits taken[].
+        if (victim >= 0 && p.dest != (uint32_t)victim) taken[n_taken++] = (uint32_t)victim;
         P->plan[P->n_plan++] = p;
     }
     return true;
@@ -2493,7 +2559,10 @@ static bool ml_cache_fetch_many(ml_store *S, id<MTLCommandQueue> q, uint32_t il,
             ml_cache_encode_blits(S, &P, cb);
             [cb commit];
             [cb waitUntilCompleted];
-            if (cb.status == MTLCommandBufferStatusError) return false;
+            if (cb.status == MTLCommandBufferStatusError) {
+                ml_store_poison(S, il, "fetch command buffer");
+                return false;
+            }
             ml_cache_commit_plan(S, &P);
         }
         experts += n;
@@ -2631,6 +2700,7 @@ static bool ml_ffn_batch(ml_ctx *C, ml_layer *L, ml_store *S, ml_batch *B, uint3
 
     const uint32_t *tk = (const uint32_t *)[B->topk_i contents];
     const float *tp = (const float *)[B->topk_p contents];
+    if (!ml_topk_ok(tk, m, ne, L->il)) return false;
     uint32_t counts[256] = {0}, off[257], cur[256];
     for (uint32_t i = 0; i < m; i++) counts[tk[i]]++;
     off[0] = 0;
@@ -3452,7 +3522,10 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
                 if (!ok) fprintf(stderr, "decode: layer %u failed\n", il);
                 if (il < SG_MAX_LAYERS) C->prof_layer[il] += now_s() - t_l;
             }
-            if (pend_live) { ml_ffn_end(C, &pend); pend_live = false; }
+            if (pend_live) {
+                if (!ml_ffn_end(C, &pend)) ok = false;
+                pend_live = false;
+            }
             pos++;
             if (!ok) {
                 printf("\ngen: forward failed at pos %u\n", pos - 1);
