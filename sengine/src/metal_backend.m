@@ -1163,6 +1163,17 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
     C->rms    = ml_pipe(dev, lib, @"rmsnorm_w", &err);
     C->conv   = ml_pipe(dev, lib, @"conv1d_step", &err);
     C->gdn    = ml_pipe(dev, lib, @"gdn_delta_step", &err);
+    {
+        // Prefer the simdgroup-row GDN step (coalesced, one state pass). It
+        // needs 32-wide simdgroups and head % 32 == 0, head <= 256.
+        // SG_GDN_ROW=1 keeps the per-thread-row kernel for A/B runs.
+        const uint32_t head = C->h->ssm_d_state;
+        id<MTLComputePipelineState> sg = ml_pipe(dev, lib, @"gdn_delta_step_sg", &err);
+        const bool fits = sg != nil && sg.threadExecutionWidth == 32 && head % 32 == 0 &&
+                          head <= 256 && head <= sg.maxTotalThreadsPerThreadgroup;
+        if (fits && getenv("SG_GDN_ROW") == NULL) C->gdn = sg;
+        fprintf(stderr, "gdn: %s kernel\n", C->gdn == sg ? "simdgroup-row" : "per-thread-row");
+    }
     C->gdnp   = ml_pipe(dev, lib, @"gdn_params", &err);
     C->pgate  = ml_pipe(dev, lib, @"ple_gate", &err);
     C->hcmix  = ml_pipe(dev, lib, @"hc_mix_combine", &err);
@@ -3097,6 +3108,35 @@ static id<MTLBuffer> ml_alloc0(id<MTLDevice> dev, size_t n_floats) {
     return b;
 }
 
+// Recurrent state that only the GPU touches (SSM state, conv rings, PLE
+// history). A Shared buffer on this discrete GPU is host RAM, so every
+// gdn_delta_step pass would read and write the 2 MiB/layer SSM state across
+// PCIe (~240 MiB/token over 30 layers). Private keeps it in HBM; it is zeroed
+// with a blit since its contents are not host-visible. Hazard tracking stays
+// at the default, as with the Shared buffers, so storage mode is the only
+// difference. SG_STATE_SHARED=1 restores the old placement for A/B runs.
+static id<MTLBuffer> ml_alloc_state(ml_ctx *C, size_t n_floats) {
+    static int shared = -1;
+    if (shared < 0) {
+        shared = getenv("SG_STATE_SHARED") != NULL;
+        fprintf(stderr, "state: recurrent state in %s memory\n",
+                shared ? "Shared (host, SG_STATE_SHARED)" : "Private (VRAM)");
+    }
+    if (shared) return ml_alloc0(C->dev, n_floats);
+    const NSUInteger nbytes = (NSUInteger)n_floats * sizeof(float);
+    id<MTLBuffer> b = [C->dev newBufferWithLength:nbytes options:MTLResourceStorageModePrivate];
+    if (b == nil) return nil;
+    id<MTLCommandBuffer> cb = [C->queue commandBuffer];
+    id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+    [be fillBuffer:b range:NSMakeRange(0, nbytes) value:0];
+    [be endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status == MTLCommandBufferStatusError) return nil;
+    ml_hold(b);
+    return b;
+}
+
 static bool ml_state_init(ml_ctx *C, ml_layer_state *st, uint32_t il) {
     const sg_hparams *h = C->h;
     memset(st, 0, sizeof(*st));
@@ -3115,10 +3155,10 @@ static bool ml_state_init(ml_ctx *C, ml_layer_state *st, uint32_t il) {
                st->sel != NULL && st->idx_raw_h != NULL && st->idx_pool_h != NULL &&
                st->pool_score_h != NULL;
     }
-    st->conv_state = ml_alloc0(C->dev, (size_t)3 * h->ssm_conv_dim);
-    st->ssm_state = ml_alloc0(C->dev, (size_t)h->ssm_dt_rank * h->ssm_d_state * h->ssm_d_state);
+    st->conv_state = ml_alloc_state(C, (size_t)3 * h->ssm_conv_dim);
+    st->ssm_state = ml_alloc_state(C, (size_t)h->ssm_dt_rank * h->ssm_d_state * h->ssm_d_state);
     if (h->has_ple && il == h->ple_layer) {
-        st->ple_hist = ml_alloc0(C->dev, (size_t)(h->ple_conv_kernel - 1) * h->ple_ngram * h->n_embd_out);
+        st->ple_hist = ml_alloc_state(C, (size_t)(h->ple_conv_kernel - 1) * h->ple_ngram * h->n_embd_out);
     }
     return st->conv_state != nil && st->ssm_state != nil &&
            (!h->has_ple || il != h->ple_layer || st->ple_hist != nil);
@@ -4561,8 +4601,10 @@ int sg_metal_test(sg_model *m) {
             }
         }
 
-        // ---- gdn_delta_step: 5-step rollout feeding S back ----
-        {
+        // ---- gdn_delta_step (per-thread rows) and gdn_delta_step_sg
+        //      (simdgroup rows): 5-step rollout feeding S back ----
+        for (int gk = 0; gk < 2; gk++) {
+            const char *glabel = gk == 0 ? "gdn" : "gdn_sg";
             const uint32_t head = m->hp.ssm_d_state, n_v = m->hp.ssm_dt_rank, n_k = m->hp.ssm_n_group;
             const size_t S_n = (size_t)n_v * head * head;
             float *S_ref = malloc(S_n * sizeof(float));
@@ -4576,7 +4618,9 @@ int sg_metal_test(sg_model *m) {
             uint32_t seed = 0x99;
             for (size_t i = 0; i < S_n; i++) S_ref[i] = frand(&seed) * 0.5f;
 
-            id<MTLComputePipelineState> ps = pipeline(dev, lib, @"gdn_delta_step", &err);
+            id<MTLComputePipelineState> ps =
+                pipeline(dev, lib, gk == 0 ? @"gdn_delta_step" : @"gdn_delta_step_sg", &err);
+            if (ps == nil) { printf("%s: pipeline failed\n", glabel); failures++; continue; }
             id<MTLBuffer> Sb = [dev newBufferWithBytes:S_ref length:S_n * sizeof(float) options:MTLResourceStorageModeShared];
             id<MTLBuffer> kb = [dev newBufferWithLength:(NSUInteger)n_k * head * sizeof(float) options:MTLResourceStorageModeShared];
             id<MTLBuffer> qb = [dev newBufferWithLength:(NSUInteger)n_k * head * sizeof(float) options:MTLResourceStorageModeShared];
@@ -4641,13 +4685,13 @@ int sg_metal_test(sg_model *m) {
                 memcpy(out_got, [ob contents], (size_t)n_v * head * sizeof(float));
                 for (uint32_t i = 0; i < n_v * head; i++) maxd = fmaxf(maxd, fabsf(out_ref[i] - out_got[i]));
             }
-            const bool ok = op_ok_tol("gdn", out_ref, out_got, n_v * head, 1e-5f, 1e-4f) && maxd <= 1e-4f;
+            const bool ok = op_ok_tol(glabel, out_ref, out_got, n_v * head, 1e-5f, 1e-4f) && maxd <= 1e-4f;
             if (!ok) failures++;
             // the persistent state must match too, not just the outputs
             const float *S_got = (const float *)[Sb contents];
             float sd = 0.0f;
             for (size_t i = 0; i < S_n; i++) sd = fmaxf(sd, fabsf(S_ref[i] - S_got[i]));
-            printf("gdn     state:  n=%zu max|d|=%.3g %s\n", S_n, (double)sd, sd <= 1e-4f ? "OK" : "FAIL");
+            printf("%-7s state:  n=%zu max|d|=%.3g %s\n", glabel, S_n, (double)sd, sd <= 1e-4f ? "OK" : "FAIL");
             if (sd > 1e-4f) failures++;
             free(S_ref); free(k); free(q); free(v); free(decay); free(beta); free(out_ref); free(out_got);
         }

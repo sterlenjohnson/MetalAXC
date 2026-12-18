@@ -374,6 +374,61 @@ kernel void gdn_delta_step(device float       *S     [[buffer(0)]],
     out[(ulong)hh * head + j] = o * scale;
 }
 
+// gdn_delta_step_sg: same math, laid out for HBM. One simdgroup per state
+// row: the 32 lanes hold consecutive elements of the row (lane + 32*t), so
+// every load and store is one contiguous 128-byte transaction instead of 32
+// scattered rows, and the row stays in registers between the two dots - each
+// state element is read once and written once (the per-thread form reads and
+// writes it twice). The dots reduce with simd_sum, so the summation order
+// differs from the C oracle at rounding level. head must be a multiple of 32
+// and at most 32 * GDN_SG_MAX_T; the host checks this before selecting it.
+#define GDN_SG_MAX_T 8
+
+kernel void gdn_delta_step_sg(device float       *S     [[buffer(0)]],
+                              device const float *k     [[buffer(1)]],
+                              device const float *q     [[buffer(2)]],
+                              device const float *v     [[buffer(3)]],
+                              device const float *decay [[buffer(4)]],
+                              device const float *beta  [[buffer(5)]],
+                              device float       *out   [[buffer(6)]],
+                              constant uint      &head  [[buffer(7)]],
+                              constant uint      &n_k   [[buffer(8)]],
+                              constant float     &scale [[buffer(9)]],
+                              uint hh   [[threadgroup_position_in_grid]],
+                              uint lane [[thread_index_in_simdgroup]],
+                              uint sg   [[simdgroup_index_in_threadgroup]],
+                              uint n_sg [[simdgroups_per_threadgroup]]) {
+    const uint T = head / 32;
+    device const float *kd = k + (ulong)(hh % n_k) * head;
+    device const float *qd = q + (ulong)(hh % n_k) * head;
+    const float dcy = decay[hh];
+    const float bt  = beta[hh];
+    float kr[GDN_SG_MAX_T], qr[GDN_SG_MAX_T];
+    for (uint t = 0; t < T; t++) {
+        kr[t] = kd[lane + 32 * t];
+        qr[t] = qd[lane + 32 * t];
+    }
+    for (uint j = sg; j < head; j += n_sg) {
+        device float *Mr = S + ((ulong)hh * head + j) * head;
+        float m[GDN_SG_MAX_T];
+        float s = 0.0f;
+        for (uint t = 0; t < T; t++) {
+            m[t] = Mr[lane + 32 * t] * dcy;
+            s += m[t] * kr[t];
+        }
+        s = simd_sum(s);
+        const float dj = (v[(ulong)hh * head + j] - s) * bt;
+        float o = 0.0f;
+        for (uint t = 0; t < T; t++) {
+            m[t] += dj * kr[t];
+            o += m[t] * qr[t];
+            Mr[lane + 32 * t] = m[t];
+        }
+        o = simd_sum(o);
+        if (lane == 0) out[(ulong)hh * head + j] = o * scale;
+    }
+}
+
 // ple_gate: per-stream signed-sqrt gate. One simdgroup per stream: the dot is
 // reduced with simd_sum, then the stream scales the shared value vector.
 kernel void ple_gate(device const float *key   [[buffer(0)]],
