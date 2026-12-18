@@ -767,6 +767,24 @@ static inline float q6_K_dot8(device const uchar *p, uint i, float4 x0, float4 x
     return scale * (dot(u8x4(qa) - 32.0f, x0) + dot(u8x4(qb) - 32.0f, x1));
 }
 
+// Q5_K: weight = d*sc * (nibble | high bit << 4) - dmin*m, so the 8-wide dot
+// is d*sc * dot(q, x) - dmin*m * sum(x). The high bits of 8 weights sit in
+// bit 2*j + hf of 8 consecutive qh bytes: one mask per 32-bit word.
+static inline float q5_K_dot8(device const uchar *p, uint i, float4 x0, float4 x1) {
+    const uint j = i >> 6, e = i & 63, l = e & 31, hf = e >> 5;
+    uchar sc, mm;
+    get_scale_min_k4(2 * j + hf, p + 4, &sc, &mm);
+    const float d1 = half_at(p) * float(sc);
+    const float m1 = half_at(p + 2) * float(mm);
+    device const ushort *qh = (device const ushort *)(p + 16 + l);
+    device const ushort *qs = (device const ushort *)(p + 48 + j * 32 + l);
+    const uint nib = hf * 4, hb = 2 * j + hf;
+    const uint va = ((w32_at(qs)     >> nib) & 0x0F0F0F0Fu) | (((w32_at(qh)     >> hb) & 0x01010101u) << 4);
+    const uint vb = ((w32_at(qs + 2) >> nib) & 0x0F0F0F0Fu) | (((w32_at(qh + 2) >> hb) & 0x01010101u) << 4);
+    const float4 one = float4(1.0f);
+    return d1 * (dot(u8x4(va), x0) + dot(u8x4(vb), x1)) - m1 * (dot(x0, one) + dot(x1, one));
+}
+
 static inline float iq2_xs_dot8(device const uchar *p, uint i, float4 x0, float4 x1) {
     device const ushort *qs = (device const ushort *)(p + 2);
     device const uchar *scales = p + 2 + QK_K / 8 * 2;
@@ -818,17 +836,18 @@ static inline float mv_acc(uint type, device const uchar *p, device const float 
     } else if (type == 20) {
         const uint nb = n_in / QK4_NL;
         for (uint b = b0; b < nb; b += bstep) acc += iq4_nl_val(p + (ulong)b * 18, lane) * x[b * QK4_NL + lane];
-    } else if ((type == 17 || type == 22 || type == 14) && !mv_scalar) {
+    } else if ((type == 17 || type == 22 || type == 14 || type == 13) && !mv_scalar) {
         // vectorized decoders; x + lane*8 is 32-byte aligned (host asserts
         // a 16-byte aligned x offset, n_in % 256 == 0)
         const uint nb = n_in / QK_K;
-        const uint bb = type == 17 ? 74 : type == 22 ? 82 : 210;
+        const uint bb = type == 17 ? 74 : type == 22 ? 82 : type == 13 ? 176 : 210;
         for (uint b = b0; b < nb; b += bstep) {
             device const uchar *q = p + (ulong)b * bb;
             device const float4 *x4 = (device const float4 *)(x + b * QK_K + lane * 8);
             const float4 x0 = x4[0], x1 = x4[1];
             if (type == 17)      acc += iq2_xs_dot8(q, lane * 8, x0, x1);
             else if (type == 22) acc += iq2_s_dot8(q, lane * 8, x0, x1);
+            else if (type == 13) acc += q5_K_dot8(q, lane * 8, x0, x1);
             else                 acc += q6_K_dot8(q, lane * 8, x0, x1);
         }
     } else if (type == 17) {
