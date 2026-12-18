@@ -759,6 +759,12 @@ typedef struct {
         pgate, hcmix, hccomb, l2n, ssmg, mulsig, silumul, rope, attn, pGather, sscal, axpy, axpyg, dot,
         qgnorm, mvm, gather, accum, vcopy, sw, mvg, axpys, acc8, dotsig, axpgc, ka;
     id<MTLCommandQueue> q_io;   // second queue so staging blits overlap compute
+    // Deferred FFN of the previous layer, drained inside the next mixer once
+    // its command buffer is committed: the FFN buffer finishes before the
+    // mixer starts (one serial queue), so the victim writeback memcpy in
+    // ml_ffn_end runs while the GPU executes the mixer instead of after it.
+    struct ml_ffn_pend *pend;
+    bool pend_live, pend_ok;
     // M7/M8 profiling: seconds spent in the token mixer and in the FFN/MoE
     double prof_mix, prof_ffn, prof_prefill;
     double prof_plan, prof_enc, prof_wait, prof_commit;   // decode ffn breakdown
@@ -1622,7 +1628,7 @@ typedef struct ml_slot {
 // it, and ml_ffn_end then does the host-side plan commit. This keeps two command
 // buffers in flight so the GPU does not idle between layers. Only used when a
 // single wave covers every expert (decode).
-typedef struct {
+typedef struct ml_ffn_pend {
     id<MTLCommandBuffer> cb;
     ml_cache_plan P;
     ml_layer *L;
@@ -1630,6 +1636,14 @@ typedef struct {
 
 static bool ml_ffn_begin(ml_ctx *C, ml_layer *L, ml_act *A, ml_ffn_pend *pd);
 static bool ml_ffn_end(ml_ctx *C, ml_ffn_pend *pd);
+
+// Call right after committing a mixer command buffer, before waiting on it.
+static void ml_drain_pend(ml_ctx *C) {
+    if (C->pend_live) {
+        C->pend_ok = ml_ffn_end(C, C->pend);
+        C->pend_live = false;
+    }
+}
 
 static bool ml_ffn_compute(ml_ctx *C, ml_layer *L, ml_act *A) {
     const sg_hparams *h = C->h;
@@ -1988,6 +2002,7 @@ static bool ml_attn(ml_ctx *C, ml_layer *L, ml_act *A, uint32_t pos, bool ffn_pr
     }
     [enc endEncoding];
     [cb commit];
+    ml_drain_pend(C);
     [cb waitUntilCompleted];
     if (cb.status == MTLCommandBufferStatusError) return false;
     if (cb.GPUEndTime > cb.GPUStartTime) {
@@ -2184,6 +2199,7 @@ static bool ml_mix(ml_ctx *C, ml_layer *L, ml_act *A, uint32_t token, uint32_t p
         }
         [enc endEncoding];
         [cb commit];
+        ml_drain_pend(C);
         [cb waitUntilCompleted];
         if (cb.status == MTLCommandBufferStatusError) return false;
         if (cb.GPUEndTime > cb.GPUStartTime) {
@@ -2331,6 +2347,12 @@ static int ml_layer_test(id<MTLDevice> dev, id<MTLCommandQueue> queue,
 // every (layer, expert) record by size class, and loads them from the GGUF.
 // Forward map loc[layer][expert], reverse map owner[class][slot], so a later
 // eviction updates both sides in O(1).
+
+static bool ml_parallel_copy(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("SG_SERIAL_STAGE") == NULL;
+    return on;
+}
 
 static uint8_t *ml_host_ptr(ml_store *S, uint64_t off) {
     if (off / ML_HOST_CHUNK >= S->n_host_chunks) {
@@ -2499,11 +2521,23 @@ static void ml_cache_encode_blits(ml_store *S, const ml_cache_plan *P, id<MTLCom
         // CPU copy into the small staging buffer: the driver charges a per
         // submission cost proportional to the size of the host buffer a blit
         // reads from, and the host pool is multi-GiB while stage is ~14 MiB.
+        // One record (~1 MB) per GCD worker: a single thread copies at
+        // ~7.7 GB/s on this CPU, well under DDR4's bandwidth.
+        // SG_SERIAL_STAGE=1 keeps the single-threaded copy for A/B runs.
         const double ts0 = now_s();
         uint8_t *st = (uint8_t *)[S->stage contents];
+        const uint8_t *src[ML_CACHE_BATCH];
         for (uint32_t b = 0; b < P->n_plan; b++) {
             const ml_loc *l = &S->loc[(size_t)P->il * 256 + P->plan[b].expert];
-            memcpy(st + (size_t)b * rec, ml_host_ptr(S, l->host_off), (size_t)rec);
+            src[b] = ml_host_ptr(S, l->host_off);
+        }
+        if (ml_parallel_copy() && P->n_plan > 1) {
+            const uint8_t *const *srcp = src;   // blocks cannot capture arrays
+            dispatch_apply(P->n_plan, DISPATCH_APPLY_AUTO, ^(size_t b) {
+                memcpy(st + b * rec, srcp[b], (size_t)rec);
+            });
+        } else {
+            for (uint32_t b = 0; b < P->n_plan; b++) memcpy(st + (size_t)b * rec, src[b], (size_t)rec);
         }
         S->stage_time += now_s() - ts0;
         id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
@@ -2525,6 +2559,30 @@ static void ml_cache_commit_plan(ml_store *S, ml_cache_plan *P) {
     const uint32_t c = P->cls;
     const uint64_t rec = S->cls[c].slot_bytes;
     const uint64_t bounce_stride = S->cls[2].slot_bytes;
+    // Victim writebacks first, in parallel: each goes bounce slot b -> the
+    // incoming record's host hole, all distinct (victims are unique per plan).
+    {
+        uint8_t *dst[ML_CACHE_BATCH];
+        uint32_t idx[ML_CACHE_BATCH], nw = 0;
+        for (uint32_t b = 0; b < P->n_plan; b++) {
+            if (P->plan[b].victim < 0) continue;
+            const ml_loc *l = &S->loc[(size_t)P->il * 256 + P->plan[b].expert];
+            dst[nw] = ml_host_ptr(S, l->host_off);
+            idx[nw++] = b;
+        }
+        const uint8_t *bounce = (const uint8_t *)[S->bounce contents];
+        if (ml_parallel_copy() && nw > 1) {
+            uint8_t *const *dstp = dst;          // blocks cannot capture arrays
+            const uint32_t *idxp = idx;
+            dispatch_apply(nw, DISPATCH_APPLY_AUTO, ^(size_t i) {
+                memcpy(dstp[i], bounce + (size_t)idxp[i] * bounce_stride, (size_t)rec);
+            });
+        } else {
+            for (uint32_t i = 0; i < nw; i++) {
+                memcpy(dst[i], bounce + (size_t)idx[i] * bounce_stride, (size_t)rec);
+            }
+        }
+    }
     for (uint32_t b = 0; b < P->n_plan; b++) {
         const uint32_t e = P->plan[b].expert;
         ml_loc *l = &S->loc[(size_t)P->il * 256 + e];
@@ -2536,10 +2594,6 @@ static void ml_cache_commit_plan(ml_store *S, ml_cache_plan *P) {
         if (P->plan[b].victim >= 0) {
             ml_slot *vs = &S->slots[c][P->plan[b].victim];
             const ml_owner old = vs->own;
-            memcpy((uint8_t *)S->host_wired[l->host_off / ML_HOST_CHUNK] +
-                       (size_t)(l->host_off % ML_HOST_CHUNK),
-                   (const uint8_t *)[S->bounce contents] + (size_t)b * bounce_stride,
-                   rec);
             ml_loc *vl = &S->loc[(size_t)old.layer * 256 + old.expert];
             vl->tier = 0;
             vl->host_off = l->host_off;
@@ -3502,6 +3556,9 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
     // both, and the GPU never idles between layers.
     ml_ffn_pend pend;
     bool pend_live = false;
+    // SG_NO_EARLY_COMMIT=1: finish each deferred FFN after the next mixer's
+    // wait (the old order) instead of overlapping it with the mixer.
+    const bool early_commit = getenv("SG_NO_EARLY_COMMIT") == NULL;
     const double t_dec = now_s();
     double prev_wall = t_dec, prev_gpu = 0.0, prev_stage = 0.0, prev_plan = 0.0,
            prev_enc = 0.0, prev_commit = 0.0, prev_h2d = 0.0;
@@ -3551,7 +3608,18 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
             for (uint32_t il = 0; il < h->n_layer && ok; il++) {
                 const double t_l = now_s();
                 ml_state_use(&A, &ST[il], !h->is_recr[il]);
+                if (early_commit) {
+                    C->pend = &pend;
+                    C->pend_live = pend_live;
+                }
                 ok = ml_mix(C, &LS[il], &A, expect, pos, prev_tok, NULL, true);
+                if (pend_live && !C->pend_live && C->pend == &pend) {
+                    // drained inside the mixer, overlapped with its GPU work
+                    pend_live = false;
+                    if (!C->pend_ok) ok = false;
+                }
+                C->pend = NULL;
+                C->pend_live = false;
                 if (ok) {
                     if (pend_live) { ok = ml_ffn_end(C, &pend); pend_live = false; }
                     if (ok) {
