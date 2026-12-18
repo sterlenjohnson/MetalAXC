@@ -81,7 +81,12 @@ static const sg_gguf_tensor_info *find_type(const sg_gguf *g, uint32_t type, uin
 
 static id<MTLComputePipelineState> pipeline(id<MTLDevice> dev, id<MTLLibrary> lib,
                                             NSString *fn, NSError **err) {
-    id<MTLFunction> f = [lib newFunctionWithName:fn];
+    // Function constant 0 (mv_scalar): SG_MV_SCALAR=1 keeps the per-element
+    // matvec decoders instead of the vectorized Q6_K / IQ2 ones.
+    MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+    bool scalar = getenv("SG_MV_SCALAR") != NULL;
+    [cv setConstantValue:&scalar type:MTLDataTypeBool atIndex:0];
+    id<MTLFunction> f = [lib newFunctionWithName:fn constantValues:cv error:err];
     return f ? [dev newComputePipelineStateWithFunction:f error:err] : nil;
 }
 
@@ -987,6 +992,11 @@ static uint32_t ml_mv_split_g(uint32_t type, uint32_t n_in, uint32_t n_out) {
 static void ml_mv_fast(ml_ctx *C, id<MTLComputeCommandEncoder> enc,
                        const ml_mat *w, id<MTLBuffer> x, NSUInteger xoff,
                        id<MTLBuffer> y, NSUInteger yoff) {
+    // the vectorized decoders read x as float4: keep it 16-byte aligned
+    if (xoff % 16 != 0) {
+        fprintf(stderr, "ml_mv_fast: x offset %lu not 16-byte aligned\n", (unsigned long)xoff);
+        abort();
+    }
     const uint32_t G = ml_mv_split_g(w->type, w->n_in, w->n_out);
     if (G <= 1) {
         ml_mv(enc, C->mv, w, x, xoff, y, yoff);

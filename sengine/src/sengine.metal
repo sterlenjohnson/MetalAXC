@@ -731,9 +731,79 @@ kernel void dequant_to_f32(device const uchar *src        [[buffer(0)]],
 
 // ---- matvec, M = 1: one simdgroup (32 lanes) per output row ---------------
 
+// ---- vectorized matvec decoders ------------------------------------------
+// Fused decode+dot of one lane's 8 consecutive weights (i % 8 == 0) of a
+// 256-element block against x0 = x[i..i+3], x1 = x[i+4..i+7]. Same values as
+// the *_sub decoders, but: weights come in as whole 16-bit words (blocks are
+// only 2-byte aligned) and unpack 4 at a time through uchar4; the block scale
+// multiplies the 8-wide sum once instead of each element; x is two float4
+// loads into hardware dot(). Summation order differs from the per-element
+// form, so results match the oracle to rounding, not bit for bit (the dequant
+// kernel keeps the exact *_sub path).
+
+static inline uint w32_at(device const ushort *w) {   // 2-byte aligned dword
+    return uint(w[0]) | (uint(w[1]) << 16);
+}
+
+static inline float4 u8x4(uint w) {
+    return float4(as_type<uchar4>(w));
+}
+
+// Sign masks for 8 weights from one byte: bit j set -> negative.
+static inline float4 sgn4(uint s, uint4 bits) {
+    return select(float4(1.0f), float4(-1.0f), (uint4(s) & bits) != 0u);
+}
+
+static inline float q6_K_dot8(device const uchar *p, uint i, float4 x0, float4 x1) {
+    const uint n128 = i >> 7, e = i & 127;
+    const uint grp = e >> 5, l = e & 31;
+    device const ushort *ql = (device const ushort *)(p + n128 * 64 + l + (grp & 1) * 32);
+    device const ushort *qh = (device const ushort *)(p + 128 + n128 * 32 + l);
+    const float scale = half_at(p + 208) *
+                        float(((device const char *)(p + 192))[n128 * 8 + (l >> 4) + 2 * grp]);
+    const uint nib = (grp >> 1) * 4, shift = 2 * grp;
+    const uint qa = ((w32_at(ql)     >> nib) & 0x0F0F0F0Fu) | (((w32_at(qh)     >> shift) & 0x03030303u) << 4);
+    const uint qb = ((w32_at(ql + 2) >> nib) & 0x0F0F0F0Fu) | (((w32_at(qh + 2) >> shift) & 0x03030303u) << 4);
+    return scale * (dot(u8x4(qa) - 32.0f, x0) + dot(u8x4(qb) - 32.0f, x1));
+}
+
+static inline float iq2_xs_dot8(device const uchar *p, uint i, float4 x0, float4 x1) {
+    device const ushort *qs = (device const ushort *)(p + 2);
+    device const uchar *scales = p + 2 + QK_K / 8 * 2;
+    const uint ib32 = i >> 5, l = (i & 31) >> 3;
+    const float db = half_at(p) *
+        (0.5f + float((l < 2) ? (scales[ib32] & 0xf) : (scales[ib32] >> 4))) * 0.25f;
+    const uint q = qs[4 * ib32 + l];
+    const ulong grid = iq2xs_grid[q & 511];
+    // ksigns_iq2xs[k] == k | parity(k) << 7: an even count of negatives
+    const uint s7 = q >> 9;
+    const uint s = s7 | ((popcount(s7) & 1u) << 7);
+    return db * (dot(u8x4(uint(grid))       * sgn4(s, uint4(1, 2, 4, 8)), x0) +
+                 dot(u8x4(uint(grid >> 32)) * sgn4(s, uint4(16, 32, 64, 128)), x1));
+}
+
+static inline float iq2_s_dot8(device const uchar *p, uint i, float4 x0, float4 x1) {
+    device const uchar *qs = p + 2;
+    device const uchar *qh = p + 2 + QK_K / 4;
+    device const uchar *signs = qs + QK_K / 8;
+    device const uchar *scales = p + 2 + QK_K / 4 + QK_K / 32;
+    const uint ib32 = i >> 5, l = (i & 31) >> 3;
+    const float db = half_at(p) *
+        (0.5f + float((l < 2) ? (scales[ib32] & 0xf) : (scales[ib32] >> 4))) * 0.25f;
+    const uint gi = uint(qs[ib32 * 4 + l]) | ((uint(qh[ib32]) << (8 - 2 * l)) & 0x300);
+    const ulong grid = iq2s_grid[gi];
+    const uint s = signs[ib32 * 4 + l];
+    return db * (dot(u8x4(uint(grid))       * sgn4(s, uint4(1, 2, 4, 8)), x0) +
+                 dot(u8x4(uint(grid >> 32)) * sgn4(s, uint4(16, 32, 64, 128)), x1));
+}
+
 // One lane's partial dot product of a weight row with x, over blocks
 // b0, b0+bstep, ... < nb. Shared by matvec, matvec_group and matvec_sw so the
 // quant branches exist once.
+// MV_SCALAR (function constant 0, default false) selects the per-element
+// decoders for A/B runs: SG_MV_SCALAR=1 on the host.
+constant bool mv_scalar [[function_constant(0)]];
+
 static inline float mv_acc(uint type, device const uchar *p, device const float *x,
                            uint n_in, uint lane, uint b0, uint bstep) {
     float acc = 0.0f;
@@ -748,6 +818,19 @@ static inline float mv_acc(uint type, device const uchar *p, device const float 
     } else if (type == 20) {
         const uint nb = n_in / QK4_NL;
         for (uint b = b0; b < nb; b += bstep) acc += iq4_nl_val(p + (ulong)b * 18, lane) * x[b * QK4_NL + lane];
+    } else if ((type == 17 || type == 22 || type == 14) && !mv_scalar) {
+        // vectorized decoders; x + lane*8 is 32-byte aligned (host asserts
+        // a 16-byte aligned x offset, n_in % 256 == 0)
+        const uint nb = n_in / QK_K;
+        const uint bb = type == 17 ? 74 : type == 22 ? 82 : 210;
+        for (uint b = b0; b < nb; b += bstep) {
+            device const uchar *q = p + (ulong)b * bb;
+            device const float4 *x4 = (device const float4 *)(x + b * QK_K + lane * 8);
+            const float4 x0 = x4[0], x1 = x4[1];
+            if (type == 17)      acc += iq2_xs_dot8(q, lane * 8, x0, x1);
+            else if (type == 22) acc += iq2_s_dot8(q, lane * 8, x0, x1);
+            else                 acc += q6_K_dot8(q, lane * 8, x0, x1);
+        }
     } else if (type == 17) {
         const uint nb = n_in / QK_K;
         for (uint b = b0; b < nb; b += bstep) {
