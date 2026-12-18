@@ -1,0 +1,390 @@
+// Reference dequantization of packed ggml rows into float32.
+//
+// Ported from llama.cpp's ggml reference implementation:
+//   ggml/src/ggml-common.h  (block layouts and lookup tables)
+//   ggml/src/ggml-quants.c  (dequantize_row_* routines)
+//   ggml/src/ggml-impl.h    (fp16 -> fp32 conversion)
+//
+// Copyright (c) 2023-2025 The ggml authors
+// SPDX-License-Identifier: MIT
+//
+// The lookup tables are copied verbatim from ggml-common.h; do not edit them
+// by hand. Block layouts use plain fixed-width fields so their size and
+// layout match the reference structs exactly (checked with _Static_assert).
+
+#include "dequant.h"
+#include "quant_tables.h"
+
+#include <stddef.h>
+#include <string.h>
+
+#define QK_K 256
+#define K_SCALE_SIZE 12
+#define QK8_0 32
+#define QK4_NL 32
+
+// ---------------------------------------------------------------------------
+// Block layouts (ggml-common.h)
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    uint16_t d;           // delta
+    int8_t   qs[QK8_0];   // quants
+} block_q8_0;
+_Static_assert(sizeof(block_q8_0) == sizeof(uint16_t) + QK8_0, "wrong q8_0 block size/padding");
+
+typedef struct {
+    uint16_t d;                     // super-block scale for quantized scales
+    uint16_t dmin;                  // super-block scale for quantized mins
+    uint8_t  scales[K_SCALE_SIZE];   // scales and mins, quantized with 6 bits
+    uint8_t  qs[QK_K/2];             // 4-bit quants
+} block_q4_K;
+_Static_assert(sizeof(block_q4_K) == 2*sizeof(uint16_t) + K_SCALE_SIZE + QK_K/2, "wrong q4_K block size/padding");
+
+typedef struct {
+    uint16_t d;                     // super-block scale for quantized scales
+    uint16_t dmin;                  // super-block scale for quantized mins
+    uint8_t  scales[K_SCALE_SIZE];   // scales and mins, quantized with 6 bits
+    uint8_t  qh[QK_K/8];             // quants, high bit
+    uint8_t  qs[QK_K/2];             // quants, low 4 bits
+} block_q5_K;
+_Static_assert(sizeof(block_q5_K) == 2*sizeof(uint16_t) + K_SCALE_SIZE + QK_K/2 + QK_K/8, "wrong q5_K block size/padding");
+
+typedef struct {
+    uint8_t  ql[QK_K/2];      // quants, lower 4 bits
+    uint8_t  qh[QK_K/4];      // quants, upper 2 bits
+    int8_t   scales[QK_K/16]; // scales, quantized with 8 bits
+    uint16_t d;              // super-block scale
+} block_q6_K;
+_Static_assert(sizeof(block_q6_K) == sizeof(uint16_t) + QK_K/16 + 3*QK_K/4, "wrong q6_K block size/padding");
+
+typedef struct {
+    uint16_t d;
+    uint16_t qs[QK_K/8];
+    uint8_t  scales[QK_K/32];
+} block_iq2_xs;
+_Static_assert(sizeof(block_iq2_xs) == sizeof(uint16_t) + QK_K/8*sizeof(uint16_t) + QK_K/32, "wrong iq2_xs block size/padding");
+
+typedef struct {
+    uint16_t d;
+    uint8_t  qs[QK_K/4];
+    uint8_t  qh[QK_K/32];
+    uint8_t  scales[QK_K/32];
+} block_iq2_s;
+_Static_assert(sizeof(block_iq2_s) == sizeof(uint16_t) + QK_K/4 + QK_K/16, "wrong iq2_s block size/padding");
+
+typedef struct {
+    uint16_t d;
+    uint8_t  qs[3*QK_K/8];
+} block_iq3_xxs;
+_Static_assert(sizeof(block_iq3_xxs) == sizeof(uint16_t) + 3*(QK_K/8), "wrong iq3_xxs block size/padding");
+
+typedef struct {
+    uint16_t d;
+    uint8_t  qs[QK4_NL/2];
+} block_iq4_nl;
+_Static_assert(sizeof(block_iq4_nl) == sizeof(uint16_t) + QK4_NL/2, "wrong iq4_nl block size/padding");
+
+// ---------------------------------------------------------------------------
+// Lookup tables, copied exactly from ggml-common.h
+// ---------------------------------------------------------------------------
+
+
+
+
+
+
+
+// ---------------------------------------------------------------------------
+// fp16 / bf16 -> fp32 (ggml-impl.h)
+// ---------------------------------------------------------------------------
+
+static inline uint32_t sg_fp32_to_bits(float f) {
+    union {
+        float    as_value;
+        uint32_t as_bits;
+    } fp32;
+    fp32.as_value = f;
+    return fp32.as_bits;
+}
+
+static inline float sg_fp32_from_bits(uint32_t w) {
+    union {
+        uint32_t as_bits;
+        float    as_value;
+    } fp32;
+    fp32.as_bits = w;
+    return fp32.as_value;
+}
+
+static inline float sg_fp16_to_fp32(uint16_t h) {
+    const uint32_t w = (uint32_t) h << 16;
+    const uint32_t sign = w & UINT32_C(0x80000000);
+    const uint32_t two_w = w + w;
+
+    const uint32_t exp_offset = UINT32_C(0xE0) << 23;
+    const float exp_scale = 0x1.0p-112f;
+    const float normalized_value = sg_fp32_from_bits((two_w >> 4) + exp_offset) * exp_scale;
+
+    const uint32_t magic_mask = UINT32_C(126) << 23;
+    const float magic_bias = 0.5f;
+    const float denormalized_value = sg_fp32_from_bits((two_w >> 17) | magic_mask) - magic_bias;
+
+    const uint32_t denormalized_cutoff = UINT32_C(1) << 27;
+    const uint32_t result = sign |
+        (two_w < denormalized_cutoff ? sg_fp32_to_bits(denormalized_value) : sg_fp32_to_bits(normalized_value));
+    return sg_fp32_from_bits(result);
+}
+
+static inline float sg_bf16_to_fp32(uint16_t h) {
+    union {
+        float    f;
+        uint32_t i;
+    } u;
+    u.i = (uint32_t) h << 16;
+    return u.f;
+}
+
+// ---------------------------------------------------------------------------
+// Dequantization routines (ggml-quants.c)
+// ---------------------------------------------------------------------------
+
+static void dequant_row_q8_0(const block_q8_0 *x, float *y, uint64_t nb) {
+    for (uint64_t i = 0; i < nb; i++) {
+        const float d = sg_fp16_to_fp32(x[i].d);
+
+        for (int j = 0; j < QK8_0; ++j) {
+            y[i*QK8_0 + j] = x[i].qs[j]*d;
+        }
+    }
+}
+
+static inline void get_scale_min_k4(int j, const uint8_t *q, uint8_t *d, uint8_t *m) {
+    if (j < 4) {
+        *d = q[j] & 63; *m = q[j + 4] & 63;
+    } else {
+        *d = (q[j+4] & 0xF) | ((q[j-4] >> 6) << 4);
+        *m = (q[j+4] >>  4) | ((q[j-0] >> 6) << 4);
+    }
+}
+
+static void dequant_row_q4_K(const block_q4_K *x, float *y, uint64_t nb) {
+    for (uint64_t i = 0; i < nb; i++) {
+        const uint8_t *q = x[i].qs;
+
+        const float d   = sg_fp16_to_fp32(x[i].d);
+        const float min = sg_fp16_to_fp32(x[i].dmin);
+
+        int is = 0;
+        uint8_t sc, m;
+        for (int j = 0; j < QK_K; j += 64) {
+            get_scale_min_k4(is + 0, x[i].scales, &sc, &m);
+            const float d1 = d * sc; const float m1 = min * m;
+            get_scale_min_k4(is + 1, x[i].scales, &sc, &m);
+            const float d2 = d * sc; const float m2 = min * m;
+            for (int l = 0; l < 32; ++l) *y++ = d1 * (q[l] & 0xF) - m1;
+            for (int l = 0; l < 32; ++l) *y++ = d2 * (q[l]  >> 4) - m2;
+            q += 32; is += 2;
+        }
+    }
+}
+
+static void dequant_row_q5_K(const block_q5_K *x, float *y, uint64_t nb) {
+    for (uint64_t i = 0; i < nb; i++) {
+        const uint8_t *ql = x[i].qs;
+        const uint8_t *qh = x[i].qh;
+
+        const float d   = sg_fp16_to_fp32(x[i].d);
+        const float min = sg_fp16_to_fp32(x[i].dmin);
+
+        int is = 0;
+        uint8_t sc, m;
+        uint8_t u1 = 1, u2 = 2;
+        for (int j = 0; j < QK_K; j += 64) {
+            get_scale_min_k4(is + 0, x[i].scales, &sc, &m);
+            const float d1 = d * sc; const float m1 = min * m;
+            get_scale_min_k4(is + 1, x[i].scales, &sc, &m);
+            const float d2 = d * sc; const float m2 = min * m;
+            for (int l = 0; l < 32; ++l) *y++ = d1 * ((ql[l] & 0xF) + (qh[l] & u1 ? 16 : 0)) - m1;
+            for (int l = 0; l < 32; ++l) *y++ = d2 * ((ql[l]  >> 4) + (qh[l] & u2 ? 16 : 0)) - m2;
+            ql += 32; is += 2;
+            u1 <<= 2; u2 <<= 2;
+        }
+    }
+}
+
+static void dequant_row_q6_K(const block_q6_K *x, float *y, uint64_t nb) {
+    for (uint64_t i = 0; i < nb; i++) {
+        const float d = sg_fp16_to_fp32(x[i].d);
+
+        const uint8_t *ql = x[i].ql;
+        const uint8_t *qh = x[i].qh;
+        const int8_t  *sc = x[i].scales;
+
+        for (int n = 0; n < QK_K; n += 128) {
+            for (int l = 0; l < 32; ++l) {
+                int is = l/16;
+                const int8_t q1 = (int8_t)((ql[l +  0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                const int8_t q2 = (int8_t)((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                const int8_t q3 = (int8_t)((ql[l +  0]  >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+                const int8_t q4 = (int8_t)((ql[l + 32]  >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+                y[l +  0] = d * sc[is + 0] * q1;
+                y[l + 32] = d * sc[is + 2] * q2;
+                y[l + 64] = d * sc[is + 4] * q3;
+                y[l + 96] = d * sc[is + 6] * q4;
+            }
+            y  += 128;
+            ql += 64;
+            qh += 32;
+            sc += 8;
+        }
+    }
+}
+
+static void dequant_row_iq2_xs(const block_iq2_xs *x, float *y, uint64_t nb) {
+    float db[2];
+
+    for (uint64_t i = 0; i < nb; i++) {
+        const float d = sg_fp16_to_fp32(x[i].d);
+
+        for (int ib32 = 0; ib32 < QK_K/32; ++ib32) {
+            db[0] = d * (0.5f + (x[i].scales[ib32] & 0xf)) * 0.25f;
+            db[1] = d * (0.5f + (x[i].scales[ib32] >>  4)) * 0.25f;
+            for (int l = 0; l < 4; ++l) {
+                const uint8_t *grid = (const uint8_t *)(iq2xs_grid + (x[i].qs[4*ib32 + l] & 511));
+                const uint8_t  signs = ksigns_iq2xs[x[i].qs[4*ib32 + l] >> 9];
+                for (int j = 0; j < 8; ++j) {
+                    y[j] = db[l/2] * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
+                }
+                y += 8;
+            }
+        }
+    }
+}
+
+static void dequant_row_iq2_s(const block_iq2_s *x, float *y, uint64_t nb) {
+    float db[2];
+
+    for (uint64_t i = 0; i < nb; i++) {
+        const float d = sg_fp16_to_fp32(x[i].d);
+        const uint8_t *qs = x[i].qs;
+        const uint8_t *qh = x[i].qh;
+        const uint8_t *signs = qs + QK_K/8;
+
+        for (int ib32 = 0; ib32 < QK_K/32; ++ib32) {
+            db[0] = d * (0.5f + (x[i].scales[ib32] & 0xf)) * 0.25f;
+            db[1] = d * (0.5f + (x[i].scales[ib32] >>  4)) * 0.25f;
+            for (int l = 0; l < 4; ++l) {
+                const float dl = db[l/2];
+                const uint8_t *grid = (const uint8_t *)(iq2s_grid + (qs[l] | (qh[ib32] << (8-2*l) & 0x300)));
+                for (int j = 0; j < 8; ++j) {
+                    y[j] = dl * grid[j] * (signs[l] & kmask_iq2xs[j] ? -1.f : 1.f);
+                }
+                y += 8;
+            }
+            qs += 4;
+            signs += 4;
+        }
+    }
+}
+
+static void dequant_row_iq3_xxs(const block_iq3_xxs *x, float *y, uint64_t nb) {
+    uint32_t aux32;
+
+    for (uint64_t i = 0; i < nb; i++) {
+        const float d = sg_fp16_to_fp32(x[i].d);
+        const uint8_t *qs = x[i].qs;
+        const uint8_t *scales_and_signs = qs + QK_K/4;
+
+        for (int ib32 = 0; ib32 < QK_K/32; ++ib32) {
+            memcpy(&aux32, scales_and_signs + 4*ib32, sizeof(uint32_t));
+            const float db = d * (0.5f + (aux32 >> 28)) * 0.5f;
+            for (int l = 0; l < 4; ++l) {
+                const uint8_t  signs = ksigns_iq2xs[(aux32 >> 7*l) & 127];
+                const uint8_t *grid1 = (const uint8_t *)(iq3xxs_grid + qs[2*l+0]);
+                const uint8_t *grid2 = (const uint8_t *)(iq3xxs_grid + qs[2*l+1]);
+                for (int j = 0; j < 4; ++j) {
+                    y[j+0] = db * grid1[j] * (signs & kmask_iq2xs[j+0] ? -1.f : 1.f);
+                    y[j+4] = db * grid2[j] * (signs & kmask_iq2xs[j+4] ? -1.f : 1.f);
+                }
+                y += 8;
+            }
+            qs += 8;
+        }
+    }
+}
+
+static void dequant_row_iq4_nl(const block_iq4_nl *x, float *y, uint64_t nb) {
+    for (uint64_t i = 0; i < nb; i++) {
+        const uint8_t *qs = x[i].qs;
+
+        const float d = sg_fp16_to_fp32(x[i].d);
+        for (int j = 0; j < QK4_NL/2; ++j) {
+            y[j+       0] = d * kvalues_iq4nl[qs[j] & 0xf];
+            y[j+QK4_NL/2] = d * kvalues_iq4nl[qs[j] >>  4];
+        }
+        y  += QK4_NL;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------
+
+bool sg_dequant_row(uint32_t type, const void *src, float *dst, uint64_t n) {
+    if (n > 0 && (src == NULL || dst == NULL)) {
+        return false;
+    }
+
+    switch (type) {
+    case SG_GGML_TYPE_F32:
+        if (n > 0) {
+            memcpy(dst, src, (size_t) n * sizeof(float));
+        }
+        return true;
+    case SG_GGML_TYPE_F16:
+        for (uint64_t i = 0; i < n; i++) {
+            dst[i] = sg_fp16_to_fp32(((const uint16_t *) src)[i]);
+        }
+        return true;
+    case SG_GGML_TYPE_BF16:
+        for (uint64_t i = 0; i < n; i++) {
+            dst[i] = sg_bf16_to_fp32(((const uint16_t *) src)[i]);
+        }
+        return true;
+    case SG_GGML_TYPE_Q8_0:
+        if (n % QK8_0) return false;
+        dequant_row_q8_0(src, dst, n / QK8_0);
+        return true;
+    case SG_GGML_TYPE_Q4_K:
+        if (n % QK_K) return false;
+        dequant_row_q4_K(src, dst, n / QK_K);
+        return true;
+    case SG_GGML_TYPE_Q5_K:
+        if (n % QK_K) return false;
+        dequant_row_q5_K(src, dst, n / QK_K);
+        return true;
+    case SG_GGML_TYPE_Q6_K:
+        if (n % QK_K) return false;
+        dequant_row_q6_K(src, dst, n / QK_K);
+        return true;
+    case SG_GGML_TYPE_IQ2_XS:
+        if (n % QK_K) return false;
+        dequant_row_iq2_xs(src, dst, n / QK_K);
+        return true;
+    case SG_GGML_TYPE_IQ2_S:
+        if (n % QK_K) return false;
+        dequant_row_iq2_s(src, dst, n / QK_K);
+        return true;
+    case SG_GGML_TYPE_IQ3_XXS:
+        if (n % QK_K) return false;
+        dequant_row_iq3_xxs(src, dst, n / QK_K);
+        return true;
+    case SG_GGML_TYPE_IQ4_NL:
+        if (n % QK4_NL) return false;
+        dequant_row_iq4_nl(src, dst, n / QK4_NL);
+        return true;
+    default:
+        return false;
+    }
+}

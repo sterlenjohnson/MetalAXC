@@ -1,0 +1,347 @@
+# sengine design
+
+A from-scratch C inference engine for one machine: the 2019 16-inch MacBook Pro
+(`MacBookPro16,4`) with the Radeon Pro 5600M (8 GB HBM2), 16 GB DDR4 and the
+i9-9880H. First model: Qwen4-35B-A3B (GGUF, arch `qwen4exp`, UD-IQ2_XS).
+
+The design is derived from measurements already taken on this exact machine
+(recorded in `engine/linux/ORDER_OF_EVENTS.md` and `engine/linux/README.md`),
+not from assumptions carried over from Apple Silicon engines.
+
+## 1. Thesis
+
+The model is 23 GB. RAM is 16 GB. VRAM is 8 GB. Nothing fits, so the engine is
+built around a three-tier memory hierarchy (SSD -> pinned host -> VRAM) and
+around one number: how many expert bytes must cross PCIe per token. Every
+other decision is subordinate to keeping that number low and keeping the
+transfer overlapped with compute.
+
+## 2. What this machine is - and is not
+
+| Fact | This machine | M-series Mac |
+|---|---|---|
+| Memory model | discrete VRAM + system RAM | unified memory |
+| GPU->host link | PCIe 3.0 x8 (~6.9 GB/s pinned measured) | on-package, hundreds of GB/s |
+| HBM bandwidth | ~390 GB/s (Metal probe ~381-385) | 100-546 GB/s |
+| Matrix cores | none (RDNA1 vector ALUs) | none in Metal, AMX/ANE elsewhere |
+| ANE | none on Intel Macs | present |
+| Heat | CPU and GPU share one heat pipe and one power budget | shared too, but far more headroom |
+| VRAM/page migration | explicit blits, no residency magic | zero-copy shared buffers |
+
+Probed on this machine (`sengine metal-probe`):
+
+- 2 Metal devices: `AMD Radeon Pro 5600M` (discrete, no unified memory, not low power) and `Intel(R) UHD Graphics 630` (low power, unified). The system default currently resolves to the 5600M, but selection by `!isLowPower` is part of the backend because battery mode can switch it.
+- `maxBufferLength` on the 5600M: **3.5 GiB** - a single 8 GB slab is impossible, so the backend uses a slab allocator with byte offsets from day one.
+- `recommendedMaxWorkingSetSize`: 7.98 GiB; `maxThreadgroupMemoryLength`: **64 KiB**; `maxThreadsPerThreadgroup`: 1024^3.
+- Private VRAM, shared host and `mlock`-wired allocations all succeeded past an 8 GiB probe cap; `newBufferWithBytesNoCopy` over wired memory works (the pinned-host path is viable).
+
+Consequences the design must encode:
+
+- **Host facts**: 16 GB DDR4-2667 dual channel (~42.7 GB/s theoretical); Apple SSD AP1024N, 1 TB NVMe x4, measured **2.26 GB/s** cold sequential read. The bandwidth ladder is SSD 2.26 < PCIe 6.9 < HBM ~385 GB/s < DDR4 ~30 (practical). A full pass over the 23 GB model from SSD costs ~10 s, so the host cache is what keeps the SSD off the per-token path.
+- **Metal here is "Metal on RDNA1 over PCIe"**, not "Metal on Apple Silicon".
+  Every buffer that is not `StorageModeShared` costs an explicit blit. There is
+  no zero-copy unified memory shortcut, and no ANE to hand work to.
+- **No matrix cores anywhere.** CPU prefill math is AVX2, GPU math is RDNA1
+  VALU. `simdgroup_matrix` may exist on Mac2 GPUs but has no matrix hardware
+  behind it - measure before using it.
+- **Ideas may be borrowed from M-series engines (Splash), assumptions may not.**
+  Splash's memory planner, kernel specialization and MTP/speculative pipeline
+  are good ideas; its unified-memory and ANE assumptions are not portable.
+
+## 3. Measured laws this engine inherits
+
+From `engine/linux/ORDER_OF_EVENTS.md` (all on this laptop, AC power):
+
+| Law | Value |
+|---|---|
+| VRAM stream bandwidth | ~390 GB/s; Metal probe 381-385 GB/s; Vulkan/MoltenVK 366-368 GB/s |
+| Pinned host->device | ~6.9 GB/s |
+| Pageable host->device | ~4.4 GB/s |
+| Small pageable reads | ~1.75 GB/s (why mmap streaming loses) |
+| CPU expert compute (35B) | ~4.4 GB/s equivalent |
+| Expert cache, pinned host | wins: 9.8 -> 30 tok/s decode on the 35B |
+| Decode clamp | platform CPU clamp at 800 MHz (SMC PROCHOT), not context size |
+| Unclamped decode | 23-27 tok/s from 64k to 192k context |
+| ubatch wall | VRAM; prefill scales with ubatch; `-ub 1024` is the 8 GB sweet spot |
+| Single-run noise | 1.5-1.7x - only effects above ~10% are real |
+
+Also inherited: RADV on Linux beat MoltenVK on prefill by 3.7-31x at identical
+flags. That gap is an implementation gap, not a hardware gap - native Metal
+streams at full HBM bandwidth - which is exactly the opening this engine
+exists to exploit.
+
+## 4. Model
+
+Qwen4-35B-A3B, GGUF arch `qwen4exp`, 41 blocks total (40 trunk + 1 MTP).
+
+- 2048 embedding, vocab 248320, 41 layers.
+- MoE in every layer: 256 experts, 8 used, expert FF 512; shared expert FF 512
+  with its own sigmoid gate. Expert gate/up/down are 2048x512.
+- 16 Q heads / 2 KV heads, head dim 256, iMRoPE with sections (11,11,10,0),
+  rope dim 64.
+- Hybrid attention: 30 GDN-style SSM layers (d_inner 4096, state 128,
+  dt rank 32, 16 key groups / 32 value heads, conv kernel 4) and 10 full
+  attention layers with a QSA indexer (4 indexer heads, 128 key dim,
+  top-k 2048, pooled keys by compress ratio), plus 1 full-attention MTP layer.
+- Hyper-connections: 4 residual streams of 2048 (8192 wide), low-rank 256
+  mixers before attention and FFN, each with a sigmoid-injected combine.
+- PLE n-gram hash embeddings at layer 1: ngram 3, 8 heads/ngram, 16 heads,
+  head dim 128, causal depthwise conv kernel 4, dilation 3.
+- Quant mix in the test file: IQ2_XS, IQ2_S, IQ3_XXS, Q4_K, Q5_K, Q6_K, Q8_0,
+  BF16, F32, IQ4_NL - ~10 ggml types.
+
+Per-token active compute is ~3B parameters; the rest is routing.
+
+Measured size breakdown of the UD-IQ2_XS file (22.78 GiB, 912 tensors):
+
+| group | GiB | note |
+|---|---:|---|
+| PLE n-gram table | 10.77 | IQ4_NL, [128, 160003584] rows - a sparse gather table, 16 rows/token |
+| routed experts | 9.91 | 40 trunk layers + MTP; ~0.97 MB per (layer, expert) instance |
+| attention (QSA) | 0.73 | |
+| embeddings / output | 0.65 | |
+| hyper-connections | 0.30 | |
+| SSM | 0.20 | |
+| shared experts | 0.13 | |
+| MTP head | 0.01 | |
+
+The PLE table is half the file but is read at ~1 KiB/token: it must be cached by row,
+never streamed. `ple_cache.c` does this: an LRU ring of 4 KiB file pages in pageable
+RAM, filled on a background thread from its own `F_NOCACHE` descriptor, with the
+16 rows/token gathered through a hash map and consecutive missing pages coalesced
+into one `preadv`. The expert set, at 9.9 GiB, can be fully resident across the host
+cache plus the VRAM arena.
+
+## 5. The PCIe budget (the central constraint)
+
+Per expert instance (gate+up+down at this quant mix), measured: ~0.97 MB
+average, in three real size classes 0.898 / 1.023 / 1.688 MB.
+Per token, all-miss: 8 used x 40 layers x 0.97 MB = ~310 MB.
+At 6.9 GB/s pinned: ~45 ms -> **~22 tok/s ceiling** from expert traffic alone.
+(The earlier ~11 tok/s field figure comes from a configuration that also ran
+CPU-MoE layers and hit the CPU clamp; it is not the PCIe ceiling.)
+
+| Effective hit rate | Expert bytes/token | Decode ceiling (PCIe only) |
+|---:|---:|---:|
+| 0 % | 310 MB | ~22 tok/s |
+| 50 % | 155 MB | ~44 tok/s |
+| 80 % | 62 MB | ~110 tok/s |
+| 100 % | 0 MB | HBM/compute bound |
+
+So the engine's job is to make the hit rate high and the misses overlap. In
+priority order:
+
+1. **Cache hit rate.** VRAM arena (~2-3 GB of hot experts) + pinned host
+   cache (~9-10 GB) against a 23 GB model.
+2. **Grouped prefill.** Sort tokens by expert; each expert crosses PCIe once
+   per ubatch, not once per token.
+3. **Overlap.** Blit queue uploads layer n+1 experts while the compute queue
+   runs layer n, with double-buffered slots. A synchronous copy is the loss.
+4. **Speculation.** The MTP layer drafts; one weight pass verifies several
+   tokens.
+5. **CPU-expert fallback** only when the GPU is otherwise busy: CPU expert
+   compute (~4.4 GB/s equivalent) is slower than a pinned copy (~6.9 GB/s),
+   so it wins only if the copy would stall the pipeline.
+6. **Never touch the SSD synchronously.** Async readahead from the host cache
+   miss list, big sequential reads, no page-cache pollution.
+
+SSD adds a second budget: the AP1024N measures 2.26 GB/s sequential read.
+At a 60 % host hit rate, SSD traffic is ~124 MB/token -> ~55 ms/token, worse
+than PCIe. The host cache must therefore hold the working set, not just a
+sample of it - which is why the engine treats all of RAM as one budget and
+why lower-bit internal formats are an option (the IQ2_XXS requant recorded as
+an open item is 1.39x fewer bytes).
+
+## 6. Memory plan
+
+One process, one budget, all capacities computed at startup from a target
+total:
+
+| Tier | Budget | Contents |
+|---|---|---|
+| VRAM (8 GB) | **6.5 GiB measured** (6.7 aborts in the driver) | all non-expert weights (2.15 GiB), KV + SSM state, expert arena (~3.35 GiB), scratch |
+| Pinned host | **7 GiB measured wired** | expert cache overflow - the whole 9.9 GiB expert set fits across host+VRAM - plus IO staging and the PLE row cache |
+| SSD | 23 GB | the full model, read with `F_NOCACHE` big sequential reads |
+
+Notes:
+
+- Measured on metal-bw/metal-slabs (this laptop, AC): the full M6 footprint
+  holds simultaneously - 6.5 GiB private VRAM across 3 slabs + 7.0 GiB wired
+  no-copy host - with the tail of the last slab reading at 285.6 GB/s and zero
+  pageout/swapout delta. Expert records come in three size classes, not one:
+  0.898 MiB (blk 0-23), 1.023 MiB (blk 24-39), 1.688 MiB (MTP blk 40); the
+  arena is carved into matching size-class pools.
+
+- GPU clock state follows the display: with the display on the iGPU the
+  5600M idles at ~200 MHz (sampled 48-272 MHz) under our bursty submission and
+  every kernel runs ~5-10x slower than when the display keeps the card awake.
+  One long kernel does ramp it to 1135 MHz, but a keepalive kernel on a second
+  queue starves the main queue (measured 6.7 s/position with 1 s spins,
+  0.20 s/position with 20k spins - no net win), since the GPU does not
+  usefully overlap queues. If the card must be fully dedicated to compute,
+  expect low clocks unless a display drives it.
+
+- Decode is GPU-bound: over 11 steady-state positions (SG_VRAM_GIB=7.2) the
+  GPU is executing ~78-90% of the wall (0.17 s/position). The GPU's average
+  effective bandwidth is only ~14 GB/s, and the sum of the per-matrix measured
+  rates (~50 ms) is far below the measured GPU time (~170 ms), so most of the
+  GPU time is per-dispatch drain/occupancy on short dependent kernels, not
+  weight bandwidth. Fewer, larger dispatches is the lever (a 60-dispatch
+  command buffer on this driver can stall for tens of seconds once the process
+  holds the full model, while 20 dispatches run in milliseconds).
+  Single-threaded memcpy on this machine is ~7.7 GB/s to any destination
+  (measured malloc, driver Shared and no-copy alike - no write-combining
+  penalty), so CPU staging is bandwidth-limited by the CPU, not the mapping.
+
+- Blits that read a multi-GiB host buffer cost ~0.7 ms per GiB of that buffer
+  per submission on this driver, even though the GPU copy itself runs at
+  6 GB/s (a 0.9 MB copy from the 7 GiB pool: 0.16 ms of GPU time, 5-6 ms of
+  wall). Reading from a small buffer is cheap (~0.3 ms). So expert staging
+  copies records on the CPU into a ~14 MiB Shared buffer and blits from
+  there; doing this took decode from 0.50 to 0.21 s/position.
+
+- The display shares the dGPU unless it is switched away: with the default
+  "Discrete only" setting WindowServer and other GPU clients hold ~4 GB of the
+  8 GB VRAM, so the 6.5 GiB budget is oversubscribed and the driver migrates
+  pages mid-run (2 GiB of "orphaned reusable" VRAM was observable, and
+  command-buffer waits of 20-38 ms surrounded milliseconds of GPU work).
+  `sudo pmset -a gpuswitch 0` moves the display to the Intel iGPU and gives the
+  5600M to compute (effective at logout). The budget table assumes that setting;
+  `SG_VRAM_GIB=7.2` raises the budget when the card is dedicated (measured:
+  expert hit rate 60.6% -> 66%, prefill 2.74 -> 2.42 s, decode unchanged).
+
+- The PLE table (10.8 GiB) is not part of the working set: 16 rows/token, a row
+  cache of a few hundred MB per context. It never needs to be pinned.
+- Every dense weight tensor must live in a Private (VRAM) buffer. On this
+  discrete-GPU machine a Shared `MTLBuffer` is host RAM, so a shared weight is
+  pulled across PCIe on every matvec: with all dense weights shared, M7 ran at
+  3.8 s/token, and moving them into per-tensor Private buffers (uploaded once
+  through a staging blit) brought decode to 0.22 s/token (mixer 0.094, ffn
+  0.127), a 17x drop. Buffer storage mode is a correctness-class decision here,
+  not an allocation detail.
+- The expert set fits across host pinned + VRAM arena at 128k context; the
+  cache policy then only has to decide *which tier* holds each expert, not
+  which experts to give up on.
+- macOS and other apps take ~3 GB; the engine sizes to 16 GB total and
+  refuses to overcommit (no swap death, unlike the llama.cpp runs that died).
+- KV: full-attention layers only. 10 trunk layers x 2 KV heads x 256 dim x 2
+  (K,V) x 2 bytes = ~20 KiB/token -> 2.5 GiB at 128k in f16, ~1.25 GiB at
+  q8_0. The indexer keeps pooled keys (compress ratio), so it is small next to
+  the raw KV. SSM state: ~2 MB per layer (128x128x32 f32) x 30 = ~60 MB plus
+  conv history, fixed.
+- Context starts at 8k, then 32k, then 128k as KV types are tuned.
+- Pinned memory on macOS is wired memory; wired limit is raised if permitted,
+  otherwise the engine sizes down. Measured at startup, not assumed.
+
+## 7. Runtime architecture
+
+```
+main thread            scheduler, GPU command encoding, sampling
+io threads (2-4)       SSD -> pinned staging, async, F_NOCACHE, 2-8 MB reads;
+                       the PLE row-cache thread serves the n-gram table
+blit queue             pinned -> VRAM expert uploads, overlapped
+compute queue          Metal kernels
+cpu workers (0-8)      optional expert fallback, never during GPU-bound phases
+smc thread             temperatures/fans at 1 Hz -> governor
+```
+
+Per-layer decode order:
+
+1. HC mix (attn) -> attention or SSM using VRAM-resident weights.
+2. Routing: gate logits, top-8, weights.
+3. Expert cache lookup (layer, expert) -> slot or miss.
+4. Misses: enqueue pinned->VRAM blits for layer n while layer n runs on hits;
+   SSD readahead enqueues host-cache fills from the predicted next-token set.
+5. Grouped MoE over the 8 experts (five dispatches: grouped gate, grouped up,
+   silu*mul, grouped down, weighted accumulate); shared expert resident.
+6. HC combine -> HC mix (ffn) -> MoE -> HC combine.
+
+Decode is pipelined one layer deep: the expert FFN command buffer is committed
+but not waited, and the next layer's mixer is queued behind it, so a single
+wait covers both and the GPU never idles between layers. The cache plan for a
+layer is committed on the host only after that wait, before the next plan is
+built.
+
+Prefill, as built for M8 so far: a ubatch of T tokens runs layer-major (layers
+outer, tokens inner). Token mixers stay sequential one token at a time (the
+SSM recurrence and QSA selection are per-position); the FFN is grouped over the
+whole ubatch: a per-layer CSR over (token, expert) builds each expert's token
+list, VRAM-resident experts run directly from their arena slot, and the rest
+stream from the wired host pool in 2 x 16-expert ping/pong staging batches on a
+second queue with zero writeback and no eviction of the decode cache. The
+grouped projections call `matvec_multi` on gathered rows (`moe_gather`),
+accumulate through `moe_accum`. The repeated-expert win is bounded by the
+per-token mixer, which is also why the next M8 step is moving the dense
+projections onto `matvec_multi` as well.
+
+Expert cache policy: per-layer SLRU with a frequency counter, seeded by the
+routing history of the current context; prefetch is routing-based, not
+sequential. The record's MoE cache review is the prior art.
+
+## 8. Backends
+
+- **metal/** - the only compute backend initially. Host code is a thin
+  Objective-C shim (`.m`, ARC); kernels are `.metal` source embedded at build
+  time and compiled at runtime by the driver with `fastMathEnabled = NO` (the
+  offline `xcrun metal` toolchain is optional, see `make metallib`). Buffers:
+  private storage for VRAM, shared/no-copy for pinned host, one command-buffer
+  ring of depth 3, separate blit queue. Kernels are templated per quant type
+  with a shared dequant core (`mv_acc` feeds `matvec`, `matvec_sw` and
+  `matvec_group`).
+- **cpu/** - scalar C reference implementation, NEON-friendly, used as the
+  test oracle and as the expert fallback. Never allowed to drift from Metal:
+  every kernel is unit-tested against it.
+- **vulkan/** - not now. The Linux numbers say it is faster, but the user's
+  daily OS is macOS and one backend done well beats two done badly. The C core
+  stays backend-clean so it can be added later.
+
+## 9. iGPU
+
+The UHD 630 does no compute. It shares DDR4 with the CPU, and the CPU is a real
+compute participant (expert fallback, tokenizer, sampling); giving the iGPU
+work would steal bandwidth from both with no compute advantage.
+
+On this machine the internal display is driven by the *dGPU* unless the
+graphics switch is set to integrated-only (`gpuswitch 0`, a macOS setting that
+takes effect at logout/restart). With the display on the 5600M, WindowServer
+and other GPU clients hold several GB of the 8 GB VRAM, the 6.5 GiB budget is
+oversubscribed, and sustained runs stall for seconds at a time as the driver
+migrates pages. The engine reports the setting when it can read it.
+
+## 10. Thermal governor
+
+CPU and GPU share one heat pipe and one power budget; the SMC arbitrates and
+has already demonstrated it will clamp the CPU to 800 MHz. The governor reads
+SMC temperatures, fan RPM and power at 1 Hz (IOKit AppleSMC, user space) and
+controls only what the engine owns: CPU worker count, ubatch size, and a
+token-rate brake. Target: keep the package under the clamp, accept a smooth
+20 % slowdown over a 3x cliff.
+
+## 11. Milestones
+
+| # | Deliverable | Acceptance |
+|---|---|---|
+| M0 | GGUF reader (C), metadata, tensor inventory, CLI | reads both shards of the 35B, prints the same metadata as `gguf_meta.py` |
+| M1 | Tokenizer (BPE + qwen4 pre + chat template) | encode/decode round-trip; token ids identical to llama.cpp on a corpus |
+| M2 | CPU reference: HC mix, SSM layer, MoE, attention on one layer | activations match llama.cpp debug tensors within tolerance |
+| M3 | CPU full model, greedy | 32 tokens identical to llama.cpp at temp 0 (slow is fine) |
+| M4 | Metal substrate + first kernels | rmsnorm/matvec per quant type match CPU oracle |
+| M5 | Metal single layer (SSM + MoE streamed) | layer output matches CPU |
+| M6 | Streaming: expert cache, prefetch, grouped prefill | hit-rate and tok/s instrumented; no synchronous SSD reads |
+| M7 | Full Metal model | 64 greedy tokens identical to M3; all 40 layers resident, per-layer KV/SSM/PLE state, output head on Metal. Measured 0.22 s/token decode with dense weights in VRAM |
+| M8 | Performance: grouped prefill, overlap, MTP, governor | decode >= 20 tok/s at 32k context, thermally stable. Status: 0.21 s/position decode (4.7 tok/s) and 2.4 s / 13-token prefill on the 5600M with the display on the iGPU, from 0.50 s/position before small-buffer expert staging; decode is pipelined one layer deep, the expert FFN runs all 8 routed experts in 4 grouped dispatches plus one weighted-sum dispatch, and short matrices use split-warp matvec; next: batched dense projections, Metal ppl, MTP, Q8_0 KV, governor |
+
+## 12. Open questions
+
+- Real wired-memory ceiling on this macOS version.
+- Whether `simdgroup_matrix` is worth anything on RDNA1 (no matrix hardware).
+- QSA compress ratio and its effect on long-context KV size.
+- Best internal weight format: keep the file's native ~10 ggml types, or
+  prepack once into a Metal-friendly layout (and possibly a lower-bit requant).
+- The fused `hc_*_down_inject` [hc_dim, hc_lr + hc] column order: settled -
+  down rows first, inject rows last (the inject matched the oracle after the
+  upstream 1/hc pre-scale).
+- Long-context QSA selection (pos > 2048, where the indexer actually drops
+  cells) is implemented but not yet validated against the oracle.
+- Whether MTP speculation pays on a 8/256 MoE (each draft still touches
+  experts) - measured +14 % on Linux with llama.cpp, must be re-measured here.
