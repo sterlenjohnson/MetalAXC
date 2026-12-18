@@ -509,6 +509,16 @@ kernel void l2norm(device const float *x [[buffer(0)]], device float *y [[buffer
     device const float *xr = x + (ulong)row * n;
     device float *yr = y + (ulong)row * n;
     float sum = 0.0f;
+    if (n % 4 == 0) {
+        // float4 per lane: a 128-wide head is one step, not four
+        device const float4 *x4 = (device const float4 *)xr;
+        device float4 *y4 = (device float4 *)yr;
+        for (uint i = lane; i < n / 4; i += 32) { const float4 v = x4[i]; sum += dot(v, v); }
+        sum = simd_sum(sum);
+        const float s = 1.0f / max(sqrt(sum), eps);
+        for (uint i = lane; i < n / 4; i += 32) y4[i] = x4[i] * s;
+        return;
+    }
     for (uint i = lane; i < n; i += 32) sum += xr[i] * xr[i];
     sum = simd_sum(sum);
     const float s = 1.0f / max(sqrt(sum), eps);
@@ -825,7 +835,26 @@ constant bool mv_scalar [[function_constant(0)]];
 static inline float mv_acc(uint type, device const uchar *p, device const float *x,
                            uint n_in, uint lane, uint b0, uint bstep) {
     float acc = 0.0f;
-    if (type == 0 || type == 1 || type == 30) {
+    if (type == 8 && n_in % 256 == 0 && !mv_scalar) {
+        // Q8_0, 8 blocks of 32 per simdgroup step: 4 lanes per block, 8
+        // consecutive int8 weights per lane read as four 16-bit words (blocks
+        // are 34 bytes, so only 2-byte aligned), x as two float4.
+        const uint n8 = n_in / 256, sub = lane & 3;
+        for (uint b = b0; b < n8; b += bstep) {
+            const uint bi = b * 8 + (lane >> 2);
+            device const uchar *q = p + (ulong)bi * 34;
+            device const ushort *qs = (device const ushort *)(q + 2 + sub * 8);
+            device const float4 *x4 = (device const float4 *)(x + bi * 32 + sub * 8);
+            const float4 w0 = float4(as_type<char4>(w32_at(qs)));
+            const float4 w1 = float4(as_type<char4>(w32_at(qs + 2)));
+            acc += half_at(q) * (dot(w0, x4[0]) + dot(w1, x4[1]));
+        }
+    } else if (type == 0 && n_in % 128 == 0 && !mv_scalar) {
+        // F32, 4 consecutive weights per lane (rows are 4-byte aligned)
+        device const packed_float4 *w4 = (device const packed_float4 *)p;
+        device const float4 *x4 = (device const float4 *)x;
+        for (uint b = b0 * 32 + lane; b < n_in / 4; b += 32 * bstep) acc += dot(float4(w4[b]), x4[b]);
+    } else if (type == 0 || type == 1 || type == 30) {
         for (uint b = b0 * 32; b < n_in; b += 32 * bstep) {
             const uint e = b + lane;
             acc += elem_val(type, p, e) * x[e];
@@ -1068,6 +1097,53 @@ kernel void moe_accum8(device float       *moe [[buffer(0)]],
 }
 
 // dot(a, b) with the sigmoid applied on the way out (shared-expert gate).
+// Sum over a 256-thread group (8 simdgroups); every thread gets the total.
+// One call per kernel: red is not re-armed with a second barrier.
+static inline float tg_sum256(float v, threadgroup float *red, uint tid) {
+    v = simd_sum(v);
+    if ((tid & 31) == 0) red[tid >> 5] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float s = 0.0f;
+    for (uint g = 0; g < 8; g++) s += red[g];
+    return s;
+}
+
+// grouped_rmsnorm_w with 256 threads and float4 per stream: the 32-thread
+// version made each lane wait on 64 dependent loads per pass (~95 us a call).
+// Needs n % 4 == 0 (host checks). In place (y == x) is safe: the second pass
+// touches only the thread's own elements.
+kernel void grouped_rmsnorm_tg(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
+                               device float *y [[buffer(2)]], constant uint &n [[buffer(3)]],
+                               constant float &eps [[buffer(4)]],
+                               uint s [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float red[8];
+    device const float4 *xs = (device const float4 *)(x + (ulong)s * n);
+    device const float4 *ws = (device const float4 *)(w + (ulong)s * n);
+    device float4 *ys = (device float4 *)(y + (ulong)s * n);
+    const uint n4 = n / 4;
+    float sum = 0.0f;
+    for (uint i = tid; i < n4; i += 256) { const float4 v = xs[i]; sum += dot(v, v); }
+    sum = tg_sum256(sum, red, tid);
+    const float scale = 1.0f / sqrt(sum / float(n) + eps);
+    for (uint i = tid; i < n4; i += 256) ys[i] = xs[i] * scale * ws[i];
+}
+
+// dot_sigmoid with 256 threads and float4; n % 4 == 0.
+kernel void dot_sigmoid_tg(device const float *a  [[buffer(0)]],
+                           device const float *b  [[buffer(1)]],
+                           device float       *out [[buffer(2)]],
+                           constant uint      &n   [[buffer(3)]],
+                           uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float red[8];
+    device const float4 *a4 = (device const float4 *)a;
+    device const float4 *b4 = (device const float4 *)b;
+    float s = 0.0f;
+    for (uint i = tid; i < n / 4; i += 256) s += dot(a4[i], b4[i]);
+    s = tg_sum256(s, red, tid);
+    if (tid == 0) out[0] = 1.0f / (1.0f + exp(-s));
+}
+
 kernel void dot_sigmoid(device const float *a  [[buffer(0)]],
                         device const float *b  [[buffer(1)]],
                         device float       *out [[buffer(2)]],
