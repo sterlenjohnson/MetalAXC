@@ -4197,6 +4197,76 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
     }
 }
 
+
+// SG_MV_BENCH=1: GPU time of matvec on whole real tensors held in Private
+// VRAM, the way decode sees them (expert stacks: one 8-expert wave). 20
+// dispatches per command buffer, best of 3 after a warm-up buffer. For
+// kernel work: on 2026-12-18 decode matvec ran at 40-97 GB/s of ~380, with
+// every format near 120-140 G elements/s - decode-ALU bound, not bound by
+// threadgroup count or by x traffic (row packing with and without x staged
+// in threadgroup memory measured 0-90 % slower; see DESIGN.md).
+static int ml_mv_bench(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib, sg_model *m) {
+    NSError *err = nil;
+    id<MTLComputePipelineState> mv = pipeline(dev, lib, @"matvec", &err);
+    if (mv == nil) { printf("mvbench: pipeline failed\n"); return 1; }
+    static const char *const NAMES[] = {
+        "output.weight", "blk.0.attn_qkv_gate.weight", "blk.3.attn_q.weight",
+        "blk.0.hc_attn_up.weight", "blk.0.ffn_down_exps.weight", "blk.0.ffn_gate_exps.weight",
+    };
+    for (size_t ti = 0; ti < sizeof(NAMES) / sizeof(NAMES[0]); ti++) {
+        const sg_gguf_tensor_info *t = sg_model_find(m, NAMES[ti]);
+        if (t == NULL) continue;
+        uint64_t total_rows = 1;
+        for (uint32_t d = 1; d < t->n_dims; d++) total_rows *= t->dims[d];
+        const uint64_t row_bytes = sg_gguf_tensor_nbytes(t) / total_rows;
+        const uint32_t n_out = t->n_dims == 3 ? (uint32_t)(t->dims[1] * 8) : (uint32_t)total_rows;
+        const uint32_t n_in = (uint32_t)t->dims[0];
+        const uint32_t ty = t->type;
+        id<MTLBuffer> wb = nil;
+        if (!ml_upload_private(dev, q, sg_gguf_tensor_data(m->g, t),
+                               (NSUInteger)(n_out * row_bytes), &wb)) {
+            printf("mvbench: upload of %s failed\n", NAMES[ti]);
+            return 1;
+        }
+        float *x = malloc((size_t)n_in * sizeof(float));
+        uint32_t seed = 0xBEEF;
+        for (uint32_t i = 0; i < n_in; i++) x[i] = frand(&seed);
+        id<MTLBuffer> xb = nil;
+        const bool up = ml_upload_private(dev, q, x, (NSUInteger)n_in * sizeof(float), &xb);
+        free(x);
+        id<MTLBuffer> yb = [dev newBufferWithLength:(NSUInteger)n_out * sizeof(float)
+                                           options:MTLResourceStorageModePrivate];
+        if (!up || yb == nil) { printf("mvbench: buffers failed\n"); return 1; }
+        double best = 1e9;
+        for (int rep = 0; rep < 4; rep++) {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:mv];
+            [enc setBuffer:wb offset:0 atIndex:0];
+            [enc setBuffer:xb offset:0 atIndex:1];
+            [enc setBuffer:yb offset:0 atIndex:2];
+            [enc setBytes:&ty length:sizeof(ty) atIndex:3];
+            [enc setBytes:&n_in length:sizeof(n_in) atIndex:4];
+            [enc setBytes:&n_out length:sizeof(n_out) atIndex:5];
+            [enc setBytes:&row_bytes length:sizeof(row_bytes) atIndex:6];
+            for (int k = 0; k < 20; k++) {
+                [enc dispatchThreadgroups:MTLSizeMake(n_out, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            }
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            const double g = (cb.GPUEndTime - cb.GPUStartTime) / 20.0;
+            if (rep > 0 && g < best) best = g;   // rep 0 warms clocks
+        }
+        const double bytes = (double)n_out * (double)row_bytes;
+        printf("mvbench %-28s %-7s [%u x %u] %7.1f MiB  %8.1f us  %5.0f GB/s  %5.0f Gelem/s\n",
+               NAMES[ti], sg_ggml_type_name(ty), n_in, n_out, bytes / 1048576.0, best * 1e6,
+               bytes / best / 1e9, (double)n_in * n_out / best / 1e9);
+    }
+    return 0;
+}
+
 int sg_metal_test(sg_model *m) {
     @autoreleasepool {
         NSError *err = nil;
@@ -5072,6 +5142,7 @@ int sg_metal_test(sg_model *m) {
         }
 
         failures += ml_layer_test(dev, queue, lib, m);
+        if (getenv("SG_MV_BENCH") != NULL) failures += ml_mv_bench(dev, queue, lib, m);
 
         printf(failures == 0 ? "all metal kernels OK\n" : "%d metal kernel failures\n", failures);
         return failures == 0 ? 0 : 1;

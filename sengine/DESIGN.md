@@ -193,6 +193,16 @@ Notes:
   (measured malloc, driver Shared and no-copy alike - no write-combining
   penalty), so CPU staging is bandwidth-limited by the CPU, not the mapping.
 
+- Decode matvec is dequant-ALU bound, not occupancy- or x-bound (measured
+  2026-12-18, `SG_MV_BENCH=1 sengine metal-test`, Private VRAM, one 32-lane
+  threadgroup per row): every format lands near 100-130 G elements/s, which is
+  40 GB/s for IQ2 experts and 85-97 GB/s for Q6_K, against ~380 GB/s of HBM.
+  The output head alone is 4.9 ms/token (398 MiB at 85 GB/s). Packing 2-16
+  rows per threadgroup (one simdgroup each) was 2-10 % slower everywhere;
+  also staging x in threadgroup memory made it 0-90 % slower (the load is not
+  amortized at small R and buys nothing at large R). The lever is cheaper
+  per-element decode (fewer byte loads and shifts per weight, e.g. a
+  prepacked Metal-friendly layout), not the dispatch shape.
 - Blits that read a multi-GiB host buffer cost ~0.7 ms per GiB of that buffer
   per submission on this driver, even though the GPU copy itself runs at
   6 GB/s (a 0.9 MB copy from the 7 GiB pool: 0.16 ms of GPU time, 5-6 ms of
