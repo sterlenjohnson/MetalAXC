@@ -5202,11 +5202,26 @@ static bool ml_mtp_step_gpu(ml_ctx *C, ml_store *S, ml_mtp *M, ml_act *A, const 
     ml_vcopy_enc(enc, C, A->kn, 0, A->kv, (NSUInteger)pos * kv_dim * sizeof(float), kv_dim);
     ml_vcopy_enc(enc, C, A->vnew, 0, A->vv, (NSUInteger)pos * kv_dim * sizeof(float), kv_dim);
     ml_attn_enc_b(enc, C, L, A, n_sel, true);
+    // timing diagnostics (wrong drafts): SG_MTP_NOEXP=1 leaves out the
+    // block's FFN, SG_MTP_NOHEAD=1 its head
+    static int noexp = -1, nohead = -1;
+    if (noexp < 0) { noexp = getenv("SG_MTP_NOEXP") != NULL; nohead = getenv("SG_MTP_NOHEAD") != NULL; }
     C->capture = false;   // cap_buf covers the trunk only
-    ml_ffn_encode_x(C, enc, L, A, 0);
+    if (!noexp) ml_ffn_encode_x(C, enc, L, A, 0);
     C->capture = cap;
-    ml_hc_final(enc, C, &M->H, A);
-    ml_mv_fast(C, enc, &M->H.lm_head, A->mixed, 0, M->H.logits, 0);
+    // SG_MTP_VOCAB=n: the draft only scores token ids below n (a draft only
+    // has to be likely; the trunk verifies it). 0 or unset: the full vocab.
+    static uint32_t nv = 0;
+    if (nv == 0) {
+        nv = getenv("SG_MTP_VOCAB") ? (uint32_t)atoi(getenv("SG_MTP_VOCAB")) : 0;
+        if (nv == 0 || nv > h->n_vocab) nv = h->n_vocab;
+        nv -= nv % 4;
+    }
+    if (!nohead) {
+        ml_hc_final(enc, C, &M->H, A);
+        const ml_mat head = ml_rows(&M->H.lm_head, 0, nv);
+        ml_mv_fast(C, enc, &head, A->mixed, 0, M->H.logits, 0);
+    }
     [enc endEncoding];
     const double tc = now_s();
     [cb commit];
@@ -5227,7 +5242,7 @@ static bool ml_mtp_step_gpu(ml_ctx *C, ml_store *S, ml_mtp *M, ml_act *A, const 
     }
     const float *lg = (const float *)[M->H.logits contents];
     uint32_t best = 0;
-    for (uint32_t v = 1; v < h->n_vocab; v++) if (lg[v] > lg[best]) best = v;
+    for (uint32_t v = 1; v < nv; v++) if (lg[v] > lg[best]) best = v;
     *draft = best;
     return true;
 }

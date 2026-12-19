@@ -514,6 +514,27 @@ pair) are masked out of its attention (`kv_valid`).
     2+ ms
   - restrict the draft's lm_head to frequent tokens; a draft only has to be
     likely, not exact
+- **Draft step breakdown** (SG_MTP_TRACE; SG_MTP_NOEXP and SG_MTP_NOHEAD are
+  timing switches that make the drafts wrong). The draft is 6-7 ms of GPU
+  time:
+
+  | Part | GPU time |
+  |---|---|
+  | the block's FFN: 8 Q4_K experts, 13.5 MB read from host memory | ~3.5-4 ms |
+  | head, SG_MTP_VOCAB=65536 | ~0.8 ms |
+  | eh_proj, hc mixers, attention | ~2 ms |
+
+  - SG_MTP_VOCAB=n scores only token ids below n. Acceptance on this prompt
+    was the same at 32768, 65536 and the full vocabulary. It saves about
+    1 ms a draft.
+  - A perfect VRAM cache for the MTP experts would save at most 3.5 ms a
+    draft, about 0.11 s per 60 tokens (4%), and it costs trunk slots.
+  - Ceiling on this machine: a pair pass is about 1.7x a token because
+    consecutive tokens share few experts. With a ~3 ms draft, 1.84 tokens a
+    pass gives about (1.7 x 41 + 3) / 1.84 = 39.5 ms a token against 41 for
+    plain decode: a few percent. Speculative decoding stays off by default.
+    It pays only where a second token's experts are nearly free, which takes
+    much higher expert overlap or a dense model.
 - **Check correction:** the md5 used for free-run token checks earlier in this
   session hashed the line "gen: N positions" and not the tokens.
   `SG_TOKENS_OUT=file` replaces it. Teacher-forced checks (logits cos and
