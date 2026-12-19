@@ -1563,6 +1563,94 @@ kernel void matvec_r(device const uchar *w         [[buffer(0)]],
     }
 }
 
+// Decode-once, two-x forms of the dense decoders for a speculative pair: the
+// weights of a lane chunk are unpacked once and dotted with x and x2.
+static inline void q6_K_dot8_2(device const uchar *p, uint i, float4 x0, float4 x1,
+                               float4 z0, float4 z1, thread float &r1, thread float &r2) {
+    const uint n128 = i >> 7, e = i & 127;
+    const uint grp = e >> 5, l = e & 31;
+    device const ushort *ql = (device const ushort *)(p + n128 * 64 + l + (grp & 1) * 32);
+    device const ushort *qh = (device const ushort *)(p + 128 + n128 * 32 + l);
+    const float scale = half_at(p + 208) *
+                        float(((device const char *)(p + 192))[n128 * 8 + (l >> 4) + 2 * grp]);
+    const uint nib = (grp >> 1) * 4, shift = 2 * grp;
+    const uint qa = ((w32_at(ql)     >> nib) & 0x0F0F0F0Fu) | (((w32_at(qh)     >> shift) & 0x03030303u) << 4);
+    const uint qb = ((w32_at(ql + 2) >> nib) & 0x0F0F0F0Fu) | (((w32_at(qh + 2) >> shift) & 0x03030303u) << 4);
+    const float4 wa = u8x4(qa) - 32.0f, wb = u8x4(qb) - 32.0f;
+    r1 += scale * (dot(wa, x0) + dot(wb, x1));
+    r2 += scale * (dot(wa, z0) + dot(wb, z1));
+}
+static inline void q5_K_dot8a_2(device const uchar *p, uint lane, device const float *xb,
+                                device const float *zb, thread float &r1, thread float &r2) {
+    const uint j = lane >> 3, t = lane & 7;
+    device const uint *sw = (device const uint *)(p + 4);
+    const uint s0 = sw[0], s1 = sw[1], s2 = sw[2];
+    const float2 a0 = scale_min_k4w(2 * j, s0, s1, s2), a1 = scale_min_k4w(2 * j + 1, s0, s1, s2);
+    const float d = half_at(p), dmin = half_at(p + 2);
+    const uint qs = *(device const uint *)(p + 48 + j * 32 + 4 * t);
+    const uint qh = *(device const uint *)(p + 16 + 4 * t);
+    const uint va = (qs & 0x0F0F0F0Fu)        | (((qh >> (2 * j))     & 0x01010101u) << 4);
+    const uint vb = ((qs >> 4) & 0x0F0F0F0Fu) | (((qh >> (2 * j + 1)) & 0x01010101u) << 4);
+    // weights w = d*sc*q - dmin*m, as two float4 of 4 weights each
+    const float4 wa = d * a0.x * u8x4(va) - dmin * a0.y;
+    const float4 wb = d * a1.x * u8x4(vb) - dmin * a1.y;
+    const uint o = 64 * j + 4 * t;
+    r1 += dot(wa, *(device const float4 *)(xb + o)) + dot(wb, *(device const float4 *)(xb + o + 32));
+    r2 += dot(wa, *(device const float4 *)(zb + o)) + dot(wb, *(device const float4 *)(zb + o + 32));
+}
+static inline void mv_acc2(uint type, device const uchar *p, device const float *x,
+                           device const float *x2, uint n_in, uint lane, uint b0, uint bstep,
+                           thread float &a1, thread float &a2) {
+    a1 = 0.0f;
+    a2 = 0.0f;
+    if (type == 8 && n_in % 256 == 0 && !mv_scalar) {
+        const uint n8 = n_in / 256, sub = lane & 3;
+        for (uint b = b0; b < n8; b += bstep) {
+            const uint bi = b * 8 + (lane >> 2);
+            device const uchar *q = p + (ulong)bi * 34;
+            device const ushort *qs = (device const ushort *)(q + 2 + sub * 8);
+            const float d = half_at(q);
+            const float4 w0 = d * float4(as_type<char4>(w32_at(qs)));
+            const float4 w1 = d * float4(as_type<char4>(w32_at(qs + 2)));
+            device const float4 *x4 = (device const float4 *)(x + bi * 32 + sub * 8);
+            device const float4 *z4 = (device const float4 *)(x2 + bi * 32 + sub * 8);
+            a1 += dot(w0, x4[0]) + dot(w1, x4[1]);
+            a2 += dot(w0, z4[0]) + dot(w1, z4[1]);
+        }
+    } else if (type == 0 && n_in % 128 == 0 && !mv_scalar) {
+        device const packed_float4 *w4 = (device const packed_float4 *)p;
+        device const float4 *x4 = (device const float4 *)x;
+        device const float4 *z4 = (device const float4 *)x2;
+        for (uint b = b0 * 32 + lane; b < n_in / 4; b += 32 * bstep) {
+            const float4 w = float4(w4[b]);
+            a1 += dot(w, x4[b]);
+            a2 += dot(w, z4[b]);
+        }
+    } else if (type == 13 && n_in % 256 == 0 && !mv_scalar && q5a_on) {
+        const uint nb = n_in / QK_K;
+        for (uint b = b0; b < nb; b += bstep)
+            q5_K_dot8a_2(p + (ulong)b * 176, lane, x + b * QK_K, x2 + b * QK_K, a1, a2);
+    } else if ((type == 17 || type == 22 || type == 14) && n_in % 256 == 0 && !mv_scalar) {
+        const uint nb = n_in / QK_K;
+        const uint bb = type == 17 ? 74 : type == 22 ? 82 : 210;
+        for (uint b = b0; b < nb; b += bstep) {
+            device const uchar *q = p + (ulong)b * bb;
+            device const float4 *x4 = (device const float4 *)(x + b * QK_K + lane * 8);
+            device const float4 *z4 = (device const float4 *)(x2 + b * QK_K + lane * 8);
+            const float4 x0 = x4[0], x1 = x4[1], z0 = z4[0], z1 = z4[1];
+            if (type == 14) { q6_K_dot8_2(q, lane * 8, x0, x1, z0, z1, a1, a2); continue; }
+            float4 w0, w1;
+            if (type == 17) iq2_xs_deq8(q, lane * 8, w0, w1);
+            else            iq2_s_deq8(q, lane * 8, w0, w1);
+            a1 += dot(w0, x0) + dot(w1, x1);
+            a2 += dot(w0, z0) + dot(w1, z1);
+        }
+    } else {
+        a1 = mv_acc(type, p, x, n_in, lane, b0, bstep);
+        a2 = mv_acc(type, p, x2, n_in, lane, b0, bstep);
+    }
+}
+
 // Two-column forms of matvec, matvec_sw and matvec_r for a speculative pair:
 // y = W x and y2 = W x2 with each row's weights read from memory once (the
 // second pass over a row finds it in cache).
@@ -1579,8 +1667,10 @@ kernel void matvec2(device const uchar *w         [[buffer(0)]],
                     uint lane [[thread_position_in_threadgroup]]) {
     if (row >= n_out) return;
     device const uchar *p = w + (ulong)row * row_bytes;
-    const float a1 = simd_sum(mv_acc(type, p, x, n_in, lane, 0, 1));
-    const float a2 = simd_sum(mv_acc(type, p, x2, n_in, lane, 0, 1));
+    float a1, a2;
+    mv_acc2(type, p, x, x2, n_in, lane, 0, 1, a1, a2);
+    a1 = simd_sum(a1);
+    a2 = simd_sum(a2);
     if (lane == 0) { y[row] = a1; y2[row] = a2; }
 }
 kernel void matvec_sw2(device const uchar *w         [[buffer(0)]],
@@ -1599,8 +1689,10 @@ kernel void matvec_sw2(device const uchar *w         [[buffer(0)]],
     threadgroup float red[32];
     const uint lane = tid % 32, warp = tid / 32;
     device const uchar *p = w + (ulong)row * row_bytes;
-    const float a1 = simd_sum(mv_acc(type, p, x, n_in, lane, warp, G));
-    const float a2 = simd_sum(mv_acc(type, p, x2, n_in, lane, warp, G));
+    float a1, a2;
+    mv_acc2(type, p, x, x2, n_in, lane, warp, G, a1, a2);
+    a1 = simd_sum(a1);
+    a2 = simd_sum(a2);
     if (lane == 0) { red[warp] = a1; red[16 + warp] = a2; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (warp == 0 && lane == 0) {
@@ -1618,6 +1710,26 @@ kernel void matvec_sw2(device const uchar *w         [[buffer(0)]],
             ACC[r] += DOT(p + (ulong)r * row_bytes + (ulong)b * BB, lane * 8, x0, x1); \
     }
 #define MVRN_BOTH(DOT, BB) { MVRN_LOOPX(DOT, BB, x, acc) MVRN_LOOPX(DOT, BB, x2, acc2) }
+#define MVRN_DEQ2(DEQ, BB)                                                       \
+    for (uint b = 0; b < nb; b++) {                                              \
+        device const float4 *x4 = (device const float4 *)(x + b * QK_K + lane * 8);  \
+        device const float4 *z4 = (device const float4 *)(x2 + b * QK_K + lane * 8); \
+        const float4 x0 = x4[0], x1 = x4[1], z0 = z4[0], z1 = z4[1];             \
+        for (uint r = 0; r < mvr_n; r++) {                                       \
+            float4 w0, w1;                                                       \
+            DEQ(p + (ulong)r * row_bytes + (ulong)b * BB, lane * 8, w0, w1);     \
+            acc[r] += dot(w0, x0) + dot(w1, x1);                                 \
+            acc2[r] += dot(w0, z0) + dot(w1, z1);                                \
+        }                                                                        \
+    }
+#define MVRN_Q6_2                                                                \
+    for (uint b = 0; b < nb; b++) {                                              \
+        device const float4 *x4 = (device const float4 *)(x + b * QK_K + lane * 8);  \
+        device const float4 *z4 = (device const float4 *)(x2 + b * QK_K + lane * 8); \
+        const float4 x0 = x4[0], x1 = x4[1], z0 = z4[0], z1 = z4[1];             \
+        for (uint r = 0; r < mvr_n; r++)                                         \
+            q6_K_dot8_2(p + (ulong)r * row_bytes + (ulong)b * 210, lane * 8, x0, x1, z0, z1, acc[r], acc2[r]); \
+    }
 kernel void matvec_r2(device const uchar *w         [[buffer(0)]],
                       device const float *x         [[buffer(1)]],
                       device float       *y         [[buffer(2)]],
@@ -1635,11 +1747,11 @@ kernel void matvec_r2(device const uchar *w         [[buffer(0)]],
     float acc[8], acc2[8];
     for (uint r = 0; r < 8; r++) { acc[r] = 0.0f; acc2[r] = 0.0f; }
     const uint nb = n_in / QK_K;
-    if (n_in % QK_K == 0 && type == 17)      MVRN_BOTH(iq2_xs_dot8, 74)
-    else if (n_in % QK_K == 0 && type == 22) MVRN_BOTH(iq2_s_dot8, 82)
-    else if (n_in % QK_K == 0 && type == 18) MVRN_BOTH(iq3_xxs_dot8, 98)
+    if (n_in % QK_K == 0 && type == 17)      MVRN_DEQ2(iq2_xs_deq8, 74)
+    else if (n_in % QK_K == 0 && type == 22) MVRN_DEQ2(iq2_s_deq8, 82)
+    else if (n_in % QK_K == 0 && type == 18) MVRN_DEQ2(iq3_xxs_deq8, 98)
     else if (n_in % QK_K == 0 && type == 13) MVRN_BOTH(q5_K_dot8, 176)
-    else if (n_in % QK_K == 0 && type == 14) MVRN_BOTH(q6_K_dot8, 210)
+    else if (n_in % QK_K == 0 && type == 14) MVRN_Q6_2
     else {
         for (uint r = 0; r < mvr_n; r++) {
             acc[r] = mv_acc(type, p + (ulong)r * row_bytes, x, n_in, lane, 0, 1);

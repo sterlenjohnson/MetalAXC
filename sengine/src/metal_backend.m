@@ -818,6 +818,8 @@ typedef struct {
     bool capture;
     id<MTLBuffer> cap_buf, cap_ctr, cap_zero;   // n_layer x k addresses, byte counter, zeros
     bool cap_noreset;   // the second token of a pair keeps allocating capture space
+    bool io_defer;              // hold the I/O-queue copies until the MTP draft is committed
+    id<MTLCommandBuffer> io_cb; // ... held here
     // SG_CPU_PAR=1: the CPU computes up to cpu_max cold experts per layer in
     // parallel with the GPU (cap = 1 marks them); handshake by shared event
     bool cpu_par;
@@ -3725,6 +3727,8 @@ typedef struct {
     id<MTLBuffer> xin;            // hc x 2n prologue input
     float *e, *hsave;
     uint8_t *valid;               // KV rows the block has written
+    uint32_t chunk_mask;          // host chunks holding the block's expert records
+    id<MTLBuffer> idx_dummy;
     uint64_t drafts, accepted;
 } ml_mtp;
 
@@ -3764,7 +3768,12 @@ static bool ml_mtp_init(ml_ctx *C, ml_mtp *M, ml_layer *L, ml_layer_state *ST, m
     M->hsave = malloc((size_t)h->n_embd_out * sizeof(float));
     M->L = L;
     M->ST = ST;
-    M->on = M->H.logits != nil && M->xin != nil && M->e != NULL && M->hsave != NULL;
+    for (uint32_t e = 0; e < h->n_expert; e++) {
+        const ml_loc *l = &S->loc[(size_t)il * 256 + e];
+        if (l->tier == 0) M->chunk_mask |= 1u << (l->host_off / ML_HOST_CHUNK);
+    }
+    M->idx_dummy = ml_alloc(C->dev, (size_t)h->n_layer_all * h->indexer_head_size);
+    M->on = M->idx_dummy != nil && M->H.logits != nil && M->xin != nil && M->e != NULL && M->hsave != NULL;
     return M->on;
 }
 
@@ -4001,7 +4010,7 @@ static uint64_t ml_xaddr(const ml_store *S, uint32_t il, uint32_t e) {
 
 static void ml_xtab_sync(ml_ctx *C, const ml_store *S) {
     uint64_t *tab = (uint64_t *)[C->xtab contents];
-    for (uint32_t il = 0; il < C->h->n_layer; il++) {
+    for (uint32_t il = 0; il < C->h->n_layer_all; il++) {
         for (uint32_t e = 0; e < C->h->n_expert; e++) tab[(size_t)il * 256 + e] = ml_xaddr(S, il, e);
     }
 }
@@ -4014,12 +4023,14 @@ static uint64_t ml_tbase(const ml_ctx *C) {
 static bool ml_onecb_init(ml_ctx *C, const ml_store *S) {
     const sg_hparams *h = C->h;
     if (h->n_expert > 256 || h->n_expert_used > 8) return false;
-    C->route_i = ml_alloc_bytes(C->dev, (size_t)h->n_layer * h->n_expert_used * sizeof(uint32_t));
-    C->route_p = ml_alloc(C->dev, (size_t)h->n_layer * h->n_expert_used);
+    // route_i/route_p/xtab also cover the MTP block (layer n_layer), whose
+    // experts always run in place from host memory
+    C->route_i = ml_alloc_bytes(C->dev, (size_t)h->n_layer_all * h->n_expert_used * sizeof(uint32_t));
+    C->route_p = ml_alloc(C->dev, (size_t)h->n_layer_all * h->n_expert_used);
     C->route_i2 = ml_alloc_bytes(C->dev, (size_t)h->n_layer * h->n_expert_used * sizeof(uint32_t));
     C->route_p2 = ml_alloc(C->dev, (size_t)h->n_layer * h->n_expert_used);
     if (C->route_i2 == nil || C->route_p2 == nil) return false;
-    C->xtab = ml_alloc_bytes(C->dev, (size_t)h->n_layer * 256 * sizeof(uint64_t));
+    C->xtab = ml_alloc_bytes(C->dev, (size_t)h->n_layer_all * 256 * sizeof(uint64_t));
     if (C->route_i == nil || C->route_p == nil || C->xtab == nil) return false;
     ml_xtab_sync(C, S);
     memset(C->cls_chunks, 0, sizeof(C->cls_chunks));
@@ -4655,8 +4666,18 @@ static bool ml_promo_plan(ml_ctx *C, ml_store *S) {
         [be endEncoding];
     }
     [cb encodeSignalEvent:C->dma_ev value:2 * sq + 2];
-    [cb commit];
+    // the writebacks into the host chunks would hold a draft command buffer
+    // that reads the MTP experts from those chunks (hazard tracking) for the
+    // length of the copies: with io_defer the draft commits first
+    if (C->io_defer) C->io_cb = cb;
+    else [cb commit];
     return true;
+}
+static void ml_io_flush(ml_ctx *C) {
+    if (C->io_cb != nil) {
+        [C->io_cb commit];
+        C->io_cb = nil;
+    }
 }
 
 // async: at a token's start, the slot fills of the plan before last (their
@@ -4743,6 +4764,7 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
     const sg_hparams *h = C->h;
     const uint32_t k = h->n_expert_used, idx_dim = h->indexer_head_size;
     id<MTLBuffer> ti = A->topk_i, tp = A->topk_p;
+    ml_io_flush(C);
     const double t0 = now_s();
     // diagnostics: SG_ONECB_SPLIT=n commits (without waiting) every n layers;
     // SG_ONECB_CHUNKS=c makes only the first c host chunks resident
@@ -5045,6 +5067,78 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
     return true;
 }
 
+// The draft step in one command buffer (SG_ONECB): eh_proj, the block's
+// attention over the KV rows it has written, its router and experts read in
+// place from host memory through xtab, the nextn head and lm_head. One wait.
+static bool ml_mtp_step_gpu(ml_ctx *C, ml_store *S, ml_mtp *M, ml_act *A, const float *hres,
+                            uint32_t token, uint32_t pos, uint32_t *draft) {
+    const sg_hparams *h = C->h;
+    const uint32_t n = h->n_embd, hc = h->n_hc, k = h->n_expert_used, il = h->n_layer;
+    ml_layer *L = M->L;
+    if (!ml_attn_selects_all(h, il, pos)) return false;
+    const sg_gguf_tensor_info *te = sg_model_find(C->m, "token_embd.weight");
+    const uint64_t row_bytes = sg_gguf_tensor_nbytes(te) / te->dims[1];
+    const uint8_t *emb_tab = sg_gguf_tensor_data(C->m->g, te);
+    if (!sg_dequant_row(te->type, emb_tab + (size_t)token * row_bytes, M->e, n)) return false;
+    float *x = (float *)[M->xin contents];
+    sg_rmsnorm(x, M->e, M->enorm, n, h->eps);
+    for (uint32_t s = 1; s < hc; s++) memcpy(x + (size_t)s * 2 * n, x, n * sizeof(float));
+    for (uint32_t s = 0; s < hc; s++)
+        sg_rmsnorm(x + (size_t)s * 2 * n + n, hres + (size_t)s * n, M->hnorm + (size_t)s * n, n, h->eps);
+    M->valid[pos] = 1;
+    uint32_t *sel_idx = (uint32_t *)[M->ST->sel_idx contents];
+    uint32_t n_sel = 0;
+    for (uint32_t j = 0; j <= pos; j++) if (M->valid[j]) sel_idx[n_sel++] = j;
+
+    id<MTLBuffer> ti = A->topk_i, tp = A->topk_p;
+    const NSUInteger toff = A->topk_off;
+    const bool cap = C->capture;
+    id<MTLCommandBuffer> cb = [C->queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    for (uint32_t c = 0; c < S->n_host_chunks; c++)
+        if (M->chunk_mask & (1u << c)) [enc useResource:S->host_chunks[c] usage:MTLResourceUsageRead];
+    for (uint32_t s = 0; s < hc; s++)
+        ml_mv_fast(C, enc, &M->eh_proj, M->xin, (NSUInteger)s * 2 * n * sizeof(float),
+                   A->res, (NSUInteger)s * n * sizeof(float));
+    ml_state_use(A, M->ST, true);
+    A->topk_i = C->route_i;
+    A->topk_p = C->route_p;
+    A->topk_off = (NSUInteger)il * k * sizeof(uint32_t);
+    const uint32_t kv_dim = h->n_head_kv * h->n_embd_head_k;
+    ml_attn_enc_a(enc, C, L, A, pos);
+    ml_vcopy_enc(enc, C, A->kn, 0, A->kv, (NSUInteger)pos * kv_dim * sizeof(float), kv_dim);
+    ml_vcopy_enc(enc, C, A->vnew, 0, A->vv, (NSUInteger)pos * kv_dim * sizeof(float), kv_dim);
+    ml_attn_enc_b(enc, C, L, A, n_sel, true);
+    C->capture = false;   // cap_buf covers the trunk only
+    ml_ffn_encode_x(C, enc, L, A, 0);
+    C->capture = cap;
+    ml_hc_final(enc, C, &M->H, A);
+    ml_mv_fast(C, enc, &M->H.lm_head, A->mixed, 0, M->H.logits, 0);
+    [enc endEncoding];
+    const double tc = now_s();
+    [cb commit];
+    ml_io_flush(C);
+    [cb waitUntilCompleted];
+    static int trace = -1, n_tr = 0;
+    if (trace < 0) trace = getenv("SG_MTP_TRACE") != NULL;
+    if (trace && n_tr++ < 6)
+        fprintf(stderr, "mtp trace pos %u: wall %.2f ms, gpu %.2f ms, commit->start %.2f ms\n", pos,
+                (now_s() - tc) * 1e3, (cb.GPUEndTime - cb.GPUStartTime) * 1e3,
+                (cb.GPUStartTime - mt_s()) * 1e3 + (now_s() - tc) * 1e3);
+    A->topk_i = ti;
+    A->topk_p = tp;
+    A->topk_off = toff;
+    if (cb.status == MTLCommandBufferStatusError) {
+        fprintf(stderr, "mtp: draft command buffer failed: %s\n", [[cb.error description] UTF8String]);
+        return false;
+    }
+    const float *lg = (const float *)[M->H.logits contents];
+    uint32_t best = 0;
+    for (uint32_t v = 1; v < h->n_vocab; v++) if (lg[v] > lg[best]) best = v;
+    *draft = best;
+    return true;
+}
+
 static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_prompt,
                   uint32_t n_gen, const uint32_t *oracle, uint32_t ub_in) {
     const sg_hparams *h = C->h;
@@ -5300,6 +5394,12 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
     bool head_ready = false;   // the onecb token already computed these logits
     uint32_t mtp_draft = 0;
     double mtp_time = 0.0;
+    // SG_MTP_GPU=0: the draft step through the per-layer host path
+    const bool mtp_gpu = C->onecb && (getenv("SG_MTP_GPU") == NULL || atoi(getenv("SG_MTP_GPU")) != 0);
+    C->io_defer = MT.on && mtp_gpu && C->promo_async && getenv("SG_IO_DEFER0") == NULL;
+#define ML_MTP_STEP(tok_, pos_, out_) \
+    (mtp_gpu ? ml_mtp_step_gpu(C, S, &MT, &A, MT.hsave, (tok_), (pos_), (out_)) \
+             : ml_mtp_step(C, &MT, &A, MT.hsave, (tok_), (pos_), (out_)))
     // SG_SPEC=1 (with SG_MTP=1, SG_ONECB=1, SG_FREE_RUN=1): speculative
     // greedy decode. Each pass runs the trunk on [t at pos, draft at pos+1] in
     // one command buffer; the draft is kept when the trunk's own prediction at
@@ -5354,7 +5454,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
         if (ok) { emit(t); emitted++; }
         memcpy(MT.hsave, [A.res contents], (size_t)hcd * sizeof(float));
         const double tm0 = now_s();
-        ok = ok && ml_mtp_step(C, &MT, &A, MT.hsave, t, pos, &d);
+        ok = ok && ML_MTP_STEP(t, pos, &d);
         mtp_time += now_s() - tm0;
         while (ok && emitted < n_gen) {
             if (pos + 2 > ML_CTX) { ok = false; break; }
@@ -5407,7 +5507,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
             }
             if (emitted >= n_gen) break;
             const double tm1 = now_s();
-            ok = ml_mtp_step(C, &MT, &A, MT.hsave, t, pos, &d);
+            ok = ML_MTP_STEP(t, pos, &d);
             mtp_time += now_s() - tm1;
         }
         if (!ok) {
@@ -5486,7 +5586,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
                 // draft pos+1 from the trunk residual at pos-1 and the token at pos
                 const double tm0 = now_s();
                 memcpy(MT.hsave, [A.res contents], (size_t)hcd * sizeof(float));
-                if (pos + 1 >= ML_CTX || !ml_mtp_step(C, &MT, &A, MT.hsave, next, pos, &mtp_draft)) {
+                if (pos + 1 >= ML_CTX || !ML_MTP_STEP(next, pos, &mtp_draft)) {
                     printf("\ngen: MTP step failed at pos %u\n", pos);
                     failures++;
                     break;
@@ -5550,6 +5650,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
         }
     }
     printf("\n");
+    ml_io_flush(C);   // a deferred I/O-queue buffer of the last position
     if (C->cpu_par) printf("cpu-par: %llu experts on the CPU (%.2f per position), worker busy %.2f s, waiting %.2f s\n",
                            (unsigned long long)C->cpu_experts, onecb_tokens ? (double)C->cpu_experts / onecb_tokens : 0.0,
                            C->cpu_busy, C->cpu_wait);

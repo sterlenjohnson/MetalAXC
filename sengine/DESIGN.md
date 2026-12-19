@@ -468,6 +468,28 @@ pair) are masked out of its attention (`kv_valid`).
   (about 13 ms, host path, MTP experts copied through `stage`) belongs in the
   command buffer. With experts fixed at about 2x a pass, the ceiling is
   roughly 20% over plain decode.
+- **Decode-once dense kernels and the draft in one buffer (later still):**
+  - The 2-column kernels unpack each weight chunk once for both x vectors:
+    `mv_acc2` for Q8_0, F32, aligned Q5_K, Q6_K and IQ2, and `matvec_r2` for
+    Q6_K and IQ.
+  - The draft step is one command buffer (`ml_mtp_step_gpu`): eh_proj, GPU
+    attention over the rows the block has written, then the router.
+  - The block's experts are read in place from host memory: xtab and the
+    route buffers now cover layer n_layer, and capture is off for that layer.
+  - That buffer first sat 8-13 ms between commit and start. Hazard tracking
+    held it behind the I/O-queue writebacks into the same host chunks
+    (0.25 ms with SG_PROMO_ASYNC=0). With `io_defer`, the plan's I/O buffer
+    is committed only after the draft's, and the draft starts in 0.2-0.4 ms.
+    Its GPU time is 8-12 ms, because it reads 13.5 MB of experts over PCIe
+    alongside those copies.
+  - Result: still exact (md5 e708485b), SG_ONECB_VERIFY 0 bad records. The
+    spec loop takes 2.98-3.00 s against plain onecb at 2.81-3.04 s in the
+    same session (thermal drift), so the two are at parity. A pass costs
+    74 ms of GPU time, 1.73x a token.
+  - Left to do: pair the attention and PLE layers, which still run their
+    mixers one token after the other. Promote the second token's misses, which
+    planning ignores. Keep the hot MTP experts in VRAM, which takes arena
+    slots away from the trunk.
 - **Check correction:** the md5 used for free-run token checks earlier in this
   session hashed the line "gen: N positions" and not the tokens.
   `SG_TOKENS_OUT=file` replaces it. Teacher-forced checks (logits cos and
