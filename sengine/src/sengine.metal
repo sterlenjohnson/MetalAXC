@@ -1563,6 +1563,95 @@ kernel void matvec_r(device const uchar *w         [[buffer(0)]],
     }
 }
 
+// Two-column forms of matvec, matvec_sw and matvec_r for a speculative pair:
+// y = W x and y2 = W x2 with each row's weights read from memory once (the
+// second pass over a row finds it in cache).
+kernel void matvec2(device const uchar *w         [[buffer(0)]],
+                    device const float *x         [[buffer(1)]],
+                    device float       *y         [[buffer(2)]],
+                    constant uint      &type      [[buffer(3)]],
+                    constant uint      &n_in      [[buffer(4)]],
+                    constant uint      &n_out     [[buffer(5)]],
+                    constant ulong     &row_bytes [[buffer(6)]],
+                    device const float *x2        [[buffer(7)]],
+                    device float       *y2        [[buffer(8)]],
+                    uint row  [[threadgroup_position_in_grid]],
+                    uint lane [[thread_position_in_threadgroup]]) {
+    if (row >= n_out) return;
+    device const uchar *p = w + (ulong)row * row_bytes;
+    const float a1 = simd_sum(mv_acc(type, p, x, n_in, lane, 0, 1));
+    const float a2 = simd_sum(mv_acc(type, p, x2, n_in, lane, 0, 1));
+    if (lane == 0) { y[row] = a1; y2[row] = a2; }
+}
+kernel void matvec_sw2(device const uchar *w         [[buffer(0)]],
+                       device const float *x         [[buffer(1)]],
+                       device float       *y         [[buffer(2)]],
+                       constant uint      &type      [[buffer(3)]],
+                       constant uint      &n_in      [[buffer(4)]],
+                       constant uint      &n_out     [[buffer(5)]],
+                       constant ulong     &row_bytes [[buffer(6)]],
+                       constant uint      &G         [[buffer(7)]],
+                       device const float *x2        [[buffer(8)]],
+                       device float       *y2        [[buffer(9)]],
+                       uint row  [[threadgroup_position_in_grid]],
+                       uint tid  [[thread_index_in_threadgroup]]) {
+    if (row >= n_out) return;
+    threadgroup float red[32];
+    const uint lane = tid % 32, warp = tid / 32;
+    device const uchar *p = w + (ulong)row * row_bytes;
+    const float a1 = simd_sum(mv_acc(type, p, x, n_in, lane, warp, G));
+    const float a2 = simd_sum(mv_acc(type, p, x2, n_in, lane, warp, G));
+    if (lane == 0) { red[warp] = a1; red[16 + warp] = a2; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (warp == 0 && lane == 0) {
+        float s1 = 0.0f, s2 = 0.0f;
+        for (uint g = 0; g < G; g++) { s1 += red[g]; s2 += red[16 + g]; }
+        y[row] = s1;
+        y2[row] = s2;
+    }
+}
+#define MVRN_LOOPX(DOT, BB, XX, ACC)                                             \
+    for (uint b = 0; b < nb; b++) {                                              \
+        device const float4 *x4 = (device const float4 *)(XX + b * QK_K + lane * 8); \
+        const float4 x0 = x4[0], x1 = x4[1];                                     \
+        for (uint r = 0; r < mvr_n; r++)                                         \
+            ACC[r] += DOT(p + (ulong)r * row_bytes + (ulong)b * BB, lane * 8, x0, x1); \
+    }
+#define MVRN_BOTH(DOT, BB) { MVRN_LOOPX(DOT, BB, x, acc) MVRN_LOOPX(DOT, BB, x2, acc2) }
+kernel void matvec_r2(device const uchar *w         [[buffer(0)]],
+                      device const float *x         [[buffer(1)]],
+                      device float       *y         [[buffer(2)]],
+                      constant uint      &type      [[buffer(3)]],
+                      constant uint      &n_in      [[buffer(4)]],
+                      constant uint      &n_out     [[buffer(5)]],
+                      constant ulong     &row_bytes [[buffer(6)]],
+                      device const float *x2        [[buffer(7)]],
+                      device float       *y2        [[buffer(8)]],
+                      uint tg   [[threadgroup_position_in_grid]],
+                      uint lane [[thread_position_in_threadgroup]]) {
+    const uint r0 = tg * mvr_n;
+    if (r0 >= n_out) return;
+    device const uchar *p = w + (ulong)r0 * row_bytes;
+    float acc[8], acc2[8];
+    for (uint r = 0; r < 8; r++) { acc[r] = 0.0f; acc2[r] = 0.0f; }
+    const uint nb = n_in / QK_K;
+    if (n_in % QK_K == 0 && type == 17)      MVRN_BOTH(iq2_xs_dot8, 74)
+    else if (n_in % QK_K == 0 && type == 22) MVRN_BOTH(iq2_s_dot8, 82)
+    else if (n_in % QK_K == 0 && type == 18) MVRN_BOTH(iq3_xxs_dot8, 98)
+    else if (n_in % QK_K == 0 && type == 13) MVRN_BOTH(q5_K_dot8, 176)
+    else if (n_in % QK_K == 0 && type == 14) MVRN_BOTH(q6_K_dot8, 210)
+    else {
+        for (uint r = 0; r < mvr_n; r++) {
+            acc[r] = mv_acc(type, p + (ulong)r * row_bytes, x, n_in, lane, 0, 1);
+            acc2[r] = mv_acc(type, p + (ulong)r * row_bytes, x2, n_in, lane, 0, 1);
+        }
+    }
+    for (uint r = 0; r < mvr_n; r++) {
+        const float s1 = simd_sum(acc[r]), s2 = simd_sum(acc2[r]);
+        if (lane == 0) { y[r0 + r] = s1; y2[r0 + r] = s2; }
+    }
+}
+
 // Per layer: every routed expert whose record is in host memory (its xtab
 // address is outside the arena) gets a capture record in the VRAM temp; 0 when
 // it is VRAM-resident or the temp is full. One simdgroup, offsets by prefix

@@ -792,7 +792,8 @@ typedef struct {
     id<MTLComputePipelineState> mv, silu, sigmoid, softmax, router, grms, rms, conv, gdn, gdnp,
         pgate, hcmix, hccomb, l2n, ssmg, mulsig, silumul, rope, attn, pGather, sscal, axpy, axpyg, dot,
         qgnorm, mvm, gather, accum, vcopy, sw, mvg, axpys, acc8, dotsig, axpgc, ka,
-        grms_tg, dotsig_tg, mvgx, acc8x, cpl, mvgxr, mvr4, capa, capm, mvgxr2;
+        grms_tg, dotsig_tg, mvgx, acc8x, cpl, mvgxr, mvr4, capa, capm, mvgxr2,
+        mv2, sw2, mvr42;
     // SG_ONECB: one command buffer per decode token. route_i/route_p hold every
     // layer's top-k (n_layer x k, Shared so the host reads them after the
     // token); xtab is the per-(layer, expert) GPU address of each record's home.
@@ -1131,6 +1132,47 @@ static void ml_mv_fast(ml_ctx *C, id<MTLComputeCommandEncoder> enc,
         threadsPerThreadgroup:MTLSizeMake(32 * G, 1, 1)];
 }
 
+// y = W x and y2 = W x2 in one dispatch (a speculative pair), same kernel
+// choice as ml_mv_fast. SG_MV2=0 runs two ml_mv_fast instead.
+static void ml_mv2(ml_ctx *C, id<MTLComputeCommandEncoder> enc, const ml_mat *w,
+                   id<MTLBuffer> x, id<MTLBuffer> y, id<MTLBuffer> x2, id<MTLBuffer> y2) {
+    static int on = -1;
+    if (on < 0) on = getenv("SG_MV2") == NULL || atoi(getenv("SG_MV2")) != 0;
+    if (!on) {
+        ml_mv_fast(C, enc, w, x, 0, y, 0);
+        ml_mv_fast(C, enc, w, x2, 0, y2, 0);
+        return;
+    }
+    const bool vec4 = w->type == 14 || w->type == 17 || w->type == 22 || w->type == 18;
+    const bool r4 = vec4 && w->n_in % 256 == 0 && w->n_out % 4 == 0 &&
+                    (w->n_out >= 4096 || w->n_in == 256 || w->n_in >= 4096);
+    const uint32_t G = r4 ? 1 : ml_mv_split_g(w->type, w->n_in, w->n_out);
+    if (sg_prof_on()) {
+        char tag[64];
+        snprintf(tag, sizeof(tag), "%s %s %ux%u", r4 ? "mvr4x2" : G <= 1 ? "mvx2" : "mv_swx2",
+                 sg_ggml_type_name(w->type), w->n_in, w->n_out);
+        sg_prof_tag(tag);
+    }
+    [enc setComputePipelineState:r4 ? C->mvr42 : G <= 1 ? C->mv2 : C->sw2];
+    [enc setBuffer:w->buf offset:w->off atIndex:0];
+    [enc setBuffer:x offset:0 atIndex:1];
+    [enc setBuffer:y offset:0 atIndex:2];
+    [enc setBytes:&w->type length:sizeof(w->type) atIndex:3];
+    [enc setBytes:&w->n_in length:sizeof(w->n_in) atIndex:4];
+    [enc setBytes:&w->n_out length:sizeof(w->n_out) atIndex:5];
+    [enc setBytes:&w->row_bytes length:sizeof(w->row_bytes) atIndex:6];
+    if (r4 || G <= 1) {
+        [enc setBuffer:x2 offset:0 atIndex:7];
+        [enc setBuffer:y2 offset:0 atIndex:8];
+    } else {
+        [enc setBytes:&G length:sizeof(G) atIndex:7];
+        [enc setBuffer:x2 offset:0 atIndex:8];
+        [enc setBuffer:y2 offset:0 atIndex:9];
+    }
+    [enc dispatchThreadgroups:MTLSizeMake(r4 ? w->n_out / 4 : w->n_out, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(32 * G, 1, 1)];
+}
+
 // Prefill matvec: T <= 8 activation rows against one weight matrix.
 static void ml_mv_multi(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> ps,
                         const ml_mat *w, id<MTLBuffer> x, NSUInteger xoff,
@@ -1344,6 +1386,9 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
     C->mvgxr  = ml_pipe(dev, lib, @"matvec_group_xr", &err);
     C->mvgxr2 = ml_pipe(dev, lib, @"matvec_group_xr2", &err);
     C->mvr4   = pipeline_r(dev, lib, @"matvec_r", 4, &err);
+    C->mv2    = ml_pipe(dev, lib, @"matvec2", &err);
+    C->sw2    = ml_pipe(dev, lib, @"matvec_sw2", &err);
+    C->mvr42  = pipeline_r(dev, lib, @"matvec_r2", 4, &err);
     C->capa   = ml_pipe(dev, lib, @"cap_alloc", &err);
     C->capm   = ml_pipe(dev, lib, @"cap_merge", &err);
     if (C->mv == nil || C->silu == nil || C->sigmoid == nil || C->softmax == nil || C->router == nil ||
@@ -1353,7 +1398,7 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
         C->axpy == nil || C->axpyg == nil || C->dot == nil || C->qgnorm == nil ||
         C->mvm == nil || C->gather == nil || C->accum == nil || C->vcopy == nil ||
         C->sw == nil || C->mvg == nil || C->axpys == nil || C->acc8 == nil ||
-        C->dotsig == nil || C->axpgc == nil || C->ka == nil || C->mvgx == nil || C->acc8x == nil || C->cpl == nil || C->mvgxr == nil || C->mvgxr2 == nil || C->mvr4 == nil || C->capa == nil || C->capm == nil) {
+        C->dotsig == nil || C->axpgc == nil || C->ka == nil || C->mvgx == nil || C->acc8x == nil || C->cpl == nil || C->mvgxr == nil || C->mvgxr2 == nil || C->mvr4 == nil || C->mv2 == nil || C->sw2 == nil || C->mvr42 == nil || C->capa == nil || C->capm == nil) {
         printf("pipeline failed: %s\n", [[err description] UTF8String]);
         return false;
     }
@@ -2373,24 +2418,13 @@ static bool ml_attn(ml_ctx *C, ml_layer *L, ml_act *A, uint32_t pos, bool ffn_pr
 
 // SSM token mixer (including PLE when this is the PLE layer) encoded into an
 // existing compute encoder. No host round trip unless PLE needs its rows.
-static bool ml_mix_ssm_encode(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L,
-                              ml_act *A, uint32_t token, int64_t *prev_tok, bool ffn_pre) {
+// The SSM mixer between its input projections (qkvz, ba) and ssm_out:
+// gates, conv step, q/k norms and the GDN state step (the state-carrying
+// part), then the output norm and gate.
+static void ml_ssm_core(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, ml_act *A) {
     const sg_hparams *h = C->h;
-    const uint32_t n = h->n_embd, hc = h->n_hc;
     const uint32_t head = h->ssm_d_state, n_v = h->ssm_dt_rank, n_k = h->ssm_n_group;
-    const uint32_t key_dim = h->ssm_d_key, value_dim = h->ssm_d_value, conv_dim = h->ssm_conv_dim;
-
-    // PLE runs before the token-mixer mix and writes into res
-    if (h->has_ple && L->il == h->ple_layer && !ml_ple(enc, C, L, A, token, prev_tok)) {
-        return false;
-    }
-
-    // ---- HC attn mix ----
-    ml_hc_mix(enc, C, A->res, L->hc_attn_norm, &L->hc_attn_up, &L->hc_attn_di, A);
-
-    // ---- SSM token mixer ----
-    ml_mv_fast(C, enc, &L->qkv, A->mixed, 0, A->qkvz, 0);
-    ml_mv_fast(C, enc, &L->ba, A->mixed, 0, A->ba, 0);
+    const uint32_t key_dim = h->ssm_d_key, conv_dim = h->ssm_conv_dim;
     {
         [enc setComputePipelineState:C->ssmg];
         [enc setBuffer:A->ba offset:0 atIndex:0];
@@ -2423,6 +2457,11 @@ static bool ml_mix_ssm_encode(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_la
     }
     ml_gdn(enc, C->gdn, A->ssm_state, A->k, A->q, A->conv, (NSUInteger)2 * key_dim * sizeof(float),
            A->decay, A->beta, A->attn, head, n_k, 1.0f / sqrtf((float)head), n_v);
+}
+static void ml_ssm_post(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, ml_act *A) {
+    const sg_hparams *h = C->h;
+    const uint32_t head = h->ssm_d_state, n_v = h->ssm_dt_rank;
+    const uint32_t value_dim = h->ssm_d_value, conv_dim = h->ssm_conv_dim;
     ml_rmsrows(enc, C->rms, A->attn, L->ssm_norm, A->tmp, head, n_v, h->eps);
     {
         [enc setComputePipelineState:C->mulsig];
@@ -2432,10 +2471,84 @@ static bool ml_mix_ssm_encode(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_la
         [enc setBytes:&value_dim length:sizeof(value_dim) atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake((value_dim + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
+}
+
+static bool ml_mix_ssm_encode(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L,
+                              ml_act *A, uint32_t token, int64_t *prev_tok, bool ffn_pre) {
+    const sg_hparams *h = C->h;
+    const uint32_t n = h->n_embd, hc = h->n_hc;
+
+    // PLE runs before the token-mixer mix and writes into res
+    if (h->has_ple && L->il == h->ple_layer && !ml_ple(enc, C, L, A, token, prev_tok)) {
+        return false;
+    }
+
+    // ---- HC attn mix ----
+    ml_hc_mix(enc, C, A->res, L->hc_attn_norm, &L->hc_attn_up, &L->hc_attn_di, A);
+
+    // ---- SSM token mixer ----
+    ml_mv_fast(C, enc, &L->qkv, A->mixed, 0, A->qkvz, 0);
+    ml_mv_fast(C, enc, &L->ba, A->mixed, 0, A->ba, 0);
+    ml_ssm_core(enc, C, L, A);
+    ml_ssm_post(enc, C, L, A);
     ml_mv_fast(C, enc, &L->ssm_out, A->normed, 0, A->out, 0);
     ml_hccomb(enc, C->hccomb, A->res, A->out, A->inject, n, hc);
     if (ffn_pre) ml_ffn_pre(enc, C, L, A);
     return true;
+}
+
+// ---- the speculative pair, layer pieces with shared weight reads ----------
+static void ml_sscal_enc(id<MTLComputeCommandEncoder> enc, ml_ctx *C, id<MTLBuffer> b, float s, uint32_t n) {
+    [enc setComputePipelineState:C->sscal];
+    [enc setBuffer:b offset:0 atIndex:0];
+    [enc setBytes:&s length:sizeof(s) atIndex:1];
+    [enc setBytes:&n length:sizeof(n) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake((n + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+static void ml_hcmix_enc(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_act *X) {
+    const uint32_t n = C->h->n_embd, hc = C->h->n_hc;
+    [enc setComputePipelineState:C->hcmix];
+    [enc setBuffer:X->xn offset:0 atIndex:0];
+    [enc setBuffer:X->gate offset:0 atIndex:1];
+    [enc setBuffer:X->mixed offset:0 atIndex:2];
+    [enc setBytes:&n length:sizeof(n) atIndex:3];
+    [enc setBytes:&hc length:sizeof(hc) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake((n + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+// ml_hc_mix for both tokens (di == NULL: the output head's mixer, no inject)
+static void ml_hc_mix2(id<MTLComputeCommandEncoder> enc, ml_ctx *C, id<MTLBuffer> norm_w,
+                       const ml_mat *up, const ml_mat *di, const ml_mat *down_head, ml_act *A, ml_act *A2) {
+    const sg_hparams *h = C->h;
+    const uint32_t n = h->n_embd, hc = h->n_hc, lr = h->n_hc_lr;
+    ml_grms(enc, C->grms, A->res, norm_w, A->xn, n, hc, h->eps, C->grms_tg);
+    ml_grms(enc, C->grms, A2->res, norm_w, A2->xn, n, hc, h->eps, C->grms_tg);
+    ml_mat down = di != NULL ? ml_rows(di, 0, lr) : *down_head;
+    ml_mv2(C, enc, &down, A->xn, A->lo, A2->xn, A2->lo);
+    ml_sscal_enc(enc, C, A->lo, 1.0f / (float)hc, lr);
+    ml_sscal_enc(enc, C, A2->lo, 1.0f / (float)hc, lr);
+    ml_mv2(C, enc, up, A->lo, A->gate, A2->lo, A2->gate);
+    ml_hcmix_enc(enc, C, A);
+    ml_hcmix_enc(enc, C, A2);
+    if (di != NULL) {
+        ml_mat inj = ml_rows(di, lr, hc);
+        ml_mv2(C, enc, &inj, A->xn, A->inject, A2->xn, A2->inject);
+    }
+}
+static void ml_router_enc(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_act *X) {
+    const sg_hparams *h = C->h;
+    [enc setComputePipelineState:C->router];
+    [enc setBuffer:X->logits offset:0 atIndex:0];
+    [enc setBuffer:X->topk_i offset:X->topk_off atIndex:1];
+    [enc setBuffer:X->topk_p offset:X->topk_off atIndex:2];
+    [enc setBytes:&h->n_expert length:sizeof(h->n_expert) atIndex:3];
+    [enc setBytes:&h->n_expert_used length:sizeof(h->n_expert_used) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+}
+static void ml_ffn_pre2(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, ml_act *A, ml_act *A2) {
+    ml_hc_mix2(enc, C, L->hc_ffn_norm, &L->hc_ffn_up, &L->hc_ffn_di, NULL, A, A2);
+    ml_mv2(C, enc, &L->router, A->mixed, A->logits, A2->mixed, A2->logits);
+    ml_router_enc(enc, C, A);
+    ml_router_enc(enc, C, A2);
 }
 
 // Token mixer of one position (attention or SSM including PLE). Updates A->res.
@@ -4061,6 +4174,8 @@ static void ml_ffn_encode_x(ml_ctx *C, id<MTLComputeCommandEncoder> enc, ml_laye
     [enc dispatchThreadgroups:MTLSizeMake((n + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
+static void ml_ffn_comb(ml_ctx *C, id<MTLComputeCommandEncoder> enc, ml_layer *L, ml_act *X,
+                        id<MTLBuffer> route_p);
 // Shared expert, its gate, and the routing combine into X's residual.
 static void ml_ffn_tail(ml_ctx *C, id<MTLComputeCommandEncoder> enc, ml_layer *L, ml_act *X,
                         id<MTLBuffer> route_p) {
@@ -4070,6 +4185,13 @@ static void ml_ffn_tail(ml_ctx *C, id<MTLComputeCommandEncoder> enc, ml_layer *L
     ml_mv_fast(C, enc, &L->su, X->mixed, 0, X->h2, 0);
     ml_un(enc, C->silumul, X->h1, X->h2, h->n_ff_shexp);
     ml_mv_fast(C, enc, &L->sd, X->h1, 0, X->out, 0);
+    ml_ffn_comb(C, enc, L, X, route_p);
+}
+// The shared expert's gate and the routing combine into X's residual.
+static void ml_ffn_comb(ml_ctx *C, id<MTLComputeCommandEncoder> enc, ml_layer *L, ml_act *X,
+                        id<MTLBuffer> route_p) {
+    const sg_hparams *h = C->h;
+    const uint32_t n = h->n_embd, hc = h->n_hc, k = h->n_expert_used;
     const bool dtg = C->dotsig_tg != nil && n % 4 == 0;
     [enc setComputePipelineState:dtg ? C->dotsig_tg : C->dotsig];
     [enc setBuffer:X->mixed offset:0 atIndex:0];
@@ -4144,8 +4266,13 @@ static void ml_ffn_encode_x2(ml_ctx *C, id<MTLComputeCommandEncoder> enc, ml_lay
             ml_un(enc, C->silumul, A2->eh1, A2->eh2, k * ff);
         }
     }
-    ml_ffn_tail(C, enc, L, A, C->route_p);
-    ml_ffn_tail(C, enc, L, A2, C->route_p2);
+    ml_mv2(C, enc, &L->sg, A->mixed, A->h1, A2->mixed, A2->h1);
+    ml_mv2(C, enc, &L->su, A->mixed, A->h2, A2->mixed, A2->h2);
+    ml_un(enc, C->silumul, A->h1, A->h2, h->n_ff_shexp);
+    ml_un(enc, C->silumul, A2->h1, A2->h2, h->n_ff_shexp);
+    ml_mv2(C, enc, &L->sd, A->h1, A->out, A2->h1, A2->out);
+    ml_ffn_comb(C, enc, L, A, C->route_p);
+    ml_ffn_comb(C, enc, L, A2, C->route_p2);
 }
 
 static void ml_vcopy_enc(id<MTLComputeCommandEncoder> enc, ml_ctx *C, id<MTLBuffer> src,
@@ -4155,6 +4282,28 @@ static void ml_vcopy_enc(id<MTLComputeCommandEncoder> enc, ml_ctx *C, id<MTLBuff
     [enc setBuffer:dst offset:doff atIndex:1];
     [enc setBytes:&n_words length:sizeof(n_words) atIndex:2];
     [enc dispatchThreadgroups:MTLSizeMake((n_words + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+// One SSM layer for both tokens: projections in pairs, the state steps in
+// order with the state after the first token copied to the backups between
+// them. Not for the PLE layer.
+static void ml_ssm_pair(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, ml_layer_state *st,
+                        ml_act *A, ml_act *A2) {
+    const sg_hparams *h = C->h;
+    const uint32_t n = h->n_embd, hc = h->n_hc;
+    ml_hc_mix2(enc, C, L->hc_attn_norm, &L->hc_attn_up, &L->hc_attn_di, NULL, A, A2);
+    ml_mv2(C, enc, &L->qkv, A->mixed, A->qkvz, A2->mixed, A2->qkvz);
+    ml_mv2(C, enc, &L->ba, A->mixed, A->ba, A2->mixed, A2->ba);
+    ml_ssm_core(enc, C, L, A);
+    ml_vcopy_enc(enc, C, st->conv_state, 0, st->conv_bak, 0, 3 * h->ssm_conv_dim);
+    ml_vcopy_enc(enc, C, st->ssm_state, 0, st->ssm_bak, 0, h->ssm_dt_rank * h->ssm_d_state * h->ssm_d_state);
+    ml_ssm_core(enc, C, L, A2);
+    ml_ssm_post(enc, C, L, A);
+    ml_ssm_post(enc, C, L, A2);
+    ml_mv2(C, enc, &L->ssm_out, A->normed, A->out, A2->normed, A2->out);
+    ml_hccomb(enc, C->hccomb, A->res, A->out, A->inject, n, hc);
+    ml_hccomb(enc, C->hccomb, A2->res, A2->out, A2->inject, n, hc);
+    ml_ffn_pre2(enc, C, L, A, A2);
 }
 
 // Attention entirely on the GPU, valid when ml_attn_selects_all(): the new
@@ -4710,6 +4859,15 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
             // the pair: both mixers (the second on the state after the
             // first, kept for a rollback), then one FFN for both
             ml_act *A2 = tk2->A2;
+            const bool ple_layer = h->has_ple && il == h->ple_layer;
+            ml_state_use(A2, &ST[il], !h->is_recr[il]);
+            A2->topk_i = C->route_i2;
+            A2->topk_p = C->route_p2;
+            A2->topk_off = A->topk_off;
+            if (L->is_recr && !ple_layer && getenv("SG_PAIR_SEQ") == NULL) {
+                ml_ssm_pair(enc, C, L, &ST[il], A, A2);
+                ml_ffn_encode_x2(C, enc, L, A, A2);
+            } else {
             if (L->is_recr) ok = ml_mix_ssm_encode(enc, C, L, A, token, prev_tok, true);
             else ml_attn_encode_gpu(enc, C, L, A, pos, idx_last);
             if (ok && L->is_recr) {
@@ -4733,6 +4891,7 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
             if (ok && L->is_recr) ok = ml_mix_ssm_encode(enc, C, L, A2, tk2->token, prev_tok, true);
             else if (ok) ml_attn_encode_gpu(enc, C, L, A2, pos + 1, tk2->idx_last);
             if (ok) ml_ffn_encode_x2(C, enc, L, A, A2);
+            }
         } else {
         if (L->is_recr) ok = ml_mix_ssm_encode(enc, C, L, A, token, prev_tok, true);
         else ml_attn_encode_gpu(enc, C, L, A, pos, idx_last);
@@ -4765,11 +4924,12 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
 #undef ONECB_ENC
     if (ok && H != NULL) {
         // the next token's head rides at the end of this one
-        ml_hc_final(enc, C, H, A);
-        ml_mv_fast(C, enc, &H->lm_head, A->mixed, 0, H->logits, 0);
         if (tk2 != NULL) {
-            ml_hc_final(enc, C, H, tk2->A2);
-            ml_mv_fast(C, enc, &H->lm_head, tk2->A2->mixed, 0, tk2->logits, 0);
+            ml_hc_mix2(enc, C, H->norm, &H->up, NULL, &H->down, A, tk2->A2);
+            ml_mv2(C, enc, &H->lm_head, A->mixed, H->logits, tk2->A2->mixed, tk2->logits);
+        } else {
+            ml_hc_final(enc, C, H, A);
+            ml_mv_fast(C, enc, &H->lm_head, A->mixed, 0, H->logits, 0);
         }
     }
     A->topk_i = ti;

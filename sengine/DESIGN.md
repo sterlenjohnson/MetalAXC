@@ -450,6 +450,24 @@ pair) are masked out of its attention (`kv_valid`).
   projections. With the draft step moved into the command buffer, the
   estimate is about 36 ms per token against 46 ms now. Experts stay at about
   2x a pass.
+- **Mixer split (2026-12-19, later):** the pair path now runs each SSM layer
+  (not the PLE layer) with its projections in pairs (`ml_ssm_pair`):
+  - hc mixers, qkv, ba, ssm_out, the FFN mixer, the router, the shared expert
+    and the output head go through `ml_mv2` (`matvec2`, `matvec_sw2` and
+    `matvec_r2`, one dispatch per matrix for both tokens).
+  - The conv and GDN steps run in order, with the backup copy between them.
+  - Attention layers still run their mixers one token after the other.
+
+  Still exact (md5 e708485b). The pass is 79 ms of GPU time (was 85) and the
+  run takes 3.12 s (was 3.33), still behind plain decode at 2.73 s. A
+  2-column call costs 1.4-1.7x a single one: Q5_K qkv 259 vs 150 us, Q6_K
+  4096x2048 52 vs 31, hc up 24 vs 16, Q8_0 8192x256 28 vs 20. So the dense
+  kernels are bound by decode math. The next step there is to decode each
+  8-weight chunk once and apply it to both x vectors, which did nothing for
+  the experts but should help where the weights are shared. The draft step
+  (about 13 ms, host path, MTP experts copied through `stage`) belongs in the
+  command buffer. With experts fixed at about 2x a pass, the ceiling is
+  roughly 20% over plain decode.
 - **Check correction:** the md5 used for free-run token checks earlier in this
   session hashed the line "gen: N positions" and not the tokens.
   `SG_TOKENS_OUT=file` replaces it. Teacher-forced checks (logits cos and
