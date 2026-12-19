@@ -327,6 +327,64 @@ controls only what the engine owns: CPU worker count, ubatch size, and a
 token-rate brake. Target: keep the package under the clamp, accept a smooth
 20 % slowdown over a 3x cliff.
 
+## 10a. One-command-buffer decode (SG_ONECB=1), measured 2026-12-18
+
+Decode used to wait on ~90 command buffers per token: one per layer (the
+router's top-k came back to the host to plan expert copies) plus two per
+attention layer (host QSA selection and KV append). Each waited buffer costs
+~155 us of dead GPU time on this driver, and a MTLSharedEvent handshake inside
+one buffer ~87 us, so the fix is structural: resolve experts on the GPU.
+
+- **Expert address table** (`xtab`, n_layer x 256 GPU addresses): an expert
+  lives either in a VRAM arena slot or in its wired host record; the expert
+  kernels (`matvec_group_xr`, 4 rows per simdgroup) read `xtab[topk[g]]` and
+  run in place from either. Host records are read over PCIe at 6.5-6.9 GB/s.
+- **Residency**: one submission can make at most ~23 x 256 MiB host chunks
+  resident (24 fail with e00002bd). Buffers are split at expert size-class
+  boundaries and each makes only its own class's chunks resident; with
+  `SG_KV_GIB=0.3` both sets total 22 chunks and stay mapped (switching costs
+  0.35 ms instead of 15-18 ms per submission).
+- **Attention on the GPU**: KV moves to Private VRAM (`SG_ONECB_KVDEV`), the
+  token's K/V row is appended with a copy kernel, and the harness context (80)
+  selects every key, so attention needs no host step. The LM head is appended
+  to the last buffer (`SG_ONECB_HEAD`).
+- **Promotions** (`SG_ONECB_PROMOTE`): after the token, the host plans
+  swaps from the read-back routing; the copies run at the start of the next
+  token's buffer in three phases (fill temp, write victim to host hole, temp to
+  slot). Every routed resident and every filled slot is pinned for the whole
+  plan; without that an earlier layer's victim could be a later layer's routed
+  expert, which then copied stale bytes (logits drifted from position 2).
+- **Capture** (`SG_ONECB_CAPTURE`): the expert kernel copies each cold record
+  into the VRAM temp as it reads it, so promotion skips the PCIe re-read.
+  `cap_alloc` assigns temp offsets by simd prefix sum.
+- Dense matvec: 4 rows per simdgroup for Q6_K/IQ2/IQ3 (`matvec_r`), and a
+  Q5_K decoder with one aligned qs/qh dword per lane and branchless scale
+  unpack (Q5_K qkvz 200 -> 138 us).
+
+Driver facts found on the way: kernel stores through a pointer built from a
+raw `gpuAddress` are silently dropped (write through a bound buffer); a
+threadgroup reading back its own fresh device stores saw stale data; a buffer
+offset past ~4 GiB is unreachable by binding (pointer access works), which
+broke the old path at a 4.35 GiB arena.
+
+| 59 decoded tokens, Qwen4-35B-A3B UD-IQ2_XS | decode wall | ms/token |
+|---|---|---|
+| old path (per-layer sync), 90.5% hit | 4.21 s | 71.4 |
+| onecb + promotions + pinning | 3.04 s | 51.5 |
+| + capture, Q5_K decoder, ssm_out 4-row | 2.91 s | 49.3 |
+
+Free-run tokens are identical across all three (md5). Teacher-forced logits
+against the old path: cos 1.0000000 at all 60 positions, argmax 60/60.
+`SG_COLD=1` frequency admission made no difference on top (3.03 vs 3.04 s).
+
+Remaining per-position GPU time (dispatch profiler, 12 tokens): expert
+matvecs ~16 ms (cold records read over PCIe), promotion copies (victim
+writeback still crosses PCIe), Q5_K qkvz, ssm_out, the GDN step, router.
+Open: the victim writeback must stay while the cache is exclusive (host
+records plus arena hold the model once, so an evicted expert has no other
+copy); contexts past 80 need QSA selection on the GPU; encode cost (~8-10 ms
+of CPU per token) is overlapped only by the split buffers.
+
 ## 11. Milestones
 
 | # | Deliverable | Acceptance |

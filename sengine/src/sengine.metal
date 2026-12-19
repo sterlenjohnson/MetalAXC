@@ -795,6 +795,38 @@ static inline float q5_K_dot8(device const uchar *p, uint i, float4 x0, float4 x
     return d1 * (dot(u8x4(va), x0) + dot(u8x4(vb), x1)) - m1 * (dot(x0, one) + dot(x1, one));
 }
 
+// Branchless get_scale_min_k4 from the 12 scale bytes loaded as 3 dwords.
+static inline float2 scale_min_k4w(uint idx, uint s0, uint s1, uint s2) {
+    const uint k = idx & 3, sh = 8 * k;
+    const uint b0 = (s0 >> sh) & 0xFFu, b1 = (s1 >> sh) & 0xFFu, b2 = (s2 >> sh) & 0xFFu;
+    const uint dl = b0 & 63u, ml = b1 & 63u;
+    const uint dh = (b2 & 0xFu) | ((b0 >> 6) << 4), mh = (b2 >> 4) | ((b1 >> 6) << 4);
+    return idx < 4 ? float2(float(dl), float(ml)) : float2(float(dh), float(mh));
+}
+
+// Q5_K with a lane layout matched to the storage: lane = 8*j + t takes qs
+// bytes 4t..4t+3 of 64-chunk j, both nibbles - weights 64j+4t..+3 (low) and
+// 64j+32+4t..+3 (high) - so it reads one aligned qs dword and one aligned qh
+// dword instead of four 2-byte-aligned words, and no qs byte is read twice.
+// Needs 4-byte aligned blocks (rows of 176-byte blocks at 4-aligned offsets).
+static inline float q5_K_dot8a(device const uchar *p, uint lane, device const float *xb) {
+    const uint j = lane >> 3, t = lane & 7;
+    device const uint *sw = (device const uint *)(p + 4);
+    const uint s0 = sw[0], s1 = sw[1], s2 = sw[2];
+    const float2 a0 = scale_min_k4w(2 * j, s0, s1, s2), a1 = scale_min_k4w(2 * j + 1, s0, s1, s2);
+    const float sc0 = a0.x, m0 = a0.y, sc1 = a1.x, m1 = a1.y;
+    const float d = half_at(p), dmin = half_at(p + 2);
+    const uint qs = *(device const uint *)(p + 48 + j * 32 + 4 * t);
+    const uint qh = *(device const uint *)(p + 16 + 4 * t);
+    const uint va = (qs & 0x0F0F0F0Fu)        | (((qh >> (2 * j))     & 0x01010101u) << 4);
+    const uint vb = ((qs >> 4) & 0x0F0F0F0Fu) | (((qh >> (2 * j + 1)) & 0x01010101u) << 4);
+    const float4 xa = *(device const float4 *)(xb + 64 * j + 4 * t);
+    const float4 xc = *(device const float4 *)(xb + 64 * j + 32 + 4 * t);
+    const float4 one = float4(1.0f);
+    return d * (float(sc0) * dot(u8x4(va), xa) + float(sc1) * dot(u8x4(vb), xc))
+         - dmin * (float(m0) * dot(xa, one) + float(m1) * dot(xc, one));
+}
+
 static inline float iq2_xs_dot8(device const uchar *p, uint i, float4 x0, float4 x1) {
     device const ushort *qs = (device const ushort *)(p + 2);
     device const uchar *scales = p + 2 + QK_K / 8 * 2;
@@ -831,6 +863,9 @@ static inline float iq2_s_dot8(device const uchar *p, uint i, float4 x0, float4 
 // MV_SCALAR (function constant 0, default false) selects the per-element
 // decoders for A/B runs: SG_MV_SCALAR=1 on the host.
 constant bool mv_scalar [[function_constant(0)]];
+// function constant 2 (default on): the aligned Q5_K layout (SG_Q5A=0 off)
+constant bool q5a_c [[function_constant(2)]];
+constant bool q5a_on = is_function_constant_defined(q5a_c) ? q5a_c : true;
 
 static inline float mv_acc(uint type, device const uchar *p, device const float *x,
                            uint n_in, uint lane, uint b0, uint bstep) {
@@ -865,6 +900,9 @@ static inline float mv_acc(uint type, device const uchar *p, device const float 
     } else if (type == 20) {
         const uint nb = n_in / QK4_NL;
         for (uint b = b0; b < nb; b += bstep) acc += iq4_nl_val(p + (ulong)b * 18, lane) * x[b * QK4_NL + lane];
+    } else if (type == 13 && n_in % 256 == 0 && !mv_scalar && q5a_on) {
+        const uint nb = n_in / QK_K;
+        for (uint b = b0; b < nb; b += bstep) acc += q5_K_dot8a(p + (ulong)b * 176, lane, x + b * QK_K);
     } else if ((type == 17 || type == 22 || type == 14 || type == 13) && !mv_scalar) {
         // vectorized decoders; x + lane*8 is 32-byte aligned (host asserts
         // a 16-byte aligned x offset, n_in % 256 == 0)
@@ -1190,4 +1228,217 @@ kernel void vcopy(device const uint *src [[buffer(0)]],
                   constant uint     &n   [[buffer(2)]],
                   uint i [[thread_position_in_grid]]) {
     if (i < n) dst[i] = src[i];
+}
+
+// ---- GPU-resolved experts (SG_ONECB) ---------------------------------------
+// The whole decode token runs as one command buffer: the router's top-k stays
+// on the GPU and each expert's record address comes from xtab, a per-(layer,
+// expert) table of GPU virtual addresses that the host keeps pointing at the
+// record's current home - an arena slot in VRAM, or the wired host pool, which
+// the kernel then reads straight across PCIe (measured 6.5-6.9 GB/s from a
+// kernel, the same as a blit). No host round trip between router and experts.
+typedef struct {
+    uint  type, n_in, n_out, x_stride;
+    ulong row_bytes, proj_off;
+} mv_xargs;
+
+kernel void matvec_group_x(device const ulong   *xtab [[buffer(0)]],   // this layer's 256 entries
+                           device const float   *x    [[buffer(1)]],
+                           device float         *y    [[buffer(2)]],
+                           constant mv_xargs    &a    [[buffer(3)]],
+                           device const uint    *topk [[buffer(4)]],
+                           uint tg   [[threadgroup_position_in_grid]],
+                           uint lane [[thread_position_in_threadgroup]]) {
+    const uint g = tg / a.n_out, row = tg % a.n_out;
+    device const uchar *p = (device const uchar *)(xtab[topk[g]] + a.proj_off) + (ulong)row * a.row_bytes;
+    device const float *xg = x + (ulong)g * a.x_stride;
+    float acc = mv_acc(a.type, p, xg, a.n_in, lane, 0, 1);
+    acc = simd_sum(acc);
+    if (lane == 0) y[(ulong)g * a.n_out + row] = acc;
+}
+
+// moe_accum8 with the routing weights read from the router's output buffer.
+kernel void moe_accum8_x(device float       *moe [[buffer(0)]],
+                         device const float *out [[buffer(1)]],
+                         device const float *w   [[buffer(2)]],
+                         constant uint      &n   [[buffer(3)]],
+                         constant uint      &ne  [[buffer(4)]],
+                         uint i [[thread_position_in_grid]]) {
+    if (i >= n) return;
+    float acc = 0.0f;
+    for (uint e = 0; e < ne; e++) acc += w[e] * out[e * n + i];
+    moe[i] = acc;
+}
+
+// Copies records between any two GPU addresses (arena slots, the VRAM promote
+// temp, wired host records): entry e, block b of 64 KiB per threadgroup.
+// Records are 4 KiB aligned and a multiple of 16 bytes.
+typedef struct {
+    ulong src, dst;
+    uint  bytes, pad;
+} copy_ent;
+
+kernel void copy_list(device const copy_ent *ents [[buffer(0)]],
+                      constant uint         &nblk [[buffer(1)]],   // 64 KiB blocks per entry
+                      uint tg  [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]]) {
+    const copy_ent c = ents[tg / nblk];
+    const uint b0 = (tg % nblk) * 65536u;
+    if (b0 >= c.bytes) return;
+    const uint b1 = min(b0 + 65536u, c.bytes);
+    device const uint4 *s = (device const uint4 *)c.src;
+    device uint4 *d = (device uint4 *)c.dst;
+    for (uint i = b0 / 16 + tid; i < b1 / 16; i += 256) d[i] = s[i];
+}
+
+// 8 consecutive IQ3_XXS values starting at i (i % 8 == 0), dotted with x0|x1.
+static inline float iq3_xxs_dot8(device const uchar *p, uint i, float4 x0, float4 x1) {
+    device const uchar *qs = p + 2;
+    device const uchar *ss = qs + QK_K / 4;
+    const uint ib32 = i >> 5, l = (i & 31) >> 3;
+    const uint aux32 = u32_at(ss + 4 * ib32);   // only 2-byte aligned
+    const float db = half_at(p) * (0.5f + float(aux32 >> 28)) * 0.5f;
+    const uint s7 = (aux32 >> (7 * l)) & 127u;
+    const uint s = s7 | ((popcount(s7) & 1u) << 7);   // ksigns_iq2xs[s7]
+    const uint g1 = iq3xxs_grid[qs[ib32 * 8 + 2 * l + 0]];
+    const uint g2 = iq3xxs_grid[qs[ib32 * 8 + 2 * l + 1]];
+    return db * (dot(u8x4(g1) * sgn4(s, uint4(1, 2, 4, 8)), x0) +
+                 dot(u8x4(g2) * sgn4(s, uint4(16, 32, 64, 128)), x1));
+}
+
+// matvec_group_x with MVR rows per simdgroup: each lane loads its 8 x values
+// of a block once and applies them to MVR rows, so x is read from cache once
+// per MVR rows instead of once per row (a 2048-wide f32 x is 8 KiB against
+// ~0.6 KiB of IQ2 weights per row), and the MVR grid lookups are independent.
+#define MVR 4
+#define MVR_LOOP(DOT, BB)                                                        \
+    for (uint b = 0; b < nb; b++) {                                              \
+        device const float4 *x4 = (device const float4 *)(xg + b * QK_K + lane * 8); \
+        const float4 x0 = x4[0], x1 = x4[1];                                     \
+        for (uint r = 0; r < MVR; r++)                                           \
+            acc[r] += DOT(base + (ulong)r * a.row_bytes + (ulong)b * BB, lane * 8, x0, x1); \
+    }
+
+// cap[g] != 0: expert g lives in host memory and is being captured - the
+// threadgroup first copies its MVR rows to the same place in the VRAM capture
+// record at cap[g], then computes from the source, so a later promotion only
+// has to move the record VRAM to VRAM instead of reading it across PCIe again.
+kernel void matvec_group_xr(device const ulong   *xtab [[buffer(0)]],
+                            device const float   *x    [[buffer(1)]],
+                            device float         *y    [[buffer(2)]],
+                            constant mv_xargs    &a    [[buffer(3)]],
+                            device const uint    *topk [[buffer(4)]],
+                            device const ulong   *cap  [[buffer(5)]],
+                            device uchar         *tmp  [[buffer(6)]],
+                            uint tg   [[threadgroup_position_in_grid]],
+                            uint lane [[thread_position_in_threadgroup]]) {
+    const uint rows_g = a.n_out / MVR;
+    const uint g = tg / rows_g, r0 = (tg % rows_g) * MVR;
+    const ulong off = a.proj_off + (ulong)r0 * a.row_bytes;
+    device const uchar *base = (device const uchar *)(xtab[topk[g]] + off);
+    const ulong ca = cap[g];
+    if (ca != 0) {
+        const uint nbytes = MVR * (uint)a.row_bytes;
+        // stores through a pointer made from a raw address were dropped on
+        // this driver; go through the bound temp buffer instead
+        device uchar *dst = tmp + (ca - (ulong)tmp) + off;
+        if ((nbytes & 15u) == 0 && (off & 15u) == 0) {
+            device const uint4 *s4 = (device const uint4 *)base;
+            device uint4 *d4 = (device uint4 *)dst;
+            for (uint i = lane; i < nbytes / 16; i += 32) d4[i] = s4[i];
+        } else {
+            for (uint i = lane; i < nbytes; i += 32) dst[i] = base[i];
+        }
+        // compute from the source, not the copy: reading back this
+        // threadgroup's own stores gave stale data on RDNA1 (uniform loads go
+        // through the scalar cache), and the rows just fetched sit in L2
+    }
+    device const float *xg = x + (ulong)g * a.x_stride;
+    float acc[MVR];
+    for (uint r = 0; r < MVR; r++) acc[r] = 0.0f;
+    const uint nb = a.n_in / QK_K;
+    if (a.n_in % QK_K == 0 && a.type == 17)      { MVR_LOOP(iq2_xs_dot8, 74) }
+    else if (a.n_in % QK_K == 0 && a.type == 22) { MVR_LOOP(iq2_s_dot8, 82) }
+    else if (a.n_in % QK_K == 0 && a.type == 18) { MVR_LOOP(iq3_xxs_dot8, 98) }
+    else if (a.n_in % QK_K == 0 && a.type == 13) { MVR_LOOP(q5_K_dot8, 176) }
+    else if (a.n_in % QK_K == 0 && a.type == 14) { MVR_LOOP(q6_K_dot8, 210) }
+    else {
+        for (uint r = 0; r < MVR; r++) acc[r] = mv_acc(a.type, base + (ulong)r * a.row_bytes, xg, a.n_in, lane, 0, 1);
+    }
+    for (uint r = 0; r < MVR; r++) {
+        const float s = simd_sum(acc[r]);
+        if (lane == 0) y[(ulong)g * a.n_out + r0 + r] = s;
+    }
+}
+
+// Dense matvec with MVR_N rows per simdgroup (function constant 1): x is read
+// once per block per lane and applied to MVR_N rows. n_out % MVR_N == 0.
+constant uint mvr_n [[function_constant(1)]];
+#define MVRN_LOOP(DOT, BB)                                                       \
+    for (uint b = 0; b < nb; b++) {                                              \
+        device const float4 *x4 = (device const float4 *)(x + b * QK_K + lane * 8); \
+        const float4 x0 = x4[0], x1 = x4[1];                                     \
+        for (uint r = 0; r < mvr_n; r++)                                         \
+            acc[r] += DOT(p + (ulong)r * row_bytes + (ulong)b * BB, lane * 8, x0, x1); \
+    }
+
+kernel void matvec_r(device const uchar *w         [[buffer(0)]],
+                     device const float *x         [[buffer(1)]],
+                     device float       *y         [[buffer(2)]],
+                     constant uint      &type      [[buffer(3)]],
+                     constant uint      &n_in      [[buffer(4)]],
+                     constant uint      &n_out     [[buffer(5)]],
+                     constant ulong     &row_bytes [[buffer(6)]],
+                     uint tg   [[threadgroup_position_in_grid]],
+                     uint lane [[thread_position_in_threadgroup]]) {
+    const uint r0 = tg * mvr_n;
+    if (r0 >= n_out) return;
+    device const uchar *p = w + (ulong)r0 * row_bytes;
+    float acc[8];
+    for (uint r = 0; r < 8; r++) acc[r] = 0.0f;
+    const uint nb = n_in / QK_K;
+    if (n_in % QK_K == 0 && type == 17)      { MVRN_LOOP(iq2_xs_dot8, 74) }
+    else if (n_in % QK_K == 0 && type == 22) { MVRN_LOOP(iq2_s_dot8, 82) }
+    else if (n_in % QK_K == 0 && type == 18) { MVRN_LOOP(iq3_xxs_dot8, 98) }
+    else if (n_in % QK_K == 0 && type == 13) { MVRN_LOOP(q5_K_dot8, 176) }
+    else if (n_in % QK_K == 0 && type == 14) { MVRN_LOOP(q6_K_dot8, 210) }
+    else {
+        for (uint r = 0; r < mvr_n; r++) acc[r] = mv_acc(type, p + (ulong)r * row_bytes, x, n_in, lane, 0, 1);
+    }
+    for (uint r = 0; r < mvr_n; r++) {
+        const float s = simd_sum(acc[r]);
+        if (lane == 0) y[r0 + r] = s;
+    }
+}
+
+// Per layer: every routed expert whose record is in host memory (its xtab
+// address is outside the arena) gets a capture record in the VRAM temp; 0 when
+// it is VRAM-resident or the temp is full. One simdgroup, offsets by prefix
+// sum, the running byte count in a VRAM word (reset at the token's first
+// layer): no atomics, since RMW atomics on host memory are not reliable here.
+typedef struct {
+    ulong arena_lo, arena_hi, temp;
+    uint  rec, temp_bytes, k, reset;
+} cap_args;
+
+kernel void cap_alloc(device const ulong *xtab [[buffer(0)]],
+                      device const uint  *topk [[buffer(1)]],
+                      device ulong       *cap  [[buffer(2)]],
+                      device uint        *ctr  [[buffer(3)]],
+                      constant cap_args  &c    [[buffer(4)]],
+                      uint g [[thread_position_in_grid]]) {
+    const uint base = c.reset ? 0u : ctr[0];
+    bool cold = false;
+    if (g < c.k) {
+        const ulong a = xtab[topk[g]];
+        cold = a < c.arena_lo || a >= c.arena_hi;
+    }
+    const uint idx = simd_prefix_exclusive_sum(cold ? 1u : 0u);
+    const uint tot = simd_sum(cold ? 1u : 0u);
+    if (g < c.k) {
+        const uint o = base + idx * c.rec;
+        cap[g] = (cold && o + c.rec <= c.temp_bytes) ? c.temp + o : 0;
+    }
+    simdgroup_barrier(mem_flags::mem_device);
+    if (g == 0) ctr[0] = base + tot * c.rec;
 }

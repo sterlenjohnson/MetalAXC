@@ -801,6 +801,8 @@ static int usage(void) {
 }
 
 int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IOLBF, 0);   // a killed run still shows how far it got
+
     if (argc >= 2 && strcmp(argv[1], "metal-probe") == 0) {
         return sg_metal_probe() == 0 ? 0 : 1;
     }
