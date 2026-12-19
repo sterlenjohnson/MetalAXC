@@ -1666,6 +1666,7 @@ typedef struct ml_store {
     uint16_t *freq;               // n_layer * 256
     uint32_t n_layer;
     uint64_t visits, decay_every;
+    uint32_t admit_min;           // routings in the window before a miss may promote
     uint64_t cold_runs, bytes_cold;
     uint64_t gen;
     uint64_t hits, misses, evictions, bytes_h2d, bytes_d2h;
@@ -2597,9 +2598,12 @@ static bool ml_cache_plan_build(ml_store *S, uint32_t il, const uint32_t *expert
                 victim = (int32_t)i;
             }
         }
+        const uint32_t fe = cold ? S->freq[(size_t)il * 256 + e] : 0;
         if (cold && victim >= 0 && P->n_cold < ML_CACHE_BATCH &&
-            S->freq[(size_t)il * 256 + e] <= best_f) {
-            // not hotter than the coldest resident: run it from host memory
+            (fe < S->admit_min || fe <= best_f)) {
+            // seen fewer than admit_min times in the window, or not hotter
+            // than the coldest resident: run it from host memory. Without the
+            // minimum, decayed residents (count 0) let every one-off miss in.
             P->cold[P->n_cold++] = e;
             continue;
         }
@@ -4278,9 +4282,18 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
         S.freq = calloc((size_t)h->n_layer * 256, sizeof(uint16_t));
         S.decay_every = (uint64_t)h->n_layer * h->n_expert_used * 32;   // ~32 tokens
         S.cold_on = getenv("SG_COLD") != NULL && atoi(getenv("SG_COLD")) != 0;
-        printf("cache: decode misses %s\n", S.cold_on
-               ? "promoted only when hotter than the coldest resident, else run from host (SG_COLD=1)"
-               : "always promoted (exclusive swap)");
+        S.admit_min = 2;
+        if (getenv("SG_COLD_MIN") != NULL) {
+            const long v = strtol(getenv("SG_COLD_MIN"), NULL, 10);
+            S.admit_min = v > 0 ? (uint32_t)v : 0;   // 0 disables the minimum
+        }
+        if (S.cold_on) {
+            printf("cache: decode misses promoted only when hotter than the coldest "
+                   "resident, else run from host (SG_COLD=1, admission minimum %u "
+                   "routings)\n", S.admit_min);
+        } else {
+            printf("cache: decode misses always promoted (exclusive swap)\n");
+        }
         {
             uint32_t max_rec = 0;
             for (int c = 0; c < 3; c++) if (slot_bytes[c] > max_rec) max_rec = slot_bytes[c];

@@ -286,7 +286,23 @@ projections onto `matvec_multi` as well.
 
 Expert cache policy: per-layer SLRU with a frequency counter, seeded by the
 routing history of the current context; prefetch is routing-based, not
-sequential. The record's MoE cache review is the prior art.
+sequential. The record's MoE cache review is the prior art. The default policy
+is exclusive swap: every decode miss is promoted and its victim written back.
+With `SG_COLD=1` a miss is admitted only when its decayed routing count beats
+the coldest resident's (victims are then the lowest count, LRU on ties);
+otherwise the expert runs from the Shared stage buffer with no arena write and
+no victim writeback. `SG_COLD_MIN` (default 2) is the minimum routing count in
+the current window before a miss may promote at all, so a one-off expert cannot
+flush a resident that merely decayed to zero. Counts halve every ~32 tokens
+and are reset after the load-time cache exercise. `SG_SWAP_FRAC=f` is the
+pressure diagnostic: only the first fraction f of each class's slots swap, so a
+smaller effective cache can be simulated without wiring more host RAM.
+Measured at `SG_SWAP_FRAC=0.1` (32 teacher-forced tokens, 35B IQ2_XS):
+exclusive swap moved 2.04 GiB each way; `SG_COLD=1` cut the swaps to
+0.25-0.51 GiB and served 1.5-3.1 GiB cold instead, with identical tokens in
+every arm. Minimum 1-2 moved the least total host traffic (~2.5 GiB against
+4.1), while minimum 8 reached the highest store hit rate (95.9 %) but was the
+slowest: a rejected expert is re-read from host on every routing.
 
 ## 8. Backends
 
