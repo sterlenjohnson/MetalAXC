@@ -751,6 +751,7 @@ static void ref_router(const float *logits, uint32_t ne, uint32_t k, uint32_t *i
 // forward map entry points.
 typedef struct ml_store ml_store;
 #define ML_CACHE_BATCH 8
+#define ML_PROMO_MAX 320   // promotions per token (copy-list entries per phase)
 typedef struct {
     uint32_t expert;
     uint32_t dest;
@@ -826,6 +827,20 @@ typedef struct {
     float *cpu_tmp, *cpu_scr;
     dispatch_queue_t cpu_q;
     double cpu_busy, cpu_wait;      // seconds the worker computed / waited
+    double promo_time;              // SG_PROMO_TIME=1: GPU seconds of promotion copies
+    // SG_PROMO_ASYNC=1: host reads and victim writebacks run as blits on q_io
+    // during the next token; the slot fills (temp -> slot) run at the start of
+    // the token after. The temp buffer has two halves, by token parity.
+    bool promo_async;
+    uint32_t tok;                   // onecb tokens so far (temp half = tok & 1)
+    id<MTLSharedEvent> dma_ev;
+    uint64_t dma_seq;               // plans submitted; fills signal 2s+1, writebacks 2s+2
+    id<MTLBuffer> ents3[2];         // slot-fill lists of the last two plans
+    uint32_t n3[2];
+    uint64_t wait3[2];              // event value the list waits for
+    bool fills_last;                // the last plan's fills must land before the next token
+    uint32_t pin3[ML_PROMO_MAX][2]; // slots the pending fill list writes (class, slot)
+    uint32_t n_pin3;
     uint64_t cpu_experts;
     id<MTLCommandQueue> q_io;   // second queue so staging blits overlap compute
     // Deferred FFN of the previous layer, drained inside the next mixer once
@@ -3730,6 +3745,11 @@ static void ml_xtab_sync(ml_ctx *C, const ml_store *S) {
     }
 }
 
+// The temp half this token captures into.
+static uint64_t ml_tbase(const ml_ctx *C) {
+    return C->promo_temp.gpuAddress + (C->promo_async && (C->tok & 1) ? C->promo_temp_bytes : 0);
+}
+
 static bool ml_onecb_init(ml_ctx *C, const ml_store *S) {
     const sg_hparams *h = C->h;
     if (h->n_expert > 256 || h->n_expert_used > 8) return false;
@@ -3811,10 +3831,11 @@ static void ml_ffn_encode_x(ml_ctx *C, id<MTLComputeCommandEncoder> enc, ml_laye
     if (C->capture) {
         ml_store *S = L->store;
         const struct {
-            uint64_t lo, hi, temp;
+            uint64_t lo, hi, temp, tlo, thi;
             uint32_t rec, temp_bytes, k, reset, cpu_max, pad;
         } ca = { S->arena.gpuAddress, S->arena.gpuAddress + S->arena.length,
-                 C->promo_temp.gpuAddress, S->cls[S->cls_of_layer[L->il]].slot_bytes,
+                 ml_tbase(C), C->promo_temp.gpuAddress, C->promo_temp.gpuAddress + C->promo_temp.length,
+                 S->cls[S->cls_of_layer[L->il]].slot_bytes,
                  (uint32_t)C->promo_temp_bytes, k, L->il == 0, C->cpu_par ? C->cpu_max : 0, 0 };
         [enc setComputePipelineState:C->capa];
         [enc setBuffer:C->xtab offset:(NSUInteger)L->il * 256 * sizeof(uint64_t) atIndex:0];
@@ -3925,7 +3946,7 @@ static void ml_attn_encode_gpu(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_l
 // hole, temp -> slot. Every address is reached through the mapped arena and
 // host chunks, so nothing is staged on the CPU and nothing is waited on: queue
 // order puts the copies ahead of the next token's expert kernels.
-#define ML_PROMO_MAX 320
+
 typedef struct {
     uint64_t src, dst;
     uint32_t bytes, pad;
@@ -3969,7 +3990,9 @@ static void ml_promo_commit(ml_store *S, const ml_cache_plan *P) {
 static bool ml_promo_init(ml_ctx *C) {
     const double mib = getenv("SG_ONECB_TEMP_MIB") ? atof(getenv("SG_ONECB_TEMP_MIB")) : 96.0;
     C->promo_temp_bytes = (uint64_t)(mib * 1048576.0);
-    C->promo_temp = [C->dev newBufferWithLength:C->promo_temp_bytes options:MTLResourceStorageModePrivate];
+    C->promo_async = getenv("SG_PROMO_ASYNC") != NULL && atoi(getenv("SG_PROMO_ASYNC")) != 0;
+    C->promo_temp = [C->dev newBufferWithLength:C->promo_temp_bytes * (C->promo_async ? 2 : 1)
+                                        options:MTLResourceStorageModePrivate];
     C->promo_ents = ml_alloc_bytes(C->dev, 3 * ML_PROMO_MAX * sizeof(ml_copy_ent));
     if (C->promo_temp == nil || C->promo_ents == nil) return false;
     ml_hold(C->promo_temp);
@@ -3977,6 +4000,13 @@ static bool ml_promo_init(ml_ctx *C) {
     // the copy is done by matvec_group_xr, so capture needs the 4-row path
     const bool mvr_on = getenv("SG_MVR") == NULL || atoi(getenv("SG_MVR")) != 0;
     C->capture = mvr_on && (getenv("SG_ONECB_CAPTURE") == NULL || atoi(getenv("SG_ONECB_CAPTURE")) != 0);
+    if (C->promo_async && !C->capture) C->promo_async = false;   // needs the captures
+    if (C->promo_async) {
+        C->dma_ev = [C->dev newSharedEvent];
+        for (int i = 0; i < 2; i++) C->ents3[i] = ml_alloc_bytes(C->dev, ML_PROMO_MAX * sizeof(ml_copy_ent));
+        if (C->dma_ev == nil || C->ents3[0] == nil || C->ents3[1] == nil || C->q_io == nil) return false;
+        fprintf(stderr, "onecb: async promotions (writebacks on the I/O queue, fills two tokens later)\n");
+    }
     const size_t ncap = (size_t)C->h->n_layer * C->h->n_expert_used;
     C->cap_buf = ml_alloc_bytes(C->dev, ncap * sizeof(uint64_t));
     C->cap_ctr = [C->dev newBufferWithLength:64 options:MTLResourceStorageModePrivate];
@@ -4011,9 +4041,15 @@ static bool ml_cpu_layer(ml_ctx *C, ml_store *S, const ml_layer *L, const float 
     const uint32_t k = h->n_expert_used, n = h->n_embd, il = L->il;
     const uint8_t *w[8][3];
     uint32_t slot[8], nc = 0, cold = 0;
+    // cold exactly as cap_alloc sees it: the address table, not the store's
+    // bookkeeping (async promotions point experts in flight at VRAM)
+    const uint64_t *tab = (const uint64_t *)[C->xtab contents] + (size_t)il * 256;
+    const uint64_t alo = S->arena.gpuAddress, ahi = alo + S->arena.length;
+    const uint64_t tlo = C->promo_temp.gpuAddress, thi = tlo + C->promo_temp.length;
     for (uint32_t j = 0; j < k; j++) {
         const ml_loc *l = &S->loc[(size_t)il * 256 + ri[j]];
-        if (l->tier == 1) continue;
+        const uint64_t a = tab[ri[j]];
+        if ((a >= alo && a < ahi) || (a >= tlo && a < thi)) continue;
         if (((const uint8_t *)[C->cpu_pref contents])[(size_t)il * 256 + ri[j]] == 0) continue;
         if (cold++ >= C->cpu_max) continue;
         const uint8_t *rec = (const uint8_t *)[S->host_chunks[l->host_off / ML_HOST_CHUNK] contents] +
@@ -4053,7 +4089,7 @@ static bool ml_promo_plan(ml_ctx *C, ml_store *S) {
         const uint64_t *cap = (const uint64_t *)[C->cap_buf contents];
         for (uint32_t i = 0; i < h->n_layer * k; i++) {
             if (cap[i] <= 1) continue;
-            const uint64_t end = cap[i] - C->promo_temp.gpuAddress + S->cls[S->cls_of_layer[i / k]].slot_bytes;
+            const uint64_t end = cap[i] - ml_tbase(C) + S->cls[S->cls_of_layer[i / k]].slot_bytes;
             if (end > toff) toff = end;
         }
     }
@@ -4064,13 +4100,30 @@ static bool ml_promo_plan(ml_ctx *C, ml_store *S) {
     // lands there, and a slot filled earlier in the batch would be written
     // back with its old contents. Pin every routed resident and every filled
     // slot for the duration of the plan.
-    uint32_t pinned[2 * ML_PROMO_MAX][2];
+    uint32_t pinned[3 * ML_PROMO_MAX][2];
     uint32_t n_pin = 0;
+    // async: the last plan's slot fills have not run yet; its slots may not
+    // be victims (their writeback would read the old contents)
+    for (uint32_t i = 0; C->promo_async && i < C->n_pin3; i++) {
+        ml_slot *sl = &S->slots[C->pin3[i][0]][C->pin3[i][1]];
+        if (sl->pinned) continue;
+        sl->pinned = true;
+        pinned[n_pin][0] = C->pin3[i][0];
+        pinned[n_pin++][1] = C->pin3[i][1];
+    }
+    // async copies, by buffer and offset (blits), and the address overrides
+    // for the token they overlap
+    typedef struct { uint32_t chunk; uint64_t host_off, other_off, bytes; } ml_blit;
+    ml_blit bf[ML_PROMO_MAX], bw[ML_PROMO_MAX];   // fills host->temp, writebacks arena->host
+    uint32_t n_bf = 0, n_bw = 0;
+    uint32_t ov_l[2 * ML_PROMO_MAX], ov_e[2 * ML_PROMO_MAX];
+    uint64_t ov_a[2 * ML_PROMO_MAX];
+    uint32_t n_ov = 0, n_new3 = 0;
     for (uint32_t il = 0; il < h->n_layer; il++) {
         const uint32_t c = S->cls_of_layer[il];
         for (uint32_t j = 0; j < k; j++) {
             const ml_loc *l = &S->loc[(size_t)il * 256 + ri[(size_t)il * k + j]];
-            if (l->tier == 1 && !S->slots[c][l->slot].pinned && n_pin < 2 * ML_PROMO_MAX) {
+            if (l->tier == 1 && !S->slots[c][l->slot].pinned && n_pin < 3 * ML_PROMO_MAX) {
                 S->slots[c][l->slot].pinned = true;
                 pinned[n_pin][0] = c;
                 pinned[n_pin++][1] = l->slot;
@@ -4097,7 +4150,7 @@ static bool ml_promo_plan(ml_ctx *C, ml_store *S) {
             capv[n_list] = capt != NULL ? capt[j] : 0;
             if (capt != NULL && !res && capt[j] == 1) {
                 if (toff + rec > C->promo_temp_bytes || n[0] >= ML_PROMO_MAX) continue;
-                capv[n_list] = C->promo_temp.gpuAddress + toff;
+                capv[n_list] = ml_tbase(C) + toff;
                 toff += rec;
                 fill[n_list] = true;
             }
@@ -4125,15 +4178,34 @@ static bool ml_promo_plan(ml_ctx *C, ml_store *S) {
                 if (cverify < 0) cverify = getenv("SG_CAPTURE_VERIFY") != NULL;
                 bool fl = false;
                 for (uint32_t q = 0; q < n_list; q++) if (list[q] == P.plan[b].expert) fl = fill[q];
-                if (cverify || fl) E[0 * ML_PROMO_MAX + n[0]++] = (ml_copy_ent){ host, temp, (uint32_t)rec, 0 };
+                if (C->promo_async) {
+                    if (cverify || fl) bf[n_bf++] = (ml_blit){ (uint32_t)(l->host_off / ML_HOST_CHUNK),
+                        l->host_off % ML_HOST_CHUNK, temp - C->promo_temp.gpuAddress, rec };
+                } else if (cverify || fl) E[0 * ML_PROMO_MAX + n[0]++] = (ml_copy_ent){ host, temp, (uint32_t)rec, 0 };
             } else {
                 temp = C->promo_temp.gpuAddress + toff;
                 toff += rec;
                 E[0 * ML_PROMO_MAX + n[0]++] = (ml_copy_ent){ host, temp, (uint32_t)rec, 0 };
             }
             if (P.plan[b].victim >= 0) {
-                E[1 * ML_PROMO_MAX + n[1]++] = (ml_copy_ent){
-                    arena + (uint64_t)P.plan[b].victim * rec, host, (uint32_t)rec, 0 };
+                if (C->promo_async) {
+                    bw[n_bw++] = (ml_blit){ (uint32_t)(l->host_off / ML_HOST_CHUNK), l->host_off % ML_HOST_CHUNK,
+                                            S->cls[c].base + (uint64_t)P.plan[b].victim * rec, rec };
+                    // until its slot is refilled the victim still lives there
+                    const ml_slot *vs = &S->slots[c][P.plan[b].victim];
+                    ov_l[n_ov] = vs->own.layer;
+                    ov_e[n_ov] = vs->own.expert;
+                    ov_a[n_ov++] = arena + (uint64_t)P.plan[b].victim * rec;
+                } else {
+                    E[1 * ML_PROMO_MAX + n[1]++] = (ml_copy_ent){
+                        arena + (uint64_t)P.plan[b].victim * rec, host, (uint32_t)rec, 0 };
+                }
+            }
+            if (C->promo_async) {
+                // the promoted expert runs from its temp copy until the fill
+                ov_l[n_ov] = il;
+                ov_e[n_ov] = P.plan[b].expert;
+                ov_a[n_ov++] = temp;
             }
             E[2 * ML_PROMO_MAX + n[2]++] = (ml_copy_ent){
                 temp, arena + (uint64_t)P.plan[b].dest * rec, (uint32_t)rec, 0 };
@@ -4141,7 +4213,7 @@ static bool ml_promo_plan(ml_ctx *C, ml_store *S) {
         // committed now, so the next layer's plan sees this one's slots
         ml_promo_commit(S, &P);
         for (uint32_t b = 0; b < P.n_plan; b++) {
-            if (!S->slots[c][P.plan[b].dest].pinned && n_pin < 2 * ML_PROMO_MAX) {
+            if (!S->slots[c][P.plan[b].dest].pinned && n_pin < 3 * ML_PROMO_MAX) {
                 S->slots[c][P.plan[b].dest].pinned = true;
                 pinned[n_pin][0] = c;
                 pinned[n_pin++][1] = P.plan[b].dest;
@@ -4151,9 +4223,79 @@ static bool ml_promo_plan(ml_ctx *C, ml_store *S) {
     for (uint32_t i = 0; i < n_pin; i++) S->slots[pinned[i][0]][pinned[i][1]].pinned = false;
     if (!ok) return false;
     ml_xtab_sync(C, S);
-    memcpy(C->promo_n, n, sizeof(n));
-    C->promo_pending = n[2] > 0;
+    if (!C->promo_async) {
+        memcpy(C->promo_n, n, sizeof(n));
+        C->promo_pending = n[2] > 0;
+        return true;
+    }
+    (void)n_new3;
+    // async: overrides for the next token, then the copies on the I/O queue
+    uint64_t *tab = (uint64_t *)[C->xtab contents];
+    for (uint32_t i = 0; i < n_ov; i++) tab[(size_t)ov_l[i] * 256 + ov_e[i]] = ov_a[i];
+    const uint64_t sq = C->dma_seq++;
+    const uint32_t j = (uint32_t)(sq & 1);
+    memcpy([C->ents3[j] contents], E + 2 * ML_PROMO_MAX, n[2] * sizeof(ml_copy_ent));
+    C->n3[j] = n[2];
+    C->wait3[j] = 2 * sq + 2;
+    C->fills_last = n_bf > 0;
+    C->n_pin3 = 0;
+    const uint64_t arena0 = S->arena.gpuAddress;
+    for (uint32_t i = 0; i < n[2]; i++) {
+        const uint64_t off = E[2 * ML_PROMO_MAX + i].dst - arena0;
+        for (uint32_t c = 0; c < 3; c++) {
+            const uint64_t lo = S->cls[c].base, hi = lo + (uint64_t)S->cls[c].n_slots * S->cls[c].slot_bytes;
+            if (off >= lo && off < hi && S->cls[c].slot_bytes > 0) {
+                C->pin3[C->n_pin3][0] = c;
+                C->pin3[C->n_pin3++][1] = (uint32_t)((off - lo) / S->cls[c].slot_bytes);
+            }
+        }
+    }
+    id<MTLCommandBuffer> cb = [C->q_io commandBuffer];
+    if (n_bf > 0) {
+        id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+        for (uint32_t i = 0; i < n_bf; i++)
+            [be copyFromBuffer:S->host_chunks[bf[i].chunk] sourceOffset:(NSUInteger)bf[i].host_off
+                      toBuffer:C->promo_temp destinationOffset:(NSUInteger)bf[i].other_off size:(NSUInteger)bf[i].bytes];
+        [be endEncoding];
+    }
+    [cb encodeSignalEvent:C->dma_ev value:2 * sq + 1];
+    if (n_bw > 0) {
+        id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+        for (uint32_t i = 0; i < n_bw; i++)
+            [be copyFromBuffer:S->arena sourceOffset:(NSUInteger)bw[i].other_off
+                      toBuffer:S->host_chunks[bw[i].chunk] destinationOffset:(NSUInteger)bw[i].host_off
+                          size:(NSUInteger)bw[i].bytes];
+        [be endEncoding];
+    }
+    [cb encodeSignalEvent:C->dma_ev value:2 * sq + 2];
+    [cb commit];
     return true;
+}
+
+// async: at a token's start, the slot fills of the plan before last (their
+// writebacks ran during the previous token), after waiting for them and for
+// the last plan's host reads. Encoded on a fresh cb before any compute.
+static uint64_t ml_promo_wait_value(const ml_ctx *C) {
+    const uint64_t N = C->dma_seq;
+    if (N >= 1 && C->fills_last) return 2 * (N - 1) + 1;
+    if (N >= 2) return 2 * (N - 2) + 2;
+    return 0;
+}
+
+static void ml_promo_fill_encode(ml_ctx *C, ml_store *S, id<MTLComputeCommandEncoder> enc, uint64_t list_seq) {
+    const uint32_t j = (uint32_t)(list_seq & 1);
+    if (C->n3[j] == 0) return;
+    [enc useResource:S->arena usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+    [enc useResource:C->promo_temp usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+    uint32_t maxrec = 0;
+    for (int c = 0; c < 3; c++) if (S->cls[c].slot_bytes > maxrec) maxrec = S->cls[c].slot_bytes;
+    const uint32_t nblk = (maxrec + 65535) / 65536;
+    [enc setComputePipelineState:C->cpl];
+    [enc setBuffer:C->ents3[j] offset:0 atIndex:0];
+    [enc setBytes:&nblk length:sizeof(nblk) atIndex:1];
+    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)C->n3[j] * nblk, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    C->n3[j] = 0;
 }
 
 static void ml_promo_encode(ml_ctx *C, ml_store *S, id<MTLComputeCommandEncoder> enc) {
@@ -4283,8 +4425,28 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
             if (!cpu_ok) C->cpu_ev.signaledValue = ev0 + 2 * h->n_layer + 2;   // never leave the GPU waiting
         });
     }
-    ONECB_OPEN();
-    ml_promo_encode(C, S, enc);
+    static int promo_t = -1;
+    if (promo_t < 0) promo_t = getenv("SG_PROMO_TIME") != NULL;
+    id<MTLCommandBuffer> pcb = nil;
+    if (promo_t && C->promo_pending) {
+        // timing: the swaps in a buffer of their own
+        pcb = [C->queue commandBuffer];
+        id<MTLComputeCommandEncoder> penc = [pcb computeCommandEncoder];
+        ml_promo_encode(C, S, penc);
+        [penc endEncoding];
+        [pcb commit];
+    }
+    if (C->promo_async) {
+        cb = [C->queue commandBuffer];
+        const uint64_t wv = ml_promo_wait_value(C);
+        if (wv > 0) [cb encodeWaitForEvent:C->dma_ev value:wv];
+        ONECB_ENC();
+        cbs[n_cbs++] = cb;
+        if (C->dma_seq >= 2) ml_promo_fill_encode(C, S, enc, C->dma_seq - 2);
+    } else {
+        ONECB_OPEN();
+        ml_promo_encode(C, S, enc);
+    }
     A->topk_i = C->route_i;
     A->topk_p = C->route_p;
     bool ok = true;
@@ -4338,6 +4500,7 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
     [cb commit];
     [cb waitUntilCompleted];
     const double t_done = mt_s();
+    if (pcb != nil && pcb.GPUEndTime > pcb.GPUStartTime) C->promo_time += pcb.GPUEndTime - pcb.GPUStartTime;
     if (cpu_grp != NULL) {
         dispatch_group_wait(cpu_grp, DISPATCH_TIME_FOREVER);
         C->ev_base = ev0 + 2 * h->n_layer + 2;
@@ -4396,10 +4559,10 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
     }
     // SG_CAPTURE_CHECK=1: compare every captured record with its host source
     if (C->capture && getenv("SG_CAPTURE_CHECK") != NULL) {
-        id<MTLBuffer> rb = [C->dev newBufferWithLength:C->promo_temp_bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> rb = [C->dev newBufferWithLength:C->promo_temp.length options:MTLResourceStorageModeShared];
         id<MTLCommandBuffer> cb = [C->queue commandBuffer];
         id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-        [bl copyFromBuffer:C->promo_temp sourceOffset:0 toBuffer:rb destinationOffset:0 size:C->promo_temp_bytes];
+        [bl copyFromBuffer:C->promo_temp sourceOffset:0 toBuffer:rb destinationOffset:0 size:C->promo_temp.length];
         [bl endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
@@ -4436,6 +4599,7 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
         fprintf(stderr, "onecb: promotion planning failed at pos %u\n", pos);
         return false;
     }
+    C->tok++;
     C->prof_commit += now_s() - t2;
     return true;
 }
@@ -4769,6 +4933,40 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
     if (C->cpu_par) printf("cpu-par: %llu experts on the CPU (%.2f per position), worker busy %.2f s, waiting %.2f s\n",
                            (unsigned long long)C->cpu_experts, onecb_tokens ? (double)C->cpu_experts / onecb_tokens : 0.0,
                            C->cpu_busy, C->cpu_wait);
+    if (C->onecb && getenv("SG_ONECB_VERIFY") != NULL && C->promo_ents != nil) {
+        // every expert record, host or VRAM, against the GGUF bytes: catches
+        // lost writebacks of evicted experts
+        if (C->promo_async && C->dma_seq >= 1) {
+            // land everything in flight: the I/O queue, then the last fill list
+            if (!ml_ev_wait(C->dma_ev, 2 * (C->dma_seq - 1) + 2, now_s() + 10.0))
+                fprintf(stderr, "onecb verify: I/O queue did not finish\n");
+            id<MTLCommandBuffer> pcb = [C->queue commandBuffer];
+            id<MTLComputeCommandEncoder> penc = [pcb computeCommandEncoder];
+            // the plan before last has not had its token-start fills yet either
+            if (C->dma_seq >= 2) ml_promo_fill_encode(C, S, penc, C->dma_seq - 2);
+            ml_promo_fill_encode(C, S, penc, C->dma_seq - 1);
+            [penc endEncoding];
+            [pcb commit];
+            [pcb waitUntilCompleted];
+            ml_xtab_sync(C, S);
+        }
+        if (C->promo_pending) {
+            // land the last token's swaps first
+            id<MTLCommandBuffer> pcb = [C->queue commandBuffer];
+            id<MTLComputeCommandEncoder> penc = [pcb computeCommandEncoder];
+            ml_promo_encode(C, S, penc);
+            [penc endEncoding];
+            [pcb commit];
+            [pcb waitUntilCompleted];
+        }
+        uint64_t maxrec = 0;
+        for (int c = 0; c < 3; c++) if (S->cls[c].slot_bytes > maxrec) maxrec = S->cls[c].slot_bytes;
+        id<MTLBuffer> vb = [C->dev newBufferWithLength:maxrec options:MTLResourceStorageModeShared];
+        const uint32_t badv = ml_store_check(S, C->queue, C->m, vb, S->arena);
+        printf("onecb verify: %u bad expert records after decode\n", badv);
+    }
+    if (C->promo_time > 0) printf("onecb: promotion copies %.2f ms of GPU per position\n",
+                                  C->promo_time * 1e3 / (onecb_tokens ? onecb_tokens : 1));
     if (C->onecb) printf("onecb: %u of %u decode positions ran as one command buffer\n",
                          onecb_tokens, pos - pos_dec0);
     sg_prof_end(C->dev, pos - pos_dec0);   // every decode buffer has been waited

@@ -385,6 +385,25 @@ records plus arena hold the model once, so an evicted expert has no other
 copy); contexts past 80 need QSA selection on the GPU; encode cost (~8-10 ms
 of CPU per token) is overlapped only by the split buffers.
 
+## 10b. What other MoE engines do, checked against this machine (2026-12-19)
+
+Read: PolyStrata/Strata docs (README, HOW_IT_WORKS, first fifth of
+BACKENDS.md), Flash-MoE (Anemll fork) README, Splash README, Project Maya
+CHANGELOG/README. Strata's paper and the rest of BACKENDS.md are unread (two
+helper runs through a local model stalled without output).
+
+| Idea | Who | Verdict here |
+|---|---|---|
+| CPU computes misses in place while the GPU runs cached experts | Strata, Maya ("whichever side measures faster") | Built (SG_CPU_PAR). The handshake hides behind GPU work (2.88 s vs 2.96 s), but the i9 does an expert in ~150 us, the same rate the GPU reads one over PCIe, and with promote-on-miss each CPU-run miss is re-read over PCIe for its swap, so CPU shares lose (3.05-3.24 s). Only worth it for misses that are not promoted, or with async promotions (below). |
+| Copy experts ahead / off the critical path | Strata (copy-ahead in prefill), Maya | Built (SG_PROMO_ASYNC): writebacks as blits on the I/O queue during the next token, promoted experts run from their temp copy, slot fills two tokens later. 2.79 vs 3.05 s teacher-forced, logits cos 1.0, 0 bad records after decode. |
+| MTP speculative decoding | Maya (94.6 -> 124.1 tok/s), Strata (1.2-1.8x) | Not built; the best open lever. Flash-MoE's break-even is for SSD-streamed experts, ours are 92% in VRAM. |
+| Seed the expert cache from a saved usage profile | Strata, Maya | Not built; cuts warm-up misses. |
+| Pre-multiply scale and min by x in the dequant loop | Flash-MoE (+12%) | Not built; applies to Q5_K/Q6_K. |
+| Custom caches, mmap'd experts, routing predictors | Flash-MoE: all lost | Not applicable (unified-memory, SSD case); our cache is the VRAM arena. |
+
+The llamahub box on this network serves "Qwen4 35B A3B Strata" variants,
+a working Strata reference for this model on CUDA hardware.
+
 ## 11. Milestones
 
 | # | Deliverable | Acceptance |

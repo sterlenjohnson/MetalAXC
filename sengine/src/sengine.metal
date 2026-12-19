@@ -1424,8 +1424,10 @@ kernel void matvec_r(device const uchar *w         [[buffer(0)]],
 // layer): no atomics, since RMW atomics on host memory are not reliable here.
 // With cpu_max > 0 the first cpu_max cold experts (in top-k order) are left
 // to the CPU: cap = 1, no capture; the rest are captured as before.
+// [tlo, thi): the whole temp buffer. An expert whose address points there
+// (an async promotion in flight) is already in VRAM: not cold.
 typedef struct {
-    ulong arena_lo, arena_hi, temp;
+    ulong arena_lo, arena_hi, temp, tlo, thi;
     uint  rec, temp_bytes, k, reset, cpu_max, pad;
 } cap_args;
 
@@ -1443,7 +1445,7 @@ kernel void cap_alloc(device const ulong *xtab [[buffer(0)]],
     if (g < c.k) {
         const uint e = topk[g];
         const ulong a = xtab[e];
-        cold = a < c.arena_lo || a >= c.arena_hi;
+        cold = (a < c.arena_lo || a >= c.arena_hi) && (a < c.tlo || a >= c.thi);
         cand = cold && c.cpu_max > 0 && pref[e] != 0;
     }
     const bool cpu = cand && simd_prefix_exclusive_sum(cand ? 1u : 0u) < c.cpu_max;
