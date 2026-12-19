@@ -866,6 +866,8 @@ constant bool mv_scalar [[function_constant(0)]];
 // function constant 2 (default on): the aligned Q5_K layout (SG_Q5A=0 off)
 constant bool q5a_c [[function_constant(2)]];
 constant bool q5a_on = is_function_constant_defined(q5a_c) ? q5a_c : true;
+constant bool skip_cold_c [[function_constant(3)]];
+constant bool skip_cold = is_function_constant_defined(skip_cold_c) ? skip_cold_c : false;
 
 static inline float mv_acc(uint type, device const uchar *p, device const float *x,
                            uint n_in, uint lane, uint b0, uint bstep) {
@@ -1337,6 +1339,10 @@ kernel void matvec_group_xr(device const ulong   *xtab [[buffer(0)]],
     const ulong off = a.proj_off + (ulong)r0 * a.row_bytes;
     device const uchar *base = (device const uchar *)(xtab[topk[g]] + off);
     const ulong ca = cap[g];
+    // SG_SKIP_COLD=1 (timing experiment only, wrong output): cold experts
+    // (captured ones) are not computed at all
+    if (ca == 1) return;   // computed on the CPU (SG_CPU_PAR)
+    if (ca != 0 && skip_cold) return;
     if (ca != 0) {
         const uint nbytes = MVR * (uint)a.row_bytes;
         // stores through a pointer made from a raw address were dropped on
@@ -1416,29 +1422,51 @@ kernel void matvec_r(device const uchar *w         [[buffer(0)]],
 // it is VRAM-resident or the temp is full. One simdgroup, offsets by prefix
 // sum, the running byte count in a VRAM word (reset at the token's first
 // layer): no atomics, since RMW atomics on host memory are not reliable here.
+// With cpu_max > 0 the first cpu_max cold experts (in top-k order) are left
+// to the CPU: cap = 1, no capture; the rest are captured as before.
 typedef struct {
     ulong arena_lo, arena_hi, temp;
-    uint  rec, temp_bytes, k, reset;
+    uint  rec, temp_bytes, k, reset, cpu_max, pad;
 } cap_args;
 
+// pref[e] != 0 (this layer's row of a host-built table): the CPU may take
+// cold expert e; the first cpu_max such experts in top-k order go to it.
 kernel void cap_alloc(device const ulong *xtab [[buffer(0)]],
                       device const uint  *topk [[buffer(1)]],
                       device ulong       *cap  [[buffer(2)]],
                       device uint        *ctr  [[buffer(3)]],
                       constant cap_args  &c    [[buffer(4)]],
+                      device const uchar *pref [[buffer(5)]],
                       uint g [[thread_position_in_grid]]) {
     const uint base = c.reset ? 0u : ctr[0];
-    bool cold = false;
+    bool cold = false, cand = false;
     if (g < c.k) {
-        const ulong a = xtab[topk[g]];
+        const uint e = topk[g];
+        const ulong a = xtab[e];
         cold = a < c.arena_lo || a >= c.arena_hi;
+        cand = cold && c.cpu_max > 0 && pref[e] != 0;
     }
-    const uint idx = simd_prefix_exclusive_sum(cold ? 1u : 0u);
-    const uint tot = simd_sum(cold ? 1u : 0u);
+    const bool cpu = cand && simd_prefix_exclusive_sum(cand ? 1u : 0u) < c.cpu_max;
+    const bool gpu = cold && !cpu;
+    const uint idx = simd_prefix_exclusive_sum(gpu ? 1u : 0u);
+    const uint tot = simd_sum(gpu ? 1u : 0u);
     if (g < c.k) {
         const uint o = base + idx * c.rec;
-        cap[g] = (cold && o + c.rec <= c.temp_bytes) ? c.temp + o : 0;
+        cap[g] = cpu ? 1 : (gpu && o + c.rec <= c.temp_bytes) ? c.temp + o : 0;
     }
     simdgroup_barrier(mem_flags::mem_device);
     if (g == 0) ctr[0] = base + tot * c.rec;
+}
+
+// After the CPU's experts land in cpu_out (Shared): copy their rows into eout
+// for the routing combine. Grid (n/256, k).
+kernel void cap_merge(device float       *eout [[buffer(0)]],
+                      device const float *cpu  [[buffer(1)]],
+                      device const ulong *cap  [[buffer(2)]],
+                      constant uint      &n    [[buffer(3)]],
+                      uint2 tg  [[threadgroup_position_in_grid]],
+                      uint2 tid [[thread_position_in_threadgroup]]) {
+    const uint g = tg.y, i = tg.x * 256 + tid.x;
+    if (cap[g] != 1 || i >= n) return;
+    eout[g * n + i] = cpu[g * n + i];
 }

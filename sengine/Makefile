@@ -38,6 +38,9 @@ build/msl_source.h: src/sengine.metal src/quant_tables.h tools/embed.py | build
 
 build/metal_backend.o: build/msl_source.h
 
+# AVX2 + FMA + F16C only in the CPU expert kernels (Haswell and later)
+build/cpu_expert.o: CFLAGS += -mavx2 -mfma -mf16c -O3
+
 .PHONY: metallib
 
 $(TARGET): $(OBJS)

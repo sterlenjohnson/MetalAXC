@@ -8,6 +8,7 @@
 #include "dequant.h"
 #include "metal_probe.h"
 #include "metal_backend.h"
+#include "cpu_expert.h"
 
 #include <inttypes.h>
 #include <math.h>
@@ -843,6 +844,16 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "metal-test") == 0) {
         return argc == 3 ? cmd_metal_test(argv[2]) : usage();
+    }
+    if (strcmp(argv[1], "cpu-expert-bench") == 0 && argc == 3) {
+        char err[512];
+        sg_gguf *g = sg_gguf_open(argv[2], err, sizeof(err));
+        if (g == NULL) { fprintf(stderr, "sengine: %s\n", err); return 1; }
+        sg_model m;
+        if (!sg_model_init(&m, g, err, sizeof(err))) { fprintf(stderr, "sengine: %s\n", err); sg_gguf_close(g); return 1; }
+        const int rc = sg_cpu_expert_bench(&m);
+        sg_gguf_close(g);
+        return rc;
     }
     if (strcmp(argv[1], "ppl") == 0) {
         return cmd_ppl(argv[2], argc - 3, argv + 3);
