@@ -932,6 +932,20 @@ static inline float mv_acc(uint type, device const uchar *p, device const float 
         device const packed_float4 *w4 = (device const packed_float4 *)p;
         device const float4 *x4 = (device const float4 *)x;
         for (uint b = b0 * 32 + lane; b < n_in / 4; b += 32 * bstep) acc += dot(float4(w4[b]), x4[b]);
+    } else if (type == 30 && n_in % 256 == 0 && !mv_scalar) {
+        // BF16: 8 consecutive values per lane as one 16-byte load. A bf16 is
+        // the high half of a float, so each pair expands with a shift and a
+        // mask instead of per-element 2-byte loads.
+        const uint nb = n_in / 256;
+        for (uint b = b0; b < nb; b += bstep) {
+            const uint4 q = *(device const uint4 *)(p + (ulong)b * 512 + lane * 16);
+            device const float4 *x4 = (device const float4 *)(x + b * 256 + lane * 8);
+            const float4 a = float4(as_type<float>(q.x << 16), as_type<float>(q.x & 0xFFFF0000u),
+                                    as_type<float>(q.y << 16), as_type<float>(q.y & 0xFFFF0000u));
+            const float4 c = float4(as_type<float>(q.z << 16), as_type<float>(q.z & 0xFFFF0000u),
+                                    as_type<float>(q.w << 16), as_type<float>(q.w & 0xFFFF0000u));
+            acc += dot(a, x4[0]) + dot(c, x4[1]);
+        }
     } else if (type == 0 || type == 1 || type == 30) {
         for (uint b = b0 * 32; b < n_in; b += 32 * bstep) {
             const uint e = b + lane;
