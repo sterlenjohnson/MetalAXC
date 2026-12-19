@@ -828,7 +828,7 @@ typedef struct {
     dispatch_queue_t cpu_q;
     double cpu_busy, cpu_wait;      // seconds the worker computed / waited
     double promo_time;              // SG_PROMO_TIME=1: GPU seconds of promotion copies
-    // SG_PROMO_ASYNC=1: host reads and victim writebacks run as blits on q_io
+    // SG_PROMO_ASYNC (default on; 0 = off): host reads and victim writebacks run as blits on q_io
     // during the next token; the slot fills (temp -> slot) run at the start of
     // the token after. The temp buffer has two halves, by token parity.
     bool promo_async;
@@ -3990,7 +3990,7 @@ static void ml_promo_commit(ml_store *S, const ml_cache_plan *P) {
 static bool ml_promo_init(ml_ctx *C) {
     const double mib = getenv("SG_ONECB_TEMP_MIB") ? atof(getenv("SG_ONECB_TEMP_MIB")) : 96.0;
     C->promo_temp_bytes = (uint64_t)(mib * 1048576.0);
-    C->promo_async = getenv("SG_PROMO_ASYNC") != NULL && atoi(getenv("SG_PROMO_ASYNC")) != 0;
+    C->promo_async = getenv("SG_PROMO_ASYNC") == NULL || atoi(getenv("SG_PROMO_ASYNC")) != 0;
     C->promo_temp = [C->dev newBufferWithLength:C->promo_temp_bytes * (C->promo_async ? 2 : 1)
                                         options:MTLResourceStorageModePrivate];
     C->promo_ents = ml_alloc_bytes(C->dev, 3 * ML_PROMO_MAX * sizeof(ml_copy_ent));
