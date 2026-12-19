@@ -2312,7 +2312,9 @@ static void ml_attn_core(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *
         [enc setBytes:&nkv length:sizeof(nkv) atIndex:8];
         [enc setBytes:&nh length:sizeof(nh) atIndex:9];
         [enc setBytes:&scale length:sizeof(scale) atIndex:10];
-        [enc dispatchThreadgroups:MTLSizeMake(nh, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        // 8 warps per head: the key loops are split across them, and one warp
+        // (nh threadgroups total) left the GPU almost idle.
+        [enc dispatchThreadgroups:MTLSizeMake(nh, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
     {
         [enc setComputePipelineState:C->mulsig];

@@ -598,10 +598,13 @@ kernel void q_gate_norm(device const float *qfull [[buffer(0)]],
     }
 }
 
-// Selected-key attention: one simdgroup per query head. Phase 1 scores the
-// selected keys (lane-strided dot), phase 2 softmaxes in threadgroup memory,
-// phase 3 accumulates the weighted V rows.
+// Selected-key attention: one threadgroup per query head, NW warps splitting
+// the keys. Phase 1 scores the selected keys (lane-strided dot), phase 2
+// softmaxes in threadgroup memory, phase 3 accumulates the weighted V rows.
+// A single warp left the GPU almost idle (nh threadgroups) and serialized one
+// simd_sum per key; the key loops are split across the warps instead.
 #define ATTN_MAX_SEL 4096
+#define ATTN_MAX_WARPS 8
 
 kernel void attn_sel(device const float *q   [[buffer(0)]],
                      device const float *k   [[buffer(1)]],
@@ -615,13 +618,19 @@ kernel void attn_sel(device const float *q   [[buffer(0)]],
                      constant uint      &nh      [[buffer(9)]],
                      constant float     &scale   [[buffer(10)]],
                      uint hh   [[threadgroup_position_in_grid]],
-                     uint lane [[thread_position_in_threadgroup]]) {
+                     uint tid  [[thread_position_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]],
+                     uint warp [[simdgroup_index_in_threadgroup]],
+                     uint nw   [[simdgroups_per_threadgroup]]) {
     threadgroup float scores[ATTN_MAX_SEL];
-    if (n_sel > ATTN_MAX_SEL) return;
+    threadgroup float red[32 * ATTN_MAX_WARPS];   // per-warp partials
+    threadgroup float total;
+    if (n_sel > ATTN_MAX_SEL || nw > ATTN_MAX_WARPS) return;
+    const uint stride = nw * 32;
     const uint kvh = hh * nkv / nh;
     device const float *qh = q + (ulong)hh * hd;
 
-    for (uint i = 0; i < n_sel; i++) {
+    for (uint i = warp; i < n_sel; i += nw) {
         device const float *ki = k + (ulong)sel[i] * kv_dim + (ulong)kvh * hd;
         float acc = 0.0f;
         for (uint d = lane; d < hd; d += 32) acc += qh[d] * ki[d];
@@ -630,22 +639,54 @@ kernel void attn_sel(device const float *q   [[buffer(0)]],
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    // max over all scores, warp partials combined in shared memory
     float mx = -INFINITY;
-    for (uint i = lane; i < n_sel; i += 32) mx = max(mx, scores[i]);
+    for (uint i = tid; i < n_sel; i += stride) mx = max(mx, scores[i]);
     mx = simd_max(mx);
-    float sum = 0.0f;
-    for (uint i = lane; i < n_sel; i += 32) { scores[i] = exp(scores[i] - mx); sum += scores[i]; }
-    sum = simd_sum(sum);
-    for (uint i = lane; i < n_sel; i += 32) scores[i] /= sum;
+    if (lane == 0) red[warp] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float m = red[0];
+        for (uint w = 1; w < nw; w++) m = max(m, red[w]);
+        red[0] = m;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mx = red[0];
+
+    float s = 0.0f;
+    for (uint i = tid; i < n_sel; i += stride) { scores[i] = exp(scores[i] - mx); s += scores[i]; }
+    s = simd_sum(s);
+    if (lane == 0) red[warp] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float t = 0.0f;
+        for (uint w = 0; w < nw; w++) t += red[w];
+        total = t;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < n_sel; i += stride) scores[i] /= total;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    // weighted sum of the selected V rows: each warp accumulates its keys per
+    // d, then the warps' partials are summed. The d loop is uniform across
+    // threads (lane may be past hd) so the barriers stay in uniform control.
     device float *oh = out + (ulong)hh * hd;
-    for (uint d = lane; d < hd; d += 32) {
+    for (uint d0 = 0; d0 < hd; d0 += 32) {
+        const uint d = d0 + lane;
         float acc = 0.0f;
-        for (uint i = 0; i < n_sel; i++) {
-            acc += scores[i] * v[(ulong)sel[i] * kv_dim + (ulong)kvh * hd + d];
+        if (d < hd) {
+            for (uint i = warp; i < n_sel; i += nw) {
+                acc += scores[i] * v[(ulong)sel[i] * kv_dim + (ulong)kvh * hd + d];
+            }
         }
-        oh[d] = acc;
+        red[warp * 32 + lane] = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (warp == 0 && d < hd) {
+            float t = 0.0f;
+            for (uint w = 0; w < nw; w++) t += red[w * 32 + lane];
+            oh[d] = t;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
