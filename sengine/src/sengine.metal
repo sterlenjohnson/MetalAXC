@@ -1032,6 +1032,55 @@ kernel void matvec_group(device const uchar          *w         [[buffer(0)]],
     if (lane == 0) y[(ulong)g * n_out + row] = acc;
 }
 
+// Multi-row matvec: each warp computes MV_ROWS_R output rows against the same
+// x block, x held in registers. Every row would otherwise re-read the whole x
+// from memory (the streaming weights evict it from L2): for a 2048-wide row of
+// Q5_K, x is 8 KiB against 1.4 KiB of weights, so x traffic dominates. One x
+// load now serves R rows. K-quant types only (QK_K blocks), chosen by the host.
+#define MV_ROWS_R 8
+
+kernel void matvec_rows(device const uchar *w  [[buffer(0)]],
+                        device const float *x  [[buffer(1)]],
+                        device float       *y  [[buffer(2)]],
+                        constant uint      &type      [[buffer(3)]],
+                        constant uint      &n_in      [[buffer(4)]],
+                        constant uint      &n_out     [[buffer(5)]],
+                        constant ulong     &row_bytes [[buffer(6)]],
+                        uint tg   [[threadgroup_position_in_grid]],
+                        uint lane [[thread_index_in_simdgroup]],
+                        uint warp [[simdgroup_index_in_threadgroup]],
+                        uint nw   [[simdgroups_per_threadgroup]]) {
+    const uint row0 = (tg * nw + warp) * MV_ROWS_R;
+    if (row0 >= n_out) return;
+    float acc[MV_ROWS_R];
+    for (uint r = 0; r < MV_ROWS_R; r++) acc[r] = 0.0f;
+    const uint nb = n_in / QK_K;
+    // One x load per block, then every row's block decoded against it. The
+    // type branch is unswitched by hand so the block loop stays tight.
+#define MV_ROWS_LOOP(DOT8, BB)                                                \
+    for (uint b = 0; b < nb; b++) {                                           \
+        device const float4 *x4 = (device const float4 *)(x + b * QK_K + lane * 8); \
+        const float4 x0 = x4[0], x1 = x4[1];                                  \
+        for (uint r = 0; r < MV_ROWS_R; r++) {                                \
+            const uint row = row0 + r;                                        \
+            if (row >= n_out) break;                                          \
+            acc[r] += DOT8(w + (ulong)row * row_bytes + (ulong)b * BB,        \
+                           lane * 8, x0, x1);                                 \
+        }                                                                    \
+    }
+    if (type == 14)      MV_ROWS_LOOP(q6_K_dot8, 210)
+    else if (type == 13) MV_ROWS_LOOP(q5_K_dot8, 176)
+    else if (type == 17) MV_ROWS_LOOP(iq2_xs_dot8, 74)
+    else if (type == 22) MV_ROWS_LOOP(iq2_s_dot8, 82)
+#undef MV_ROWS_LOOP
+    for (uint r = 0; r < MV_ROWS_R; r++) {
+        const uint row = row0 + r;
+        if (row >= n_out) break;
+        const float s = simd_sum(acc[r]);
+        if (lane == 0) y[row] = s;
+    }
+}
+
 // Prefill form of matvec: one weight row is dequantized once and applied to
 // T activation rows. x is [T][n_in], y is [T][n_out]; T is capped at 8.
 kernel void matvec_multi(device const uchar *w   [[buffer(0)]],

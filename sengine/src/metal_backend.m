@@ -769,7 +769,7 @@ typedef struct {
     const sg_hparams *h;
     id<MTLComputePipelineState> mv, silu, sigmoid, softmax, router, grms, rms, conv, gdn, gdnp,
         pgate, hcmix, hccomb, l2n, ssmg, mulsig, silumul, rope, attn, pGather, sscal, axpy, axpyg, dot,
-        qgnorm, mvm, gather, accum, vcopy, sw, mvg, axpys, acc8, dotsig, axpgc, ka,
+        qgnorm, mvm, gather, accum, vcopy, sw, mvg, mvr, axpys, acc8, dotsig, axpgc, ka,
         grms_tg, dotsig_tg;
     id<MTLCommandQueue> q_io;   // second queue so staging blits overlap compute
     // Deferred FFN of the previous layer, drained inside the next mixer once
@@ -997,6 +997,39 @@ static uint32_t ml_mv_split_g(uint32_t type, uint32_t n_in, uint32_t n_out) {
     return G < 1 ? 1 : G;
 }
 
+// Multi-row matvec: 8 warps per threadgroup, each warp 8 rows against one
+// register-held x. K-quant types with QK_K blocks only (the kernel's loop).
+#define ML_MV_ROWS_WARPS 8
+static bool ml_mv_rows_use(const ml_mat *w) {
+    if (getenv("SG_MV_ROWS") != NULL && atoi(getenv("SG_MV_ROWS")) == 0) return false;
+    if (w->n_in % 256 != 0 || w->n_out < 256) return false;
+    if (w->type != 13 && w->type != 14 && w->type != 17 && w->type != 22) return false;
+    // Measured on the 35B (two interleaved rounds, SG_PROF_DISPATCH): the
+    // 8-row chain wins where the row is one block (x reuse with a short
+    // chain), where the row is long (the split-warp form reads x per warp),
+    // and where there are thousands of warps to hide the chain (the head).
+    // It loses at nb ~ 8 with only a few hundred warps (2048x8192,
+    // 2048x512: +40 to +56 %), so those stay on the plain form.
+    return w->n_in <= 256 || w->n_in >= 4096 || w->n_out >= 32768;
+}
+
+static void ml_mv_rows(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> ps,
+                       const ml_mat *w, id<MTLBuffer> x, NSUInteger xoff,
+                       id<MTLBuffer> y, NSUInteger yoff) {
+    [enc setComputePipelineState:ps];
+    [enc setBuffer:w->buf offset:w->off atIndex:0];
+    [enc setBuffer:x offset:xoff atIndex:1];
+    [enc setBuffer:y offset:yoff atIndex:2];
+    [enc setBytes:&w->type length:sizeof(w->type) atIndex:3];
+    [enc setBytes:&w->n_in length:sizeof(w->n_in) atIndex:4];
+    [enc setBytes:&w->n_out length:sizeof(w->n_out) atIndex:5];
+    [enc setBytes:&w->row_bytes length:sizeof(w->row_bytes) atIndex:6];
+    // one threadgroup per ML_MV_ROWS_WARPS warps, each warp 8 rows
+    const uint32_t rows_per_tg = ML_MV_ROWS_WARPS * 8;
+    [enc dispatchThreadgroups:MTLSizeMake((w->n_out + rows_per_tg - 1) / rows_per_tg, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(32 * ML_MV_ROWS_WARPS, 1, 1)];
+}
+
 static void ml_mv_fast(ml_ctx *C, id<MTLComputeCommandEncoder> enc,
                        const ml_mat *w, id<MTLBuffer> x, NSUInteger xoff,
                        id<MTLBuffer> y, NSUInteger yoff) {
@@ -1006,11 +1039,17 @@ static void ml_mv_fast(ml_ctx *C, id<MTLComputeCommandEncoder> enc,
         abort();
     }
     const uint32_t G = ml_mv_split_g(w->type, w->n_in, w->n_out);
+    const bool rows = ml_mv_rows_use(w);
     if (sg_prof_on()) {
         char tag[64];
-        snprintf(tag, sizeof(tag), "mv%s %s %ux%u", G <= 1 ? "" : "_sw",
-                 sg_ggml_type_name(w->type), w->n_in, w->n_out);
+        snprintf(tag, sizeof(tag), "mv%s%s %s %ux%u", rows ? "_rows" : "",
+                 G <= 1 || rows ? "" : "_sw", sg_ggml_type_name(w->type),
+                 w->n_in, w->n_out);
         sg_prof_tag(tag);
+    }
+    if (rows) {
+        ml_mv_rows(enc, C->mvr, w, x, xoff, y, yoff);
+        return;
     }
     if (G <= 1) {
         ml_mv(enc, C->mv, w, x, xoff, y, yoff);
@@ -1227,6 +1266,7 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
     C->vcopy  = ml_pipe(dev, lib, @"vcopy", &err);
     C->sw     = ml_pipe(dev, lib, @"matvec_sw", &err);
     C->mvg    = ml_pipe(dev, lib, @"matvec_group", &err);
+    C->mvr    = ml_pipe(dev, lib, @"matvec_rows", &err);
     C->axpys  = ml_pipe(dev, lib, @"axpy_set", &err);
     C->acc8   = ml_pipe(dev, lib, @"moe_accum8", &err);
     C->dotsig = ml_pipe(dev, lib, @"dot_sigmoid", &err);
@@ -1242,7 +1282,7 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
         C->mulsig == nil || C->silumul == nil || C->rope == nil || C->attn == nil || C->sscal == nil ||
         C->axpy == nil || C->axpyg == nil || C->dot == nil || C->qgnorm == nil ||
         C->mvm == nil || C->gather == nil || C->accum == nil || C->vcopy == nil ||
-        C->sw == nil || C->mvg == nil || C->axpys == nil || C->acc8 == nil ||
+        C->sw == nil || C->mvg == nil || C->mvr == nil || C->axpys == nil || C->acc8 == nil ||
         C->dotsig == nil || C->axpgc == nil || C->ka == nil) {
         printf("pipeline failed: %s\n", [[err description] UTF8String]);
         return false;
