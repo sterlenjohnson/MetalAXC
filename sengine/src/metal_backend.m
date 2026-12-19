@@ -820,6 +820,7 @@ typedef struct {
     bool cap_noreset;   // the second token of a pair keeps allocating capture space
     bool io_defer;              // hold the I/O-queue copies until the MTP draft is committed
     id<MTLCommandBuffer> io_cb; // ... held here
+    bool pair_routes;           // route_i2 holds the last pass's second token
     // SG_CPU_PAR=1: the CPU computes up to cpu_max cold experts per layer in
     // parallel with the GPU (cap = 1 marks them); handshake by shared event
     bool cpu_par;
@@ -2205,6 +2206,8 @@ static void rope_host_one(float *x, uint32_t n_rot, uint32_t pos, float freq_bas
 // Full-attention token mixer (mirrors sg_attn_layer): projections and norms on
 // the GPU, QSA selection on the host, attention back on the GPU.
 // Attention, first GPU half: HC mix, q/k/v (+ indexer q/k) projections, norms, rope.
+static void ml_attn_post(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, ml_act *A,
+                         uint32_t pos);
 static void ml_attn_enc_a(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, ml_act *A,
                           uint32_t pos) {
     const sg_hparams *h = C->h;
@@ -2219,6 +2222,20 @@ static void ml_attn_enc_a(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer 
     ml_mv_fast(C, enc, &L->wq, A->mixed, 0, A->qfull, 0);
     ml_mv_fast(C, enc, &L->wk, A->mixed, 0, A->kn, 0);
     ml_mv_fast(C, enc, &L->wv, A->mixed, 0, A->vnew, 0);
+    if (ratio > 0) {
+        ml_mv_fast(C, enc, &L->wiq, A->mixed, 0, A->idx_q, 0);
+        ml_mv_fast(C, enc, &L->wik, A->mixed, 0, A->idx_raw, 0);
+    }
+    ml_attn_post(enc, C, L, A, pos);
+}
+// After the attention projections: q/gate split and norms, rope, the
+// indexer query's norm and rope.
+static void ml_attn_post(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, ml_act *A,
+                         uint32_t pos) {
+    const sg_hparams *h = C->h;
+    const uint32_t hd = h->n_embd_head_k, nh = h->n_head, nkv = h->n_head_kv;
+    const uint32_t idx_dim = h->indexer_head_size;
+    const uint32_t ratio = h->compress_ratio[L->il];
     // q | gate split with the q norm, then k norm
     {
         [enc setComputePipelineState:C->qgnorm];
@@ -2245,8 +2262,6 @@ static void ml_attn_enc_a(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer 
         [enc dispatchThreadgroups:MTLSizeMake(nkv, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     }
     if (ratio > 0) {
-        ml_mv_fast(C, enc, &L->wiq, A->mixed, 0, A->idx_q, 0);
-        ml_mv_fast(C, enc, &L->wik, A->mixed, 0, A->idx_raw, 0);
         ml_rmsrows(enc, C->rms, A->idx_q, L->iq_norm, A->idx_q, idx_dim, h->indexer_n_head, h->eps);
         const uint32_t nrot = h->n_rot;
         const float fb = h->rope_freq_base;
@@ -2262,8 +2277,20 @@ static void ml_attn_enc_a(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer 
 
 // Attention, second GPU half: attention over sel_idx[0..n_sel), gate, output
 // projection, HC combine and (optionally) the FFN prelude.
+static void ml_attn_core(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, ml_act *A,
+                         uint32_t n_sel);
 static void ml_attn_enc_b(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, ml_act *A,
                           uint32_t n_sel, bool ffn_pre) {
+    const sg_hparams *h = C->h;
+    const uint32_t n = h->n_embd, hc = h->n_hc;
+    ml_attn_core(enc, C, L, A, n_sel);
+    ml_mv_fast(C, enc, &L->wo, A->aout, 0, A->out, 0);
+    ml_hccomb(enc, C->hccomb, A->res, A->out, A->inject, n, hc);
+    if (ffn_pre) ml_ffn_pre(enc, C, L, A);
+}
+// Attention over sel_idx[0..n_sel) and the output gate, into aout.
+static void ml_attn_core(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, ml_act *A,
+                         uint32_t n_sel) {
     const sg_hparams *h = C->h;
     const uint32_t n = h->n_embd, hc = h->n_hc;
     const uint32_t hd = h->n_embd_head_k, nh = h->n_head, nkv = h->n_head_kv;
@@ -2295,9 +2322,6 @@ static void ml_attn_enc_b(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer 
         [enc setBytes:&n_q length:sizeof(n_q) atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake((n_q + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
-    ml_mv_fast(C, enc, &L->wo, A->aout, 0, A->out, 0);
-    ml_hccomb(enc, C->hccomb, A->res, A->out, A->inject, n, hc);
-    if (ffn_pre) ml_ffn_pre(enc, C, L, A);
 }
 
 // Host side of the QSA indexer for one position: records the raw indexer key
@@ -4295,6 +4319,42 @@ static void ml_vcopy_enc(id<MTLComputeCommandEncoder> enc, ml_ctx *C, id<MTLBuff
     [enc dispatchThreadgroups:MTLSizeMake((n_words + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
+// One attention layer for both tokens (the onecb select-all case): the
+// projections in pairs, both K/V rows appended, then each token's attention
+// over the rows up to its own position.
+static void ml_attn_pair(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, ml_act *A, ml_act *A2,
+                         uint32_t pos, id<MTLBuffer> idx1, id<MTLBuffer> idx2) {
+    const sg_hparams *h = C->h;
+    const uint32_t n = h->n_embd, hc = h->n_hc;
+    const uint32_t kv_dim = h->n_head_kv * h->n_embd_head_k, idx_dim = h->indexer_head_size;
+    const bool ratio = h->compress_ratio[L->il] > 0;
+    ml_hc_mix2(enc, C, L->hc_attn_norm, &L->hc_attn_up, &L->hc_attn_di, NULL, A, A2);
+    ml_mv2(C, enc, &L->wq, A->mixed, A->qfull, A2->mixed, A2->qfull);
+    ml_mv2(C, enc, &L->wk, A->mixed, A->kn, A2->mixed, A2->kn);
+    ml_mv2(C, enc, &L->wv, A->mixed, A->vnew, A2->mixed, A2->vnew);
+    if (ratio) {
+        ml_mv2(C, enc, &L->wiq, A->mixed, A->idx_q, A2->mixed, A2->idx_q);
+        ml_mv2(C, enc, &L->wik, A->mixed, A->idx_raw, A2->mixed, A2->idx_raw);
+    }
+    ml_attn_post(enc, C, L, A, pos);
+    ml_attn_post(enc, C, L, A2, pos + 1);
+    for (uint32_t t = 0; t < 2; t++) {
+        ml_act *X = t ? A2 : A;
+        ml_vcopy_enc(enc, C, X->kn, 0, X->kv, (NSUInteger)(pos + t) * kv_dim * sizeof(float), kv_dim);
+        ml_vcopy_enc(enc, C, X->vnew, 0, X->vv, (NSUInteger)(pos + t) * kv_dim * sizeof(float), kv_dim);
+        if (ratio) ml_vcopy_enc(enc, C, X->idx_raw, 0, t ? idx2 : idx1,
+                                (NSUInteger)L->il * idx_dim * sizeof(float), idx_dim);
+    }
+    uint32_t *sel_idx = (uint32_t *)[A->sel_idx contents];
+    for (uint32_t j = 0; j <= pos + 1; j++) sel_idx[j] = j;
+    ml_attn_core(enc, C, L, A, pos + 1);
+    ml_attn_core(enc, C, L, A2, pos + 2);
+    ml_mv2(C, enc, &L->wo, A->aout, A->out, A2->aout, A2->out);
+    ml_hccomb(enc, C->hccomb, A->res, A->out, A->inject, n, hc);
+    ml_hccomb(enc, C->hccomb, A2->res, A2->out, A2->inject, n, hc);
+    ml_ffn_pre2(enc, C, L, A, A2);
+}
+
 // One SSM layer for both tokens: projections in pairs, the state steps in
 // order with the state after the first token copied to the backups between
 // them. Not for the PLE layer.
@@ -4479,6 +4539,10 @@ static bool ml_promo_plan(ml_ctx *C, ml_store *S) {
     const sg_hparams *h = C->h;
     const uint32_t k = h->n_expert_used;
     const uint32_t *ri = (const uint32_t *)[C->route_i contents];
+    // a speculative pair also promotes the second token's misses (SG_PROMO_T2=0: not)
+    static int t2_on = -1;
+    if (t2_on < 0) t2_on = getenv("SG_PROMO_T2") == NULL || atoi(getenv("SG_PROMO_T2")) != 0;
+    const uint32_t *ri2 = C->pair_routes && t2_on ? (const uint32_t *)[C->route_i2 contents] : NULL;
     ml_copy_ent *E = (ml_copy_ent *)[C->promo_ents contents];
     uint32_t n[3] = { 0, 0, 0 };
     uint64_t toff = 0;
@@ -4519,8 +4583,9 @@ static bool ml_promo_plan(ml_ctx *C, ml_store *S) {
     uint32_t n_ov = 0, n_new3 = 0;
     for (uint32_t il = 0; il < h->n_layer; il++) {
         const uint32_t c = S->cls_of_layer[il];
-        for (uint32_t j = 0; j < k; j++) {
-            const ml_loc *l = &S->loc[(size_t)il * 256 + ri[(size_t)il * k + j]];
+        for (uint32_t j = 0; j < (ri2 != NULL ? 2 * k : k); j++) {
+            const uint32_t e = j < k ? ri[(size_t)il * k + j] : ri2[(size_t)il * k + j - k];
+            const ml_loc *l = &S->loc[(size_t)il * 256 + e];
             if (l->tier == 1 && !S->slots[c][l->slot].pinned && n_pin < 3 * ML_PROMO_MAX) {
                 S->slots[c][l->slot].pinned = true;
                 pinned[n_pin][0] = c;
@@ -4552,6 +4617,26 @@ static bool ml_promo_plan(ml_ctx *C, ml_store *S) {
                 toff += rec;
                 fill[n_list] = true;
             }
+            list[n_list++] = e;
+        }
+        // the second token's misses, uncaptured: host->temp fills, in the
+        // list's free entries
+        for (uint32_t j = 0; ri2 != NULL && j < k && n_list < 8; j++) {
+            const uint32_t e = ri2[(size_t)il * k + j];
+            if (S->loc[(size_t)il * 256 + e].tier == 1) continue;
+            bool dup = false;
+            for (uint32_t q = 0; q < k; q++) if (ri[(size_t)il * k + q] == e) dup = true;
+            for (uint32_t q = 0; q < n_list; q++) if (list[q] == e) dup = true;
+            if (dup || toff + rec > C->promo_temp_bytes || n[0] >= ML_PROMO_MAX) continue;
+            if (!C->capture) {   // the uncaptured path plans its own temp
+                list[n_list] = e;
+                fill[n_list] = false;
+                capv[n_list++] = 0;
+                continue;
+            }
+            capv[n_list] = ml_tbase(C) + toff;
+            toff += rec;
+            fill[n_list] = true;
             list[n_list++] = e;
         }
         ml_cache_plan P;
@@ -4868,6 +4953,7 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
     }
     A->topk_i = C->route_i;
     A->topk_p = C->route_p;
+    C->pair_routes = tk2 != NULL;
     bool ok = true;
     for (uint32_t il = 0; il < h->n_layer && ok; il++) {
         ml_layer *L = &LS[il];
@@ -4886,8 +4972,15 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
             A2->topk_i = C->route_i2;
             A2->topk_p = C->route_p2;
             A2->topk_off = A->topk_off;
+            if (!h->is_recr[il] && ST[il].kv_dev != nil) {
+                A2->kv = ST[il].kv_dev;
+                A2->vv = ST[il].vv_dev;
+            }
             if (L->is_recr && !ple_layer && getenv("SG_PAIR_SEQ") == NULL) {
                 ml_ssm_pair(enc, C, L, &ST[il], A, A2);
+                ml_ffn_encode_x2(C, enc, L, A, A2);
+            } else if (!L->is_recr && getenv("SG_PAIR_SEQ") == NULL) {
+                ml_attn_pair(enc, C, L, A, A2, pos, idx_last, tk2->idx_last);
                 ml_ffn_encode_x2(C, enc, L, A, A2);
             } else {
             if (L->is_recr) ok = ml_mix_ssm_encode(enc, C, L, A, token, prev_tok, true);

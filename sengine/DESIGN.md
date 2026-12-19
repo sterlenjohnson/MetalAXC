@@ -490,6 +490,30 @@ pair) are masked out of its attention (`kv_valid`).
     mixers one token after the other. Promote the second token's misses, which
     planning ignores. Keep the hot MTP experts in VRAM, which takes arena
     slots away from the trunk.
+- **Attention pairs and second-token promotions:** the 10 attention layers now
+  run as pairs as well (`ml_attn_pair`):
+  - the q/k/v, indexer and output projections in pairs
+  - both K/V rows appended before either token's attention core
+  - the FFN mixer in pairs
+
+  The planner also promotes the second token's misses: they are uncaptured,
+  so they become host->temp fills in the list's free entries. Still exact
+  (md5 e708485b), 0 bad records. Interleaved runs, plain vs spec:
+
+  | Pair | Plain | Spec | Spec with SG_PROMO_T2=0 |
+  |---|---|---|---|
+  | First | 2.87 s (GPU 2.55) | 3.02 s (GPU 2.39) | 3.02 s (GPU 2.40) |
+  | Second | 2.73 s (GPU 2.43) | 2.88 s (GPU 2.23) | |
+
+  The passes now take about 8% less GPU time than plain decode in total.
+  The draft step (33 x ~10 ms) eats that, and more: spec stays about 0.15 s
+  behind. Second-token promotions change nothing measurable. A pass is about
+  70 ms against 41 for a token (1.7x): experts at about 2x, the rest at
+  about 1.5x. For spec to win, the draft has to drop to a few ms. Two ways:
+  - keep the hot MTP experts in VRAM; at 6.5 GB/s, 13.5 MB of host reads is
+    2+ ms
+  - restrict the draft's lm_head to frequent tokens; a draft only has to be
+    likely, not exact
 - **Check correction:** the md5 used for free-run token checks earlier in this
   session hashed the line "gen: N positions" and not the tokens.
   `SG_TOKENS_OUT=file` replaces it. Teacher-forced checks (logits cos and
