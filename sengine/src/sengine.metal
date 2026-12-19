@@ -1377,6 +1377,152 @@ kernel void matvec_group_xr(device const ulong   *xtab [[buffer(0)]],
     }
 }
 
+// Decode-once forms of the IQ dot8 decoders: the 8 weights of lane chunk i,
+// scaled, for kernels that apply them to more than one x.
+static inline void iq2_xs_deq8(device const uchar *p, uint i, thread float4 &w0, thread float4 &w1) {
+    device const ushort *qs = (device const ushort *)(p + 2);
+    device const uchar *scales = p + 2 + QK_K / 8 * 2;
+    const uint ib32 = i >> 5, l = (i & 31) >> 3;
+    const float db = half_at(p) *
+        (0.5f + float((l < 2) ? (scales[ib32] & 0xf) : (scales[ib32] >> 4))) * 0.25f;
+    const uint q = qs[4 * ib32 + l];
+    const ulong grid = iq2xs_grid[q & 511];
+    const uint s7 = q >> 9;
+    const uint s = s7 | ((popcount(s7) & 1u) << 7);
+    w0 = db * (u8x4(uint(grid))       * sgn4(s, uint4(1, 2, 4, 8)));
+    w1 = db * (u8x4(uint(grid >> 32)) * sgn4(s, uint4(16, 32, 64, 128)));
+}
+static inline void iq2_s_deq8(device const uchar *p, uint i, thread float4 &w0, thread float4 &w1) {
+    device const uchar *qs = p + 2;
+    device const uchar *qh = p + 2 + QK_K / 4;
+    device const uchar *signs = qs + QK_K / 8;
+    device const uchar *scales = p + 2 + QK_K / 4 + QK_K / 32;
+    const uint ib32 = i >> 5, l = (i & 31) >> 3;
+    const float db = half_at(p) *
+        (0.5f + float((l < 2) ? (scales[ib32] & 0xf) : (scales[ib32] >> 4))) * 0.25f;
+    const uint gi = uint(qs[ib32 * 4 + l]) | ((uint(qh[ib32]) << (8 - 2 * l)) & 0x300);
+    const ulong grid = iq2s_grid[gi];
+    const uint s = signs[ib32 * 4 + l];
+    w0 = db * (u8x4(uint(grid))       * sgn4(s, uint4(1, 2, 4, 8)));
+    w1 = db * (u8x4(uint(grid >> 32)) * sgn4(s, uint4(16, 32, 64, 128)));
+}
+static inline void iq3_xxs_deq8(device const uchar *p, uint i, thread float4 &w0, thread float4 &w1) {
+    device const uchar *qs = p + 2;
+    device const uchar *ss = qs + QK_K / 4;
+    const uint ib32 = i >> 5, l = (i & 31) >> 3;
+    const uint aux32 = u32_at(ss + 4 * ib32);
+    const float db = half_at(p) * (0.5f + float(aux32 >> 28)) * 0.5f;
+    const uint s7 = (aux32 >> (7 * l)) & 127u;
+    const uint s = s7 | ((popcount(s7) & 1u) << 7);
+    const uint g1 = iq3xxs_grid[qs[ib32 * 8 + 2 * l + 0]];
+    const uint g2 = iq3xxs_grid[qs[ib32 * 8 + 2 * l + 1]];
+    w0 = db * (u8x4(g1) * sgn4(s, uint4(1, 2, 4, 8)));
+    w1 = db * (u8x4(g2) * sgn4(s, uint4(16, 32, 64, 128)));
+}
+#define MVR_LOOP2D(DEQ, BB)                                                      \
+    for (uint b = 0; b < nb; b++) {                                              \
+        device const float4 *x4 = (device const float4 *)(xg + b * QK_K + lane * 8); \
+        const float4 x0 = x4[0], x1 = x4[1];                                     \
+        float4 z0 = 0.0f, z1 = 0.0f;                                             \
+        if (both) {                                                              \
+            device const float4 *z4 = (device const float4 *)(xg2 + b * QK_K + lane * 8); \
+            z0 = z4[0]; z1 = z4[1];                                              \
+        }                                                                        \
+        for (uint r = 0; r < MVR; r++) {                                         \
+            float4 w0, w1;                                                       \
+            DEQ(base + (ulong)r * a.row_bytes + (ulong)b * BB, lane * 8, w0, w1); \
+            acc[r] += dot(w0, x0) + dot(w1, x1);                                 \
+            acc2[r] += dot(w0, z0) + dot(w1, z1);                                \
+        }                                                                        \
+    }
+
+// Two tokens' routed experts in one dispatch (speculative verify). Entries
+// g < k are the first token's experts, k <= g < 2k the second's. An expert
+// routed for both is read once: the first token's threadgroup also computes
+// the second token's dot (the weights are in cache) and the second token's
+// entry returns. Only the first token's cold experts are captured.
+#define MVR_LOOP2(DOT, BB)                                                       \
+    for (uint b = 0; b < nb; b++) {                                              \
+        device const float4 *x4 = (device const float4 *)(xg + b * QK_K + lane * 8); \
+        const float4 x0 = x4[0], x1 = x4[1];                                     \
+        for (uint r = 0; r < MVR; r++)                                           \
+            acc[r] += DOT(base + (ulong)r * a.row_bytes + (ulong)b * BB, lane * 8, x0, x1); \
+        if (both) {                                                              \
+            device const float4 *z4 = (device const float4 *)(xg2 + b * QK_K + lane * 8); \
+            const float4 z0 = z4[0], z1 = z4[1];                                 \
+            for (uint r = 0; r < MVR; r++)                                       \
+                acc2[r] += DOT(base + (ulong)r * a.row_bytes + (ulong)b * BB, lane * 8, z0, z1); \
+        }                                                                        \
+    }
+
+kernel void matvec_group_xr2(device const ulong   *xtab  [[buffer(0)]],
+                             device const float   *x     [[buffer(1)]],
+                             device float         *y     [[buffer(2)]],
+                             constant mv_xargs    &a     [[buffer(3)]],
+                             device const uint    *topk  [[buffer(4)]],
+                             device const ulong   *cap   [[buffer(5)]],
+                             device uchar         *tmp   [[buffer(6)]],
+                             device const float   *x2    [[buffer(7)]],
+                             device float         *y2    [[buffer(8)]],
+                             device const uint    *topk2 [[buffer(9)]],
+                             constant uint        &k     [[buffer(10)]],
+                             uint tg   [[threadgroup_position_in_grid]],
+                             uint lane [[thread_position_in_threadgroup]]) {
+    const uint rows_g = a.n_out / MVR;
+    const uint gg = tg / rows_g, r0 = (tg % rows_g) * MVR;
+    const bool second = gg >= k;
+    const uint g = second ? gg - k : gg;
+    const uint e = second ? topk2[g] : topk[g];
+    int j2 = -1;   // the second token's slot of this expert, if it has one
+    for (uint j = 0; j < k; j++) {
+        if (second) { if (topk[j] == e) return; }      // done by the first token's group
+        else if (topk2[j] == e) j2 = (int)j;
+    }
+    const ulong off = a.proj_off + (ulong)r0 * a.row_bytes;
+    device const uchar *base = (device const uchar *)(xtab[e] + off);
+    if (!second) {
+        const ulong ca = cap[g];
+        if (ca != 0) {
+            const uint nbytes = MVR * (uint)a.row_bytes;
+            device uchar *dst = tmp + (ca - (ulong)tmp) + off;
+            if ((nbytes & 15u) == 0 && (off & 15u) == 0) {
+                device const uint4 *s4 = (device const uint4 *)base;
+                device uint4 *d4 = (device uint4 *)dst;
+                for (uint i = lane; i < nbytes / 16; i += 32) d4[i] = s4[i];
+            } else {
+                for (uint i = lane; i < nbytes; i += 32) dst[i] = base[i];
+            }
+        }
+    }
+    // the token whose x feeds acc: the first, or the second for its own experts
+    device const float *xg = second ? x2 + (ulong)g * a.x_stride : x + (ulong)g * a.x_stride;
+    const bool both = j2 >= 0;
+    device const float *xg2 = x2 + (ulong)(both ? j2 : 0) * a.x_stride;
+    float acc[MVR], acc2[MVR];
+    for (uint r = 0; r < MVR; r++) { acc[r] = 0.0f; acc2[r] = 0.0f; }
+    const uint nb = a.n_in / QK_K;
+    if (a.n_in % QK_K == 0 && a.type == 17)      { MVR_LOOP2D(iq2_xs_deq8, 74) }
+    else if (a.n_in % QK_K == 0 && a.type == 22) { MVR_LOOP2D(iq2_s_deq8, 82) }
+    else if (a.n_in % QK_K == 0 && a.type == 18) { MVR_LOOP2D(iq3_xxs_deq8, 98) }
+    else if (a.n_in % QK_K == 0 && a.type == 13) { MVR_LOOP2(q5_K_dot8, 176) }
+    else if (a.n_in % QK_K == 0 && a.type == 14) { MVR_LOOP2(q6_K_dot8, 210) }
+    else {
+        for (uint r = 0; r < MVR; r++) {
+            acc[r] = mv_acc(a.type, base + (ulong)r * a.row_bytes, xg, a.n_in, lane, 0, 1);
+            if (both) acc2[r] = mv_acc(a.type, base + (ulong)r * a.row_bytes, xg2, a.n_in, lane, 0, 1);
+        }
+    }
+    device float *yo = second ? y2 : y;
+    for (uint r = 0; r < MVR; r++) {
+        const float s = simd_sum(acc[r]);
+        if (lane == 0) yo[(ulong)g * a.n_out + r0 + r] = s;
+        if (both) {
+            const float s2 = simd_sum(acc2[r]);
+            if (lane == 0) y2[(ulong)j2 * a.n_out + r0 + r] = s2;
+        }
+    }
+}
+
 // Dense matvec with MVR_N rows per simdgroup (function constant 1): x is read
 // once per block per lane and applied to MVR_N rows. n_out % MVR_N == 0.
 constant uint mvr_n [[function_constant(1)]];

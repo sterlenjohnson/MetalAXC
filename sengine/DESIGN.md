@@ -404,6 +404,57 @@ helper runs through a local model stalled without output).
 The llamahub box on this network serves "Qwen4 35B A3B Strata" variants,
 a working Strata reference for this model on CUDA hardware.
 
+## 10c. MTP speculative decoding (SG_MTP=1, SG_SPEC=1), measured 2026-12-19
+
+The nextn block (blk.40) drafts the token after next, as llama.cpp's qwen4exp
+graph_mtp does:
+1. `eh_proj` takes `[rmsnorm(emb(t))*enorm ; rmsnorm(h_s)*hnorm_s]` for each of
+   the 4 hyper-connection streams. h is the trunk's hc-wide residual before
+   the output mixer.
+2. One attention and MoE layer runs with its own KV.
+3. `nextn.hc_head_*` then the shared `output.weight` produce the draft.
+
+Its experts are class 2, which has only its bounce slots, so every MTP expert
+runs from host memory: a class with only bounce slots never caches. KV rows
+the block has not written (the prompt, and positions skipped by an accepted
+pair) are masked out of its attention (`kv_valid`).
+
+- **Acceptance** (60-token free run, prompt not run through the block): 52 of
+  59 drafts (88%). In the speculative loop, 28 of 32 (87.5%), 1.84 tokens per
+  pass.
+- **Exactness:** the speculative loop writes the same 60 tokens as plain onecb
+  decode (`SG_TOKENS_OUT`, md5 e708485b).
+- **Rollback:** before the second token, every recurrent layer's conv, SSM and
+  PLE state is copied to backups. A rejected draft swaps the backups back in
+  and restores the PLE token history.
+- **Speed: slower so far.** Plain onecb decodes in 2.73 s. The speculative loop
+  takes 3.51 s with the second token as a full repeat of every kernel, and
+  3.33 s with one expert dispatch for both tokens (`matvec_group_xr2`, which
+  reads an expert routed for both tokens once). Per pass the GPU spends 85 ms,
+  against 41 ms for one token (2.1x). The host-path draft step adds about
+  13 ms.
+- **Why the experts don't share:** `matvec_group_xr2` costs 352 us a call,
+  against 158 for the one-token kernel. Decoding each 8-weight chunk once for
+  both tokens changed nothing, so these kernels are bound by the number of
+  distinct experts read, not by decode math. Consecutive tokens share few
+  experts.
+- **Dispatch overhead is small:** a dependent dispatch costs about 2 us
+  (SG_GPU_PROBE2: 1.9 us at 1 threadgroup, 8.3 us at 1024). The decode is
+  bound by work inside kernels. Note that the per-dispatch profiler samples
+  about 1 dispatch in 6, so its us/pos column is about a sixth of the real
+  time.
+- **What could still pay:** the non-expert half of a pass (dense projections,
+  mixers, head) also costs 2.1x, and there both tokens read the same weights.
+  2-column dense matvecs need each mixer split into batched input
+  projections, a sequential per-token state update, and batched output
+  projections. With the draft step moved into the command buffer, the
+  estimate is about 36 ms per token against 46 ms now. Experts stay at about
+  2x a pass.
+- **Check correction:** the md5 used for free-run token checks earlier in this
+  session hashed the line "gen: N positions" and not the tokens.
+  `SG_TOKENS_OUT=file` replaces it. Teacher-forced checks (logits cos and
+  argmax against lgOld.f32) were not affected.
+
 ## 11. Milestones
 
 | # | Deliverable | Acceptance |
