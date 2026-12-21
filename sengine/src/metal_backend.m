@@ -93,6 +93,12 @@ static id<MTLComputePipelineState> pipeline(id<MTLDevice> dev, id<MTLLibrary> li
     [cv setConstantValue:&q5a type:MTLDataTypeBool atIndex:2];
     bool skipc = getenv("SG_SKIP_COLD") != NULL;
     [cv setConstantValue:&skipc type:MTLDataTypeBool atIndex:3];
+    // SG_XR_STAGE=0: cold expert rows are read in the computing loop (one
+    // dependent PCIe round trip per block) instead of staged in one burst
+    bool stage = getenv("SG_XR_STAGE") == NULL || atoi(getenv("SG_XR_STAGE")) != 0;
+    [cv setConstantValue:&stage type:MTLDataTypeBool atIndex:4];
+    uint32_t mmexp = getenv("SG_MM_EXP") ? (uint32_t)atoi(getenv("SG_MM_EXP")) : 0;   // timing experiments
+    [cv setConstantValue:&mmexp type:MTLDataTypeUInt atIndex:5];
     id<MTLFunction> f = [lib newFunctionWithName:fn constantValues:cv error:err];
     id<MTLComputePipelineState> ps = f ? [dev newComputePipelineStateWithFunction:f error:err] : nil;
     sg_prof_name(ps, fn.UTF8String);
@@ -745,7 +751,7 @@ static void ref_router(const float *logits, uint32_t ne, uint32_t k, uint32_t *i
 // position. Weights are copied into shared buffers once per layer; conv/SSM/
 // PLE state persists across positions exactly like the C forward.
 
-#define ML_CTX 80   // positions per layer test run (M7 generates 64)
+#define ML_CTX 640  // positions per layer test run (512-token prompts for prefill tests)
 
 // The expert store lives further down (M6); the layer harness only needs the
 // forward map entry points.
@@ -792,7 +798,7 @@ typedef struct {
     id<MTLComputePipelineState> mv, silu, sigmoid, softmax, router, grms, rms, conv, gdn, gdnp,
         pgate, hcmix, hccomb, l2n, ssmg, mulsig, silumul, rope, attn, pGather, sscal, axpy, axpyg, dot,
         qgnorm, mvm, gather, accum, vcopy, sw, mvg, axpys, acc8, dotsig, axpgc, ka,
-        grms_tg, dotsig_tg, mvgx, acc8x, cpl, mvgxr, mvr4, capa, capm, mvgxr2,
+        grms_tg, dotsig_tg, mvgx, acc8x, cpl, mvgxr, mvr4, capa, capm, mvgxr2, mvgxf, mvgxfl, mmq, gdnseq, convseq, mmqg, t_grms, t_ssil, t_hcmix, t_ssmg, t_l2n, t_mulsig, t_hccomb, t_topk, t_ffncomb, t_qgn, t_rope, t_attn, t_pgate, mmqg32, mmq84, mmq88, mmqgb, t_grms4,
         mv2, sw2, mvr42;
     // SG_ONECB: one command buffer per decode token. route_i/route_p hold every
     // layer's top-k (n_layer x k, Shared so the host reads them after the
@@ -800,6 +806,11 @@ typedef struct {
     bool onecb;
     id<MTLBuffer> route_i, route_p, xtab;
     id<MTLBuffer> route_i2, route_p2;   // SG_SPEC: the second token's routes
+    // SG_PRED_STAT=1: layer l+1's router on layer l's FFN input, scored
+    // against the real routes (how well a next-layer prefetch could do)
+    id<MTLBuffer> pred_i, pred_p, pred_lg;
+    uint64_t pred_n, pred_hit, pred_cold, pred_cold_hit;
+    int pred_stat;
     // host chunks holding each expert class's records. One submission can make
     // only ~5 GiB of wired host memory resident (6 GiB fails kIOReturnNoMemory),
     // less than the 6.3 GiB pool, so the token is split at class boundaries and
@@ -856,7 +867,7 @@ typedef struct {
     struct ml_ffn_pend *pend;
     bool pend_live, pend_ok;
     // M7/M8 profiling: seconds spent in the token mixer and in the FFN/MoE
-    double prof_mix, prof_ffn, prof_prefill;
+    double prof_mix, prof_ffn, prof_prefill, prof_tile_ssm, prof_tile_attn, prof_tile_attn_t, prof_tile_ple_gather, prof_tile_stage_wait;
     double prof_plan, prof_enc, prof_wait, prof_commit;   // decode ffn breakdown
     double prof_gpu_ffn, prof_gpu_mix, prof_gpu_head;     // GPU busy time inside those waits
     double prof_gpu_mix_recr, prof_gpu_mix_attn;          // mixer GPU time by layer kind
@@ -1023,6 +1034,25 @@ static id<MTLBuffer> ml_upload(id<MTLDevice> dev, const float *data, size_t n_fl
     return b;
 }
 
+// Copies a small Shared vector into VRAM. Shared memory is host RAM on this
+// GPU: a prefill tile reads a norm weight once per token row, so a Shared
+// weight crosses PCIe T times. SG_VEC_SHARED=1 keeps the Shared copies. Not
+// for vectors the host reads (indexer k_norm).
+static id<MTLBuffer> ml_vec_private(ml_ctx *C, id<MTLBuffer> b) {
+    if (b == nil || getenv("SG_VEC_SHARED") != NULL) return b;
+    id<MTLBuffer> p = [C->dev newBufferWithLength:b.length options:MTLResourceStorageModePrivate];
+    if (p == nil) return b;
+    id<MTLCommandBuffer> cb = [C->queue commandBuffer];
+    id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+    [be copyFromBuffer:b sourceOffset:0 toBuffer:p destinationOffset:0 size:b.length];
+    [be endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status == MTLCommandBufferStatusError) return b;
+    ml_hold(p);
+    return p;
+}
+
 static id<MTLBuffer> ml_load_vec(id<MTLDevice> dev, sg_model *m, const char *name) {
     const sg_gguf_tensor_info *t = sg_model_find(m, name);
     if (t == NULL || t->n_dims < 1) {
@@ -1055,6 +1085,65 @@ static void ml_mv(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> 
     [enc setBytes:&w->n_out length:sizeof(w->n_out) atIndex:5];
     [enc setBytes:&w->row_bytes length:sizeof(w->row_bytes) atIndex:6];
     [enc dispatchThreadgroups:MTLSizeMake(w->n_out, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+}
+
+static id<MTLComputePipelineState> g_mmq84, g_mmq88;   // ml_mm reads the tile shape from these
+static id<MTLComputePipelineState> g_mmq, g_mmqsk, g_mmsum;   // split-K for short products
+static id<MTLBuffer> g_mm_part;   // split-K partial sums
+#define ML_MM_PART_FLOATS (8u * 512u * 1024u)
+
+// Prefill tiles: y[t] = W x[t] for T tokens through mm_q (rows of x and y at
+// x_stride / y_stride floats; tok_idx != nil gathers x rows by index).
+typedef struct {
+    uint32_t type, n_in, n_out, T;
+    uint32_t x_stride, y_stride, gather, pad;
+    uint64_t row_bytes;
+} ml_mm_args;   // mm_args in sengine.metal
+static void ml_mm(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> ps, const ml_mat *w,
+                  id<MTLBuffer> x, NSUInteger xoff, uint32_t x_stride,
+                  id<MTLBuffer> y, NSUInteger yoff, uint32_t y_stride,
+                  uint32_t T, id<MTLBuffer> tok_idx, NSUInteger toff) {
+    const ml_mm_args a = { w->type, w->n_in, w->n_out, T, x_stride, y_stride, tok_idx != nil, 0, w->row_bytes };
+    [enc setComputePipelineState:ps];
+    [enc setBuffer:w->buf offset:w->off atIndex:0];
+    [enc setBuffer:x offset:xoff atIndex:1];
+    [enc setBuffer:y offset:yoff atIndex:2];
+    [enc setBytes:&a length:sizeof(a) atIndex:3];
+    [enc setBuffer:(tok_idx != nil ? tok_idx : x) offset:(tok_idx != nil ? toff : 0) atIndex:4];
+    // Split-K when the 64x64 grid is too small to fill 40 CUs (8192 -> 260:
+    // 30 threadgroups, 477 GFLOP/s). SG_MM_SPLITK=0 turns it off.
+    static int sk_on = -1;
+    if (sk_on < 0) sk_on = getenv("SG_MM_SPLITK") == NULL || atoi(getenv("SG_MM_SPLITK")) != 0;
+    const uint32_t ngrid = ((w->n_out + 63) / 64) * ((T + 63) / 64);
+    if (sk_on && ps == g_mmq && g_mmqsk != nil && g_mm_part != nil && ngrid < 160 && w->n_in >= 2048) {
+        uint32_t ns = (240 + ngrid - 1) / ngrid;
+        if (ns > w->n_in / 512) ns = w->n_in / 512;
+        if (ns > 8) ns = 8;
+        const uint32_t slice = ((w->n_in + ns - 1) / ns + 255) / 256 * 256;
+        ns = (w->n_in + slice - 1) / slice;
+        if (ns >= 2 && (uint64_t)ns * T * w->n_out <= ML_MM_PART_FLOATS) {
+            ml_mm_args b = a;
+            b.pad = slice;
+            [enc setComputePipelineState:g_mmqsk];
+            [enc setBuffer:g_mm_part offset:0 atIndex:2];
+            [enc setBytes:&b length:sizeof(b) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((w->n_out + 63) / 64, (T + 63) / 64, ns)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc setComputePipelineState:g_mmsum];
+            [enc setBuffer:g_mm_part offset:0 atIndex:0];
+            [enc setBuffer:y offset:yoff atIndex:1];
+            [enc setBytes:&w->n_out length:4 atIndex:2];
+            [enc setBytes:&T length:4 atIndex:3];
+            [enc setBytes:&ns length:4 atIndex:4];
+            [enc setBytes:&y_stride length:4 atIndex:5];
+            [enc dispatchThreads:MTLSizeMake(w->n_out, T, 1) threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+            return;
+        }
+    }
+    // tile shape from the pipeline: mm_q 64x64, mm_q84 128x64, mm_q88 128x128
+    const NSUInteger tr = ps == g_mmq84 || ps == g_mmq88 ? 128 : 64, tt = ps == g_mmq88 ? 128 : 64;
+    [enc dispatchThreadgroups:MTLSizeMake((w->n_out + tr - 1) / tr, (T + tt - 1) / tt, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
 // Splits a matvec across G warps per output row when the matrix has too few
@@ -1388,6 +1477,38 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
     C->cpl    = ml_pipe(dev, lib, @"copy_list", &err);
     C->mvgxr  = ml_pipe(dev, lib, @"matvec_group_xr", &err);
     C->mvgxr2 = ml_pipe(dev, lib, @"matvec_group_xr2", &err);
+    C->mvgxf  = ml_pipe(dev, lib, @"matvec_group_xf", &err);
+    C->mvgxfl = ml_pipe(dev, lib, @"matvec_group_xf_lut", &err);
+    C->mmq    = ml_pipe(dev, lib, @"mm_q", &err);
+    C->gdnseq = ml_pipe(dev, lib, @"gdn_seq", &err);
+    C->convseq = ml_pipe(dev, lib, @"conv1d_seq", &err);
+    C->mmqg   = ml_pipe(dev, lib, @"mm_qg", &err);
+    C->t_grms = ml_pipe(dev, lib, @"t_grms", &err);
+    C->t_ssil = ml_pipe(dev, lib, @"t_scale_silu", &err);
+    C->t_hcmix = ml_pipe(dev, lib, @"t_hcmix", &err);
+    C->t_ssmg = ml_pipe(dev, lib, @"t_ssm_gates", &err);
+    C->t_l2n  = ml_pipe(dev, lib, @"t_l2norm", &err);
+    C->t_mulsig = ml_pipe(dev, lib, @"t_mulsig", &err);
+    C->t_hccomb = ml_pipe(dev, lib, @"t_hccomb", &err);
+    C->t_topk = ml_pipe(dev, lib, @"t_router_topk", &err);
+    C->t_ffncomb = ml_pipe(dev, lib, @"t_ffn_comb", &err);
+    C->t_qgn  = ml_pipe(dev, lib, @"t_q_gate_norm", &err);
+    C->t_rope = ml_pipe(dev, lib, @"t_rope_neox", &err);
+    C->t_attn = ml_pipe(dev, lib, @"t_attn_causal", &err);
+    C->t_pgate = ml_pipe(dev, lib, @"t_ple_gate", &err);
+    C->mmqg32 = ml_pipe(dev, lib, @"mm_qg32", &err);
+    C->mmq84 = ml_pipe(dev, lib, @"mm_q84", &err);
+    C->mmqgb = ml_pipe(dev, lib, @"mm_qgb", &err);
+    C->t_grms4 = ml_pipe(dev, lib, @"t_grms4", &err);
+    C->mmq88 = ml_pipe(dev, lib, @"mm_q88", &err);
+    g_mmq84 = C->mmq84;
+    g_mmq = C->mmq;
+    g_mmqsk = ml_pipe(dev, lib, @"mm_qsk", &err);
+    g_mmsum = ml_pipe(dev, lib, @"mm_sum", &err);
+    if (g_mm_part == nil)
+        g_mm_part = [dev newBufferWithLength:(NSUInteger)ML_MM_PART_FLOATS * sizeof(float)
+                                     options:MTLResourceStorageModePrivate];
+    g_mmq88 = C->mmq88;
     C->mvr4   = pipeline_r(dev, lib, @"matvec_r", 4, &err);
     C->mv2    = ml_pipe(dev, lib, @"matvec2", &err);
     C->sw2    = ml_pipe(dev, lib, @"matvec_sw2", &err);
@@ -1420,6 +1541,7 @@ static bool ml_layer_load(ml_ctx *C, ml_layer *L, uint32_t il, ml_store *store) 
         snprintf(nm, sizeof(nm), fmt, il); \
         L->field = ml_load_vec(C->dev, C->m, nm); \
         if (L->field == nil) return false; \
+        if (strcmp(#field, "ik_norm") != 0) L->field = ml_vec_private(C, L->field); \
     } while (0)
 #define ML_M(field, fmt, row0, nrows) do { \
         snprintf(nm, sizeof(nm), fmt, il); \
@@ -3198,6 +3320,24 @@ static void ml_enc_expert(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_batch 
 // per-token FFN prelude; writes the post-FFN residual into B->res[0..T).
 // Hits, miss chunks (staged through the ring with GPU-side fences), the shared
 // expert and the combine all run in one command buffer: one wait per layer.
+// SG_TOPK_DUMP=file: every prefill routing decision as text rows
+// "layer seq e0..e7 p0..p7" (seq counts the layer's tokens in prompt order),
+// to compare the grouped and tile paths.
+static void ml_topk_dump(uint32_t il, const uint32_t *tk, const float *tp, uint32_t T, uint32_t k) {
+    static FILE *f = NULL;
+    static uint32_t seq[64];
+    if (getenv("SG_TOPK_DUMP") == NULL || il >= 64) return;
+    if (f == NULL) f = fopen(getenv("SG_TOPK_DUMP"), "w");
+    if (f == NULL) return;
+    for (uint32_t t = 0; t < T; t++) {
+        fprintf(f, "%u %u", il, seq[il]++);
+        for (uint32_t r = 0; r < k; r++) fprintf(f, " %u", tk[t * k + r]);
+        for (uint32_t r = 0; r < k; r++) fprintf(f, " %.9g", tp[t * k + r]);
+        fputc('\n', f);
+    }
+    fflush(f);
+}
+
 static bool ml_ffn_batch(ml_ctx *C, ml_layer *L, ml_store *S, ml_batch *B, uint32_t T) {
     const sg_hparams *h = C->h;
     const uint32_t n = h->n_embd, hc = h->n_hc, hcd = h->n_embd_out, k = h->n_expert_used;
@@ -3209,6 +3349,7 @@ static bool ml_ffn_batch(ml_ctx *C, ml_layer *L, ml_store *S, ml_batch *B, uint3
     const uint32_t *tk = (const uint32_t *)[B->topk_i contents];
     const float *tp = (const float *)[B->topk_p contents];
     if (!ml_topk_ok(tk, m, ne, L->il)) return false;
+    ml_topk_dump(L->il, tk, tp, T, k);
     for (uint32_t i = 0; i < m; i++) ml_freq_bump(S, L->il, tk[i]);   // prompt routing counts too
     uint32_t counts[256] = {0}, off[257], cur[256];
     for (uint32_t i = 0; i < m; i++) counts[tk[i]]++;
@@ -3987,6 +4128,936 @@ static bool ml_prefill(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST,
     return ok;
 }
 
+// SG_TILE_PROF=1: GPU timestamps at dispatch boundaries inside the tile
+// path (the only per-dispatch counter this AMD GPU exposes to Metal). Each
+// ml_tp(enc, label, flop) closes a segment since the previous mark.
+#define ML_TP_MAX 8192
+#define ML_TP_LAB 64
+static struct {
+    int on;
+    id<MTLCounterSampleBuffer> sb;
+    uint32_t n;
+    int lab[ML_TP_MAX];
+    double flop[ML_TP_MAX];
+    const char *names[ML_TP_LAB];
+    double t[ML_TP_LAB], f[ML_TP_LAB];
+    uint32_t n_lab;
+    double ns_per_tick;
+} TP;
+
+static void ml_tp_init(ml_ctx *C) {
+    TP.on = getenv("SG_TILE_PROF") != NULL;
+    if (!TP.on) return;
+    id<MTLCounterSet> ts = nil;
+    for (id<MTLCounterSet> cs in C->dev.counterSets) if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) ts = cs;
+    MTLCounterSampleBufferDescriptor *d = [MTLCounterSampleBufferDescriptor new];
+    d.counterSet = ts;
+    d.storageMode = MTLStorageModeShared;
+    d.sampleCount = ML_TP_MAX;
+    NSError *err = nil;
+    TP.sb = ts != nil ? [C->dev newCounterSampleBufferWithDescriptor:d error:&err] : nil;
+    if (TP.sb == nil) { printf("tile-prof: no timestamp sample buffer\n"); TP.on = 0; return; }
+    MTLTimestamp c0, g0, c1, g1;
+    [C->dev sampleTimestamps:&c0 gpuTimestamp:&g0];
+    usleep(200000);
+    [C->dev sampleTimestamps:&c1 gpuTimestamp:&g1];
+    TP.ns_per_tick = (double)(c1 - c0) / (double)(g1 - g0);
+}
+
+static void ml_tp(id<MTLComputeCommandEncoder> enc, const char *label, double flop) {
+    if (!TP.on || TP.n >= ML_TP_MAX) return;
+    int li = -1;
+    if (label != NULL) {
+        for (uint32_t i = 0; i < TP.n_lab; i++) if (strcmp(TP.names[i], label) == 0) li = (int)i;
+        if (li < 0 && TP.n_lab < ML_TP_LAB) { li = (int)TP.n_lab; TP.names[TP.n_lab++] = label; }
+    }
+    TP.lab[TP.n] = li;
+    TP.flop[TP.n] = flop;
+    [enc sampleCountersInBuffer:TP.sb atSampleIndex:TP.n withBarrier:YES];
+    TP.n++;
+}
+
+static void ml_tp_flush(void) {
+    if (!TP.on || TP.n == 0) return;
+    NSData *data = [TP.sb resolveCounterRange:NSMakeRange(0, TP.n)];
+    const MTLCounterResultTimestamp *r = (const MTLCounterResultTimestamp *)data.bytes;
+    for (uint32_t i = 1; i < TP.n && data != nil; i++) {
+        if (TP.lab[i] < 0 || r[i].timestamp == MTLCounterErrorValue || r[i - 1].timestamp == MTLCounterErrorValue) continue;
+        TP.t[TP.lab[i]] += (double)(r[i].timestamp - r[i - 1].timestamp) * TP.ns_per_tick * 1e-9;
+        TP.f[TP.lab[i]] += TP.flop[i];
+    }
+    TP.n = 0;
+}
+
+static void ml_tp_report(double wall) {
+    if (!TP.on) return;
+    double tot = 0.0;
+    for (uint32_t i = 0; i < TP.n_lab; i++) tot += TP.t[i];
+    printf("tile-prof: GPU-timed kernels %.3f s of %.3f s wall (%.0f%%)\n", tot, wall, 100.0 * tot / wall);
+    for (int pass = 0; pass < 1; pass++) {
+        uint32_t order[ML_TP_LAB];
+        for (uint32_t i = 0; i < TP.n_lab; i++) order[i] = i;
+        for (uint32_t i = 0; i < TP.n_lab; i++)
+            for (uint32_t j = i + 1; j < TP.n_lab; j++)
+                if (TP.t[order[j]] > TP.t[order[i]]) { uint32_t x = order[i]; order[i] = order[j]; order[j] = x; }
+        for (uint32_t i = 0; i < TP.n_lab; i++) {
+            const uint32_t k = order[i];
+            printf("tile-prof: %-18s %7.1f ms %5.1f%%", TP.names[k], TP.t[k] * 1e3, 100.0 * TP.t[k] / tot);
+            if (TP.f[k] > 0) printf("  %7.0f GFLOP/s", TP.f[k] / TP.t[k] * 1e-9);
+            printf("\n");
+        }
+    }
+}
+
+// ---- SG_PREFILL_TILE: large-tile prefill ----------------------------------
+static bool ml_tile_warming;   // setup warm-up pass: no routing statistics
+// The prompt runs in tiles of up to cap tokens. Pure SSM layers run the whole
+// tile through one command buffer: projections as matrix-matrix products
+// (mm_q, weights read once per 64 tokens), the conv and GDN recurrences as
+// one dispatch each (state held in registers across the tile), small ops with
+// a token grid dimension. Attention/PLE layers still run per token (ml_mix).
+// The FFN groups the tile's routed tokens by expert and runs every active
+// expert in one grouped dispatch per projection (mm_qg); non-resident experts
+// are read in place from their host records, once per tile.
+typedef struct {
+    uint32_t cap;
+    id<MTLBuffer> res, xn, gate, di_a, di_f, mixed, qkvz, ba, decay, beta, conv, attn, tmp, normed, out, logits;
+    id<MTLBuffer> h1, h2, eout, so, su, sd, preg;
+    id<MTLBuffer> st_res, st_mixed, st_dif;          // Shared staging for per-token layers
+    id<MTLBuffer> topk_i, topk_p, tok_idx, inv, grp; // Shared, host-written or host-read
+    id<MTLBuffer> qfull, qn, gatev, kn, vnew, aout, kbuf, vbuf;   // attention (k/vbuf: ML_CTX rows, VRAM)
+    id<MTLBuffer> idxraw;                                         // Shared: indexer keys for host pooling
+    id<MTLBuffer> ple_sh, ple_emb, pkey, pq, pval, pgated, pconv; // PLE (ple_sh Shared, host-gathered rows)
+    // Cold-expert staging (SG_TILE_STAGE, default on): while layer L runs, a
+    // blit on a second queue copies all of layer L+1's host-resident expert
+    // records into stg[(L+1) & 1], so the expert GEMMs read VRAM only.
+    id<MTLCommandQueue> stq;
+    id<MTLBuffer> stg[2];
+    uint32_t stg_cap;              // records per staging buffer
+    uint64_t stg_rec;              // bytes per staging slot (largest class)
+    int32_t stg_idx[2][256];       // staging slot of expert e, -1 = not staged
+    int32_t stg_layer[2];          // layer held by each buffer, -1 = none
+    id<MTLCommandBuffer> stg_cb[2][64];   // chunked copies of each buffer (all waited)
+    uint32_t stg_ncb[2];
+    id<MTLCommandBuffer> ffn_cb;   // committed FFN not yet waited (the next mixer queues behind it)
+    uint32_t ffn_il;
+} ml_tile;
+
+typedef struct { uint64_t addr; uint32_t t0, cnt; } ml_mm_group;   // mm_group in sengine.metal
+
+static bool ml_tile_init(ml_ctx *C, ml_tile *B, uint32_t cap) {
+    const sg_hparams *h = C->h;
+    const size_t T = cap, n = h->n_embd, hcd = h->n_embd_out, lrh = h->n_hc_lr + h->n_hc;
+    const size_t nv = h->ssm_dt_rank, vd = h->ssm_d_value, cd = h->ssm_conv_dim, k = h->n_expert_used;
+    memset(B, 0, sizeof(*B));
+    B->cap = cap;
+    B->res = ml_alloc_act(C, T * hcd);   B->xn = ml_alloc_act(C, T * hcd);   B->gate = ml_alloc_act(C, T * hcd);
+    B->di_a = ml_alloc_act(C, T * lrh);  B->di_f = ml_alloc_act(C, T * lrh); B->mixed = ml_alloc_act(C, T * n);
+    B->qkvz = ml_alloc_act(C, T * (cd + vd)); B->ba = ml_alloc_act(C, T * 2 * nv);
+    B->decay = ml_alloc_act(C, T * nv);  B->beta = ml_alloc_act(C, T * nv);  B->conv = ml_alloc_act(C, T * cd);
+    B->attn = ml_alloc_act(C, T * vd);   B->tmp = ml_alloc_act(C, T * vd);   B->normed = ml_alloc_act(C, T * vd);
+    B->out = ml_alloc_act(C, T * n);     B->logits = ml_alloc_act(C, T * h->n_expert);
+    B->h1 = ml_alloc_act(C, T * k * h->n_ff_exp); B->h2 = ml_alloc_act(C, T * k * h->n_ff_exp);
+    B->eout = ml_alloc_act(C, T * k * n);
+    B->so = ml_alloc_act(C, T * h->n_ff_shexp); B->su = ml_alloc_act(C, T * h->n_ff_shexp);
+    B->sd = ml_alloc_act(C, T * n);      B->preg = ml_alloc_act(C, T);
+    B->st_res = ml_alloc(C->dev, T * hcd); B->st_mixed = ml_alloc(C->dev, T * n); B->st_dif = ml_alloc(C->dev, T * lrh);
+    B->topk_i = ml_alloc_bytes(C->dev, T * k * 4); B->topk_p = ml_alloc(C->dev, T * k);
+    B->tok_idx = ml_alloc_bytes(C->dev, T * k * 4); B->inv = ml_alloc_bytes(C->dev, T * k * 4);
+    B->grp = ml_alloc_bytes(C->dev, 3 * 256 * sizeof(ml_mm_group));
+    {
+        const size_t hd = h->n_embd_head_k, nq = (size_t)h->n_head * hd, kvd = (size_t)h->n_head_kv * hd;
+        B->qfull = ml_alloc_act(C, T * 2 * nq); B->qn = ml_alloc_act(C, T * nq); B->gatev = ml_alloc_act(C, T * nq);
+        B->kn = ml_alloc_act(C, T * kvd); B->vnew = ml_alloc_act(C, T * kvd); B->aout = ml_alloc_act(C, T * nq);
+        B->kbuf = ml_alloc_act(C, (size_t)ML_CTX * kvd); B->vbuf = ml_alloc_act(C, (size_t)ML_CTX * kvd);
+        B->idxraw = ml_alloc(C->dev, T * (h->indexer_head_size ? h->indexer_head_size : 1));
+        if (h->has_ple) {
+            const size_t pe = (size_t)h->ple_n_heads * h->ple_head_dim;
+            B->ple_sh = ml_alloc(C->dev, T * pe); B->ple_emb = ml_alloc_act(C, T * pe);
+            B->pkey = ml_alloc_act(C, T * hcd); B->pq = ml_alloc_act(C, T * hcd); B->pval = ml_alloc_act(C, T * n);
+            B->pgated = ml_alloc_act(C, T * hcd); B->pconv = ml_alloc_act(C, T * hcd);
+            if (B->ple_sh == nil || B->ple_emb == nil || B->pkey == nil || B->pq == nil || B->pval == nil ||
+                B->pgated == nil || B->pconv == nil) return false;
+        }
+        B->stg_layer[0] = B->stg_layer[1] = -1;
+        if (getenv("SG_TILE_STAGE") == NULL || atoi(getenv("SG_TILE_STAGE")) != 0) {
+            B->stq = C->q_io != nil ? C->q_io : [C->dev newCommandQueue];
+            ml_hold(B->stq);
+        }
+        if (B->qfull == nil || B->qn == nil || B->gatev == nil || B->kn == nil || B->vnew == nil ||
+            B->aout == nil || B->kbuf == nil || B->vbuf == nil || B->idxraw == nil) return false;
+    }
+    id<MTLBuffer> all[] = { B->res, B->xn, B->gate, B->di_a, B->di_f, B->mixed, B->qkvz, B->ba, B->decay, B->beta,
+                            B->conv, B->attn, B->tmp, B->normed, B->out, B->logits, B->h1, B->h2, B->eout, B->so,
+                            B->su, B->sd, B->preg, B->st_res, B->st_mixed, B->st_dif, B->topk_i, B->topk_p,
+                            B->tok_idx, B->inv, B->grp };
+    for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) if (all[i] == nil) return false;
+    return h->ssm_d_state % 4 == 0 && h->ssm_d_state % 32 == 0 && h->ssm_d_state <= 256 &&
+           h->n_expert <= 256 && h->n_expert_used <= 8 && (h->n_hc_lr + h->n_hc) % 4 == 0 &&
+           h->n_embd % 32 == 0 && h->n_ff_exp % 32 == 0;
+}
+
+static double ml_mmf(const ml_mat *w, uint32_t T) { return 2.0 * w->n_in * w->n_out * T; }
+
+// small-op dispatch: grid (ceil(nx/256), T) of 256 threads
+static void ml_t_grid(id<MTLComputeCommandEncoder> enc, uint32_t nx, uint32_t T) {
+    [enc dispatchThreadgroups:MTLSizeMake((nx + 255) / 256, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+static void ml_t_grms(id<MTLComputeCommandEncoder> enc, ml_ctx *C, id<MTLBuffer> x, id<MTLBuffer> w,
+                      id<MTLBuffer> y, uint32_t T) {
+    const sg_hparams *h = C->h;
+    const uint32_t n = h->n_embd, hc = h->n_hc;
+    const float eps = h->eps;
+    // SG_GRMS_OLD=1: one simdgroup per row (the decode kernel's summation order)
+    static int v4 = -1;
+    if (v4 < 0) v4 = getenv("SG_GRMS_OLD") == NULL && C->t_grms4 != nil && n % 4 == 0 && n <= 4096;
+    [enc setComputePipelineState:v4 ? C->t_grms4 : C->t_grms];
+    [enc setBuffer:x offset:0 atIndex:0]; [enc setBuffer:w offset:0 atIndex:1]; [enc setBuffer:y offset:0 atIndex:2];
+    [enc setBytes:&n length:4 atIndex:3]; [enc setBytes:&eps length:4 atIndex:4]; [enc setBytes:&hc length:4 atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake(hc, T, 1) threadsPerThreadgroup:MTLSizeMake(v4 ? 256 : 32, 1, 1)];
+}
+
+// HC mix for the tile: grms, down|inject in one product (di rows [T][lr+hc]),
+// scale_silu on the low-rank part, up, mix. Writes B->mixed; inject stays in di.
+static void ml_t_hc_mix(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_tile *B, id<MTLBuffer> norm_w,
+                        const ml_mat *up, const ml_mat *di, id<MTLBuffer> dib, uint32_t T) {
+    const sg_hparams *h = C->h;
+    const uint32_t n = h->n_embd, hc = h->n_hc, lr = h->n_hc_lr, hcd = h->n_embd_out, lrh = lr + hc;
+    if (getenv("SG_GRMS2") != NULL) {   // diagnostic: separates command buffer start from the norm
+        ml_t_grms(enc, C, B->res, norm_w, B->xn, T);
+        ml_tp(enc, "s: hc grms (1st run)", 0);
+    }
+    if (getenv("SG_SKIP_HCGRMS") == NULL)   // timing experiment only: wrong output
+        ml_t_grms(enc, C, B->res, norm_w, B->xn, T);
+    ml_tp(enc, "s: hc grms", 0);
+    ml_mm(enc, C->mmq, di, B->xn, 0, hcd, dib, 0, lrh, T, nil, 0);
+    ml_tp(enc, "mm hc down", ml_mmf(di, T));
+    {
+        const float s = 1.0f / (float)hc;
+        [enc setComputePipelineState:C->t_ssil];
+        [enc setBuffer:dib offset:0 atIndex:0]; [enc setBytes:&s length:4 atIndex:1];
+        [enc setBytes:&lr length:4 atIndex:2]; [enc setBytes:&lrh length:4 atIndex:3];
+        ml_t_grid(enc, lr, T);
+    }
+    ml_mat upl = *up;
+    upl.n_in = lr;
+    ml_tp(enc, "s: scale_silu", 0);
+    ml_mm(enc, C->mmq, &upl, dib, 0, lrh, B->gate, 0, hcd, T, nil, 0);
+    ml_tp(enc, "mm hc up", ml_mmf(&upl, T));
+    [enc setComputePipelineState:C->t_hcmix];
+    [enc setBuffer:B->xn offset:0 atIndex:0]; [enc setBuffer:B->gate offset:0 atIndex:1];
+    [enc setBuffer:B->mixed offset:0 atIndex:2];
+    [enc setBytes:&n length:4 atIndex:3]; [enc setBytes:&hc length:4 atIndex:4];
+    ml_t_grid(enc, n, T);
+    ml_tp(enc, "s: hcmix", 0);
+}
+
+static void ml_t_ffn_pre(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, ml_tile *B, uint32_t T) {
+    const sg_hparams *h = C->h;
+    ml_t_hc_mix(enc, C, B, L->hc_ffn_norm, &L->hc_ffn_up, &L->hc_ffn_di, B->di_f, T);
+    ml_mm(enc, C->mmq, &L->router, B->mixed, 0, h->n_embd, B->logits, 0, h->n_expert, T, nil, 0);
+    ml_tp(enc, "mm router", ml_mmf(&L->router, T));
+    [enc setComputePipelineState:C->t_topk];
+    [enc setBuffer:B->logits offset:0 atIndex:0]; [enc setBuffer:B->topk_i offset:0 atIndex:1];
+    [enc setBuffer:B->topk_p offset:0 atIndex:2];
+    [enc setBytes:&h->n_expert length:4 atIndex:3]; [enc setBytes:&h->n_expert_used length:4 atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    ml_tp(enc, "s: topk", 0);
+}
+
+// One pure SSM layer's token mixer + FFN prelude for the whole tile.
+static void ml_t_ssm(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, ml_act *A, ml_tile *B, uint32_t T) {
+    const sg_hparams *h = C->h;
+    const uint32_t n = h->n_embd, hc = h->n_hc, lr = h->n_hc_lr, lrh = lr + hc;
+    const uint32_t head = h->ssm_d_state, nv = h->ssm_dt_rank, nk = h->ssm_n_group;
+    const uint32_t kd = h->ssm_d_key, cd = h->ssm_conv_dim, vd = h->ssm_d_value, qd = cd + vd;
+    const float eps = h->eps;
+    ml_t_hc_mix(enc, C, B, L->hc_attn_norm, &L->hc_attn_up, &L->hc_attn_di, B->di_a, T);
+    ml_mm(enc, C->mmq, &L->qkv, B->mixed, 0, n, B->qkvz, 0, qd, T, nil, 0);
+    ml_tp(enc, "mm ssm qkv", ml_mmf(&L->qkv, T));
+    ml_mm(enc, C->mmq, &L->ba, B->mixed, 0, n, B->ba, 0, 2 * nv, T, nil, 0);
+    ml_tp(enc, "mm ssm ba", ml_mmf(&L->ba, T));
+    [enc setComputePipelineState:C->t_ssmg];
+    [enc setBuffer:B->ba offset:0 atIndex:0]; [enc setBuffer:L->dt_b offset:0 atIndex:1];
+    [enc setBuffer:L->ssm_a offset:0 atIndex:2]; [enc setBuffer:B->decay offset:0 atIndex:3];
+    [enc setBuffer:B->beta offset:0 atIndex:4]; [enc setBytes:&nv length:4 atIndex:5];
+    ml_t_grid(enc, nv, T);
+    {
+        const uint32_t kc = 4;
+        [enc setComputePipelineState:C->convseq];
+        [enc setBuffer:B->qkvz offset:0 atIndex:0]; [enc setBuffer:L->conv_w offset:0 atIndex:1];
+        [enc setBuffer:A->conv_state offset:0 atIndex:2]; [enc setBuffer:B->conv offset:0 atIndex:3];
+        [enc setBytes:&cd length:4 atIndex:4]; [enc setBytes:&kc length:4 atIndex:5]; [enc setBytes:&T length:4 atIndex:6];
+        [enc setBytes:&qd length:4 atIndex:7]; [enc setBytes:&cd length:4 atIndex:8];
+        const uint32_t dil1 = 1;
+        [enc setBytes:&dil1 length:4 atIndex:9];
+        ml_tp(enc, "s: ssm gates", 0);
+        [enc dispatchThreadgroups:MTLSizeMake((cd + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        ml_tp(enc, "conv seq", 0);
+    }
+    ml_un(enc, C->silu, B->conv, B->conv, T * cd);
+    [enc setComputePipelineState:C->t_l2n];
+    [enc setBuffer:B->conv offset:0 atIndex:0]; [enc setBytes:&head length:4 atIndex:1];
+    [enc setBytes:&eps length:4 atIndex:2]; [enc setBytes:&cd length:4 atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(2 * nk, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    {
+        const struct { uint32_t head, n_k, n_v, T, k_stride, q_stride, v_stride, d_stride, o_stride; float scale; }
+            ga = { head, nk, nv, T, cd, cd, cd, nv, vd, 1.0f / sqrtf((float)head) };
+        [enc setComputePipelineState:C->gdnseq];
+        [enc setBuffer:A->ssm_state offset:0 atIndex:0];
+        [enc setBuffer:B->conv offset:(NSUInteger)kd * 4 atIndex:1];
+        [enc setBuffer:B->conv offset:0 atIndex:2];
+        [enc setBuffer:B->conv offset:(NSUInteger)2 * kd * 4 atIndex:3];
+        [enc setBuffer:B->decay offset:0 atIndex:4]; [enc setBuffer:B->beta offset:0 atIndex:5];
+        [enc setBuffer:B->attn offset:0 atIndex:6]; [enc setBytes:&ga length:sizeof(ga) atIndex:7];
+        ml_tp(enc, "s: silu+l2norm", 0);
+        [enc dispatchThreadgroups:MTLSizeMake((nv * head + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        ml_tp(enc, "gdn seq", 4.0 * nv * head * head * T);
+    }
+    ml_rmsrows(enc, C->rms, B->attn, L->ssm_norm, B->tmp, head, T * nv, eps);
+    [enc setComputePipelineState:C->t_mulsig];
+    [enc setBuffer:B->tmp offset:0 atIndex:0]; [enc setBuffer:B->qkvz offset:(NSUInteger)cd * 4 atIndex:1];
+    [enc setBuffer:B->normed offset:0 atIndex:2]; [enc setBytes:&vd length:4 atIndex:3]; [enc setBytes:&qd length:4 atIndex:4];
+    ml_t_grid(enc, vd, T);
+    ml_tp(enc, "s: rms+mulsig", 0);
+    ml_mm(enc, C->mmq, &L->ssm_out, B->normed, 0, vd, B->out, 0, n, T, nil, 0);
+    ml_tp(enc, "mm ssm out", ml_mmf(&L->ssm_out, T));
+    [enc setComputePipelineState:C->t_hccomb];
+    [enc setBuffer:B->res offset:0 atIndex:0]; [enc setBuffer:B->out offset:0 atIndex:1];
+    [enc setBuffer:B->di_a offset:(NSUInteger)lr * 4 atIndex:2];
+    [enc setBytes:&n length:4 atIndex:3]; [enc setBytes:&hc length:4 atIndex:4]; [enc setBytes:&lrh length:4 atIndex:5];
+    ml_t_grid(enc, hc * n, T);
+    ml_t_ffn_pre(enc, C, L, B, T);
+}
+
+// Attention layers can run as a tile while the QSA indexer keeps every key
+// (no host selection) and the layer's KV has no holes.
+static bool ml_t_attn_ok(ml_ctx *C, ml_layer *L, uint32_t pos0, uint32_t T) {
+    const sg_hparams *h = C->h;
+    return L->kv_valid == NULL && pos0 + T <= ML_CTX && pos0 + T <= 4096 &&
+           ml_attn_selects_all(h, L->il, pos0 + T - 1) && getenv("SG_TILE_ATTN_TOKEN") == NULL;
+}
+
+// One full-attention layer's mixer + FFN prelude for the tile. K/V rows for
+// [0, pos0+T) are assembled in VRAM (earlier rows from the host cache, the
+// tile's own rows from the projections); the tile's rows are also appended
+// to the host cache for decode.
+static void ml_t_attn(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, ml_act *A, ml_tile *B,
+                      uint32_t T, uint32_t pos0) {
+    const sg_hparams *h = C->h;
+    const uint32_t n = h->n_embd, hc = h->n_hc, lr = h->n_hc_lr, lrh = lr + hc;
+    const uint32_t hd = h->n_embd_head_k, nh = h->n_head, nkv = h->n_head_kv;
+    const uint32_t kvd = nkv * hd, nq = nh * hd, idx_dim = h->indexer_head_size;
+    const uint32_t ratio = h->compress_ratio[L->il];
+    const float eps = h->eps, scale = 1.0f / sqrtf((float)hd), fb = h->rope_freq_base;
+    const uint32_t nrot = h->n_rot;
+    ml_t_hc_mix(enc, C, B, L->hc_attn_norm, &L->hc_attn_up, &L->hc_attn_di, B->di_a, T);
+    ml_mm(enc, C->mmq, &L->wq, B->mixed, 0, n, B->qfull, 0, 2 * nq, T, nil, 0);
+    ml_tp(enc, "mm attn q", ml_mmf(&L->wq, T));
+    ml_mm(enc, C->mmq, &L->wk, B->mixed, 0, n, B->kn, 0, kvd, T, nil, 0);
+    ml_mm(enc, C->mmq, &L->wv, B->mixed, 0, n, B->vnew, 0, kvd, T, nil, 0);
+    ml_tp(enc, "mm attn k v", ml_mmf(&L->wk, T) + ml_mmf(&L->wv, T));
+    if (ratio > 0) ml_mm(enc, C->mmq, &L->wik, B->mixed, 0, n, B->idxraw, 0, idx_dim, T, nil, 0);
+    ml_tp(enc, "mm attn indexer", ratio > 0 ? ml_mmf(&L->wik, T) : 0);
+    [enc setComputePipelineState:C->t_qgn];
+    [enc setBuffer:B->qfull offset:0 atIndex:0]; [enc setBuffer:L->q_norm offset:0 atIndex:1];
+    [enc setBuffer:B->qn offset:0 atIndex:2]; [enc setBuffer:B->gatev offset:0 atIndex:3];
+    [enc setBytes:&hd length:4 atIndex:4]; [enc setBytes:&eps length:4 atIndex:5]; [enc setBytes:&nh length:4 atIndex:6];
+    [enc dispatchThreadgroups:MTLSizeMake(nh, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    ml_rmsrows(enc, C->rms, B->kn, L->k_norm, B->kn, hd, T * nkv, eps);
+    for (int qk = 0; qk < 2; qk++) {
+        const uint32_t heads = qk == 0 ? nh : nkv;
+        [enc setComputePipelineState:C->t_rope];
+        [enc setBuffer:(qk == 0 ? B->qn : B->kn) offset:0 atIndex:0];
+        [enc setBytes:&hd length:4 atIndex:1]; [enc setBytes:&nrot length:4 atIndex:2];
+        [enc setBytes:&pos0 length:4 atIndex:3]; [enc setBytes:&fb length:4 atIndex:4];
+        [enc setBytes:&heads length:4 atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(heads, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    }
+    if (pos0 > 0) {
+        ml_vcopy(enc, C->vcopy, A->kv, 0, B->kbuf, 0, pos0 * kvd);
+        ml_vcopy(enc, C->vcopy, A->vv, 0, B->vbuf, 0, pos0 * kvd);
+    }
+    const NSUInteger ro = (NSUInteger)pos0 * kvd * 4;
+    ml_vcopy(enc, C->vcopy, B->kn, 0, B->kbuf, ro, T * kvd);
+    ml_vcopy(enc, C->vcopy, B->vnew, 0, B->vbuf, ro, T * kvd);
+    ml_vcopy(enc, C->vcopy, B->kn, 0, A->kv, ro, T * kvd);
+    ml_vcopy(enc, C->vcopy, B->vnew, 0, A->vv, ro, T * kvd);
+    [enc setComputePipelineState:C->t_attn];
+    [enc setBuffer:B->qn offset:0 atIndex:0]; [enc setBuffer:B->kbuf offset:0 atIndex:1];
+    [enc setBuffer:B->vbuf offset:0 atIndex:2]; [enc setBytes:&pos0 length:4 atIndex:3];
+    [enc setBuffer:B->aout offset:0 atIndex:5]; [enc setBytes:&hd length:4 atIndex:6];
+    [enc setBytes:&kvd length:4 atIndex:7]; [enc setBytes:&nkv length:4 atIndex:8];
+    [enc setBytes:&nh length:4 atIndex:9]; [enc setBytes:&scale length:4 atIndex:10];
+    ml_tp(enc, "small ops", 0);
+    [enc dispatchThreadgroups:MTLSizeMake(nh, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    ml_tp(enc, "attn core", 4.0 * nh * hd * ((double)T * pos0 + (double)T * (T + 1) / 2));
+    [enc setComputePipelineState:C->mulsig];
+    {
+        const uint32_t m = T * nq;
+        [enc setBuffer:B->aout offset:0 atIndex:0]; [enc setBuffer:B->gatev offset:0 atIndex:1];
+        [enc setBuffer:B->aout offset:0 atIndex:2]; [enc setBytes:&m length:4 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((m + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    ml_tp(enc, "small ops", 0);
+    ml_mm(enc, C->mmq, &L->wo, B->aout, 0, nq, B->out, 0, n, T, nil, 0);
+    ml_tp(enc, "mm attn o", ml_mmf(&L->wo, T));
+    [enc setComputePipelineState:C->t_hccomb];
+    [enc setBuffer:B->res offset:0 atIndex:0]; [enc setBuffer:B->out offset:0 atIndex:1];
+    [enc setBuffer:B->di_a offset:(NSUInteger)lr * 4 atIndex:2];
+    [enc setBytes:&n length:4 atIndex:3]; [enc setBytes:&hc length:4 atIndex:4]; [enc setBytes:&lrh length:4 atIndex:5];
+    ml_t_grid(enc, hc * n, T);
+    ml_t_ffn_pre(enc, C, L, B, T);
+}
+
+// PLE rows for the whole tile: the n-gram contexts advance token by token
+// (prev_tok is shifted exactly as ml_ple does), then all T * n_heads rows are
+// dequantized from the mapped table in parallel - the gather is random 4 KiB
+// reads across a 10.7 GiB table, so concurrency is what hides SSD latency.
+static bool ml_t_ple_gather(ml_ctx *C, ml_layer *L, ml_tile *B, const uint32_t *tokens, uint32_t T,
+                            int64_t *prev_tok) {
+    const sg_hparams *h = C->h;
+    const uint32_t hd = h->ple_head_dim, nhd = h->ple_n_heads;
+    uint64_t *rows = malloc((size_t)T * nhd * sizeof(uint64_t));
+    if (rows == NULL || L->ple_tab == NULL) { free(rows); return false; }
+    for (uint32_t t = 0; t < T; t++) {
+        uint32_t ctx[8];
+        ctx[0] = tokens[t];
+        bool cut = false;
+        for (uint32_t s = 1; s < h->ple_ngram; s++) {
+            const int64_t prev = cut ? -1 : prev_tok[s - 1];
+            cut = cut || prev < 0 || prev == (int64_t)h->ple_eos_token;
+            ctx[s] = cut ? h->ple_eos_token : (uint32_t)prev;
+        }
+        for (uint32_t s = 7; s > 0; s--) prev_tok[s] = prev_tok[s - 1];
+        prev_tok[0] = tokens[t];
+        uint32_t hi = 0;
+        for (uint32_t ng = 2; ng <= h->ple_ngram; ng++) {
+            uint64_t mixv = (uint64_t)ctx[0] * h->ple_layer_multipliers[0];
+            for (uint32_t j = 1; j < ng; j++) mixv ^= (uint64_t)ctx[j] * h->ple_layer_multipliers[j];
+            for (uint32_t g = 0; g < h->ple_heads_per_ngram; g++, hi++)
+                rows[(size_t)t * nhd + hi] = mixv % h->ple_head_vocab[hi] + h->ple_head_offsets[hi];
+        }
+    }
+    float *dst = (float *)[B->ple_sh contents];
+    __block bool ok = true;
+    const size_t nr = (size_t)T * nhd;
+    dispatch_apply(64, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t w) {
+        for (size_t i = w; i < nr; i += 64) {
+            if (!sg_dequant_row(L->ple_type, L->ple_tab + (size_t)rows[i] * L->ple_row_bytes, dst + i * hd, hd))
+                ok = false;
+        }
+    });
+    free(rows);
+    return ok;
+}
+
+// PLE for the tile (writes into B->res), before the layer's SSM mixer.
+static void ml_t_ple(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, ml_tile *B, ml_act *A, uint32_t T) {
+    const sg_hparams *h = C->h;
+    const uint32_t n = h->n_embd, hc = h->n_hc, hcd = h->n_embd_out;
+    const uint32_t pe = h->ple_n_heads * h->ple_head_dim;
+    ml_vcopy(enc, C->vcopy, B->ple_sh, 0, B->ple_emb, 0, T * pe);
+    ml_tp(enc, "small ops", 0);
+    ml_mm(enc, C->mmq, &L->ple_k, B->ple_emb, 0, pe, B->pkey, 0, hcd, T, nil, 0);
+    ml_mm(enc, C->mmq, &L->ple_v, B->ple_emb, 0, pe, B->pval, 0, n, T, nil, 0);
+    ml_tp(enc, "mm ple", ml_mmf(&L->ple_k, T) + ml_mmf(&L->ple_v, T));
+    ml_t_grms(enc, C, B->pkey, L->ple_norm_k, B->pkey, T);
+    ml_t_grms(enc, C, B->res, L->ple_norm_q, B->pq, T);
+    {
+        const float inv = 1.0f / sqrtf((float)n);
+        [enc setComputePipelineState:C->t_pgate];
+        [enc setBuffer:B->pkey offset:0 atIndex:0]; [enc setBuffer:B->pq offset:0 atIndex:1];
+        [enc setBuffer:B->pval offset:0 atIndex:2]; [enc setBuffer:B->pgated offset:0 atIndex:3];
+        [enc setBytes:&n length:4 atIndex:4]; [enc setBytes:&inv length:4 atIndex:5]; [enc setBytes:&hc length:4 atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(hc, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    }
+    ml_t_grms(enc, C, B->pgated, L->ple_norm_c, B->pkey, T);
+    {
+        const uint32_t kc = h->ple_conv_kernel, dil = h->ple_ngram;
+        [enc setComputePipelineState:C->convseq];
+        [enc setBuffer:B->pkey offset:0 atIndex:0]; [enc setBuffer:L->ple_conv_w offset:0 atIndex:1];
+        [enc setBuffer:A->ple_hist offset:0 atIndex:2]; [enc setBuffer:B->pconv offset:0 atIndex:3];
+        [enc setBytes:&hcd length:4 atIndex:4]; [enc setBytes:&kc length:4 atIndex:5]; [enc setBytes:&T length:4 atIndex:6];
+        [enc setBytes:&hcd length:4 atIndex:7]; [enc setBytes:&hcd length:4 atIndex:8]; [enc setBytes:&dil length:4 atIndex:9];
+        [enc dispatchThreadgroups:MTLSizeMake((hcd + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    ml_un(enc, C->silu, B->pconv, B->pconv, T * hcd);
+    const float one = 1.0f;
+    const uint32_t m = T * hcd;
+    for (int t = 0; t < 2; t++) {
+        [enc setComputePipelineState:C->axpy];
+        [enc setBuffer:B->res offset:0 atIndex:0];
+        [enc setBuffer:(t == 0 ? B->pgated : B->pconv) offset:0 atIndex:1];
+        [enc setBytes:&one length:4 atIndex:2]; [enc setBytes:&m length:4 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((m + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    ml_tp(enc, "ple small ops", 0);
+}
+
+// Sizes the staging buffers for the largest per-layer count of host records.
+static void ml_t_stage_init(ml_ctx *C, ml_store *S, ml_tile *B) {
+    if (B->stq == nil || B->stg[0] != nil) return;
+    const sg_hparams *h = C->h;
+    uint32_t maxcold = 0;
+    uint64_t rec = 0;
+    for (uint32_t il = 0; il < h->n_layer; il++) {
+        uint32_t cold = 0;
+        for (uint32_t e = 0; e < h->n_expert; e++) cold += S->loc[(size_t)il * 256 + e].tier != 1;
+        if (cold > maxcold) maxcold = cold;
+        const uint64_t r = S->cls[S->cls_of_layer[il]].slot_bytes;
+        if (r > rec) rec = r;
+    }
+    const uint32_t cap = getenv("SG_TILE_STAGE_CAP") ? (uint32_t)atoi(getenv("SG_TILE_STAGE_CAP")) : maxcold;
+    B->stg_cap = cap < maxcold ? cap : maxcold;
+    B->stg_rec = (rec + 255) & ~255ull;
+    for (int i = 0; i < 2 && B->stg_cap > 0; i++) {
+        B->stg[i] = [C->dev newBufferWithLength:(NSUInteger)B->stg_cap * B->stg_rec options:MTLResourceStorageModePrivate];
+        if (B->stg[i] == nil) { B->stq = nil; return; }
+        ml_hold(B->stg[i]);
+    }
+    printf("tile: staging 2 x %u records (%.0f MiB each) for host-resident experts\n", B->stg_cap,
+           B->stg_cap * B->stg_rec / 1048576.0);
+}
+
+// Starts copying layer il's host records into stg[il & 1] on the staging queue.
+static void ml_t_stage(ml_ctx *C, ml_store *S, ml_tile *B, uint32_t il, uint32_t T) {
+    // a short tile touches few experts (T*k/256 assignments); read those in place
+    const uint32_t tmin = getenv("SG_TILE_STAGE_MIN") ? (uint32_t)atoi(getenv("SG_TILE_STAGE_MIN")) : 64;
+    if (B->stq == nil || B->stg[0] == nil || il >= C->h->n_layer || T < tmin) return;
+    const int b = il & 1;
+    for (uint32_t i = 0; i < B->stg_ncb[b]; i++) [B->stg_cb[b][i] waitUntilCompleted];   // previous user
+    B->stg_ncb[b] = 0;
+    const uint64_t rec = S->cls[S->cls_of_layer[il]].slot_bytes;
+    // small command buffers (SG_TILE_STAGE_CHUNK records each) so the compute
+    // queue's command buffers can be scheduled between them
+    const uint32_t chunk = getenv("SG_TILE_STAGE_CHUNK") ? (uint32_t)atoi(getenv("SG_TILE_STAGE_CHUNK")) : 8;
+    id<MTLCommandBuffer> cb = nil;
+    id<MTLBlitCommandEncoder> be = nil;
+    uint32_t j = 0;
+    for (uint32_t e = 0; e < C->h->n_expert; e++) {
+        const ml_loc *l = &S->loc[(size_t)il * 256 + e];
+        B->stg_idx[b][e] = -1;
+        if (l->tier == 1 || j >= B->stg_cap) continue;
+        if (be == nil) { cb = [B->stq commandBuffer]; be = [cb blitCommandEncoder]; }
+        [be copyFromBuffer:S->host_chunks[l->host_off / ML_HOST_CHUNK]
+              sourceOffset:(NSUInteger)(l->host_off % ML_HOST_CHUNK)
+                  toBuffer:B->stg[b] destinationOffset:(NSUInteger)j * B->stg_rec size:(NSUInteger)rec];
+        B->stg_idx[b][e] = (int32_t)j++;
+        if (j % (chunk ? chunk : 1) == 0 || B->stg_ncb[b] == 63) {
+            if (B->stg_ncb[b] < 63 || j >= B->stg_cap) {
+                [be endEncoding]; [cb commit];
+                B->stg_cb[b][B->stg_ncb[b]++] = cb;
+                be = nil;
+            }
+        }
+    }
+    if (be != nil) { [be endEncoding]; [cb commit]; B->stg_cb[b][B->stg_ncb[b]++] = cb; }
+    B->stg_layer[b] = (int32_t)il;
+}
+
+static void ml_mmg(id<MTLComputeCommandEncoder> enc, ml_ctx *C, const ml_mat *geom, id<MTLBuffer> grp,
+                   NSUInteger goff, uint32_t ng, uint32_t maxcnt, id<MTLBuffer> x, uint32_t x_stride,
+                   id<MTLBuffer> y, uint32_t y_stride, bool gather, id<MTLBuffer> tok_idx) {
+    const ml_mm_args a = { geom->type, geom->n_in, geom->n_out, 0, x_stride, y_stride, gather, 0, geom->row_bytes };
+    // SG_MMQG_TT: token tile of the grouped expert GEMM (16 or 32)
+    static int tt = -1;
+    if (tt < 0) tt = getenv("SG_MMQG_TT") ? atoi(getenv("SG_MMQG_TT")) : 16;
+    if (tt == 32 && C->mmqg32 != nil) {
+        [enc setComputePipelineState:C->mmqg32];
+        [enc setBuffer:grp offset:goff atIndex:0];
+        [enc setBuffer:x offset:0 atIndex:1];
+        [enc setBuffer:y offset:0 atIndex:2];
+        [enc setBytes:&a length:sizeof(a) atIndex:3];
+        [enc setBuffer:tok_idx offset:0 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((geom->n_out + 63) / 64, (maxcnt + 31) / 32, ng)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return;
+    }
+    [enc setComputePipelineState:C->mmqg];
+    [enc setBuffer:grp offset:goff atIndex:0];
+    [enc setBuffer:x offset:0 atIndex:1];
+    [enc setBuffer:y offset:0 atIndex:2];
+    [enc setBytes:&a length:sizeof(a) atIndex:3];
+    [enc setBuffer:tok_idx offset:0 atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake((geom->n_out + 127) / 128, (maxcnt + 15) / 16, ng)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+// Completes the pending FFN command buffer (if any).
+static bool ml_t_ffn_wait(ml_ctx *C, ml_tile *B) {
+    id<MTLCommandBuffer> cb = B->ffn_cb;
+    if (cb == nil) return true;
+    B->ffn_cb = nil;
+    [cb waitUntilCompleted];
+    ml_tp_flush();
+    if (cb.status == MTLCommandBufferStatusError) {
+        fprintf(stderr, "tile: ffn layer %u failed: %s\n", B->ffn_il, cb.error.localizedDescription.UTF8String);
+        return false;
+    }
+    C->prof_gpu_ffn += cb.GPUEndTime - cb.GPUStartTime;
+    return true;
+}
+
+static void ml_mmg_big(id<MTLComputeCommandEncoder> enc, ml_ctx *C, const ml_mat *geom, id<MTLBuffer> grp,
+                       NSUInteger goff, uint32_t ng, uint32_t maxcnt, id<MTLBuffer> x, uint32_t x_stride,
+                       id<MTLBuffer> y, uint32_t y_stride, bool gather, id<MTLBuffer> tok_idx) {
+    const ml_mm_args a = { geom->type, geom->n_in, geom->n_out, 0, x_stride, y_stride, gather, 0, geom->row_bytes };
+    [enc setComputePipelineState:C->mmqgb];
+    [enc setBuffer:grp offset:goff atIndex:0];
+    [enc setBuffer:x offset:0 atIndex:1];
+    [enc setBuffer:y offset:0 atIndex:2];
+    [enc setBytes:&a length:sizeof(a) atIndex:3];
+    [enc setBuffer:tok_idx offset:0 atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake((geom->n_out + 127) / 128, (maxcnt + 31) / 32, ng)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+// Grouped MoE + shared expert + combine for the tile; B->mixed, B->di_f
+// (inject at +lr) and B->topk hold the FFN prelude. Updates B->res.
+static bool ml_t_ffn(ml_ctx *C, ml_layer *L, ml_store *S, ml_tile *B, uint32_t T, bool staged) {
+    const sg_hparams *h = C->h;
+    const uint32_t n = h->n_embd, hc = h->n_hc, hcd = h->n_embd_out, k = h->n_expert_used;
+    const uint32_t ne = h->n_expert, ffs = h->n_ff_shexp, ff = h->n_ff_exp, lrh = h->n_hc_lr + hc;
+    const uint32_t m = T * k;
+    const uint32_t c = S->cls_of_layer[L->il];
+    const uint64_t rec = S->cls[c].slot_bytes;
+    const uint32_t *tk = (const uint32_t *)[B->topk_i contents];
+    if (!ml_topk_ok(tk, m, ne, L->il)) return false;
+    if (!ml_tile_warming) {
+        ml_topk_dump(L->il, tk, (const float *)[B->topk_p contents], T, k);
+        for (uint32_t i = 0; i < m; i++) ml_freq_bump(S, L->il, tk[i]);
+    }
+    uint32_t counts[256] = {0}, off[257], cur[256];
+    for (uint32_t i = 0; i < m; i++) counts[tk[i]]++;
+    off[0] = 0;
+    for (uint32_t e = 0; e < ne; e++) { off[e + 1] = off[e] + counts[e]; cur[e] = off[e]; }
+    uint32_t *tok_idx = (uint32_t *)[B->tok_idx contents], *inv = (uint32_t *)[B->inv contents];
+    for (uint32_t t = 0; t < T; t++) {
+        for (uint32_t r = 0; r < k; r++) {
+            const uint32_t e = tk[t * k + r], j = cur[e]++;
+            tok_idx[j] = t;
+            inv[t * k + r] = j;
+        }
+    }
+    ml_mm_group *g = (ml_mm_group *)[B->grp contents];
+    uint32_t ng = 0, maxcnt = 0, n_hit = 0, chunks = 0;
+    // SG_MMQG_SPLIT (default 1): experts with > 16 tokens go to mm_qgb
+    // (128x32 tiles) so their rows are dequantized once; the rest use mm_qg
+    static int split = -1;
+    if (split < 0) split = (getenv("SG_MMQG_SPLIT") == NULL || atoi(getenv("SG_MMQG_SPLIT")) != 0) && C->mmqgb != nil;
+    uint32_t ng_s = 0, maxcnt_s = 0, maxcnt_b = 0, n_big = 0;
+    for (uint32_t e = 0; e < ne && split; e++) if (counts[e] > 16) n_big++;
+    const int sb = L->il & 1;
+    const bool staged_l = B->stq != nil && B->stg_layer[sb] == (int32_t)L->il;
+    if (staged_l) {
+        const double tw = now_s();
+        for (uint32_t i = 0; i < B->stg_ncb[sb]; i++) {
+            [B->stg_cb[sb][i] waitUntilCompleted];
+            if (B->stg_cb[sb][i].status == MTLCommandBufferStatusError) return false;
+        }
+        C->prof_tile_stage_wait += now_s() - tw;
+    }
+    for (uint32_t e = 0; e < ne; e++) {
+        if (counts[e] == 0) continue;
+        const ml_loc *l = &S->loc[(size_t)L->il * 256 + e];
+        uint64_t base;
+        if (l->tier == 1) {
+            base = S->arena.gpuAddress + S->cls[c].base + (uint64_t)l->slot * rec;
+            n_hit++;
+        } else if (staged_l && B->stg_idx[sb][e] >= 0) {
+            base = B->stg[sb].gpuAddress + (uint64_t)B->stg_idx[sb][e] * B->stg_rec;
+        } else if (getenv("SG_TILE_FAKE_HOT") != NULL) {
+            // timing experiment only (wrong output): a resident record stands in for every host record
+            base = S->arena.gpuAddress + S->cls[c].base + (uint64_t)(e % 64) * rec;
+        } else {
+            base = S->host_chunks[l->host_off / ML_HOST_CHUNK].gpuAddress + l->host_off % ML_HOST_CHUNK;
+            chunks |= 1u << (l->host_off / ML_HOST_CHUNK);
+        }
+        // slot: small groups fill [0, ...) from the front, big ones [256 - n_big, 256)
+        const bool big = split && counts[e] > 16;
+        const uint32_t slot = big ? 256 - n_big + (ng - ng_s) : ng_s;
+        for (int p = 0; p < 3; p++) {
+            g[p * 256 + slot] = (ml_mm_group){ base + L->proj_off[p], off[e], counts[e] };
+        }
+        if (counts[e] > maxcnt) maxcnt = counts[e];
+        if (big) { if (counts[e] > maxcnt_b) maxcnt_b = counts[e]; }
+        else { ng_s++; if (counts[e] > maxcnt_s) maxcnt_s = counts[e]; }
+        ng++;
+    }
+    if (!ml_tile_warming) {
+        S->pre_assign += m;
+        S->pre_groups += ng;
+        S->pre_hits += n_hit;
+        S->pre_h2d += (uint64_t)(ng - n_hit) * rec;
+    }
+
+    id<MTLCommandBuffer> cb = [C->queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc useResource:S->arena usage:MTLResourceUsageRead];
+    if (staged_l) [enc useResource:B->stg[sb] usage:MTLResourceUsageRead];
+    for (uint32_t ci = 0; ci < S->n_host_chunks; ci++) {
+        if (chunks & (1u << ci)) [enc useResource:S->host_chunks[ci] usage:MTLResourceUsageRead];
+    }
+    if (staged) {
+        ml_vcopy(enc, C->vcopy, B->st_res, 0, B->res, 0, T * hcd);
+        ml_vcopy(enc, C->vcopy, B->st_mixed, 0, B->mixed, 0, T * n);
+        ml_vcopy(enc, C->vcopy, B->st_dif, 0, B->di_f, 0, T * lrh);
+    }
+    const NSUInteger gs = 256 * sizeof(ml_mm_group);
+    const double ef = 2.0 * n * ff * m;   // useful flops of one expert projection over all routed rows
+    ml_tp(enc, NULL, 0);
+    const uint32_t ng_b = ng - ng_s;
+    const NSUInteger bo = (NSUInteger)(256 - ng_b) * sizeof(ml_mm_group);
+    if (!split) { ng_s = ng; maxcnt_s = maxcnt; }
+    for (int p = 0; p < 3; p++) {
+        id<MTLBuffer> xin = p == 2 ? B->h1 : B->mixed, yout = p == 0 ? B->h1 : p == 1 ? B->h2 : B->eout;
+        const uint32_t xs = p == 2 ? ff : n, ys = p == 2 ? n : ff;
+        if (ng_s > 0) ml_mmg(enc, C, &L->geom[p], B->grp, p * gs, ng_s, maxcnt_s, xin, xs, yout, ys, p != 2, B->tok_idx);
+        if (split && ng_b > 0) ml_mmg_big(enc, C, &L->geom[p], B->grp, p * gs + bo, ng_b, maxcnt_b, xin, xs, yout, ys, p != 2, B->tok_idx);
+        ml_tp(enc, p == 0 ? "experts gate" : p == 1 ? "experts up" : "experts down", ef);
+        if (p == 1) {
+            ml_un(enc, C->silumul, B->h1, B->h2, m * ff);
+            ml_tp(enc, "s: expert silu_mul", 0);
+        }
+    }
+    // shared expert and its gate
+    ml_mm(enc, C->mmq, &L->sg, B->mixed, 0, n, B->so, 0, ffs, T, nil, 0);
+    ml_mm(enc, C->mmq, &L->su, B->mixed, 0, n, B->su, 0, ffs, T, nil, 0);
+    ml_un(enc, C->silumul, B->so, B->su, T * ffs);
+    ml_mm(enc, C->mmq, &L->sd, B->so, 0, ffs, B->sd, 0, n, T, nil, 0);
+    {
+        const ml_mat gw = { L->shexp_inp, 0, 0, n, 1, (uint64_t)n * 4 };
+        ml_mm(enc, C->mmq, &gw, B->mixed, 0, n, B->preg, 0, 1, T, nil, 0);
+    }
+    ml_tp(enc, "mm shared expert", ml_mmf(&L->sg, T) * 3);
+    [enc setComputePipelineState:C->t_ffncomb];
+    [enc setBuffer:B->res offset:0 atIndex:0]; [enc setBuffer:B->eout offset:0 atIndex:1];
+    [enc setBuffer:B->inv offset:0 atIndex:2]; [enc setBuffer:B->topk_p offset:0 atIndex:3];
+    [enc setBuffer:B->sd offset:0 atIndex:4]; [enc setBuffer:B->preg offset:0 atIndex:5];
+    [enc setBuffer:B->di_f offset:(NSUInteger)h->n_hc_lr * 4 atIndex:6];
+    [enc setBytes:&n length:4 atIndex:7]; [enc setBytes:&hc length:4 atIndex:8];
+    [enc setBytes:&k length:4 atIndex:9]; [enc setBytes:&lrh length:4 atIndex:10];
+    ml_t_grid(enc, n, T);
+    ml_tp(enc, "s: ffn combine", 0);
+    [enc endEncoding];
+    [cb commit];
+    B->ffn_cb = cb;
+    B->ffn_il = L->il;
+    if (TP.on) return ml_t_ffn_wait(C, B);   // the profiler resolves samples per command buffer
+    return true;
+}
+
+// PLE row gather started on a background queue at the top of the tile (it
+// needs only the token ids), joined when the PLE layer's mixer is encoded.
+static dispatch_group_t g_ple_group;
+static bool g_ple_ok;
+
+static bool ml_t_ple_tiled(ml_ctx *C, ml_layer *L, ml_tile *B, uint32_t il) {
+    const sg_hparams *h = C->h;
+    return L->is_recr && h->has_ple && il == h->ple_layer && B->ple_sh != nil && L->ple_tab != NULL &&
+           h->ple_conv_kernel <= 8 && (h->ple_conv_kernel - 1) * h->ple_ngram <= 32 &&
+           getenv("SG_TILE_PLE_TOKEN") == NULL;
+}
+
+// Encodes and commits layer il's tiled mixer (+ FFN prelude). Returns nil
+// when the layer has to run per token (the caller handles it), or on error
+// with *fail set.
+static id<MTLCommandBuffer> ml_t_mix_commit(ml_ctx *C, ml_layer *LS, ml_layer_state *ST, ml_act *A,
+                                            ml_tile *B, const uint32_t *tokens, uint32_t T, uint32_t pos0,
+                                            int64_t *prev_tok, uint32_t il, bool *res_staged, bool *fail) {
+    const sg_hparams *h = C->h;
+    ml_layer *L = &LS[il];
+    const bool ple_layer = h->has_ple && il == h->ple_layer;
+    const bool tile_attn = !L->is_recr && ml_t_attn_ok(C, L, pos0, T);
+    const bool tile_ple = ml_t_ple_tiled(C, L, B, il);
+    *fail = false;
+    if (!((L->is_recr && !ple_layer) || tile_attn || tile_ple)) return nil;
+    ml_state_use(A, &ST[il], !h->is_recr[il]);
+    if (tile_ple) {
+        const double tg = now_s();
+        if (g_ple_group != nil) {   // started at the top of the tile
+            dispatch_group_wait(g_ple_group, DISPATCH_TIME_FOREVER);
+            g_ple_group = nil;
+            if (!g_ple_ok) { *fail = true; return nil; }
+        } else if (!ml_t_ple_gather(C, L, B, tokens, T, prev_tok)) { *fail = true; return nil; }
+        C->prof_tile_ple_gather += now_s() - tg;   // the wait only, when started early
+    }
+    id<MTLCommandBuffer> cb = [C->queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    ml_tp(enc, NULL, 0);
+    if (*res_staged) ml_vcopy(enc, C->vcopy, B->st_res, 0, B->res, 0, T * h->n_embd_out);
+    *res_staged = false;
+    if (tile_attn) ml_t_attn(enc, C, L, A, B, T, pos0);
+    else {
+        if (tile_ple) ml_t_ple(enc, C, L, B, A, T);
+        ml_t_ssm(enc, C, L, A, B, T);
+    }
+    [enc endEncoding];
+    [cb commit];
+    return cb;
+}
+
+static bool ml_prefill_tile(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST, ml_act *A,
+                            ml_tile *B, const uint32_t *tokens, uint32_t T, uint32_t pos0, int64_t *prev_tok) {
+    const sg_hparams *h = C->h;
+    const uint32_t n = h->n_embd, hc = h->n_hc, hcd = h->n_embd_out, k = h->n_expert_used;
+    const uint32_t lr = h->n_hc_lr, lrh = lr + hc;
+    if (T == 0 || T > B->cap) return false;
+    const sg_gguf_tensor_info *te = sg_model_find(C->m, "token_embd.weight");
+    const uint64_t row_bytes = sg_gguf_tensor_nbytes(te) / te->dims[1];
+    const uint8_t *emb_tab = sg_gguf_tensor_data(C->m->g, te);
+    float *sres = (float *)[B->st_res contents];
+    for (uint32_t t = 0; t < T; t++) {
+        float *r0 = sres + (size_t)t * hcd;
+        if (!sg_dequant_row(te->type, emb_tab + (size_t)tokens[t] * row_bytes, r0, n)) return false;
+        for (uint32_t s = 1; s < hc; s++) memcpy(r0 + (size_t)s * n, r0, n * sizeof(float));
+    }
+    bool res_staged = true;   // st_res holds the newest residual (else B->res does)
+    g_ple_group = nil;
+    if (h->has_ple && h->ple_layer < h->n_layer && ml_t_ple_tiled(C, &LS[h->ple_layer], B, h->ple_layer) &&
+        getenv("SG_PLE_SYNC") == NULL) {
+        // prev_tok is read and updated only by the gather until the PLE layer
+        ml_layer *LP = &LS[h->ple_layer];
+        dispatch_group_t g = dispatch_group_create();
+        g_ple_ok = false;
+        dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            g_ple_ok = ml_t_ple_gather(C, LP, B, tokens, T, prev_tok);
+        });
+        g_ple_group = g;
+    }
+    ml_t_stage_init(C, S, B);
+    ml_t_stage(C, S, B, 0, T);
+    // The next layer's mixer is committed right behind this layer's FFN (it
+    // needs nothing from the host), so the host builds the next routing CSR
+    // while the GPU is still busy, and the expert copies are committed after
+    // both compute command buffers.
+    id<MTLCommandBuffer> mcb = nil;
+    int32_t mcb_il = -1;
+    bool fail = false;
+    for (uint32_t il = 0; il < h->n_layer; il++) {
+        ml_layer *L = &LS[il];
+        const double tm = now_s();
+        bool staged = false;
+        if (mcb_il != (int32_t)il) {
+            mcb = ml_t_mix_commit(C, LS, ST, A, B, tokens, T, pos0, prev_tok, il, &res_staged, &fail);
+            if (fail) return false;
+        }
+        const bool tiled = mcb != nil;
+        if (tiled) {
+            [mcb waitUntilCompleted];   // queued behind the previous layer's FFN, so that is done too
+            if (!ml_t_ffn_wait(C, B)) return false;
+            ml_tp_flush();
+            if (mcb.status == MTLCommandBufferStatusError) {
+                fprintf(stderr, "tile: layer %u failed: %s\n", il, mcb.error.localizedDescription.UTF8String);
+                return false;
+            }
+            C->prof_gpu_mix += mcb.GPUEndTime - mcb.GPUStartTime;
+            if (!L->is_recr && h->compress_ratio[il] > 0) {
+                ml_state_use(A, &ST[il], true);
+                const float *raw = (const float *)[B->idxraw contents];
+                for (uint32_t t = 0; t < T; t++)
+                    ml_attn_pool_host(C, L, A, pos0 + t, raw + (size_t)t * h->indexer_head_size);
+            }
+        } else {
+            ml_state_use(A, &ST[il], !h->is_recr[il]);
+            if (!ml_t_ffn_wait(C, B)) return false;
+            if (!res_staged) {
+                id<MTLCommandBuffer> cb = [C->queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                ml_vcopy(enc, C->vcopy, B->res, 0, B->st_res, 0, T * hcd);
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+            }
+            float *smix = (float *)[B->st_mixed contents], *sdif = (float *)[B->st_dif contents];
+            for (uint32_t t = 0; t < T; t++) {
+                memcpy([A->res contents], sres + (size_t)t * hcd, (size_t)hcd * sizeof(float));
+                if (!ml_mix(C, L, A, tokens[t], pos0 + t, prev_tok, NULL, true)) return false;
+                memcpy(sres + (size_t)t * hcd, [A->res contents], (size_t)hcd * sizeof(float));
+                memcpy(smix + (size_t)t * n, [A->mixed contents], n * sizeof(float));
+                memcpy(sdif + (size_t)t * lrh + lr, [A->inject contents], hc * sizeof(float));
+                memcpy((uint32_t *)[B->topk_i contents] + (size_t)t * k,
+                       (const uint8_t *)[A->topk_i contents] + A->topk_off, k * sizeof(uint32_t));
+                memcpy((float *)[B->topk_p contents] + (size_t)t * k,
+                       (const uint8_t *)[A->topk_p contents] + A->topk_off, k * sizeof(float));
+            }
+            staged = true;
+            res_staged = false;   // the FFN copies st_res into B->res and updates it there
+        }
+        C->prof_mix += now_s() - tm;
+        if (staged) C->prof_tile_attn += now_s() - tm;
+        else if (!L->is_recr || (h->has_ple && il == h->ple_layer)) C->prof_tile_attn_t += now_s() - tm;
+        else C->prof_tile_ssm += now_s() - tm;
+        const double tf = now_s();
+        if (!ml_t_ffn(C, L, S, B, T, staged)) return false;
+        mcb = nil;
+        mcb_il = -1;
+        if (il + 1 < h->n_layer) {
+            mcb = ml_t_mix_commit(C, LS, ST, A, B, tokens, T, pos0, prev_tok, il + 1, &res_staged, &fail);
+            if (fail) return false;
+            mcb_il = (int32_t)(il + 1);
+        }
+        // Next layer's host records, committed behind both compute command
+        // buffers (compute committed after a large copy waits for it on this
+        // driver). The buffer it fills was last read by the previous FFN,
+        // which finished before this layer's mixer wait returned.
+        ml_t_stage(C, S, B, il + 1, T);
+        C->prof_ffn += now_s() - tf;
+    }
+    if (!ml_t_ffn_wait(C, B)) return false;
+    // last token's residual into A->res for the head
+    id<MTLCommandBuffer> cb = [C->queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    ml_vcopy(enc, C->vcopy, B->res, (NSUInteger)(T - 1) * hcd * 4, A->res, 0, hcd);
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    return cb.status != MTLCommandBufferStatusError;
+}
+
+static void ml_zero_buf(ml_ctx *C, id<MTLBuffer> b) {
+    if (b == nil) return;
+    if (b.storageMode == MTLStorageModeShared) { memset([b contents], 0, b.length); return; }
+    id<MTLCommandBuffer> cb = [C->queue commandBuffer];
+    id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+    [be fillBuffer:b range:NSMakeRange(0, b.length) value:0];
+    [be endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+}
+
+// One dummy tile at setup so first-use costs (pipeline finalization, host
+// chunk residency for the staging copies) are paid before the first prompt,
+// then every piece of sequence state the tile wrote is zeroed again.
+static bool ml_tile_warm(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST, ml_act *A, ml_tile *B) {
+    const sg_hparams *h = C->h;
+    const uint32_t T = B->cap < 64 ? B->cap : 64;
+    uint32_t wt[64];
+    int64_t wp[8];
+    for (uint32_t i = 0; i < T; i++) wt[i] = 1000 + 37 * i;
+    for (int i = 0; i < 8; i++) wp[i] = -1;
+    ml_tile_warming = true;
+    const bool ok = ml_prefill_tile(C, S, LS, ST, A, B, wt, T, 0, wp);
+    ml_tile_warming = false;
+    for (uint32_t il = 0; il < h->n_layer; il++) {
+        ml_layer_state *st = &ST[il];
+        ml_zero_buf(C, st->kv); ml_zero_buf(C, st->vv); ml_zero_buf(C, st->idx_pool);
+        ml_zero_buf(C, st->conv_state); ml_zero_buf(C, st->ssm_state); ml_zero_buf(C, st->ple_hist);
+        if (!h->is_recr[il]) {
+            const size_t idx_dim = h->indexer_head_size;
+            if (st->sel != NULL) memset(st->sel, 0, ML_CTX);
+            if (st->idx_raw_h != NULL) memset(st->idx_raw_h, 0, (size_t)ML_CTX * idx_dim * sizeof(float));
+            if (st->idx_pool_h != NULL) memset(st->idx_pool_h, 0, ((size_t)ML_CTX + 8) * idx_dim * sizeof(float));
+            if (st->pool_score_h != NULL) memset(st->pool_score_h, 0, (ML_CTX + 8) * sizeof(float));
+        }
+    }
+    C->prof_mix = C->prof_ffn = C->prof_gpu_mix = C->prof_gpu_ffn = 0.0;
+    C->prof_tile_ssm = C->prof_tile_attn = C->prof_tile_attn_t = C->prof_tile_ple_gather = C->prof_tile_stage_wait = 0.0;
+    return ok;
+}
+
 // Submits one keepalive kernel at a time so the GPU stays continuously busy
 // (and therefore clocked up) while the main queue runs short command buffers.
 static void *ml_keepalive_main(void *arg) {
@@ -4053,6 +5124,13 @@ static bool ml_onecb_init(ml_ctx *C, const ml_store *S) {
     // experts always run in place from host memory
     C->route_i = ml_alloc_bytes(C->dev, (size_t)h->n_layer_all * h->n_expert_used * sizeof(uint32_t));
     C->route_p = ml_alloc(C->dev, (size_t)h->n_layer_all * h->n_expert_used);
+    C->pred_stat = getenv("SG_PRED_STAT") != NULL ? atoi(getenv("SG_PRED_STAT")) : 0;
+    if (C->pred_stat > 0) {
+        C->pred_stat = C->pred_stat < (int)h->n_expert_used ? (int)h->n_expert_used : C->pred_stat > 32 ? 32 : C->pred_stat;
+        C->pred_i = ml_alloc_bytes(C->dev, (size_t)h->n_layer_all * C->pred_stat * sizeof(uint32_t));
+        C->pred_p = ml_alloc(C->dev, (size_t)h->n_layer_all * C->pred_stat);
+        C->pred_lg = ml_alloc(C->dev, h->n_expert);
+    }
     C->route_i2 = ml_alloc_bytes(C->dev, (size_t)h->n_layer * h->n_expert_used * sizeof(uint32_t));
     C->route_p2 = ml_alloc(C->dev, (size_t)h->n_layer * h->n_expert_used);
     if (C->route_i2 == nil || C->route_p2 == nil) return false;
@@ -4148,10 +5226,41 @@ static void ml_ffn_encode_x(ml_ctx *C, id<MTLComputeCommandEncoder> enc, ml_laye
         else [enc setBuffer:C->cap_zero offset:0 atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     }
+    // SG_XF=n: experts through matvec_group_xf, n simdgroups per threadgroup;
+    // SG_XF_FUSE=1 gate and up in one dispatch; SG_XF_LUT=1 grid in tg memory
+    static int xf = -1, xf_fuse, xf_lut;
+    if (xf < 0) {
+        xf = getenv("SG_XF") ? atoi(getenv("SG_XF")) : 0;
+        xf_fuse = getenv("SG_XF_FUSE") && atoi(getenv("SG_XF_FUSE"));
+        xf_lut = getenv("SG_XF_LUT") && atoi(getenv("SG_XF_LUT"));
+    }
     for (int pass = 0; pass < 3; pass++) {
         const ml_mat *w = &L->geom[pass];
         const ml_xargs a = { w->type, w->n_in, w->n_out, pass == 2 ? ff : 0,
                              w->row_bytes, L->proj_off[pass] };
+        if (xf > 0 && w->n_out % 4 == 0) {
+            const ml_mat *w1 = &L->geom[1];
+            const bool fuse = xf_fuse && pass == 0 && w1->type == w->type && w1->n_in == w->n_in &&
+                              w1->n_out == w->n_out && w1->row_bytes == w->row_bytes;
+            const uint32_t units1 = k * w->n_out / 4;
+            const struct { uint32_t off2, n; } fz = { fuse ? (uint32_t)L->proj_off[1] : 0,
+                                                      units1 * (fuse ? 2 : 1) };
+            [enc setComputePipelineState:xf_lut ? C->mvgxfl : C->mvgxf];
+            [enc setBuffer:C->xtab offset:(NSUInteger)L->il * 256 * sizeof(uint64_t) atIndex:0];
+            [enc setBuffer:(pass == 2 ? A->eh1 : A->mixed) offset:0 atIndex:1];
+            [enc setBuffer:(pass == 0 ? A->eh1 : pass == 1 ? A->eh2 : A->eout) offset:0 atIndex:2];
+            [enc setBytes:&a length:sizeof(a) atIndex:3];
+            [enc setBuffer:C->route_i offset:A->topk_off atIndex:4];
+            [enc setBuffer:(C->capture ? C->cap_buf : C->cap_zero) offset:(C->capture ? cap_off : 0) atIndex:5];
+            [enc setBuffer:(C->capture ? C->promo_temp : C->cap_zero) offset:0 atIndex:6];
+            [enc setBuffer:A->eh2 offset:0 atIndex:7];
+            [enc setBytes:&fz length:sizeof(fz) atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake((fz.n + xf - 1) / xf, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(32 * xf, 1, 1)];
+            if (fuse) pass = 1;
+            if (pass == 1) ml_un(enc, C->silumul, A->eh1, A->eh2, k * ff);
+            continue;
+        }
         const bool r4 = mvr && w->n_out % 4 == 0;
         [enc setComputePipelineState:r4 ? C->mvgxr : C->mvgx];
         [enc setBuffer:C->xtab offset:(NSUInteger)L->il * 256 * sizeof(uint64_t) atIndex:0];
@@ -5012,6 +6121,17 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
         } else {
         if (L->is_recr) ok = ml_mix_ssm_encode(enc, C, L, A, token, prev_tok, true);
         else ml_attn_encode_gpu(enc, C, L, A, pos, idx_last);
+        if (ok && C->pred_stat > 0 && il + 1 < h->n_layer) {
+            ml_mv_fast(C, enc, &LS[il + 1].router, A->mixed, 0, C->pred_lg, 0);
+            [enc setComputePipelineState:C->router];
+            [enc setBuffer:C->pred_lg offset:0 atIndex:0];
+            const uint32_t kp = (uint32_t)C->pred_stat;
+            [enc setBuffer:C->pred_i offset:(NSUInteger)(il + 1) * kp * sizeof(uint32_t) atIndex:1];
+            [enc setBuffer:C->pred_p offset:(NSUInteger)(il + 1) * kp * sizeof(uint32_t) atIndex:2];
+            [enc setBytes:&h->n_expert length:sizeof(h->n_expert) atIndex:3];
+            [enc setBytes:&kp length:sizeof(kp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        }
         if (ok && C->cpu_par) {
             // the CPU takes its share of this layer's cold experts once the
             // router is done; the GPU runs the rest meanwhile, then waits
@@ -5114,6 +6234,49 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
             }
             if (C->promo_ents == nil) ml_freq_bump(S, il, e);
         }
+    }
+    // SG_ROUTE_DUMP=file: per token, every layer's top-k (uint32 n_layer x k);
+    // the first record is a header: n_layer, k, n_cls, cls_of_layer[n_layer],
+    // span per class, then the starting residency (n_layer x 256 bytes, 1 = VRAM)
+    static FILE *rdump = NULL;
+    static int rdump_init = 0;
+    if (!rdump_init) {
+        rdump_init = 1;
+        const char *pth = getenv("SG_ROUTE_DUMP");
+        if (pth != NULL && (rdump = fopen(pth, "wb")) != NULL) {
+            const uint32_t hd[3] = { h->n_layer, k, 3 };
+            fwrite(hd, sizeof(hd), 1, rdump);
+            for (uint32_t il = 0; il < h->n_layer; il++) fwrite(&S->cls_of_layer[il], 4, 1, rdump);
+            for (uint32_t c = 0; c < 3; c++) {
+                const uint32_t span = S->limit[c] < S->cls[c].n_slots ? S->limit[c] : S->cls[c].n_slots;
+                fwrite(&span, 4, 1, rdump);
+            }
+            for (uint32_t il = 0; il < h->n_layer; il++)
+                for (uint32_t e = 0; e < 256; e++) {
+                    const uint8_t r = S->loc[(size_t)il * 256 + e].tier == 1;
+                    fwrite(&r, 1, 1, rdump);
+                }
+        }
+    }
+    if (rdump != NULL) { fwrite(ri, sizeof(uint32_t), (size_t)h->n_layer * k, rdump); fflush(rdump); }
+    if (C->pred_stat > 0) {
+        const uint32_t *pi = (const uint32_t *)[C->pred_i contents];
+        const uint64_t *cap = C->capture ? (const uint64_t *)[C->cap_buf contents] : NULL;
+        for (uint32_t il = 1; il < h->n_layer; il++)
+            for (uint32_t j = 0; j < k; j++) {
+                const uint32_t e = ri[(size_t)il * k + j];
+                bool in = false;
+                const uint32_t kp = (uint32_t)C->pred_stat;
+                for (uint32_t q = 0; q < kp; q++) in |= pi[(size_t)il * kp + q] == e;
+                const bool cold = cap ? cap[(size_t)il * k + j] != 0 : S->loc[(size_t)il * 256 + e].tier != 1;
+                C->pred_n++; C->pred_hit += in;
+                C->pred_cold += cold; C->pred_cold_hit += cold && in;
+            }
+        fprintf(stderr, "\npred: next-layer top-%d recall %.1f%% (%llu/%llu), on cold experts %.1f%% (%llu/%llu)\n",
+                C->pred_stat, 100.0 * C->pred_hit / (double)(C->pred_n ? C->pred_n : 1),
+                (unsigned long long)C->pred_hit, (unsigned long long)C->pred_n,
+                100.0 * C->pred_cold_hit / (double)(C->pred_cold ? C->pred_cold : 1),
+                (unsigned long long)C->pred_cold_hit, (unsigned long long)C->pred_cold);
     }
     // SG_CAPTURE_CHECK=1: compare every captured record with its host source
     if (C->capture && getenv("SG_CAPTURE_CHECK") != NULL) {
@@ -5299,6 +6462,16 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
         }
         printf("gen: MTP draft block loaded (blk.%u)\n", h->n_layer);
     }
+    static ml_tile TB;
+    if (getenv("SG_PREFILL_TILE") != NULL && atoi(getenv("SG_PREFILL_TILE")) != 0 &&
+        (getenv("SG_TILE_WARM") == NULL || atoi(getenv("SG_TILE_WARM")) != 0)) {
+        const uint32_t cap = getenv("SG_TILE") ? (uint32_t)atoi(getenv("SG_TILE")) : 512;
+        if (cap >= 1 && cap <= 512 && (TB.cap == cap || ml_tile_init(C, &TB, cap))) {
+            const double tw = now_s();
+            const bool wok = ml_tile_warm(C, S, LS, ST, &A, &TB);
+            printf("tile: warm-up %.2f s%s\n", now_s() - tw, wok ? "" : " (failed)");
+        }
+    }
     printf("gen: layer+head setup %.1f s\n", now_s() - t_setup);
     if (getenv("SG_EMPTY_CB") != NULL) {
         // Diagnostic: per-command-buffer round-trip cost in this process.
@@ -5396,7 +6569,15 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
     float *embd = malloc(n * sizeof(float));
     float *res_host = malloc((size_t)hcd * sizeof(float));
     int64_t prev_tok[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
-    uint32_t pos = n_prompt, mism = 0;
+    // SG_PREFILL_ONECB=1 (with SG_ONECB=1): only the first prompt token takes
+    // the grouped prefill path (it sets up the per-layer state); the rest run
+    // through the one-command-buffer decode path, two at a time
+    // (SG_PREFILL_PAIRS=0: one at a time), with the last one's head merged.
+    const bool pre_onecb = getenv("SG_PREFILL_ONECB") != NULL && atoi(getenv("SG_PREFILL_ONECB")) != 0 &&
+                           getenv("SG_ONECB") != NULL && atoi(getenv("SG_ONECB")) != 0 && n_prompt > 1;
+    // SG_PREFILL_ONECB=2: token 0 too (the per-layer state starts zeroed)
+    const uint32_t n_pre = pre_onecb ? (atoi(getenv("SG_PREFILL_ONECB")) >= 2 ? 0 : 1) : n_prompt;
+    uint32_t pos = n_pre, mism = 0;
     const uint32_t ub = ub_in ? (ub_in > ML_UB ? ML_UB : ub_in) : ML_UB;
     printf("gen: prompt");
     for (uint32_t i = 0; i < n_prompt; i++) printf(" %u", prompt[i]);
@@ -5418,10 +6599,229 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
         printf("cache: %.0f%% of slots swap (SG_SWAP_FRAC)\n", f * 100.0);
     }
     const uint64_t h2d0 = S->bytes_h2d, d2h0 = S->bytes_d2h;
+    // SG_SEQ_TEST=1: gdn_seq / conv1d_seq against T per-token dispatches
+    if (getenv("SG_GRMS_TEST") != NULL) {
+        // Isolated timing of the tile's grouped RMS norm: VRAM in/out, 20 calls per command buffer
+        const uint32_t T = getenv("SG_MM_T") ? (uint32_t)atoi(getenv("SG_MM_T")) : 350;
+        const uint32_t hcd = h->n_embd_out;
+        id<MTLBuffer> xs = ml_alloc0(C->dev, (size_t)T * hcd);
+        float *p = (float *)[xs contents];
+        for (size_t i = 0; i < (size_t)T * hcd; i++) p[i] = (float)((i * 2654435761u) % 1000) * 1e-3f - 0.5f;
+        id<MTLBuffer> xv = [C->dev newBufferWithLength:xs.length options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> yv = [C->dev newBufferWithLength:xs.length options:MTLResourceStorageModePrivate];
+        id<MTLCommandBuffer> c0 = [C->queue commandBuffer];
+        id<MTLBlitCommandEncoder> b0 = [c0 blitCommandEncoder];
+        [b0 copyFromBuffer:xs sourceOffset:0 toBuffer:xv destinationOffset:0 size:xs.length];
+        [b0 endEncoding]; [c0 commit]; [c0 waitUntilCompleted];
+        for (int v = 0; v < 2; v++) {
+            if (v == 1) setenv("SG_GRMS_OLD", "1", 1);
+            double best = 1e9;
+            for (int rep = 0; rep < 3; rep++) {
+                id<MTLCommandBuffer> c1 = [C->queue commandBuffer];
+                id<MTLComputeCommandEncoder> e1 = [c1 computeCommandEncoder];
+                for (int i = 0; i < 20; i++) ml_t_grms(e1, C, xv, LS[0].hc_attn_norm, yv, T);
+                [e1 endEncoding]; [c1 commit]; [c1 waitUntilCompleted];
+                const double g = (c1.GPUEndTime - c1.GPUStartTime) / 20.0;
+                if (g < best) best = g;
+            }
+            printf("grms-test %s T=%u: %.3f ms per call (%.1f GB/s)\n", v ? "32-thread" : "256-thread float4", T,
+                   best * 1e3, 2.0 * T * hcd * 4 / best / 1e9);
+        }
+        return 0;
+    }
+    if (getenv("SG_SEQ_TEST") != NULL) {
+        const uint32_t T = getenv("SG_MM_T") ? (uint32_t)atoi(getenv("SG_MM_T")) : 512;
+        const uint32_t head = h->ssm_d_state, n_v = h->ssm_dt_rank, n_k = h->ssm_n_group;
+        const uint32_t ks = n_k * head, vs = n_v * head, cd = h->ssm_conv_dim;
+        uint32_t sd = 777u;
+        #define ML_RND(lo, hi) ({ sd = sd * 1664525u + 1013904223u; (lo) + ((hi) - (lo)) * (float)(sd >> 8) / 16777216.0f; })
+        id<MTLBuffer> S0 = ml_alloc(C->dev, (size_t)n_v * head * head), S1 = ml_alloc(C->dev, (size_t)n_v * head * head);
+        id<MTLBuffer> kb = ml_alloc(C->dev, (size_t)T * ks), qb = ml_alloc(C->dev, (size_t)T * ks);
+        id<MTLBuffer> vb = ml_alloc(C->dev, (size_t)T * vs), db = ml_alloc(C->dev, (size_t)T * n_v), bb = ml_alloc(C->dev, (size_t)T * n_v);
+        id<MTLBuffer> o0 = ml_alloc(C->dev, (size_t)T * vs), o1 = ml_alloc(C->dev, (size_t)T * vs);
+        float *p;
+        p = (float *)[S0 contents]; for (size_t i = 0; i < (size_t)n_v * head * head; i++) p[i] = ML_RND(-0.1f, 0.1f);
+        memcpy([S1 contents], [S0 contents], (size_t)n_v * head * head * 4);
+        p = (float *)[kb contents]; for (size_t i = 0; i < (size_t)T * ks; i++) p[i] = ML_RND(-0.2f, 0.2f);
+        p = (float *)[qb contents]; for (size_t i = 0; i < (size_t)T * ks; i++) p[i] = ML_RND(-0.2f, 0.2f);
+        p = (float *)[vb contents]; for (size_t i = 0; i < (size_t)T * vs; i++) p[i] = ML_RND(-1.0f, 1.0f);
+        p = (float *)[db contents]; for (size_t i = 0; i < (size_t)T * n_v; i++) p[i] = ML_RND(0.9f, 1.0f);
+        p = (float *)[bb contents]; for (size_t i = 0; i < (size_t)T * n_v; i++) p[i] = ML_RND(0.0f, 1.0f);
+        const float scale = 1.0f / sqrtf((float)head);
+        id<MTLCommandBuffer> c1 = [C->queue commandBuffer];
+        id<MTLComputeCommandEncoder> e1 = [c1 computeCommandEncoder];
+        for (uint32_t t = 0; t < T; t++) {
+            [e1 setComputePipelineState:C->gdn];
+            [e1 setBuffer:S0 offset:0 atIndex:0];
+            [e1 setBuffer:kb offset:(NSUInteger)t * ks * 4 atIndex:1];
+            [e1 setBuffer:qb offset:(NSUInteger)t * ks * 4 atIndex:2];
+            [e1 setBuffer:vb offset:(NSUInteger)t * vs * 4 atIndex:3];
+            [e1 setBuffer:db offset:(NSUInteger)t * n_v * 4 atIndex:4];
+            [e1 setBuffer:bb offset:(NSUInteger)t * n_v * 4 atIndex:5];
+            [e1 setBuffer:o0 offset:(NSUInteger)t * vs * 4 atIndex:6];
+            [e1 setBytes:&head length:4 atIndex:7];
+            [e1 setBytes:&n_k length:4 atIndex:8];
+            [e1 setBytes:&scale length:4 atIndex:9];
+            [e1 dispatchThreadgroups:MTLSizeMake(n_v, 1, 1) threadsPerThreadgroup:MTLSizeMake(head, 1, 1)];
+        }
+        [e1 endEncoding]; [c1 commit]; [c1 waitUntilCompleted];
+        const struct { uint32_t head, n_k, n_v, T, k_stride, q_stride, v_stride, d_stride, o_stride; float scale; }
+            ga = { head, n_k, n_v, T, ks, ks, vs, n_v, vs, scale };
+        id<MTLCommandBuffer> c2 = [C->queue commandBuffer];
+        id<MTLComputeCommandEncoder> e2 = [c2 computeCommandEncoder];
+        [e2 setComputePipelineState:C->gdnseq];
+        [e2 setBuffer:S1 offset:0 atIndex:0]; [e2 setBuffer:kb offset:0 atIndex:1]; [e2 setBuffer:qb offset:0 atIndex:2];
+        [e2 setBuffer:vb offset:0 atIndex:3]; [e2 setBuffer:db offset:0 atIndex:4]; [e2 setBuffer:bb offset:0 atIndex:5];
+        [e2 setBuffer:o1 offset:0 atIndex:6]; [e2 setBytes:&ga length:sizeof(ga) atIndex:7];
+        [e2 dispatchThreadgroups:MTLSizeMake((n_v * head + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [e2 endEncoding]; [c2 commit]; [c2 waitUntilCompleted];
+        double md = 0, mx = 0, sdm = 0;
+        const float *a0 = [o0 contents], *a1 = [o1 contents];
+        for (size_t i = 0; i < (size_t)T * vs; i++) { md = fmax(md, fabs(a0[i] - a1[i])); mx = fmax(mx, fabs(a0[i])); }
+        a0 = [S0 contents]; a1 = [S1 contents];
+        for (size_t i = 0; i < (size_t)n_v * head * head; i++) sdm = fmax(sdm, fabs(a0[i] - a1[i]));
+        printf("seq-test gdn T=%u heads %u x %u: per-token %.2f ms, seq %.3f ms, out max|d| %.2e of %.2e, state max|d| %.2e\n",
+               T, n_v, head, (c1.GPUEndTime - c1.GPUStartTime) * 1e3, (c2.GPUEndTime - c2.GPUStartTime) * 1e3, md, mx, sdm);
+        // conv
+        id<MTLBuffer> xb = ml_alloc(C->dev, (size_t)T * cd), wb = ml_alloc(C->dev, (size_t)cd * 4);
+        id<MTLBuffer> h0 = ml_alloc(C->dev, (size_t)cd * 3), h1 = ml_alloc(C->dev, (size_t)cd * 3);
+        id<MTLBuffer> y0 = ml_alloc(C->dev, (size_t)T * cd), y1 = ml_alloc(C->dev, (size_t)T * cd);
+        p = (float *)[xb contents]; for (size_t i = 0; i < (size_t)T * cd; i++) p[i] = ML_RND(-1.0f, 1.0f);
+        p = (float *)[wb contents]; for (size_t i = 0; i < (size_t)cd * 4; i++) p[i] = ML_RND(-0.5f, 0.5f);
+        p = (float *)[h0 contents]; for (size_t i = 0; i < (size_t)cd * 3; i++) p[i] = ML_RND(-1.0f, 1.0f);
+        memcpy([h1 contents], [h0 contents], (size_t)cd * 3 * 4);
+        const uint32_t kk = 4, dil = 1;
+        c1 = [C->queue commandBuffer]; e1 = [c1 computeCommandEncoder];
+        for (uint32_t t = 0; t < T; t++) {
+            [e1 setComputePipelineState:C->conv];
+            [e1 setBuffer:xb offset:(NSUInteger)t * cd * 4 atIndex:0]; [e1 setBuffer:wb offset:0 atIndex:1];
+            [e1 setBuffer:h0 offset:0 atIndex:2]; [e1 setBuffer:y0 offset:(NSUInteger)t * cd * 4 atIndex:3];
+            [e1 setBytes:&cd length:4 atIndex:4]; [e1 setBytes:&kk length:4 atIndex:5]; [e1 setBytes:&dil length:4 atIndex:6];
+            [e1 dispatchThreadgroups:MTLSizeMake((cd + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        [e1 endEncoding]; [c1 commit]; [c1 waitUntilCompleted];
+        c2 = [C->queue commandBuffer]; e2 = [c2 computeCommandEncoder];
+        [e2 setComputePipelineState:C->convseq];
+        [e2 setBuffer:xb offset:0 atIndex:0]; [e2 setBuffer:wb offset:0 atIndex:1];
+        [e2 setBuffer:h1 offset:0 atIndex:2]; [e2 setBuffer:y1 offset:0 atIndex:3];
+        [e2 setBytes:&cd length:4 atIndex:4]; [e2 setBytes:&kk length:4 atIndex:5]; [e2 setBytes:&T length:4 atIndex:6];
+        [e2 setBytes:&cd length:4 atIndex:7]; [e2 setBytes:&cd length:4 atIndex:8];
+        [e2 setBytes:&dil length:4 atIndex:9];
+        [e2 dispatchThreadgroups:MTLSizeMake((cd + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [e2 endEncoding]; [c2 commit]; [c2 waitUntilCompleted];
+        md = 0; sdm = 0;
+        a0 = [y0 contents]; a1 = [y1 contents];
+        for (size_t i = 0; i < (size_t)T * cd; i++) md = fmax(md, fabs(a0[i] - a1[i]));
+        a0 = [h0 contents]; a1 = [h1 contents];
+        for (size_t i = 0; i < (size_t)cd * 3; i++) sdm = fmax(sdm, fabs(a0[i] - a1[i]));
+        printf("seq-test conv T=%u ch %u: per-token %.2f ms, seq %.3f ms, out max|d| %.2e, hist max|d| %.2e\n",
+               T, cd, (c1.GPUEndTime - c1.GPUStartTime) * 1e3, (c2.GPUEndTime - c2.GPUStartTime) * 1e3, md, sdm);
+        #undef ML_RND
+        return 0;
+    }
+    // SG_MM_TEST=1: mm_q against T per-token ml_mv_fast calls on real weights
+    if (getenv("SG_MM_TEST") != NULL) {
+        const uint32_t T = getenv("SG_MM_T") ? (uint32_t)atoi(getenv("SG_MM_T")) : 512;
+        uint32_t ia = 0;
+        while (ia < h->n_layer && h->is_recr[ia]) ia++;
+        const ml_mat *mats[] = { &LS[0].qkv, &LS[0].ba, &LS[0].ssm_out, &LS[0].hc_attn_up, &LS[0].hc_attn_di,
+                                 &LS[0].router, &LS[0].sg, &LS[0].sd, &LS[ia].wq, &LS[ia].wk, &LS[ia].wo };
+        const char *names[] = { "ssm qkv", "ssm ba", "ssm_out", "hc_attn_up", "hc_attn_di", "router",
+                                "shexp gate", "shexp down", "attn q", "attn k", "attn o" };
+        for (uint32_t mi = 0; mi < sizeof(mats) / sizeof(mats[0]); mi++) {
+            const ml_mat *w = mats[mi];
+            if (w->buf == nil) continue;
+            id<MTLBuffer> xb = ml_alloc(C->dev, (size_t)T * w->n_in);
+            id<MTLBuffer> yr = ml_alloc(C->dev, (size_t)T * w->n_out);
+            id<MTLBuffer> ym = ml_alloc(C->dev, (size_t)T * w->n_out);
+            float *xp = (float *)[xb contents];
+            uint32_t sd = 12345u + mi;
+            for (size_t i = 0; i < (size_t)T * w->n_in; i++) {
+                sd = sd * 1664525u + 1013904223u;
+                xp[i] = (float)((int)(sd >> 9) - (1 << 22)) / (float)(1 << 22);
+            }
+            id<MTLCommandBuffer> c1 = [C->queue commandBuffer];
+            id<MTLComputeCommandEncoder> e1 = [c1 computeCommandEncoder];
+            for (uint32_t t = 0; t < T; t++)
+                ml_mv_fast(C, e1, w, xb, (NSUInteger)t * w->n_in * 4, yr, (NSUInteger)t * w->n_out * 4);
+            [e1 endEncoding]; [c1 commit]; [c1 waitUntilCompleted];
+            // Timed with x and y in VRAM (Shared buffers are host RAM on this GPU)
+            id<MTLBuffer> xv = [C->dev newBufferWithLength:xb.length options:MTLResourceStorageModePrivate];
+            id<MTLBuffer> yv = [C->dev newBufferWithLength:ym.length options:MTLResourceStorageModePrivate];
+            {
+                id<MTLCommandBuffer> c0 = [C->queue commandBuffer];
+                id<MTLBlitCommandEncoder> b0 = [c0 blitCommandEncoder];
+                [b0 copyFromBuffer:xb sourceOffset:0 toBuffer:xv destinationOffset:0 size:xb.length];
+                [b0 endEncoding]; [c0 commit]; [c0 waitUntilCompleted];
+            }
+            id<MTLComputePipelineState> mps[3] = { C->mmq, C->mmq84, C->mmq88 };
+            const char *mnames[3] = { "64x64/4x4", "128x64/8x4", "128x128/8x8" };
+            const int nv = getenv("SG_MM_ALLTILES") ? 3 : 1;
+            for (int vi = 0; vi < nv; vi++) {
+            double tm = 1e9;
+            for (int rep = 0; rep < 3; rep++) {
+                id<MTLCommandBuffer> c2 = [C->queue commandBuffer];
+                id<MTLComputeCommandEncoder> e2 = [c2 computeCommandEncoder];
+                for (int i = 0; i < 10; i++) ml_mm(e2, mps[vi], w, xv, 0, w->n_in, yv, 0, w->n_out, T, nil, 0);
+                [e2 endEncoding]; [c2 commit]; [c2 waitUntilCompleted];
+                if (c2.status == MTLCommandBufferStatusError) { printf("mm: cb error\n"); break; }
+                const double g = (c2.GPUEndTime - c2.GPUStartTime) / 10.0;
+                if (g < tm) tm = g;
+            }
+            {
+                id<MTLCommandBuffer> c0 = [C->queue commandBuffer];
+                id<MTLBlitCommandEncoder> b0 = [c0 blitCommandEncoder];
+                [b0 copyFromBuffer:yv sourceOffset:0 toBuffer:ym destinationOffset:0 size:ym.length];
+                [b0 endEncoding]; [c0 commit]; [c0 waitUntilCompleted];
+            }
+            const float *a = (const float *)[yr contents], *b = (const float *)[ym contents];
+            double md = 0.0, mx = 0.0;
+            for (size_t i = 0; i < (size_t)T * w->n_out; i++) {
+                const double d = fabs((double)a[i] - (double)b[i]);
+                if (d > md) md = d;
+                if (fabs((double)a[i]) > mx) mx = fabs((double)a[i]);
+            }
+            const double gflop = 2.0 * T * w->n_in * w->n_out / 1e9;
+            printf("mm-test %-11s %-7s %5ux%-6u T=%u %-12s: per-token %.2f ms, mm %.3f ms (%.0f GFLOP/s, %.0fx), max|d| %.2e of max %.2e\n",
+                   names[mi], sg_ggml_type_name(w->type), w->n_in, w->n_out, T, mnames[vi],
+                   (c1.GPUEndTime - c1.GPUStartTime) * 1e3, tm * 1e3, gflop / tm,
+                   (c1.GPUEndTime - c1.GPUStartTime) / tm, md, mx);
+            }
+        }
+        return 0;
+    }
     // ---- prompt through the grouped prefill path ----
     const double t_pre = now_s();
-    for (uint32_t t0 = 0; t0 < n_prompt && failures == 0; t0 += ub) {
-        const uint32_t tn = n_prompt - t0 < ub ? n_prompt - t0 : ub;
+    const uint32_t tile_cap = getenv("SG_TILE") ? (uint32_t)atoi(getenv("SG_TILE")) : 512;
+    const bool use_tile = getenv("SG_PREFILL_TILE") != NULL && atoi(getenv("SG_PREFILL_TILE")) != 0 &&
+                          tile_cap >= 1 && tile_cap <= 512 && (TB.cap == tile_cap || ml_tile_init(C, &TB, tile_cap));
+    if (getenv("SG_PREFILL_TILE") != NULL && !use_tile) printf("tile: init failed, using the grouped path\n");
+    // equal tiles: every tile reads (nearly) all of a layer's experts once, so
+    // a short remainder tile costs almost as much as a full one
+    const uint32_t n_tiles = use_tile ? (n_pre + tile_cap - 1) / tile_cap : 0;
+    const uint32_t tile_len = n_tiles ? (n_pre + n_tiles - 1) / n_tiles : 0;
+    if (use_tile) ml_tp_init(C);
+    const double t_tiles = now_s();
+    const double gpu0 = C->prof_gpu_mix + C->prof_gpu_ffn;
+    for (uint32_t t0 = 0; use_tile && t0 < n_pre && failures == 0; t0 += tile_len) {
+        const uint32_t tn = n_pre - t0 < tile_len ? n_pre - t0 : tile_len;
+        const double tt = now_s();
+        if (!ml_prefill_tile(C, S, LS, ST, &A, &TB, prompt + t0, tn, t0, prev_tok)) {
+            printf("\ngen: tile prefill failed at pos %u\n", t0);
+            failures++;
+        }
+        printf("tile: %u tokens at pos %u in %.3f s (%.1f tok/s; cumulative: ssm mixers %.3f, tiled attn+ple %.3f (ple rows %.3f), per-token layers %.3f, ffn gpu %.3f, staging wait %.3f)\n",
+               tn, t0, now_s() - tt, tn / (now_s() - tt), C->prof_tile_ssm, C->prof_tile_attn_t, C->prof_tile_ple_gather,
+               C->prof_tile_attn, C->prof_gpu_ffn, C->prof_tile_stage_wait);
+    }
+    if (use_tile) {
+        const double wall = now_s() - t_tiles, gpu = C->prof_gpu_mix + C->prof_gpu_ffn - gpu0;
+        printf("tile: GPU busy %.3f s of %.3f s wall (%.0f%%): command buffers of the tiled layers\n",
+               gpu, wall, 100.0 * gpu / wall);
+        ml_tp_report(wall);
+    }
+    for (uint32_t t0 = 0; !use_tile && t0 < n_pre && failures == 0; t0 += ub) {
+        const uint32_t tn = n_pre - t0 < ub ? n_pre - t0 : ub;
         if (!ml_prefill(C, S, LS, ST, &A, &B, prompt + t0, tn, t0, prev_tok)) {
             printf("\ngen: prefill failed at pos %u\n", t0);
             failures++;
@@ -5442,7 +6842,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
     // SG_NO_EARLY_COMMIT=1: finish each deferred FFN after the next mixer's
     // wait (the old order) instead of overlapping it with the mixer.
     const bool early_commit = getenv("SG_NO_EARLY_COMMIT") == NULL;
-    const double t_dec = now_s();
+    double t_dec = now_s();
     double prev_wall = t_dec, prev_gpu = 0.0, prev_stage = 0.0, prev_plan = 0.0,
            prev_enc = 0.0, prev_commit = 0.0, prev_h2d = 0.0;
     uint32_t dump_i = 0;
@@ -5502,6 +6902,86 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
     uint32_t onecb_tokens = 0;
     sg_prof_begin();
     bool head_ready = false;   // the onecb token already computed these logits
+    if (pre_onecb && failures == 0) {
+        const double tp0 = now_s();
+        const bool pairs = (getenv("SG_PREFILL_PAIRS") == NULL || atoi(getenv("SG_PREFILL_PAIRS")) != 0) &&
+                           head_merge && !C->cpu_par;
+        static ml_act AP;
+        id<MTLBuffer> idxp = nil, lgp = nil;
+        bool ok = C->onecb && kv_mirrored;
+        if (!ok) printf("\nprefill-onecb: needs the onecb path with KV in VRAM\n");
+        if (ok && pairs) {
+            memset(&AP, 0, sizeof(AP));
+            idxp = ml_alloc(C->dev, (size_t)h->n_layer * h->indexer_head_size);
+            lgp = ml_alloc(C->dev, h->n_vocab);
+            ok = ml_act_init(C, &AP) && idxp != nil && lgp != nil;
+            for (uint32_t il = 0; il < h->n_layer && ok; il++) {
+                if (!h->is_recr[il] || ST[il].conv_bak != nil) continue;
+                ST[il].conv_bak = ml_alloc_state(C, (size_t)3 * h->ssm_conv_dim);
+                ST[il].ssm_bak = ml_alloc_state(C, (size_t)h->ssm_dt_rank * h->ssm_d_state * h->ssm_d_state);
+                ok = ST[il].conv_bak != nil && ST[il].ssm_bak != nil;
+                if (ok && ST[il].ple_hist != nil) {
+                    ST[il].ple_bak = ml_alloc_state(C, (size_t)(h->ple_conv_kernel - 1) * h->ple_ngram * h->n_embd_out);
+                    ok = ST[il].ple_bak != nil;
+                }
+            }
+            if (!ok) printf("\nprefill-onecb: pair buffers failed\n");
+        }
+        // hc copies of token t's embedding into act X's residual
+        bool (^embed)(uint32_t, ml_act *) = ^bool(uint32_t t, ml_act *X) {
+            if (!sg_dequant_row(te->type, emb_tab + (size_t)t * row_bytes, embd, n)) return false;
+            for (uint32_t s = 0; s < h->n_hc; s++) memcpy(res_host + (size_t)s * n, embd, n * sizeof(float));
+            memcpy([X->res contents], res_host, (size_t)hcd * sizeof(float));
+            return true;
+        };
+        uint32_t p = n_pre, n_pairs = 0;
+        while (ok && p < n_prompt) {
+            if (!ml_onecb_ok(C, LS, pos) || pos + 2 > ML_CTX) { ok = false; break; }
+            if (pairs && p + 1 < n_prompt) {
+                const bool last = p + 2 == n_prompt;
+                ok = embed(prompt[p], &A) && embed(prompt[p + 1], &AP);
+                const ml_tok2 t2 = { prompt[p + 1], &AP, idxp, lgp };
+                ok = ok && ml_token_onecb(C, S, LS, ST, &A, prompt[p], pos, prev_tok, idx_last, last ? &H : NULL, &t2);
+                if (!ok) break;
+                // the second token's indexer row joins the pool, as an accepted draft's
+                const float *last_idx = (const float *)[idxp contents];
+                for (uint32_t il = 0; il < h->n_layer; il++) {
+                    if (h->is_recr[il]) continue;
+                    ml_state_use(&A, &ST[il], true);
+                    ml_attn_pool_host(C, &LS[il], &A, pos + 1, last_idx + (size_t)il * h->indexer_head_size);
+                }
+                // the trunk continues from the second token's residual
+                memcpy([A.res contents], [AP.res contents], (size_t)hcd * sizeof(float));
+                if (last) {
+                    memcpy([H.logits contents], [lgp contents], (size_t)h->n_vocab * sizeof(float));
+                    head_ready = true;
+                }
+                onecb_tokens++;
+                n_pairs++;
+                pos += 2;
+                p += 2;
+            } else {
+                const bool last = p + 1 == n_prompt;
+                ok = embed(prompt[p], &A) &&
+                     ml_token_onecb(C, S, LS, ST, &A, prompt[p], pos, prev_tok, idx_last,
+                                    last && head_merge ? &H : NULL, NULL);
+                if (ok && last) head_ready = head_merge;
+                onecb_tokens++;
+                pos += 1;
+                p += 1;
+            }
+        }
+        if (!ok) {
+            printf("\ngen: prefill-onecb failed at pos %u\n", pos);
+            failures++;
+        }
+        const double tp = now_s() - tp0;
+        printf("\nprefill-onecb: %u prompt tokens in %.3f s (%u pairs), %.1f ms/token\n",
+               n_prompt - n_pre, tp, n_pairs, n_prompt > n_pre ? tp * 1e3 / (n_prompt - n_pre) : 0.0);
+        C->prof_prefill += tp;
+        t_dec += tp;
+        prev_wall = t_dec;
+    }
     uint32_t mtp_draft = 0;
     double mtp_time = 0.0;
     // SG_MTP_GPU=0: the draft step through the per-layer host path
