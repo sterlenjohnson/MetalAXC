@@ -751,7 +751,7 @@ static void ref_router(const float *logits, uint32_t ne, uint32_t k, uint32_t *i
 // position. Weights are copied into shared buffers once per layer; conv/SSM/
 // PLE state persists across positions exactly like the C forward.
 
-#define ML_CTX 4096  // positions per layer test run (512-token prompts for prefill tests)
+#define ML_CTX 32768  // positions per layer test run
 
 // The expert store lives further down (M6); the layer harness only needs the
 // forward map entry points.
@@ -6442,6 +6442,27 @@ static bool ml_mtp_step_gpu(ml_ctx *C, ml_store *S, ml_mtp *M, ml_act *A, const 
     return true;
 }
 
+// Past the indexer's select-all range the onecb path cannot run, but its KV
+// mirror then holds the only current copy: blit it back into the host buffers
+// once so the host path can continue.
+static bool ml_kv_unmirror(ml_ctx *C, ml_layer_state *ST, uint32_t pos) {
+    const uint32_t kv_dim = C->h->n_head_kv * C->h->n_embd_head_k;
+    id<MTLCommandBuffer> cb = [C->queue commandBuffer];
+    id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+    const NSUInteger used = (NSUInteger)pos * kv_dim * sizeof(float);
+    for (uint32_t il = 0; il < C->h->n_layer; il++) {
+        if (C->h->is_recr[il] || ST[il].kv_dev == nil) continue;
+        [be copyFromBuffer:ST[il].kv_dev sourceOffset:0 toBuffer:ST[il].kv destinationOffset:0 size:used];
+        [be copyFromBuffer:ST[il].vv_dev sourceOffset:0 toBuffer:ST[il].vv destinationOffset:0 size:used];
+    }
+    [be endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status == MTLCommandBufferStatusError) return false;
+    printf("\nonecb: KV returned to host memory at pos %u\n", pos);
+    return true;
+}
+
 static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_prompt,
                   uint32_t n_gen, const uint32_t *oracle, uint32_t ub_in) {
     const sg_hparams *h = C->h;
@@ -7222,15 +7243,17 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
             }
             memcpy([A.res contents], res_host, (size_t)hcd * sizeof(float));
             bool ok = true;
-            const bool one = C->onecb && ml_onecb_ok(C, LS, pos);
-            if (one) {
+            bool one = C->onecb && ml_onecb_ok(C, LS, pos);
+            if (!one && kv_mirrored) {
+                // selection started: the onecb path is done, hand the KV back
+                kv_mirrored = false;
+                ok = ml_kv_unmirror(C, ST, pos);
+            }
+            if (ok && one) {
                 ok = ml_token_onecb(C, S, LS, ST, &A, next, pos, prev_tok, idx_last,
                                     head_merge ? &H : NULL, NULL);
                 head_ready = ok && head_merge;
                 onecb_tokens++;
-            } else if (kv_mirrored) {
-                fprintf(stderr, "onecb: pos %u needs the host path but KV lives in VRAM\n", pos);
-                ok = false;
             }
             for (uint32_t il = 0; il < h->n_layer && ok && !one; il++) {
                 const double t_l = now_s();
@@ -7463,12 +7486,20 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
         const uint64_t VRAM_BUDGET =
             (uint64_t)(vram_gib * (double)(1ull << 30)) - (uint64_t)headroom_mb * 1048576ull;
         const uint64_t SCRATCH     = (uint64_t)(0.40 * (double)(1ull << 30));
-        // ~32k f16 KV + SSM. The harness context (ML_CTX) keeps KV in host
-        // memory and SSM state is ~60 MiB, so SG_KV_GIB can hand most of this
-        // reserve to the expert arena.
+        // KV/SSM reserve: the harness context keeps its KV in host memory, but
+        // every attention layer mirrors K/V (and the indexer pool) in Private
+        // VRAM, and the tile path stages one layer's K/V. Size the reserve from
+        // that footprint at ML_CTX positions, plus SSM state; SG_KV_GIB
+        // overrides (it can hand the excess to the expert arena).
+        const uint32_t kv_dim_b = h->n_head_kv * h->n_embd_head_k;
+        uint32_t n_attn_b = 0;
+        for (uint32_t il = 0; il < h->n_layer; il++) if (!h->is_recr[il]) n_attn_b++;
+        const uint64_t kv_pos =
+            (uint64_t)n_attn_b * ((uint64_t)2 * kv_dim_b * 4 + (uint64_t)h->indexer_head_size * 4 + 4)
+            + (uint64_t)2 * kv_dim_b * 4;
         const uint64_t KV_BYTES    = getenv("SG_KV_GIB") != NULL
                                          ? (uint64_t)(atof(getenv("SG_KV_GIB")) * (double)(1ull << 30))
-                                         : 1ull << 30;
+                                         : (uint64_t)ML_CTX * kv_pos + (64ull << 20);
         const uint64_t HOST_BUDGET = (uint64_t)(7.0 * (double)(1ull << 30));
 
         uint64_t total = 0, experts = 0, ple = 0;
