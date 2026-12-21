@@ -798,7 +798,7 @@ typedef struct {
     id<MTLComputePipelineState> mv, silu, sigmoid, softmax, router, grms, rms, conv, gdn, gdnp,
         pgate, hcmix, hccomb, l2n, ssmg, mulsig, silumul, rope, attn, pGather, sscal, axpy, axpyg, dot,
         qgnorm, mvm, gather, accum, vcopy, sw, mvg, axpys, acc8, dotsig, axpgc, ka,
-        grms_tg, dotsig_tg, mvgx, acc8x, cpl, mvgxr, mvr4, capa, capm, mvgxr2, mvgxf, mvgxfl, mmq, gdnseq, convseq, mmqg, t_grms, t_ssil, t_hcmix, t_ssmg, t_l2n, t_mulsig, t_hccomb, t_topk, t_ffncomb, t_qgn, t_rope, t_attn, t_pgate, mmqg32, mmq84, mmq88, mmqgb, mmqg44, mmqg82, mmqg84, mmqdb, t_grms4,
+        grms_tg, dotsig_tg, mvgx, acc8x, cpl, mvgxr, mvr4, capa, capm, mvgxr2, mvgxf, mvgxfl, mmq, gdnseq, convseq, mmqg, t_grms, t_ssil, t_hcmix, t_ssmg, t_l2n, t_mulsig, t_hccomb, t_topk, t_ffncomb, t_qgn, t_rope, t_attn, t_pgate, mmqg32, mmq84, mmq88, mmqgb, mmqg44, mmqg82, mmqg84, mmqdb, kvq, kvqd, t_grms4,
         mv2, sw2, mvr42;
     // SG_ONECB: one command buffer per decode token. route_i/route_p hold every
     // layer's top-k (n_layer x k, Shared so the host reads them after the
@@ -926,6 +926,7 @@ typedef struct {
     // host-side QSA selection state (persists across positions)
     uint8_t *sel;
     float *idx_raw_h, *idx_pool_h, *pool_score_h;
+    bool kv_q4;   // the KV rows behind kv/vv are q4 blocks (SG_KV_Q4 mirror)
 } ml_act;
 
 // ARC does not manage object pointers stored in C structs, so buffers kept in
@@ -1505,6 +1506,8 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
     C->t_grms4 = ml_pipe(dev, lib, @"t_grms4", &err);
     C->mmq88 = ml_pipe(dev, lib, @"mm_q88", &err);
     C->mmqdb = ml_pipe(dev, lib, @"mm_qdb", &err);
+    C->kvq   = ml_pipe(dev, lib, @"kvq_store", &err);
+    C->kvqd  = ml_pipe(dev, lib, @"kvq_load", &err);
     g_mmq84 = C->mmq84;
     g_mmq = C->mmq;
     g_mmqsk = ml_pipe(dev, lib, @"mm_qsk", &err);
@@ -2438,6 +2441,8 @@ static void ml_attn_core(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *
         [enc setBytes:&nkv length:sizeof(nkv) atIndex:8];
         [enc setBytes:&nh length:sizeof(nh) atIndex:9];
         [enc setBytes:&scale length:sizeof(scale) atIndex:10];
+        const uint32_t q4 = A->kv_q4 ? 1u : 0u;
+        [enc setBytes:&q4 length:sizeof(q4) atIndex:11];
         // 8 warps per head: the key loops are split across them, and one warp
         // (nh threadgroups total) left the GPU almost idle.
         [enc dispatchThreadgroups:MTLSizeMake(nh, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -3744,6 +3749,7 @@ static int ml_wave_test(ml_ctx *C, ml_store *S, id<MTLBuffer> back) {
 typedef struct {
     id<MTLBuffer> kv, vv, idx_pool, sel_idx;
     id<MTLBuffer> kv_dev, vv_dev;   // SG_ONECB: Private copies the GPU appends to
+    bool kv_dev_q4;                // those copies are q4 blocks (SG_KV_Q4)
     id<MTLBuffer> conv_state, ssm_state, ple_hist;
     id<MTLBuffer> conv_bak, ssm_bak, ple_bak;   // SG_SPEC: state after the first of two tokens
     uint8_t *sel;
@@ -3822,6 +3828,7 @@ static bool ml_state_init(ml_ctx *C, ml_layer_state *st, uint32_t il) {
 
 static void ml_state_use(ml_act *A, const ml_layer_state *st, bool attn) {
     if (attn) {
+        A->kv_q4 = false;
         A->kv = st->kv;
         A->vv = st->vv;
         A->idx_pool = st->idx_pool;
@@ -5527,8 +5534,19 @@ static void ml_attn_encode_gpu(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_l
     const sg_hparams *h = C->h;
     const uint32_t kv_dim = h->n_head_kv * h->n_embd_head_k, idx_dim = h->indexer_head_size;
     ml_attn_enc_a(enc, C, L, A, pos);
-    ml_vcopy_enc(enc, C, A->kn, 0, A->kv, (NSUInteger)pos * kv_dim * sizeof(float), kv_dim);
-    ml_vcopy_enc(enc, C, A->vnew, 0, A->vv, (NSUInteger)pos * kv_dim * sizeof(float), kv_dim);
+    if (A->kv_q4) {
+        for (int t = 0; t < 2; t++) {
+            [enc setComputePipelineState:C->kvq];
+            [enc setBuffer:(t == 0 ? A->kn : A->vnew) offset:0 atIndex:0];
+            [enc setBuffer:(t == 0 ? A->kv : A->vv) offset:0 atIndex:1];
+            [enc setBytes:&kv_dim length:4 atIndex:2];
+            [enc setBytes:&pos length:4 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(kv_dim / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        }
+    } else {
+        ml_vcopy_enc(enc, C, A->kn, 0, A->kv, (NSUInteger)pos * kv_dim * sizeof(float), kv_dim);
+        ml_vcopy_enc(enc, C, A->vnew, 0, A->vv, (NSUInteger)pos * kv_dim * sizeof(float), kv_dim);
+    }
     if (h->compress_ratio[L->il] > 0) {
         ml_vcopy_enc(enc, C, A->idx_raw, 0, idx_last, (NSUInteger)L->il * idx_dim * sizeof(float), idx_dim);
     }
@@ -6102,6 +6120,7 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
         if (!h->is_recr[il] && ST[il].kv_dev != nil) {
             A->kv = ST[il].kv_dev;
             A->vv = ST[il].vv_dev;
+            A->kv_q4 = ST[il].kv_dev_q4;
         }
         A->topk_off = (NSUInteger)il * k * sizeof(uint32_t);
         if (tk2 != NULL) {
@@ -6394,8 +6413,19 @@ static bool ml_mtp_step_gpu(ml_ctx *C, ml_store *S, ml_mtp *M, ml_act *A, const 
     A->topk_off = (NSUInteger)il * k * sizeof(uint32_t);
     const uint32_t kv_dim = h->n_head_kv * h->n_embd_head_k;
     ml_attn_enc_a(enc, C, L, A, pos);
-    ml_vcopy_enc(enc, C, A->kn, 0, A->kv, (NSUInteger)pos * kv_dim * sizeof(float), kv_dim);
-    ml_vcopy_enc(enc, C, A->vnew, 0, A->vv, (NSUInteger)pos * kv_dim * sizeof(float), kv_dim);
+    if (A->kv_q4) {
+        for (int t = 0; t < 2; t++) {
+            [enc setComputePipelineState:C->kvq];
+            [enc setBuffer:(t == 0 ? A->kn : A->vnew) offset:0 atIndex:0];
+            [enc setBuffer:(t == 0 ? A->kv : A->vv) offset:0 atIndex:1];
+            [enc setBytes:&kv_dim length:4 atIndex:2];
+            [enc setBytes:&pos length:4 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(kv_dim / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        }
+    } else {
+        ml_vcopy_enc(enc, C, A->kn, 0, A->kv, (NSUInteger)pos * kv_dim * sizeof(float), kv_dim);
+        ml_vcopy_enc(enc, C, A->vnew, 0, A->vv, (NSUInteger)pos * kv_dim * sizeof(float), kv_dim);
+    }
     ml_attn_enc_b(enc, C, L, A, n_sel, true);
     // timing diagnostics (wrong drafts): SG_MTP_NOEXP=1 leaves out the
     // block's FFN, SG_MTP_NOHEAD=1 its head
@@ -6450,11 +6480,24 @@ static bool ml_kv_unmirror(ml_ctx *C, ml_layer_state *ST, uint32_t pos) {
     id<MTLCommandBuffer> cb = [C->queue commandBuffer];
     id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
     const NSUInteger used = (NSUInteger)pos * kv_dim * sizeof(float);
+    id<MTLComputeCommandEncoder> ce = nil;
     for (uint32_t il = 0; il < C->h->n_layer; il++) {
         if (C->h->is_recr[il] || ST[il].kv_dev == nil) continue;
-        [be copyFromBuffer:ST[il].kv_dev sourceOffset:0 toBuffer:ST[il].kv destinationOffset:0 size:used];
-        [be copyFromBuffer:ST[il].vv_dev sourceOffset:0 toBuffer:ST[il].vv destinationOffset:0 size:used];
+        if (ST[il].kv_dev_q4) {
+            if (ce == nil) ce = [cb computeCommandEncoder];
+            for (int t = 0; t < 2; t++) {
+                [ce setComputePipelineState:C->kvqd];
+                [ce setBuffer:(t == 0 ? ST[il].kv_dev : ST[il].vv_dev) offset:0 atIndex:0];
+                [ce setBuffer:(t == 0 ? ST[il].kv : ST[il].vv) offset:0 atIndex:1];
+                [ce setBytes:&kv_dim length:4 atIndex:2];
+                [ce dispatchThreadgroups:MTLSizeMake(kv_dim / 32, pos, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            }
+        } else {
+            [be copyFromBuffer:ST[il].kv_dev sourceOffset:0 toBuffer:ST[il].kv destinationOffset:0 size:used];
+            [be copyFromBuffer:ST[il].vv_dev sourceOffset:0 toBuffer:ST[il].vv destinationOffset:0 size:used];
+        }
     }
+    [ce endEncoding];
     [be endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
@@ -6920,11 +6963,24 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
     // in VRAM instead of across PCIe; the prefill rows are copied over once.
     bool kv_mirrored = false;
     const bool head_merge = C->onecb && (getenv("SG_ONECB_HEAD") == NULL || atoi(getenv("SG_ONECB_HEAD")) != 0);
+    bool kv_q4_on = false;
     if (C->onecb && (getenv("SG_ONECB_KVDEV") == NULL || atoi(getenv("SG_ONECB_KVDEV")) != 0)) {
         const uint32_t kv_dim = h->n_head_kv * h->n_embd_head_k;
-        const NSUInteger bytes = (NSUInteger)ML_CTX * kv_dim * sizeof(float);
+        // SG_KV_Q4 (default on): the mirror as q4 blocks (a half scale and 16
+        // nibble bytes per 32 values): 7x smaller, decode is a nibble extract
+        // and one multiply. The host KV stays f32 for the tile and host paths.
+        bool q4 = getenv("SG_KV_Q4") == NULL || atoi(getenv("SG_KV_Q4")) != 0;
+        // the MTP drafter, speculative pairs and prefill-onecb read KV rows as
+        // f32 through their own kernels; keep the mirror f32 when they are on
+        if (q4 && (getenv("SG_MTP") != NULL || getenv("SG_SPEC") != NULL || pre_onecb)) {
+            printf("onecb: q4 KV off (MTP, spec or prefill-onecb read KV as f32)\n");
+            q4 = false;
+        }
+        const NSUInteger bytes = q4 ? (NSUInteger)ML_CTX * (kv_dim / 32 * 18)
+                                    : (NSUInteger)ML_CTX * kv_dim * sizeof(float);
         id<MTLCommandBuffer> mcb = [C->queue commandBuffer];
-        id<MTLBlitCommandEncoder> mb = [mcb blitCommandEncoder];
+        id<MTLBlitCommandEncoder> mb = q4 ? nil : [mcb blitCommandEncoder];
+        id<MTLComputeCommandEncoder> me = q4 ? [mcb computeCommandEncoder] : nil;
         bool ok_alloc = true;
         for (uint32_t il = 0; il < h->n_layer && ok_alloc; il++) {
             if (h->is_recr[il]) continue;
@@ -6933,13 +6989,27 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
             if (ST[il].kv_dev == nil || ST[il].vv_dev == nil) { ok_alloc = false; break; }
             ml_hold(ST[il].kv_dev);
             ml_hold(ST[il].vv_dev);
-            const NSUInteger used = (NSUInteger)pos * kv_dim * sizeof(float);
-            if (used > 0) {
+            ST[il].kv_dev_q4 = q4;
+            if (pos == 0) continue;
+            if (q4) {
+                for (int t = 0; t < 2; t++) {
+                    [me setComputePipelineState:C->kvq];
+                    [me setBuffer:(t == 0 ? ST[il].kv : ST[il].vv) offset:0 atIndex:0];
+                    [me setBuffer:(t == 0 ? ST[il].kv_dev : ST[il].vv_dev) offset:0 atIndex:1];
+                    [me setBytes:&kv_dim length:4 atIndex:2];
+                    const uint32_t row0 = 0;
+                    [me setBytes:&row0 length:4 atIndex:3];
+                    [me dispatchThreadgroups:MTLSizeMake(kv_dim / 32, pos, 1)
+                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                }
+            } else {
+                const NSUInteger used = (NSUInteger)pos * kv_dim * sizeof(float);
                 [mb copyFromBuffer:ST[il].kv sourceOffset:0 toBuffer:ST[il].kv_dev destinationOffset:0 size:used];
                 [mb copyFromBuffer:ST[il].vv sourceOffset:0 toBuffer:ST[il].vv_dev destinationOffset:0 size:used];
             }
         }
         [mb endEncoding];
+        [me endEncoding];
         [mcb commit];
         [mcb waitUntilCompleted];
         if (!ok_alloc || mcb.status == MTLCommandBufferStatusError) {
@@ -6947,7 +7017,8 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
             failures++;
         } else {
             kv_mirrored = true;
-            printf("onecb: attention KV in VRAM (%u prefill rows mirrored)\n", pos);
+            kv_q4_on = q4;
+            printf("onecb: attention KV in VRAM (%u prefill rows mirrored%s)\n", pos, q4 ? ", q4" : "");
         }
     }
     uint32_t onecb_tokens = 0;
@@ -7494,9 +7565,11 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
         const uint32_t kv_dim_b = h->n_head_kv * h->n_embd_head_k;
         uint32_t n_attn_b = 0;
         for (uint32_t il = 0; il < h->n_layer; il++) if (!h->is_recr[il]) n_attn_b++;
+        const bool kv_q4_b = getenv("SG_KV_Q4") == NULL || atoi(getenv("SG_KV_Q4")) != 0;
+        const uint64_t row_kv = kv_q4_b ? (uint64_t)(kv_dim_b / 32 * 18) : (uint64_t)kv_dim_b * 4;
         const uint64_t kv_pos =
-            (uint64_t)n_attn_b * ((uint64_t)2 * kv_dim_b * 4 + (uint64_t)h->indexer_head_size * 4 + 4)
-            + (uint64_t)2 * kv_dim_b * 4;
+            (uint64_t)n_attn_b * (2 * row_kv + (uint64_t)h->indexer_head_size * 4 + 4)
+            + (uint64_t)2 * kv_dim_b * 4;   // the tile path stages K/V as f32
         const uint64_t KV_BYTES    = getenv("SG_KV_GIB") != NULL
                                          ? (uint64_t)(atof(getenv("SG_KV_GIB")) * (double)(1ull << 30))
                                          : (uint64_t)ML_CTX * kv_pos + (64ull << 20);

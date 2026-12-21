@@ -606,6 +606,61 @@ kernel void q_gate_norm(device const float *qfull [[buffer(0)]],
 #define ATTN_MAX_SEL 4096
 #define ATTN_MAX_WARPS 8
 
+// ---- q4 KV (SG_KV_Q4): 32 values per block as a half scale and 16 nibble
+// bytes (value = (nibble - 8) * scale), 18 bytes a block. Rows of kv_dim
+// values are kv_dim/32 blocks. The scale is one per block, so decode is a
+// nibble extract and one multiply - the cheap-decoder shape this GPU wants.
+static inline float kv_elem(device const float *pf, uint q4, uint kv_dim, ulong row, uint col) {
+    if (q4 == 0) return pf[row * kv_dim + col];
+    device const uchar *bp = (device const uchar *)pf + row * (kv_dim / 32 * 18) + (col / 32) * 18;
+    const uchar byte = bp[2 + (col % 32) / 2];
+    const uint nib = (col & 1) ? (byte >> 4) : (byte & 0xF);
+    return (float(nib) - 8.0f) * float(*(device const half *)bp);
+}
+
+// Quantize one 32-value block of a row: tg.x = block, tg.y = row. The scale is
+// the block's max magnitude over 8, so codes land in [-8, 7].
+kernel void kvq_store(device const float *src [[buffer(0)]],
+                      device uchar       *dst [[buffer(1)]],
+                      constant uint      &kv_dim [[buffer(2)]],
+                      constant uint      &row0 [[buffer(3)]],
+                      uint2 tg [[threadgroup_position_in_grid]],
+                      uint lane [[thread_index_in_threadgroup]]) {
+    const uint nb = kv_dim / 32;
+    if (tg.x >= nb) return;
+    threadgroup float st[32];
+    const uint row = row0 + tg.y;
+    device const float *x = src + (ulong)tg.y * kv_dim + tg.x * 32;
+    st[lane] = x[lane];
+    const float mx = simd_max(fabs(st[lane]));
+    const half d = half(mx / 8.0f);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device uchar *o = dst + (ulong)row * nb * 18 + tg.x * 18;
+    if (lane == 0) *(device half *)o = d;
+    if (lane < 16) {
+        const float inv = float(d) > 0.0f ? 1.0f / float(d) : 0.0f;
+        int q0 = (int)round(st[2 * lane] * inv), q1 = (int)round(st[2 * lane + 1] * inv);
+        q0 = q0 < -8 ? -8 : q0 > 7 ? 7 : q0;
+        q1 = q1 < -8 ? -8 : q1 > 7 ? 7 : q1;
+        o[2 + lane] = (uchar)((q0 + 8) | ((q1 + 8) << 4));
+    }
+}
+
+// The inverse, for handing a q4 mirror back to the host path: tg.x = block,
+// tg.y = row.
+kernel void kvq_load(device const uchar *src [[buffer(0)]],
+                     device float       *dst [[buffer(1)]],
+                     constant uint      &kv_dim [[buffer(2)]],
+                     uint2 tg [[threadgroup_position_in_grid]],
+                     uint lane [[thread_index_in_threadgroup]]) {
+    const uint nb = kv_dim / 32;
+    if (tg.x >= nb) return;
+    device const uchar *bp = src + (ulong)tg.y * nb * 18 + tg.x * 18;
+    const uchar byte = bp[2 + lane / 2];
+    const uint nib = (lane & 1) ? (byte >> 4) : (byte & 0xF);
+    dst[(ulong)tg.y * kv_dim + tg.x * 32 + lane] = (float(nib) - 8.0f) * float(*(device const half *)bp);
+}
+
 kernel void attn_sel(device const float *q   [[buffer(0)]],
                      device const float *k   [[buffer(1)]],
                      device const float *v   [[buffer(2)]],
@@ -617,6 +672,7 @@ kernel void attn_sel(device const float *q   [[buffer(0)]],
                      constant uint      &nkv     [[buffer(8)]],
                      constant uint      &nh      [[buffer(9)]],
                      constant float     &scale   [[buffer(10)]],
+                     constant uint      &q4      [[buffer(11)]],
                      uint hh   [[threadgroup_position_in_grid]],
                      uint tid  [[thread_position_in_threadgroup]],
                      uint lane [[thread_index_in_simdgroup]],
@@ -631,9 +687,8 @@ kernel void attn_sel(device const float *q   [[buffer(0)]],
     device const float *qh = q + (ulong)hh * hd;
 
     for (uint i = warp; i < n_sel; i += nw) {
-        device const float *ki = k + (ulong)sel[i] * kv_dim + (ulong)kvh * hd;
         float acc = 0.0f;
-        for (uint d = lane; d < hd; d += 32) acc += qh[d] * ki[d];
+        for (uint d = lane; d < hd; d += 32) acc += qh[d] * kv_elem(k, q4, kv_dim, sel[i], kvh * hd + d);
         acc = simd_sum(acc) * scale;
         if (lane == 0) scores[i] = acc;
     }
@@ -676,7 +731,7 @@ kernel void attn_sel(device const float *q   [[buffer(0)]],
         float acc = 0.0f;
         if (d < hd) {
             for (uint i = warp; i < n_sel; i += nw) {
-                acc += scores[i] * v[(ulong)sel[i] * kv_dim + (ulong)kvh * hd + d];
+                acc += scores[i] * kv_elem(v, q4, kv_dim, sel[i], kvh * hd + d);
             }
         }
         red[warp * 32 + lane] = acc;
