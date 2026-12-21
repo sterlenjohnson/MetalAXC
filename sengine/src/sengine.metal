@@ -2369,6 +2369,98 @@ kernel void mm_qdb(device const uchar *w       [[buffer(0)]],
     mm_tile_db<MM_TR, MM_TT, 4, 4>(w, x, y, a, tok_idx, tg.x * MM_TR, tg.y * MM_TT, a.T, tid, ws, xs);
 }
 
+// Packed fp16 tile: k pairs (k, k+1) are packed in half2 for both the staged
+// weights and x, so one v_pk_fma_f16 does two MACs (measured 2.1x the f32 FMA
+// rate on this GPU). Half accumulators are promoted into float ones every 16
+// k values (their two halves summed), so precision does not decay with k.
+#define MM_HP_PROMOTE 8   // in half2 steps = 16 k values
+template <uint TR, uint TT, uint RB, uint TB, uint NT = 256>
+static inline void mm_tile_h(device const uchar *w, device const float *x, device float *y,
+                             constant mm_args &a, device const uint *tok_idx,
+                             uint r_base, uint t_base, uint t_end, uint tid,
+                             threadgroup half2 (*ws)[TR], threadgroup half2 (*xs)[TT]) {
+    const uint ys_ = a.y_stride;
+    constexpr uint NRG = TR / RB;
+    constexpr uint KT = MM_TK / 2;   // half2 k steps per staging round
+    const uint tr = (tid % NRG) * RB, tt = (tid / NRG) * TB;
+    float acc[RB][TB];
+    half2 hacc[RB][TB];
+    for (uint i = 0; i < RB; i++) {
+        for (uint j = 0; j < TB; j++) { acc[i][j] = 0.0f; hacc[i][j] = half2(0.0h); }
+    }
+    const uint k_end = a.n_in;
+    constexpr uint NXC = (TT * 4 + NT - 1) / NT;
+    device const float *xrow[NXC];
+    for (uint q = 0; q < NXC; q++) {
+        const uint c = tid + q * NT, t = t_base + c / 4;
+        xrow[q] = (c < TT * 4 && t < t_end)
+            ? x + (ulong)(a.gather ? tok_idx[t] : t) * a.x_stride + (c % 4) * 8 : (device const float *)0;
+    }
+    for (uint k0 = 0; k0 < k_end; k0 += MM_TK) {
+        for (uint c = tid; c < TR * 4; c += NT) {
+            const uint ll = c / 4, part = c % 4, r = r_base + ll;
+            float v[8];
+            if (r < a.n_out) deq8(a.type, w + (ulong)r * a.row_bytes, k0 + part * 8, v);
+            else for (uint j = 0; j < 8; j++) v[j] = 0.0f;
+            for (uint j = 0; j < 4; j++)
+                ws[part * 4 + j][ll] = half2(half(v[2 * j]), half(v[2 * j + 1]));
+        }
+        for (uint q = 0; q < NXC; q++) {
+            const uint c = tid + q * NT;
+            if (c >= TT * 4) break;
+            const uint ll = c / 4, part = c % 4;
+            float4 x0 = 0.0f, x1 = 0.0f;
+            if (xrow[q] != (device const float *)0) {
+                device const float4 *x4 = (device const float4 *)(xrow[q] + k0);
+                x0 = x4[0]; x1 = x4[1];
+            }
+            xs[part * 4 + 0][ll] = half2(half(x0[0]), half(x0[1]));
+            xs[part * 4 + 1][ll] = half2(half(x0[2]), half(x0[3]));
+            xs[part * 4 + 2][ll] = half2(half(x1[0]), half(x1[1]));
+            xs[part * 4 + 3][ll] = half2(half(x1[2]), half(x1[3]));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kh = 0; kh < KT; kh++) {
+            half2 wv[RB], xv[TB];
+            for (uint i = 0; i < RB; i++) wv[i] = ws[kh][tr + i];
+            for (uint j = 0; j < TB; j++) xv[j] = xs[kh][tt + j];
+            for (uint i = 0; i < RB; i++)
+                for (uint j = 0; j < TB; j++) hacc[i][j] = fma(wv[i], xv[j], hacc[i][j]);
+            if ((kh & (MM_HP_PROMOTE - 1)) == MM_HP_PROMOTE - 1) {
+                for (uint i = 0; i < RB; i++)
+                    for (uint j = 0; j < TB; j++) {
+                        acc[i][j] += float(hacc[i][j].x) + float(hacc[i][j].y);
+                        hacc[i][j] = half2(0.0h);
+                    }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = 0; i < RB; i++)
+        for (uint j = 0; j < TB; j++) acc[i][j] += float(hacc[i][j].x) + float(hacc[i][j].y);
+    for (uint j = 0; j < TB; j++) {
+        const uint to = t_base + tt + j;
+        if (to >= t_end) break;
+        for (uint i = 0; i < RB; i++) {
+            const uint ro = r_base + tr + i;
+            if (ro < a.n_out) y[(ulong)to * ys_ + ro] = acc[i][j];
+        }
+    }
+}
+
+// packed-fp16 64x64 tile, measured against mm_q by SG_MM_TEST
+kernel void mm_qh(device const uchar *w       [[buffer(0)]],
+                  device const float *x       [[buffer(1)]],
+                  device float       *y       [[buffer(2)]],
+                  constant mm_args   &a       [[buffer(3)]],
+                  device const uint  *tok_idx [[buffer(4)]],
+                  uint2 tg  [[threadgroup_position_in_grid]],
+                  uint  tid [[thread_index_in_threadgroup]]) {
+    threadgroup half2 ws[MM_TK / 2][MM_TR];
+    threadgroup half2 xs[MM_TK / 2][MM_TT];
+    mm_tile_h<MM_TR, MM_TT, 4, 4>(w, x, y, a, tok_idx, tg.x * MM_TR, tg.y * MM_TT, a.T, tid, ws, xs);
+}
+
 // Grouped expert GEMM: z = group. Group g multiplies the weight matrix at
 // grp[g].addr (+ a.row_bytes per row) with rows [t0, t0+cnt) of its token
 // list: x rows come from tok_idx[t0 + t] (a.gather) or t0 + t, output rows

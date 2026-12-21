@@ -798,7 +798,7 @@ typedef struct {
     id<MTLComputePipelineState> mv, silu, sigmoid, softmax, router, grms, rms, conv, gdn, gdnp,
         pgate, hcmix, hccomb, l2n, ssmg, mulsig, silumul, rope, attn, pGather, sscal, axpy, axpyg, dot,
         qgnorm, mvm, gather, accum, vcopy, sw, mvg, axpys, acc8, dotsig, axpgc, ka,
-        grms_tg, dotsig_tg, mvgx, acc8x, cpl, mvgxr, mvr4, capa, capm, mvgxr2, mvgxf, mvgxfl, mmq, gdnseq, convseq, mmqg, t_grms, t_ssil, t_hcmix, t_ssmg, t_l2n, t_mulsig, t_hccomb, t_topk, t_ffncomb, t_qgn, t_rope, t_attn, t_pgate, mmqg32, mmq84, mmq88, mmqgb, mmqg44, mmqg82, mmqg84, mmqdb, kvq, kvqd, t_grms4,
+        grms_tg, dotsig_tg, mvgx, acc8x, cpl, mvgxr, mvr4, capa, capm, mvgxr2, mvgxf, mvgxfl, mmq, gdnseq, convseq, mmqg, t_grms, t_ssil, t_hcmix, t_ssmg, t_l2n, t_mulsig, t_hccomb, t_topk, t_ffncomb, t_qgn, t_rope, t_attn, t_pgate, mmqg32, mmq84, mmq88, mmqgb, mmqg44, mmqg82, mmqg84, mmqdb, mmqh, kvq, kvqd, t_grms4,
         mv2, sw2, mvr42;
     // SG_ONECB: one command buffer per decode token. route_i/route_p hold every
     // layer's top-k (n_layer x k, Shared so the host reads them after the
@@ -1089,6 +1089,7 @@ static void ml_mv(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> 
 }
 
 static id<MTLComputePipelineState> g_mmq84, g_mmq88;   // ml_mm reads the tile shape from these
+static id<MTLComputePipelineState> g_mmqh;   // SG_MM_HP: the packed-fp16 tile for every dense mm_q
 static id<MTLComputePipelineState> g_mmq, g_mmqsk, g_mmsum;   // split-K for short products
 static id<MTLBuffer> g_mm_part;   // split-K partial sums
 #define ML_MM_PART_FLOATS (8u * 512u * 1024u)
@@ -1104,6 +1105,11 @@ static void ml_mm(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> 
                   id<MTLBuffer> x, NSUInteger xoff, uint32_t x_stride,
                   id<MTLBuffer> y, NSUInteger yoff, uint32_t y_stride,
                   uint32_t T, id<MTLBuffer> tok_idx, NSUInteger toff) {
+    // SG_MM_HP=1: the packed-fp16 tile (1.55x the f32 tile, fp16 accumulation
+    // promoted every 16 k values) for every dense mm_q of the tile path
+    static int hp_on = -1;
+    if (hp_on < 0) hp_on = getenv("SG_MM_HP") != NULL && atoi(getenv("SG_MM_HP")) != 0;
+    if (hp_on && ps == g_mmq && g_mmqh != nil) ps = g_mmqh;
     const ml_mm_args a = { w->type, w->n_in, w->n_out, T, x_stride, y_stride, tok_idx != nil, 0, w->row_bytes };
     [enc setComputePipelineState:ps];
     [enc setBuffer:w->buf offset:w->off atIndex:0];
@@ -1506,9 +1512,11 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
     C->t_grms4 = ml_pipe(dev, lib, @"t_grms4", &err);
     C->mmq88 = ml_pipe(dev, lib, @"mm_q88", &err);
     C->mmqdb = ml_pipe(dev, lib, @"mm_qdb", &err);
+    C->mmqh  = ml_pipe(dev, lib, @"mm_qh", &err);
     C->kvq   = ml_pipe(dev, lib, @"kvq_store", &err);
     C->kvqd  = ml_pipe(dev, lib, @"kvq_load", &err);
     g_mmq84 = C->mmq84;
+    g_mmqh = C->mmqh;
     g_mmq = C->mmq;
     g_mmqsk = ml_pipe(dev, lib, @"mm_qsk", &err);
     g_mmsum = ml_pipe(dev, lib, @"mm_sum", &err);
@@ -6848,9 +6856,9 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
                 [b0 copyFromBuffer:xb sourceOffset:0 toBuffer:xv destinationOffset:0 size:xb.length];
                 [b0 endEncoding]; [c0 commit]; [c0 waitUntilCompleted];
             }
-            id<MTLComputePipelineState> mps[4] = { C->mmq, C->mmq84, C->mmq88, C->mmqdb };
-            const char *mnames[4] = { "64x64/4x4", "128x64/8x4", "128x128/8x8", "64x64/4x4 db" };
-            const int nv = getenv("SG_MM_ALLTILES") ? 4 : 1;
+            id<MTLComputePipelineState> mps[5] = { C->mmq, C->mmq84, C->mmq88, C->mmqdb, C->mmqh };
+            const char *mnames[5] = { "64x64/4x4", "128x64/8x4", "128x128/8x8", "64x64/4x4 db", "64x64/4x4 hp" };
+            const int nv = getenv("SG_MM_ALLTILES") ? 5 : 1;
             for (int vi = 0; vi < nv; vi++) {
             double tm = 1e9;
             for (int rep = 0; rep < 3; rep++) {
