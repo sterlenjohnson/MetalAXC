@@ -305,6 +305,19 @@ sequential. The record's MoE cache review is the prior art.
   daily OS is macOS and one backend done well beats two done badly. The C core
   stays backend-clean so it can be added later.
 
+### Tile-prefill and KV knobs
+
+- `SG_MM_HP=1` enables the packed-fp16 dense tile (`mm_qh`): k pairs are
+  packed in `half2`, with fp16 accumulation promoted to f32 every 16 k values.
+  It is opt-in because fp16 input rounding costs accuracy. The default shape
+  filter uses it only for matrices with at least 512 input columns and 512
+  output rows; `SG_MM_HP_MIN_IN=0` and `SG_MM_HP_MIN_OUT=0` disable the
+  respective filter for experiments.
+- The onecb decode KV mirror is q4 by default (`SG_KV_Q4=0` keeps f32): 32
+  values per block as a half scale and 16 nibble bytes. The host KV remains
+  f32 for the tile and host paths. `SG_KV_GIB` overrides the computed KV/SSM
+  VRAM reserve; the harness context is 32768 positions.
+
 ## 9. iGPU
 
 The UHD 630 does no compute. It shares DDR4 with the CPU, and the CPU is a real

@@ -22,6 +22,7 @@
 #include "metal_prof.h"
 
 #include <libgen.h>
+#include <errno.h>
 #include <pthread.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
@@ -1105,11 +1106,18 @@ static void ml_mm(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> 
                   id<MTLBuffer> x, NSUInteger xoff, uint32_t x_stride,
                   id<MTLBuffer> y, NSUInteger yoff, uint32_t y_stride,
                   uint32_t T, id<MTLBuffer> tok_idx, NSUInteger toff) {
-    // SG_MM_HP=1: the packed-fp16 tile (1.55x the f32 tile, fp16 accumulation
-    // promoted every 16 k values) for every dense mm_q of the tile path
-    static int hp_on = -1;
+    // SG_MM_HP=1 selects the packed-fp16 tile. Use it only where the mm test
+    // shows a win without the worst accuracy cost: at least 512 output rows
+    // and 512 input columns. The small 2048x64/2048x256 cases are slower in
+    // fp16, and hc_attn_up (256x8192) has a relatively large fp16 error; both
+    // stay on the f32 tile. The thresholds are overridable for experiments;
+    // SG_MM_HP_MIN_OUT=0 or SG_MM_HP_MIN_IN=0 disables that filter.
+    static int hp_on = -1, hp_min_out = -1, hp_min_in = -1;
     if (hp_on < 0) hp_on = getenv("SG_MM_HP") != NULL && atoi(getenv("SG_MM_HP")) != 0;
-    if (hp_on && ps == g_mmq && g_mmqh != nil) ps = g_mmqh;
+    if (hp_min_out < 0) hp_min_out = getenv("SG_MM_HP_MIN_OUT") ? atoi(getenv("SG_MM_HP_MIN_OUT")) : 512;
+    if (hp_min_in < 0) hp_min_in = getenv("SG_MM_HP_MIN_IN") ? atoi(getenv("SG_MM_HP_MIN_IN")) : 512;
+    if (hp_on && ps == g_mmq && g_mmqh != nil &&
+        w->n_out >= (uint32_t)hp_min_out && w->n_in >= (uint32_t)hp_min_in) ps = g_mmqh;
     const ml_mm_args a = { w->type, w->n_in, w->n_out, T, x_stride, y_stride, tok_idx != nil, 0, w->row_bytes };
     [enc setComputePipelineState:ps];
     [enc setBuffer:w->buf offset:w->off atIndex:0];
@@ -7636,13 +7644,25 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
         for (uint32_t c = 0; c < ML_MAX_CHUNKS; c++) {
             if ((uint64_t)(c + 1) * ML_HOST_CHUNK > HOST_BUDGET) break;
             void *p = NULL;
-            if (posix_memalign(&p, 4096, ML_HOST_CHUNK) != 0 || p == NULL) break;
+            if (posix_memalign(&p, 4096, ML_HOST_CHUNK) != 0 || p == NULL) {
+                fprintf(stderr, "host chunk %u: posix_memalign failed: %s\n", c, strerror(errno));
+                break;
+            }
             memset(p, 1, ML_HOST_CHUNK);
-            if (mlock(p, ML_HOST_CHUNK) != 0) { free(p); break; }
+            if (mlock(p, ML_HOST_CHUNK) != 0) {
+                fprintf(stderr, "host chunk %u: mlock failed: %s\n", c, strerror(errno));
+                free(p);
+                break;
+            }
             id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:p length:ML_HOST_CHUNK
                                                    options:MTLResourceStorageModeShared
                                                deallocator:nil];
-            if (b == nil) { munlock(p, ML_HOST_CHUNK); free(p); break; }
+            if (b == nil) {
+                fprintf(stderr, "host chunk %u: no-copy Metal buffer failed\n", c);
+                munlock(p, ML_HOST_CHUNK);
+                free(p);
+                break;
+            }
             S.host_wired[c] = p;
             S.host_chunks[c] = b;
             S.n_host_chunks++;
