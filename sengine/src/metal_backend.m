@@ -751,7 +751,7 @@ static void ref_router(const float *logits, uint32_t ne, uint32_t k, uint32_t *i
 // position. Weights are copied into shared buffers once per layer; conv/SSM/
 // PLE state persists across positions exactly like the C forward.
 
-#define ML_CTX 640  // positions per layer test run (512-token prompts for prefill tests)
+#define ML_CTX 4096  // positions per layer test run (512-token prompts for prefill tests)
 
 // The expert store lives further down (M6); the layer harness only needs the
 // forward map entry points.
@@ -2484,6 +2484,16 @@ static bool ml_attn_selects_all(const sg_hparams *h, uint32_t il, uint32_t pos) 
     return pos / ratio <= h->indexer_top_k / ratio;
 }
 
+// Ranking for the host QSA top-k: score descending, pool index ascending on
+// ties (the order the original linear scan produced, deterministically).
+typedef struct { float s; uint32_t p; } sel_rank_t;
+static sel_rank_t sel_rank[ML_CTX];   // host selection is single-threaded
+static int cmp_sel_rank(const void *a, const void *b) {
+    const sel_rank_t *x = a, *y = b;
+    if (x->s != y->s) return x->s > y->s ? -1 : 1;
+    return x->p < y->p ? -1 : x->p > y->p;
+}
+
 static bool ml_attn(ml_ctx *C, ml_layer *L, ml_act *A, uint32_t pos, bool ffn_pre) {
     const sg_hparams *h = C->h;
     const uint32_t hd = h->n_embd_head_k, nkv = h->n_head_kv;
@@ -2529,17 +2539,18 @@ static bool ml_attn(ml_ctx *C, ml_layer *L, ml_act *A, uint32_t pos, bool ffn_pr
             A->pool_score_h[p] = s * (1.0f / sqrtf((float)idx_dim));
         }
         uint32_t sel_pool[ML_CTX];
+        // top-n_top pools: rank (score desc, index asc), the same choice the
+        // former quadratic scan made (n_top passes over n_pool, each skipping
+        // the already-taken entries: O(n_top^2 * n_pool), seconds per position
+        // per layer at long context)
+        for (uint32_t p = 0; p < n_pool; p++) {
+            sel_rank[p].s = A->pool_score_h[p];
+            sel_rank[p].p = p;
+        }
+        qsort(sel_rank, n_pool, sizeof(sel_rank[0]), cmp_sel_rank);
         for (uint32_t i = 0; i < n_top; i++) {
-            uint32_t best = 0;
-            float best_v = -INFINITY;
-            for (uint32_t p = 0; p < n_pool; p++) {
-                bool used = false;
-                for (uint32_t j = 0; j < i; j++) {
-                    if (sel_pool[j] == p) { used = true; break; }
-                }
-                if (!used && A->pool_score_h[p] > best_v) { best_v = A->pool_score_h[p]; best = p; }
-            }
-            sel_pool[i] = best;
+            sel_pool[i] = sel_rank[i].p;
+            const uint32_t best = sel_pool[i];
             for (uint32_t c = 0; c < ratio; c++) A->sel[best * ratio + c] = true;
         }
         for (uint32_t j = block * ratio; j <= pos; j++) A->sel[j] = true;
