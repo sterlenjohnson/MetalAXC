@@ -798,7 +798,7 @@ typedef struct {
     id<MTLComputePipelineState> mv, silu, sigmoid, softmax, router, grms, rms, conv, gdn, gdnp,
         pgate, hcmix, hccomb, l2n, ssmg, mulsig, silumul, rope, attn, pGather, sscal, axpy, axpyg, dot,
         qgnorm, mvm, gather, accum, vcopy, sw, mvg, axpys, acc8, dotsig, axpgc, ka,
-        grms_tg, dotsig_tg, mvgx, acc8x, cpl, mvgxr, mvr4, capa, capm, mvgxr2, mvgxf, mvgxfl, mmq, gdnseq, convseq, mmqg, t_grms, t_ssil, t_hcmix, t_ssmg, t_l2n, t_mulsig, t_hccomb, t_topk, t_ffncomb, t_qgn, t_rope, t_attn, t_pgate, mmqg32, mmq84, mmq88, mmqgb, t_grms4,
+        grms_tg, dotsig_tg, mvgx, acc8x, cpl, mvgxr, mvr4, capa, capm, mvgxr2, mvgxf, mvgxfl, mmq, gdnseq, convseq, mmqg, t_grms, t_ssil, t_hcmix, t_ssmg, t_l2n, t_mulsig, t_hccomb, t_topk, t_ffncomb, t_qgn, t_rope, t_attn, t_pgate, mmqg32, mmq84, mmq88, mmqgb, mmqg44, mmqg82, mmqg84, mmqdb, t_grms4,
         mv2, sw2, mvr42;
     // SG_ONECB: one command buffer per decode token. route_i/route_p hold every
     // layer's top-k (n_layer x k, Shared so the host reads them after the
@@ -1499,8 +1499,12 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
     C->mmqg32 = ml_pipe(dev, lib, @"mm_qg32", &err);
     C->mmq84 = ml_pipe(dev, lib, @"mm_q84", &err);
     C->mmqgb = ml_pipe(dev, lib, @"mm_qgb", &err);
+    C->mmqg44 = ml_pipe(dev, lib, @"mm_qg44", &err);
+    C->mmqg82 = ml_pipe(dev, lib, @"mm_qg82", &err);
+    C->mmqg84 = ml_pipe(dev, lib, @"mm_qg84", &err);
     C->t_grms4 = ml_pipe(dev, lib, @"t_grms4", &err);
     C->mmq88 = ml_pipe(dev, lib, @"mm_q88", &err);
+    C->mmqdb = ml_pipe(dev, lib, @"mm_qdb", &err);
     g_mmq84 = C->mmq84;
     g_mmq = C->mmq;
     g_mmqsk = ml_pipe(dev, lib, @"mm_qsk", &err);
@@ -4661,9 +4665,24 @@ static void ml_mmg(id<MTLComputeCommandEncoder> enc, ml_ctx *C, const ml_mat *ge
                    NSUInteger goff, uint32_t ng, uint32_t maxcnt, id<MTLBuffer> x, uint32_t x_stride,
                    id<MTLBuffer> y, uint32_t y_stride, bool gather, id<MTLBuffer> tok_idx) {
     const ml_mm_args a = { geom->type, geom->n_in, geom->n_out, 0, x_stride, y_stride, gather, 0, geom->row_bytes };
-    // SG_MMQG_TT: token tile of the grouped expert GEMM (16 or 32)
+    // SG_MMQG_TT: token tile of the grouped expert GEMM (16 or 32), or a
+    // 128x16 register-block variant: 44 (4x4, 128 threads), 82 (8x2, 128),
+    // 84 (8x4, 64)
     static int tt = -1;
     if (tt < 0) tt = getenv("SG_MMQG_TT") ? atoi(getenv("SG_MMQG_TT")) : 16;
+    id<MTLComputePipelineState> alt = tt == 44 ? C->mmqg44 : tt == 82 ? C->mmqg82 : tt == 84 ? C->mmqg84 : nil;
+    if (alt != nil) {
+        const uint32_t nthreads = tt == 84 ? 64 : 128;
+        [enc setComputePipelineState:alt];
+        [enc setBuffer:grp offset:goff atIndex:0];
+        [enc setBuffer:x offset:0 atIndex:1];
+        [enc setBuffer:y offset:0 atIndex:2];
+        [enc setBytes:&a length:sizeof(a) atIndex:3];
+        [enc setBuffer:tok_idx offset:0 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((geom->n_out + 127) / 128, (maxcnt + 15) / 16, ng)
+            threadsPerThreadgroup:MTLSizeMake(nthreads, 1, 1)];
+        return;
+    }
     if (tt == 32 && C->mmqg32 != nil) {
         [enc setComputePipelineState:C->mmqg32];
         [enc setBuffer:grp offset:goff atIndex:0];
@@ -6754,9 +6773,9 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
                 [b0 copyFromBuffer:xb sourceOffset:0 toBuffer:xv destinationOffset:0 size:xb.length];
                 [b0 endEncoding]; [c0 commit]; [c0 waitUntilCompleted];
             }
-            id<MTLComputePipelineState> mps[3] = { C->mmq, C->mmq84, C->mmq88 };
-            const char *mnames[3] = { "64x64/4x4", "128x64/8x4", "128x128/8x8" };
-            const int nv = getenv("SG_MM_ALLTILES") ? 3 : 1;
+            id<MTLComputePipelineState> mps[4] = { C->mmq, C->mmq84, C->mmq88, C->mmqdb };
+            const char *mnames[4] = { "64x64/4x4", "128x64/8x4", "128x128/8x8", "64x64/4x4 db" };
+            const int nv = getenv("SG_MM_ALLTILES") ? 4 : 1;
             for (int vi = 0; vi < nv; vi++) {
             double tm = 1e9;
             for (int rep = 0; rep < 3; rep++) {

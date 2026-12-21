@@ -2135,7 +2135,7 @@ static inline void deq8(uint type, device const uchar *row, uint k0, thread floa
 // One TR x TT output tile, 256 threads as (TR/RB) x (TT/TB), each owning an
 // RB x TB register block. Loader: TR*4 weight chunks and TT*4 x chunks of 8
 // values per k step, spread over the 256 threads.
-template <uint TR, uint TT, uint RB, uint TB>
+template <uint TR, uint TT, uint RB, uint TB, uint NT = 256>
 static inline void mm_tile_t(device const uchar *w, device const float *x, device float *y,
                              constant mm_args &a, device const uint *tok_idx,
                              uint r_base, uint t_base, uint t_end, uint tid,
@@ -2149,15 +2149,15 @@ static inline void mm_tile_t(device const uchar *w, device const float *x, devic
     const uint k_end = min(a.n_in, k_hi);
     // Each thread loads the same x rows at every k step: resolve the gather
     // once (tok_idx can be in host memory, one PCIe read per lookup).
-    constexpr uint NXC = (TT * 4 + 255) / 256;
+    constexpr uint NXC = (TT * 4 + NT - 1) / NT;
     device const float *xrow[NXC];
     for (uint q = 0; q < NXC; q++) {
-        const uint c = tid + q * 256, t = t_base + c / 4;
+        const uint c = tid + q * NT, t = t_base + c / 4;
         xrow[q] = (c < TT * 4 && t < t_end)
             ? x + (ulong)(a.gather ? tok_idx[t] : t) * a.x_stride + (c % 4) * 8 : (device const float *)0;
     }
     for (uint k0 = k_lo; k0 < k_end; k0 += MM_TK) {
-        for (uint c = tid; c < TR * 4; c += 256) {
+        for (uint c = tid; c < TR * 4; c += NT) {
             const uint ll = c / 4, part = c % 4, r = r_base + ll;
             float v[8];
             if (mm_exp == 1) for (uint j = 0; j < 8; j++) v[j] = float(r + j) * 1e-3f;
@@ -2166,7 +2166,7 @@ static inline void mm_tile_t(device const uchar *w, device const float *x, devic
             for (uint j = 0; j < 8; j++) ws[part * 8 + j][ll] = v[j];
         }
         for (uint q = 0; q < NXC; q++) {
-            const uint c = tid + q * 256;
+            const uint c = tid + q * NT;
             if (c >= TT * 4) break;
             const uint ll = c / 4, part = c % 4;
             float4 x0 = 0.0f, x1 = 0.0f;
@@ -2222,6 +2222,98 @@ kernel void mm_q(device const uchar *w       [[buffer(0)]],
     mm_tile_t<MM_TR, MM_TT, 4, 4>(w, x, y, a, tok_idx, tg.x * MM_TR, tg.y * MM_TT, a.T, tid, ws, xs);
 }
 
+// Double-buffered mm_tile_t: the next k step's weights and x are dequantized
+// into the other buffer while the current step's FMA loop runs, and one
+// barrier per step separates them instead of two. Same tile, same math.
+template <uint TR, uint TT, uint RB, uint TB, uint NT = 256>
+static inline void mm_tile_db(device const uchar *w, device const float *x, device float *y,
+                              constant mm_args &a, device const uint *tok_idx,
+                              uint r_base, uint t_base, uint t_end, uint tid,
+                              threadgroup float (*ws)[MM_TK][TR], threadgroup float (*xs)[MM_TK][TT],
+                              uint k_lo = 0, uint k_hi = 0xffffffffu, uint y_st = 0) {
+    const uint ys_ = y_st ? y_st : a.y_stride;
+    constexpr uint NRG = TR / RB;
+    const uint tr = (tid % NRG) * RB, tt = (tid / NRG) * TB;
+    float acc[RB][TB];
+    for (uint i = 0; i < RB; i++) for (uint j = 0; j < TB; j++) acc[i][j] = 0.0f;
+    const uint k_end = min(a.n_in, k_hi);
+    constexpr uint NXC = (TT * 4 + NT - 1) / NT;
+    device const float *xrow[NXC];
+    for (uint q = 0; q < NXC; q++) {
+        const uint c = tid + q * NT, t = t_base + c / 4;
+        xrow[q] = (c < TT * 4 && t < t_end)
+            ? x + (ulong)(a.gather ? tok_idx[t] : t) * a.x_stride + (c % 4) * 8 : (device const float *)0;
+    }
+    auto load = [&](uint b, uint k0) {
+        for (uint c = tid; c < TR * 4; c += NT) {
+            const uint ll = c / 4, part = c % 4, r = r_base + ll;
+            float v[8];
+            if (r < a.n_out) deq8(a.type, w + (ulong)r * a.row_bytes, k0 + part * 8, v);
+            else for (uint j = 0; j < 8; j++) v[j] = 0.0f;
+            for (uint j = 0; j < 8; j++) ws[b][part * 8 + j][ll] = v[j];
+        }
+        for (uint q = 0; q < NXC; q++) {
+            const uint c = tid + q * NT;
+            if (c >= TT * 4) break;
+            const uint ll = c / 4, part = c % 4;
+            float4 x0 = 0.0f, x1 = 0.0f;
+            if (xrow[q] != (device const float *)0) {
+                device const float4 *x4 = (device const float4 *)(xrow[q] + k0);
+                x0 = x4[0]; x1 = x4[1];
+            }
+            for (uint j = 0; j < 4; j++) { xs[b][part * 8 + j][ll] = x0[j]; xs[b][part * 8 + 4 + j][ll] = x1[j]; }
+        }
+    };
+    if (k_lo < k_end) { load(0, k_lo); threadgroup_barrier(mem_flags::mem_threadgroup); }
+    uint b = 0;
+    for (uint k0 = k_lo; k0 < k_end; k0 += MM_TK, b ^= 1) {
+        if (k0 + MM_TK < k_end) load(b ^ 1, k0 + MM_TK);
+        for (uint kk = 0; kk < MM_TK; kk++) {
+            float wv[RB], xv[TB];
+            if (RB % 4 == 0) {
+                for (uint i = 0; i < RB; i += 4) {
+                    const float4 q = *(threadgroup const float4 *)&ws[b][kk][tr + i];
+                    wv[i] = q.x; wv[i + 1] = q.y; wv[i + 2] = q.z; wv[i + 3] = q.w;
+                }
+            } else {
+                for (uint i = 0; i < RB; i++) wv[i] = ws[b][kk][tr + i];
+            }
+            if (TB % 4 == 0) {
+                for (uint j = 0; j < TB; j += 4) {
+                    const float4 q = *(threadgroup const float4 *)&xs[b][kk][tt + j];
+                    xv[j] = q.x; xv[j + 1] = q.y; xv[j + 2] = q.z; xv[j + 3] = q.w;
+                }
+            } else {
+                for (uint j = 0; j < TB; j++) xv[j] = xs[b][kk][tt + j];
+            }
+            for (uint i = 0; i < RB; i++)
+                for (uint j = 0; j < TB; j++) acc[i][j] += wv[i] * xv[j];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint j = 0; j < TB; j++) {
+        const uint to = t_base + tt + j;
+        if (to >= t_end) break;
+        for (uint i = 0; i < RB; i++) {
+            const uint ro = r_base + tr + i;
+            if (ro < a.n_out) y[(ulong)to * ys_ + ro] = acc[i][j];
+        }
+    }
+}
+
+// the double-buffered 64x64 tile, measured against mm_q by SG_MM_TEST
+kernel void mm_qdb(device const uchar *w       [[buffer(0)]],
+                   device const float *x       [[buffer(1)]],
+                   device float       *y       [[buffer(2)]],
+                   constant mm_args   &a       [[buffer(3)]],
+                   device const uint  *tok_idx [[buffer(4)]],
+                   uint2 tg  [[threadgroup_position_in_grid]],
+                   uint  tid [[thread_index_in_threadgroup]]) {
+    threadgroup float ws[2][MM_TK][MM_TR];
+    threadgroup float xs[2][MM_TK][MM_TT];
+    mm_tile_db<MM_TR, MM_TT, 4, 4>(w, x, y, a, tok_idx, tg.x * MM_TR, tg.y * MM_TT, a.T, tid, ws, xs);
+}
+
 // Grouped expert GEMM: z = group. Group g multiplies the weight matrix at
 // grp[g].addr (+ a.row_bytes per row) with rows [t0, t0+cnt) of its token
 // list: x rows come from tok_idx[t0 + t] (a.gather) or t0 + t, output rows
@@ -2243,6 +2335,61 @@ kernel void mm_qg(device const mm_group *grp     [[buffer(0)]],
     device const float *xb = a.gather ? x : x + (ulong)gr.t0 * a.x_stride;
     mm_tile_t<128, 16, 4, 2>(w, xb, y + (ulong)gr.t0 * a.y_stride, a, tok_idx + gr.t0,
                              tg.x * 128, tg.y * 16, gr.cnt, tid, ws, xs);
+}
+
+// mm_qg register-block variants over the same 128x16 tile: 128 threads with a
+// 4x4 block (2 FMA per staged float) or 8x2 (1.6), 64 threads with 8x4 (2.7).
+// The 4x2 default issues 8 FMAs per 6 staged floats (1.33), under the ~2 the
+// shared-memory path needs to keep the FMA units fed.
+kernel void mm_qg44(device const mm_group *grp     [[buffer(0)]],
+                    device const float    *x       [[buffer(1)]],
+                    device float          *y       [[buffer(2)]],
+                    constant mm_args      &a       [[buffer(3)]],
+                    device const uint     *tok_idx [[buffer(4)]],
+                    uint3 tg  [[threadgroup_position_in_grid]],
+                    uint  tid [[thread_index_in_threadgroup]]) {
+    const mm_group gr = grp[tg.z];
+    if (tg.y * 16 >= gr.cnt) return;
+    threadgroup float ws[MM_TK][128];
+    threadgroup float xs[MM_TK][16];
+    device const uchar *w = (device const uchar *)gr.addr;
+    device const float *xb = a.gather ? x : x + (ulong)gr.t0 * a.x_stride;
+    mm_tile_t<128, 16, 4, 4, 128>(w, xb, y + (ulong)gr.t0 * a.y_stride, a, tok_idx + gr.t0,
+                                  tg.x * 128, tg.y * 16, gr.cnt, tid, ws, xs);
+}
+
+kernel void mm_qg82(device const mm_group *grp     [[buffer(0)]],
+                    device const float    *x       [[buffer(1)]],
+                    device float          *y       [[buffer(2)]],
+                    constant mm_args      &a       [[buffer(3)]],
+                    device const uint     *tok_idx [[buffer(4)]],
+                    uint3 tg  [[threadgroup_position_in_grid]],
+                    uint  tid [[thread_index_in_threadgroup]]) {
+    const mm_group gr = grp[tg.z];
+    if (tg.y * 16 >= gr.cnt) return;
+    threadgroup float ws[MM_TK][128];
+    threadgroup float xs[MM_TK][16];
+    device const uchar *w = (device const uchar *)gr.addr;
+    device const float *xb = a.gather ? x : x + (ulong)gr.t0 * a.x_stride;
+    mm_tile_t<128, 16, 8, 2, 128>(w, xb, y + (ulong)gr.t0 * a.y_stride, a, tok_idx + gr.t0,
+                                  tg.x * 128, tg.y * 16, gr.cnt, tid, ws, xs);
+}
+
+kernel void mm_qg84(device const mm_group *grp     [[buffer(0)]],
+                    device const float    *x       [[buffer(1)]],
+                    device float          *y       [[buffer(2)]],
+                    constant mm_args      &a       [[buffer(3)]],
+                    device const uint     *tok_idx [[buffer(4)]],
+                    uint3 tg  [[threadgroup_position_in_grid]],
+                    uint  tid [[thread_index_in_threadgroup]]) {
+    const mm_group gr = grp[tg.z];
+    if (tg.y * 16 >= gr.cnt) return;
+    threadgroup float ws[MM_TK][128];
+    threadgroup float xs[MM_TK][16];
+    device const uchar *w = (device const uchar *)gr.addr;
+    device const float *xb = a.gather ? x : x + (ulong)gr.t0 * a.x_stride;
+    mm_tile_t<128, 16, 8, 4, 64>(w, xb, y + (ulong)gr.t0 * a.y_stride, a, tok_idx + gr.t0,
+                                 tg.x * 128, tg.y * 16, gr.cnt, tid, ws, xs);
 }
 
 // ---- prefill tiles: the recurrent pieces over T tokens in one dispatch -----
