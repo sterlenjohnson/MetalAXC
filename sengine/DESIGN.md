@@ -307,12 +307,17 @@ sequential. The record's MoE cache review is the prior art.
 
 ### Tile-prefill and KV knobs
 
-- `SG_MM_HP=1` enables the packed-fp16 dense tile (`mm_qh`): k pairs are
-  packed in `half2`, with fp16 accumulation promoted to f32 every 16 k values.
-  It is opt-in because fp16 input rounding costs accuracy. The default shape
-  filter uses it only for matrices with at least 512 input columns and 512
-  output rows; `SG_MM_HP_MIN_IN=0` and `SG_MM_HP_MIN_OUT=0` disable the
-  respective filter for experiments.
+- `SG_TILE` sets the most prompt tokens per tile, 1 to 2048 (default 1024).
+  Larger tiles unpack each weight for more tokens and give every expert more
+  of them. The layer stages share their tile buffers. Staging attention keys
+  and values as fp16 was tried and gave no speedup.
+- Large dense products (at least 512 input columns and 512 output rows, not
+  F16/BF16) and the experts run on packed-fp16 tiles (`mm_qp`, `mm_qgp32`,
+  `mm_qgp16`): fp16 staging and products, sums moved to fp32 every 32 columns.
+  Threadgroup rows carry one spare half4 to avoid bank conflicts.
+  `SG_MM_HP=0` and `SG_MMQG_HP=0` go back to fp32. Against llama.cpp one-token
+  logits (800-token prompt, 224 forced positions) both agree on 218 of 224 top
+  tokens; mean KL is 0.0066 with fp16 and 0.0072 with fp32.
 - KV rows live in VRAM only. `SG_KV_TYPE=f32|q4|q8` picks the row format:
   q8 by default (36 bytes per 32 values, mean logit cos 0.9997 against f32),
   q4 past 64k positions (0.9967). `SG_KV_HOST=1` keeps the older f32 copy in

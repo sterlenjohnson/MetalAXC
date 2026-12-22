@@ -1704,6 +1704,9 @@ static bool ml_layer_load(ml_ctx *C, ml_layer *L, uint32_t il, ml_store *store) 
 // latency-bound kernels (norms, gates, conv step) cannot hide a PCIe round
 // trip the way big matvecs do. SG_ACT_SHARED=1 restores Shared.
 static id<MTLBuffer> ml_alloc0(id<MTLDevice> dev, size_t n_floats);
+static uint64_t g_act_bytes;   // VRAM taken by ml_alloc_act so far
+// most prompt tokens per tile
+static uint32_t ml_tile_cap(void) { return getenv("SG_TILE") ? (uint32_t)atoi(getenv("SG_TILE")) : 1024; }
 static id<MTLBuffer> ml_alloc_act(ml_ctx *C, size_t n_floats) {
     static int shared = -1;
     if (shared < 0) {
@@ -1715,6 +1718,7 @@ static id<MTLBuffer> ml_alloc_act(ml_ctx *C, size_t n_floats) {
     const NSUInteger nbytes = (NSUInteger)(n_floats ? n_floats : 1) * sizeof(float);
     id<MTLBuffer> b = [C->dev newBufferWithLength:nbytes options:MTLResourceStorageModePrivate];
     if (b == nil) return nil;
+    g_act_bytes += nbytes;
     ml_hold(b);
     id<MTLCommandBuffer> cb = [C->queue commandBuffer];
     id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
@@ -7412,7 +7416,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
     }
     // ---- prompt through the grouped prefill path ----
     const double t_pre = now_s();
-    const uint32_t tile_cap = getenv("SG_TILE") ? (uint32_t)atoi(getenv("SG_TILE")) : 1024;
+    const uint32_t tile_cap = ml_tile_cap();
     const bool use_tile = getenv("SG_PREFILL_TILE") != NULL && atoi(getenv("SG_PREFILL_TILE")) != 0 &&
                           tile_cap >= 1 && tile_cap <= ML_TILE_MAX && (TB.cap == tile_cap || ml_tile_init(C, &TB, tile_cap));
     if (getenv("SG_PREFILL_TILE") != NULL && !use_tile) printf("tile: init failed, using the grouped path\n");
@@ -7436,7 +7440,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
     const uint32_t n_tiles = use_tile ? (n_new + tile_cap - 1) / tile_cap : 0;
     const uint32_t tile_len = n_tiles ? (n_new + n_tiles - 1) / n_tiles : 0;
     if (use_tile) ml_tp_init(C);
-    if (use_tile) printf("tile: up to %u tokens, %.2f GiB allocated on the GPU device\n", tile_cap, (double)C->dev.currentAllocatedSize / 1073741824.0);
+    if (use_tile) printf("tile: up to %u tokens, %.3f GiB of activations in VRAM\n", tile_cap, (double)g_act_bytes / 1073741824.0);
     const double t_tiles = now_s();
     const double gpu0 = C->prof_gpu_mix + C->prof_gpu_ffn;
     for (uint32_t t0 = start; use_tile && t0 < n_pre && failures == 0; t0 += tile_len) {
@@ -8153,7 +8157,11 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
         if (getenv("SG_VRAM_GIB") != NULL) vram_gib = atof(getenv("SG_VRAM_GIB"));
         const uint64_t VRAM_BUDGET =
             (uint64_t)(vram_gib * (double)(1ull << 30)) - (uint64_t)headroom_mb * 1048576ull;
-        const uint64_t SCRATCH     = (uint64_t)(0.40 * (double)(1ull << 30));
+        // 0.40 GiB runs clean with tiles up to 1024 tokens; larger ones add
+        // their activations (0.243 GiB per 1024 tokens measured)
+        const uint32_t tcap = ml_tile_cap();
+        const double extra = tcap > 1024 ? 0.243 * (tcap - 1024) / 1024.0 : 0.0;
+        const uint64_t SCRATCH     = (uint64_t)((0.40 + extra) * (double)(1ull << 30));
         // KV/SSM reserve: every attention layer has its K/V rows and pooled
         // indexer keys in Private VRAM; the host-KV mode also stages one
         // layer's K/V per tile. Size the reserve from
@@ -8165,7 +8173,7 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
         const uint64_t row_kv = ml_kv_row_bytes(ml_kv_type(), kv_dim_b);
         const uint64_t pool_rows = ml_max_pools(h);
         const uint64_t kv_fixed = pool_rows * n_attn_b * h->indexer_head_size * 4   // pooled indexer keys
-                                  + pool_rows * 512 * 4;                           // block scores of a full tile
+                                  + pool_rows * ml_tile_cap() * 4;                 // block scores of a full tile
         const uint64_t kv_pos = (uint64_t)n_attn_b * 2 * row_kv
                                 + (g_kv_dev ? 0 : (uint64_t)2 * kv_dim_b * 4);     // f32 staging of one layer
         const uint64_t KV_BYTES    = getenv("SG_KV_GIB") != NULL
