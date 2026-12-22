@@ -68,6 +68,16 @@ build/test_ple_cache: tests/test_ple_cache.c $(PLE_TEST_SRCS) src/ple_cache.h | 
 test-ple-cache: build/test_ple_cache
 	./build/test_ple_cache
 
+# Tile attention kernels against each other on random data: GPU, no model file.
+build/bench_attn: tests/bench_attn.m | build
+	$(CC) -O2 -Wall -Wextra -fobjc-arc -o $@ $< $(FRAMEWORKS)
+
+build/sengine_inlined.metal: src/sengine.metal src/quant_tables.h | build
+	awk '/^#include "quant_tables.h"/ { while ((getline l < "src/quant_tables.h") > 0) print l; next } { print }' $< > $@
+
+bench-attn: build/bench_attn build/sengine_inlined.metal
+	./build/bench_attn build/sengine_inlined.metal 1 0 17 0 350 0 512 0 509 1003 512 3000
+
 # Host-only tests: no model file, no GPU.
 test: test-ple-cache
 
@@ -76,4 +86,4 @@ clean:
 
 -include $(wildcard build/*.d)
 
-.PHONY: all clean test test-dequant test-ple-cache
+.PHONY: all clean test test-dequant test-ple-cache bench-attn

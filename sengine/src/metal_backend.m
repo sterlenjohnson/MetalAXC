@@ -799,7 +799,7 @@ typedef struct {
     id<MTLComputePipelineState> mv, silu, sigmoid, softmax, router, grms, rms, conv, gdn, gdnp,
         pgate, hcmix, hccomb, l2n, ssmg, mulsig, silumul, rope, attn, pGather, sscal, axpy, axpyg, dot,
         qgnorm, mvm, gather, accum, vcopy, sw, mvg, axpys, acc8, dotsig, axpgc, ka,
-        grms_tg, dotsig_tg, mvgx, acc8x, cpl, mvgxr, mvr4, capa, capm, mvgxr2, mvgxf, mvgxfl, mmq, gdnseq, convseq, mmqg, t_grms, t_ssil, t_hcmix, t_ssmg, t_l2n, t_mulsig, t_hccomb, t_topk, t_ffncomb, t_qgn, t_rope, t_attn, t_pgate, mmqg32, mmq84, mmq88, mmqgb, mmqg44, mmqg82, mmqg84, mmqdb, mmqh, kvq, kvqd, t_grms4,
+        grms_tg, dotsig_tg, mvgx, acc8x, cpl, mvgxr, mvr4, capa, capm, mvgxr2, mvgxf, mvgxfl, mmq, gdnseq, convseq, mmqg, t_grms, t_ssil, t_hcmix, t_ssmg, t_l2n, t_mulsig, t_hccomb, t_topk, t_ffncomb, t_qgn, t_rope, t_attn, t_attn_flash, t_pgate, mmqg32, mmq84, mmq88, mmqgb, mmqg44, mmqg82, mmqg84, mmqdb, mmqh, kvq, kvqd, t_grms4,
         mv2, sw2, mvr42;
     // SG_ONECB: one command buffer per decode token. route_i/route_p hold every
     // layer's top-k (n_layer x k, Shared so the host reads them after the
@@ -1510,6 +1510,7 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
     C->t_qgn  = ml_pipe(dev, lib, @"t_q_gate_norm", &err);
     C->t_rope = ml_pipe(dev, lib, @"t_rope_neox", &err);
     C->t_attn = ml_pipe(dev, lib, @"t_attn_causal", &err);
+    C->t_attn_flash = ml_pipe(dev, lib, @"t_attn_flash", &err);
     C->t_pgate = ml_pipe(dev, lib, @"t_ple_gate", &err);
     C->mmqg32 = ml_pipe(dev, lib, @"mm_qg32", &err);
     C->mmq84 = ml_pipe(dev, lib, @"mm_q84", &err);
@@ -1541,7 +1542,8 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
     if (C->mv == nil || C->silu == nil || C->sigmoid == nil || C->softmax == nil || C->router == nil ||
         C->grms == nil || C->rms == nil || C->conv == nil || C->gdn == nil || C->gdnp == nil ||
         C->pgate == nil || C->hcmix == nil || C->hccomb == nil || C->l2n == nil || C->ssmg == nil ||
-        C->mulsig == nil || C->silumul == nil || C->rope == nil || C->attn == nil || C->sscal == nil ||
+        C->mulsig == nil || C->silumul == nil || C->rope == nil || C->attn == nil ||
+        C->t_attn == nil || C->t_attn_flash == nil || C->sscal == nil ||
         C->axpy == nil || C->axpyg == nil || C->dot == nil || C->qgnorm == nil ||
         C->mvm == nil || C->gather == nil || C->accum == nil || C->vcopy == nil ||
         C->sw == nil || C->mvg == nil || C->axpys == nil || C->acc8 == nil ||
@@ -4522,14 +4524,18 @@ static void ml_t_attn(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, 
     ml_vcopy(enc, C->vcopy, B->vnew, 0, B->vbuf, ro, T * kvd);
     ml_vcopy(enc, C->vcopy, B->kn, 0, A->kv, ro, T * kvd);
     ml_vcopy(enc, C->vcopy, B->vnew, 0, A->vv, ro, T * kvd);
-    [enc setComputePipelineState:C->t_attn];
+    // t_attn_flash is specialized to this shape; SG_FLASH_ATTN=0 keeps the old core
+    static int flash = -1;
+    if (flash < 0) flash = getenv("SG_FLASH_ATTN") == NULL || atoi(getenv("SG_FLASH_ATTN")) != 0;
+    const bool use_flash = flash && hd == 256 && nh == nkv * 8;
+    [enc setComputePipelineState:use_flash ? C->t_attn_flash : C->t_attn];
     [enc setBuffer:B->qn offset:0 atIndex:0]; [enc setBuffer:B->kbuf offset:0 atIndex:1];
     [enc setBuffer:B->vbuf offset:0 atIndex:2]; [enc setBytes:&pos0 length:4 atIndex:3];
     [enc setBuffer:B->aout offset:0 atIndex:5]; [enc setBytes:&hd length:4 atIndex:6];
     [enc setBytes:&kvd length:4 atIndex:7]; [enc setBytes:&nkv length:4 atIndex:8];
     [enc setBytes:&nh length:4 atIndex:9]; [enc setBytes:&scale length:4 atIndex:10];
     ml_tp(enc, "small ops", 0);
-    [enc dispatchThreadgroups:MTLSizeMake(nh, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake(use_flash ? nkv : nh, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     ml_tp(enc, "attn core", 4.0 * nh * hd * ((double)T * pos0 + (double)T * (T + 1) / 2));
     [enc setComputePipelineState:C->mulsig];
     {

@@ -2912,6 +2912,64 @@ kernel void t_attn_causal(device const float *q   [[buffer(0)]],
     }
 }
 
+// Flash-style causal attention for the tile path. One threadgroup handles one
+// token and one KV head; its eight warps are the eight query heads sharing that
+// KV head. Each 16-key chunk of K/V is staged once in threadgroup memory and
+// reused by all eight. A lane holds 8 of the 256 dims, so a key's score is the
+// simd_sum of the lanes' partial dots. The softmax is online (running max m,
+// running sum l), so no scores[] array bounds the context. Specialized for
+// hd = 256, nh = 8 nkv, 256 threads. Blocks of 2/4/8 tokens per threadgroup
+// (tests/bench_attn) were slower: 0.8x, 0.8x, 0.35x.
+#define FLASH_CHUNK 16
+kernel void t_attn_flash(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
+                         device const float *v [[buffer(2)]], constant uint &pos0 [[buffer(3)]],
+                         device float *out [[buffer(5)]], constant uint &kv_dim [[buffer(7)]],
+                         constant uint &nh [[buffer(9)]], constant float &scale [[buffer(10)]],
+                         uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]], uint warp [[simdgroup_index_in_threadgroup]],
+                         uint nw [[simdgroups_per_threadgroup]]) {
+    threadgroup float4 ks[FLASH_CHUNK][64];
+    threadgroup float4 vs[FLASH_CHUNK][64];
+    if (nw != 8) return;
+    const uint kvh = tg.x, t = tg.y, n_sel = pos0 + t + 1;
+    const ulong oq = ((ulong)t * nh + kvh * 8 + warp) * 256 + lane * 8;
+    device const float4 *qh = (device const float4 *)(q + oq);
+    const float4 q0 = qh[0], q1 = qh[1];
+    float4 acc0 = 0.0f, acc1 = 0.0f;
+    float m = -INFINITY, l = 0.0f;
+    for (uint k0 = 0; k0 < n_sel; k0 += FLASH_CHUNK) {
+        const uint valid = min((uint)FLASH_CHUNK, n_sel - k0);
+        for (uint i = tid; i < valid * 64; i += 256) {
+            const uint row = i / 64, col = i % 64;
+            const ulong src = (ulong)(k0 + row) * kv_dim + kvh * 256 + col * 4;
+            ks[row][col] = *(device const float4 *)(k + src);
+            vs[row][col] = *(device const float4 *)(v + src);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float sc[FLASH_CHUNK];
+        float mn = m;
+        for (uint c = 0; c < FLASH_CHUNK; c++) {
+            const float d = simd_sum(dot(q0, ks[c][lane * 2]) + dot(q1, ks[c][lane * 2 + 1])) * scale;
+            sc[c] = c < valid ? d : -INFINITY;   // rows past valid are stale
+            mn = max(mn, sc[c]);
+        }
+        const float alpha = exp(m - mn);
+        l *= alpha; acc0 *= alpha; acc1 *= alpha;
+        m = mn;
+        for (uint c = 0; c < valid; c++) {
+            const float p = exp(sc[c] - mn);
+            l += p;
+            acc0 += p * vs[c][lane * 2];
+            acc1 += p * vs[c][lane * 2 + 1];
+        }
+        // the next chunk must not overwrite K/V while another warp reads them
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    device float4 *oh = (device float4 *)(out + oq);
+    oh[0] = acc0 / l;
+    oh[1] = acc1 / l;
+}
+
 // ple_gate over T tokens: key/qry/gated [T][hc][n], val [T][n]
 kernel void t_ple_gate(device const float *key [[buffer(0)]], device const float *qry [[buffer(1)]],
                        device const float *val [[buffer(2)]], device float *gated [[buffer(3)]],
