@@ -2526,7 +2526,9 @@ static inline void deq16h(uint type, device const uchar *row, uint k, thread hal
 template <uint TR, uint TT>
 static inline void mm_tile_p(device const uchar *w, device const float *x, device float *y, constant mm_args &a,
                              device const uint *tok_idx, uint r0, uint t0, uint t_end, uint tid,
-                             threadgroup half4 (*ws)[9], threadgroup half4 (*xs)[9]) {
+                             threadgroup half4 (*ws)[9], threadgroup half4 (*xs)[9],
+                             uint k_lo = 0, uint k_hi = 0xffffffffu, uint y_st = 0) {
+    const uint ys_ = y_st ? y_st : a.y_stride, k_end = min(a.n_in, k_hi);
     constexpr uint NT = TR / 4 * (TT / 8), NW = (TR * 2 + NT - 1) / NT, NX = (TT * 2 + NT - 1) / NT;
     const uint tr = (tid % (TR / 4)) * 4, tt = (tid / (TR / 4)) * 8;
     device const float *xr[NX];   // the gather is resolved once
@@ -2536,7 +2538,7 @@ static inline void mm_tile_p(device const uchar *w, device const float *x, devic
     }
     float2 acc[8][2];
     for (uint j = 0; j < 8; j++) { acc[j][0] = 0.0f; acc[j][1] = 0.0f; }
-    for (uint k0 = 0; k0 < a.n_in; k0 += 32) {
+    for (uint k0 = k_lo; k0 < k_end; k0 += 32) {
         for (uint q = 0; q < NW; q++) {
             const uint c = tid + q * NT, r = r0 + c / 2, hf = c & 1;
             if (c >= TR * 2) break;
@@ -2572,7 +2574,7 @@ static inline void mm_tile_p(device const uchar *w, device const float *x, devic
     for (uint j = 0; j < 8 && t0 + tt + j < t_end; j++)
         for (uint i = 0; i < 4; i++) {
             const uint ro = r0 + tr + i;
-            if (ro < a.n_out) y[(ulong)(t0 + tt + j) * a.y_stride + ro] = acc[j][i / 2][i & 1];
+            if (ro < a.n_out) y[(ulong)(t0 + tt + j) * ys_ + ro] = acc[j][i / 2][i & 1];
         }
 }
 // dense products (default for large matrices, SG_MM_HP), 128 threads
@@ -3454,6 +3456,19 @@ kernel void mm_qsk(device const uchar *w       [[buffer(0)]],
                                   tg.z * a.pad, (tg.z + 1) * a.pad, a.n_out);
 }
 
+// mm_qsk on the fp16 tile, 128 threads
+kernel void mm_qskp(device const uchar *w       [[buffer(0)]],
+                    device const float *x       [[buffer(1)]],
+                    device float       *part    [[buffer(2)]],
+                    constant mm_args   &a       [[buffer(3)]],
+                    device const uint  *tok_idx [[buffer(4)]],
+                    uint3 tg  [[threadgroup_position_in_grid]],
+                    uint  tid [[thread_index_in_threadgroup]]) {
+    threadgroup half4 ws[64][9];
+    threadgroup half4 xs[64][9];
+    mm_tile_p<64, 64>(w, x, part + (ulong)tg.z * a.T * a.n_out, a, tok_idx, tg.x * 64, tg.y * 64, a.T, tid, ws, xs,
+                      tg.z * a.pad, (tg.z + 1) * a.pad, a.n_out);
+}
 kernel void mm_sum(device const float *part [[buffer(0)]], device float *y [[buffer(1)]],
                    constant uint &n_out [[buffer(2)]], constant uint &T [[buffer(3)]],
                    constant uint &ns [[buffer(4)]], constant uint &y_stride [[buffer(5)]],

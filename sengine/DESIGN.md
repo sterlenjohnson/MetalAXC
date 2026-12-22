@@ -307,17 +307,19 @@ sequential. The record's MoE cache review is the prior art.
 
 ### Tile-prefill and KV knobs
 
-- `SG_TILE` sets the most prompt tokens per tile, 1 to 2048 (default 1024).
+- `SG_TILE` sets the most prompt tokens per tile, 1 to 2048. By default the
+  prompt is cut into the fewest equal tiles of at most 2048.
   Larger tiles unpack each weight for more tokens and give every expert more
   of them. The layer stages share their tile buffers. Staging attention keys
   and values as fp16 was tried and gave no speedup.
-- Large dense products (at least 512 input columns and 512 output rows, not
+- Large dense products (at least 256 input columns and 512 output rows, not
   F16/BF16) and the experts run on packed-fp16 tiles (`mm_qp`, `mm_qgp32`,
   `mm_qgp16`): fp16 staging and products, sums moved to fp32 every 32 columns.
   Threadgroup rows carry one spare half4 to avoid bank conflicts.
-  `SG_MM_HP=0` and `SG_MMQG_HP=0` go back to fp32. Against llama.cpp one-token
-  logits (800-token prompt, 224 forced positions) both agree on 218 of 224 top
-  tokens; mean KL is 0.0066 with fp16 and 0.0072 with fp32.
+  Short products split over k use `mm_qskp`. `SG_MM_HP=0`, `SG_MMQG_HP=0` and
+  `SG_MM_SKP=0` go back to fp32. Against llama.cpp one-token logits
+  (2400-token prompt, 1121 forced positions) fp32 agrees on 1073 top tokens
+  and fp16 on 1079; mean KL is 0.0078 for both.
 - KV rows live in VRAM only. `SG_KV_TYPE=f32|q4|q8` picks the row format:
   q8 by default (36 bytes per 32 values, mean logit cos 0.9997 against f32),
   q4 past 64k positions (0.9967). `SG_KV_HOST=1` keeps the older f32 copy in
@@ -348,7 +350,7 @@ gemma4 (dense), olmoe, lfm2/lfm2moe, nemotron_h_moe.
   default 7.4). `--hot FILE` records expert uses and places the most used
   ones in VRAM next time. The split never changes logits (byte-identical).
   Decode reads host experts in place; a prompt tile first copies the ones it
-  needs into a VRAM stage. Keep the host part under 5.75 GiB (section 3).
+  needs into a VRAM stage. Keep the host part under 5.75 GiB, the most the driver keeps resident per submission.
 - Encoders are serial. Concurrent encoders give wrong output on this GPU even
   with a barrier after every dispatch.
 - Correctness is measured against llama.cpp fed one token at a time. Its
@@ -621,7 +623,8 @@ pair) are masked out of its attention (`kv_valid`).
 - The fused `hc_*_down_inject` [hc_dim, hc_lr + hc] column order: settled -
   down rows first, inject rows last (the inject matched the oracle after the
   upstream 1/hc pre-scale).
-- Long-context QSA selection (pos > 2048, where the indexer actually drops
-  cells) is implemented but not yet validated against the oracle.
+- Long-context QSA selection (pos > 2048, where the indexer drops cells):
+  settled on 2026-12-22, positions 2400 to 3520 match llama.cpp as closely as
+  shorter ones do.
 - Whether MTP speculation pays on a 8/256 MoE (each draft still touches
   experts) - measured +14 % on Linux with llama.cpp, must be re-measured here.

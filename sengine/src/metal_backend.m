@@ -1130,7 +1130,7 @@ static void ml_mv(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> 
 
 static id<MTLComputePipelineState> g_mmq84, g_mmq88;   // ml_mm reads the tile shape from these
 static id<MTLComputePipelineState> g_mmqh;   // SG_MM_HP: the packed-fp16 tile for every dense mm_q
-static id<MTLComputePipelineState> g_mmq, g_mmqsk, g_mmsum;   // split-K for short products
+static id<MTLComputePipelineState> g_mmq, g_mmqsk, g_mmqskp, g_mmsum;   // split-K for short products
 static id<MTLBuffer> g_mm_part;   // split-K partial sums
 #define ML_MM_PART_FLOATS (8u * 512u * 1024u)
 
@@ -1145,16 +1145,15 @@ static void ml_mm(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> 
                   id<MTLBuffer> x, NSUInteger xoff, uint32_t x_stride,
                   id<MTLBuffer> y, NSUInteger yoff, uint32_t y_stride,
                   uint32_t T, id<MTLBuffer> tok_idx, NSUInteger toff) {
-    // The packed-fp16 tile (mm_qp; SG_MM_HP=0 keeps f32) is used only where the mm test
-    // shows a win without the worst accuracy cost: at least 512 output rows
-    // and 512 input columns. The small 2048x64/2048x256 cases are slower in
-    // fp16, and hc_attn_up (256x8192) has a relatively large fp16 error; both
-    // stay on the f32 tile. The thresholds are overridable for experiments;
-    // SG_MM_HP_MIN_OUT=0 or SG_MM_HP_MIN_IN=0 disables that filter.
+    // The packed-fp16 tile (mm_qp; SG_MM_HP=0 keeps f32) takes products with at
+    // least 256 input columns and 512 output rows; smaller ones were slower in
+    // fp16. Against llama.cpp over 1121 positions fp16 and f32 agree equally
+    // (1079 and 1073 same top tokens, KL 0.0078). SG_MM_HP_MIN_OUT=0 or
+    // SG_MM_HP_MIN_IN=0 disables that filter.
     static int hp_on = -1, hp_min_out = -1, hp_min_in = -1;
     if (hp_on < 0) hp_on = getenv("SG_MM_HP") == NULL || atoi(getenv("SG_MM_HP")) != 0;
     if (hp_min_out < 0) hp_min_out = getenv("SG_MM_HP_MIN_OUT") ? atoi(getenv("SG_MM_HP_MIN_OUT")) : 512;
-    if (hp_min_in < 0) hp_min_in = getenv("SG_MM_HP_MIN_IN") ? atoi(getenv("SG_MM_HP_MIN_IN")) : 512;
+    if (hp_min_in < 0) hp_min_in = getenv("SG_MM_HP_MIN_IN") ? atoi(getenv("SG_MM_HP_MIN_IN")) : 256;
     if (hp_on && ps == g_mmq && g_mmqh != nil && w->type != 1 && w->type != 30 &&   // F16/BF16 rows load slower there
         w->n_out >= (uint32_t)hp_min_out && w->n_in >= (uint32_t)hp_min_in) ps = g_mmqh;
     const ml_mm_args a = { w->type, w->n_in, w->n_out, T, x_stride, y_stride, tok_idx != nil, 0, w->row_bytes };
@@ -1178,11 +1177,14 @@ static void ml_mm(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> 
         if (ns >= 2 && (uint64_t)ns * T * w->n_out <= ML_MM_PART_FLOATS) {
             ml_mm_args b = a;
             b.pad = slice;
-            [enc setComputePipelineState:g_mmqsk];
+            static int skp_on = -1;   // SG_MM_SKP=0: fp32 slices
+            if (skp_on < 0) skp_on = getenv("SG_MM_SKP") == NULL || atoi(getenv("SG_MM_SKP")) != 0;
+            const bool skp = skp_on && g_mmqskp != nil && w->type != 1 && w->type != 30;
+            [enc setComputePipelineState:skp ? g_mmqskp : g_mmqsk];
             [enc setBuffer:g_mm_part offset:0 atIndex:2];
             [enc setBytes:&b length:sizeof(b) atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake((w->n_out + 63) / 64, (T + 63) / 64, ns)
-                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                threadsPerThreadgroup:MTLSizeMake(skp ? 128 : 256, 1, 1)];
             [enc setComputePipelineState:g_mmsum];
             [enc setBuffer:g_mm_part offset:0 atIndex:0];
             [enc setBuffer:y offset:yoff atIndex:1];
@@ -1578,6 +1580,7 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
     g_mmqh = C->mmqh;
     g_mmq = C->mmq;
     g_mmqsk = ml_pipe(dev, lib, @"mm_qsk", &err);
+    g_mmqskp = ml_pipe(dev, lib, @"mm_qskp", &err);
     g_mmsum = ml_pipe(dev, lib, @"mm_sum", &err);
     if (g_mm_part == nil)
         g_mm_part = [dev newBufferWithLength:(NSUInteger)ML_MM_PART_FLOATS * sizeof(float)
@@ -1705,8 +1708,15 @@ static bool ml_layer_load(ml_ctx *C, ml_layer *L, uint32_t il, ml_store *store) 
 // trip the way big matvecs do. SG_ACT_SHARED=1 restores Shared.
 static id<MTLBuffer> ml_alloc0(id<MTLDevice> dev, size_t n_floats);
 static uint64_t g_act_bytes;   // VRAM taken by ml_alloc_act so far
-// most prompt tokens per tile
-static uint32_t ml_tile_cap(void) { return getenv("SG_TILE") ? (uint32_t)atoi(getenv("SG_TILE")) : 1024; }
+// Most prompt tokens per tile: SG_TILE, or the size of the equal tiles the
+// prompt is cut into (at most ML_TILE_MAX), so short prompts take less VRAM.
+static uint32_t g_tile_auto = 1024;
+static void ml_tile_size_for(uint32_t n_prompt) {
+    const uint32_t nt = n_prompt ? (n_prompt + ML_TILE_MAX - 1) / ML_TILE_MAX : 1;
+    g_tile_auto = ((n_prompt + nt - 1) / nt + 63) / 64 * 64;
+    if (g_tile_auto < 64) g_tile_auto = 64;
+}
+static uint32_t ml_tile_cap(void) { return getenv("SG_TILE") ? (uint32_t)atoi(getenv("SG_TILE")) : g_tile_auto; }
 static id<MTLBuffer> ml_alloc_act(ml_ctx *C, size_t n_floats) {
     static int shared = -1;
     if (shared < 0) {
@@ -7089,7 +7099,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
     static ml_tile TB;
     if (getenv("SG_PREFILL_TILE") != NULL && atoi(getenv("SG_PREFILL_TILE")) != 0 &&
         (getenv("SG_TILE_WARM") == NULL || atoi(getenv("SG_TILE_WARM")) != 0)) {
-        const uint32_t cap = getenv("SG_TILE") ? (uint32_t)atoi(getenv("SG_TILE")) : 1024;
+        const uint32_t cap = ml_tile_cap();
         if (cap >= 1 && cap <= ML_TILE_MAX && (TB.cap == cap || ml_tile_init(C, &TB, cap))) {
             const double tw = now_s();
             const bool wok = ml_tile_warm(C, S, LS, ST, &A, &TB);
@@ -8138,6 +8148,7 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
                 return 1;
             }
             g_ctx = (uint32_t)ctx;
+            ml_tile_size_for(n_prompt);
             g_kv_dev = ml_kv_dev_mode(h);
             printf("context: %u positions\n", g_ctx);
             if (oracle_in != NULL) {
