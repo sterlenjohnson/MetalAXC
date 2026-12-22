@@ -19,6 +19,7 @@
 #include "cpu.h"
 #include "cpu_expert.h"
 #include "dequant.h"
+#include "dflash.h"
 #include "forward.h"
 #include "gguf.h"
 #include "slab.h"
@@ -2043,6 +2044,14 @@ static void ml_hccomb(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineSta
     [enc dispatchThreadgroups:MTLSizeMake((hc * n + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
+// SG_DFLASH=file: a DFlash 2 drafter (dflash.m) reads the attention input of a
+// few layers.
+static df_model *g_df;
+static void ml_df_tap(id<MTLComputeCommandEncoder> enc, uint32_t il, id<MTLBuffer> x, uint32_t stride, uint32_t T) {
+    const int c = g_df != NULL ? df_tap(g_df, il) : -1;
+    if (c >= 0) df_tap_rows(g_df, enc, c, x, stride, T);
+}
+
 // One HC mixer: grouped rmsnorm, down, scale+silu, up, stream mix, inject.
 static void ml_hc_mix(id<MTLComputeCommandEncoder> enc, ml_ctx *C,
                       id<MTLBuffer> res, id<MTLBuffer> norm_w,
@@ -2650,6 +2659,7 @@ static void ml_attn_enc_a(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer 
     const float scale = 1.0f / sqrtf((float)hd);
     (void)n; (void)hc; (void)kv_dim; (void)n_q; (void)idx_dim; (void)ratio; (void)scale;
     ml_hc_mix(enc, C, A->res, L->hc_attn_norm, &L->hc_attn_up, &L->hc_attn_di, A);
+    ml_df_tap(enc, L->il, A->mixed, h->n_embd, 1);
     ml_mv_fast(C, enc, &L->wq, A->mixed, 0, A->qfull, 0);
     ml_mv_fast(C, enc, &L->wk, A->mixed, 0, A->kn, 0);
     ml_mv_fast(C, enc, &L->wv, A->mixed, 0, A->vnew, 0);
@@ -3074,6 +3084,7 @@ static bool ml_mix_ssm_encode(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_la
 
     // ---- HC attn mix ----
     ml_hc_mix(enc, C, A->res, L->hc_attn_norm, &L->hc_attn_up, &L->hc_attn_di, A);
+    ml_df_tap(enc, L->il, A->mixed, h->n_embd, 1);
 
     // ---- SSM token mixer ----
     ml_mv_fast(C, enc, &L->qkv, A->mixed, 0, A->qkvz, 0);
@@ -4198,6 +4209,56 @@ typedef struct {
     id<MTLBuffer> logits;
 } ml_out_head;
 
+// The drafter takes in T tap rows (the trunk's positions pos ..). With H set it
+// then drafts n tokens after `token`, which sits at position pos + T.
+static uint32_t g_df_n = 3;
+static double g_df_gpu;   // GPU time of the last call
+static bool ml_df_run(ml_ctx *C, const ml_out_head *H, uint32_t token, uint32_t T, uint32_t pos, uint32_t *out, float *prob) {
+    const sg_hparams *h = C->h;
+    const uint32_t n = h->n_embd, nb = g_df_n + 1;
+    id<MTLCommandBuffer> cb = [C->queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (T > 0) df_inject(g_df, enc, 0, pos, T);
+    // SG_DFLASH_PROF=1: context, layers, output matrix and top-k in command buffers of their own
+    static int prof = -1;
+    static double part[4];
+    static uint32_t np;
+    if (prof < 0) prof = getenv("SG_DFLASH_PROF") != NULL;
+#define DF_CUT(k) if (prof && H != NULL) { [enc endEncoding]; [cb commit]; [cb waitUntilCompleted]; part[k] += cb.GPUEndTime - cb.GPUStartTime; \
+        cb = [C->queue commandBuffer]; enc = [cb computeCommandEncoder]; }
+    DF_CUT(0)
+    if (H != NULL) {
+        const sg_gguf_tensor_info *te = sg_gguf_find_tensor(C->m->g, "token_embd.weight");
+        const uint8_t *tab = sg_gguf_tensor_data(C->m->g, te);
+        const uint64_t rb = sg_gguf_tensor_nbytes(te) / h->n_vocab;
+        float *e = df_embd(g_df);
+        for (uint32_t t = 0; t < nb; t++)
+            if (!sg_dequant_row(te->type, tab + (t == 0 ? token : df_mask(g_df)) * rb, e + (size_t)t * n, n)) return false;
+        df_draft(g_df, enc, pos + T, nb);
+        DF_CUT(1)
+        const ml_mat *lm = &H->lm_head;
+        if (getenv("SG_DFLASH_MM") != NULL || !df_head(g_df, enc, lm->buf, lm->off, lm->type & 0xff, lm->row_bytes, nb))
+            ml_mm(enc, C->mmq, lm, df_hidden(g_df), (NSUInteger)n * 4, n, df_logits(g_df), 0, h->n_vocab, nb - 1, nil, 0);
+        DF_CUT(2)
+        df_top(g_df, enc, nb);
+    }
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status == MTLCommandBufferStatusError) {
+        printf("dflash: %s\n", cb.error.localizedDescription.UTF8String);
+        return false;
+    }
+    g_df_gpu = cb.GPUEndTime - cb.GPUStartTime;
+    if (prof && H != NULL) {
+        part[3] += g_df_gpu;
+        if (++np % 20 == 0) fprintf(stderr, "dflash: context %.2f, layers %.2f, output matrix %.2f, top-k %.2f ms\n",
+                                    1e3 * part[0] / np, 1e3 * part[1] / np, 1e3 * part[2] / np, 1e3 * part[3] / np);
+    }
+#undef DF_CUT
+    return H == NULL || df_pick(g_df, token, nb, out, prob);
+}
+
 static id<MTLBuffer> ml_alloc0(id<MTLDevice> dev, size_t n_floats) {
     id<MTLBuffer> b = ml_alloc(dev, n_floats);
     if (b != nil) {
@@ -4903,6 +4964,7 @@ static void ml_t_ssm(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, m
     const uint32_t kd = h->ssm_d_key, cd = h->ssm_conv_dim, vd = h->ssm_d_value, qd = cd + vd;
     const float eps = h->eps;
     ml_t_hc_mix(enc, C, B, L->hc_attn_norm, &L->hc_attn_up, &L->hc_attn_di, B->di_a, T);
+    ml_df_tap(enc, L->il, B->mixed, ml_mixed_stride(n), T);
     ml_mm(enc, C->mmq, &L->qkv, B->mixed, 0, ml_mixed_stride(n), B->qkvz, 0, qd, T, nil, 0);
     ml_tp(enc, "mm ssm qkv", ml_mmf(&L->qkv, T));
     ml_mm(enc, C->mmq, &L->ba, B->mixed, 0, ml_mixed_stride(n), B->ba, 0, 2 * nv, T, nil, 0);
@@ -4984,6 +5046,7 @@ static void ml_t_attn(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, 
     const float eps = h->eps, scale = 1.0f / sqrtf((float)hd), fb = h->rope_freq_base;
     const uint32_t nrot = h->n_rot;
     ml_t_hc_mix(enc, C, B, L->hc_attn_norm, &L->hc_attn_up, &L->hc_attn_di, B->di_a, T);
+    ml_df_tap(enc, L->il, B->mixed, ml_mixed_stride(n), T);
     ml_mm(enc, C->mmq, &L->wq, B->mixed, 0, ml_mixed_stride(n), B->qfull, 0, 2 * nq, T, nil, 0);
     ml_tp(enc, "mm attn q", ml_mmf(&L->wq, T));
     ml_mm(enc, C->mmq, &L->wk, B->mixed, 0, ml_mixed_stride(n), B->kn, 0, kvd, T, nil, 0);
@@ -7667,6 +7730,13 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
         printf("gen: MTP draft block loaded (blk.%u)\n", h->n_layer);
     }
     if (getenv("SG_PREFILL_TILE") != NULL && atoi(getenv("SG_PREFILL_TILE")) != 0) ml_spec_init(C, LS);
+    if (getenv("SG_DFLASH") != NULL) {
+        g_df = df_open(C->dev, C->queue, getenv("SG_DFLASH"), h->n_embd, h->n_vocab, ml_tile_cap());
+        if (g_df == NULL) return 1;
+        if (getenv("SG_DFLASH_N") != NULL) g_df_n = (uint32_t)atoi(getenv("SG_DFLASH_N"));
+        if (g_df_n < 1 || g_df_n >= df_block(g_df)) g_df_n = df_block(g_df) - 1;
+        printf("dflash: %u drafts a step, %.0f MiB of VRAM\n", g_df_n, (double)df_vram(g_df) / 1048576.0);
+    }
     static ml_tile TB;
     if (getenv("SG_PREFILL_TILE") != NULL && atoi(getenv("SG_PREFILL_TILE")) != 0 &&
         (getenv("SG_TILE_WARM") == NULL || atoi(getenv("SG_TILE_WARM")) != 0)) {
@@ -8050,6 +8120,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
         printf("tile: %u tokens at pos %u in %.3f s (%.1f tok/s; cumulative: ssm mixers %.3f, tiled attn+ple %.3f (ple rows %.3f), per-token layers %.3f, ffn gpu %.3f, staging wait %.3f)\n",
                tn, t0, now_s() - tt, tn / (now_s() - tt), C->prof_tile_ssm, C->prof_tile_attn_t, C->prof_tile_ple_gather,
                C->prof_tile_attn, C->prof_gpu_ffn, C->prof_tile_stage_wait);
+        if (g_df != NULL && failures == 0 && !ml_df_run(C, NULL, 0, tn, t0, NULL, NULL)) failures++;
         if (left > 1) sg_pace(now_s() - tt);
     }
     if (Z.path != NULL && failures == 0 && tail_n == 0 && !ml_sess_ckpt(C, &Z, ST, 2, n_pre, prev_tok)) failures++;
@@ -8489,6 +8560,28 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
             static int free_run = -1;
             if (free_run < 0) free_run = getenv("SG_FREE_RUN") != NULL;
             const uint32_t next = free_run ? best : expect;
+            // the drafter runs beside the decode: its drafts are only compared
+            // with the tokens that follow
+            if (g_df != NULL) {
+                static uint32_t dr[DF_MAX_BLOCK], at, steps, kept;
+                static double wall, gpu;
+                bool hit = steps > 0 && at < g_df_n && dr[at] == next;
+                if (hit) { at++; kept++; }
+                const bool redraft = steps == 0 || !hit;
+                const double td = now_s();
+                if (!ml_df_run(C, redraft ? &H : NULL, next, i > 0 ? 1 : 0, i > 0 ? pos - 1 : pos, dr, NULL)) { failures++; break; }
+                if (redraft) {
+                    at = 0; steps++;
+                    wall += now_s() - td; gpu += g_df_gpu;
+                    if (getenv("SG_DFLASH_TRACE") != NULL) {
+                        fprintf(stderr, "draft after %u at %u:", next, pos);
+                        for (uint32_t k = 0; k < g_df_n; k++) fprintf(stderr, " %u", dr[k]);
+                        fprintf(stderr, "\n");
+                    }
+                }
+                if (i + 2 == n_gen) printf("\ndflash: %u steps, %u of %u drafts right, %.2f tokens a step; a draft takes %.2f ms (GPU %.2f)\n",
+                                           steps, kept, steps * g_df_n, (double)(kept + steps) / steps, 1e3 * wall / steps, 1e3 * gpu / steps);
+            }
             if (MT.on) {
                 // draft pos+1 from the trunk residual at pos-1 and the token at pos
                 const double tm0 = now_s();

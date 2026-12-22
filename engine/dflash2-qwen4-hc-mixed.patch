@@ -1,0 +1,23 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 99a50b1..3a12c9a 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1137,8 +1137,16 @@ protected:
+         // the hidden state the draft was trained on: the layer input (default) or the attention input
+         {
+             char tap[32] = {};
+-            if (llama_model_meta_val_str(model_dft, "dflash.target_feature_tap", tap, sizeof(tap)) >= 0 &&
+-                std::strcmp(tap, "layer_input") != 0) {
++            bool has_tap = llama_model_meta_val_str(model_dft, "dflash.target_feature_tap", tap, sizeof(tap)) >= 0;
++            if (!has_tap && llama_model_meta_val_str(model_dft, "dflash.target_feature", tap, sizeof(tap)) >= 0) {
++                // Gufo's converter names the same tensor by its graph name: the hyper-connection mix that feeds the attention
++                if (std::strcmp(tap, "hc_mixed") != 0) {
++                    throw std::runtime_error(std::string("DFlash: unknown target_feature: ") + tap);
++                }
++                std::strcpy(tap, "attn_input");
++                has_tap = true;
++            }
++            if (has_tap && std::strcmp(tap, "layer_input") != 0) {
+                 if (std::strcmp(tap, "attn_input") != 0) {
+                     throw std::runtime_error(std::string("DFlash: unknown target_feature_tap: ") + tap);
+                 }

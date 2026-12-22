@@ -43,6 +43,13 @@ build/genx_source.h: src/genx.metal src/quant_tables.h tools/embed.py | build
 
 build/genx.o: build/msl_source.h build/genx_source.h
 
+# the drafter's kernels use the weight formats of genx.metal
+build/dflash_source.h: src/genx.metal src/dflash.metal src/quant_tables.h tools/embed.py | build
+	cat src/genx.metal src/dflash.metal > build/dflash_all.metal
+	python3 tools/embed.py build/dflash_all.metal src/quant_tables.h DF_MSL_SOURCE > $@
+
+build/dflash.o: build/dflash_source.h
+
 # AVX2 + FMA + F16C only in the CPU expert kernels (Haswell and later)
 build/cpu_expert.o: CFLAGS += -mavx2 -mfma -mf16c -O3
 
