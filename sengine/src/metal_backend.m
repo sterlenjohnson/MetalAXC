@@ -2072,6 +2072,8 @@ typedef struct ml_store {
     uint16_t *freq;               // n_layer * 256 (all blocks, MTP included)
     uint32_t n_layer;
     uint64_t visits, decay_every;
+    float *pfreq;                 // n_layer * 256: uses in the prompt, halved every tile
+    uint32_t *usage;              // n_layer * 256: uses over this run plus the saved profile (SG_USAGE)
     uint64_t cold_runs, bytes_cold;
     uint64_t gen;
     uint64_t hits, misses, evictions, bytes_h2d, bytes_d2h;
@@ -4514,6 +4516,11 @@ typedef struct {
     uint64_t stg_rec;              // bytes per staging slot (largest class)
     int32_t stg_idx[2][256];       // staging slot of expert e, -1 = not staged
     int32_t stg_layer[2];          // layer held by each buffer, -1 = none
+    bool seed;                     // this tile leaves the prompt's hot experts in VRAM (SG_SEED)
+    id<MTLSharedEvent> seed_ev;    // layer il's FFN is done: value seed_v + il + 1
+    uint64_t seed_v;
+    id<MTLCommandBuffer> seed_cb;  // the last swap
+    uint32_t seed_n;
     id<MTLCommandBuffer> stg_cb[2][64];   // chunked copies of each buffer (all waited)
     uint32_t stg_ncb[2];
     id<MTLCommandBuffer> ffn_cb;   // committed FFN not yet waited (the next mixer queues behind it)
@@ -5097,6 +5104,106 @@ static void ml_mmg(id<MTLComputeCommandEncoder> enc, ml_ctx *C, const ml_mat *ge
         threadsPerThreadgroup:MTLSizeMake(hp ? 64 : 256, 1, 1)];
 }
 
+// SG_SEED: decode starts with the experts the prompt used most. Which ones are
+// resident at load says nothing about the text, so the first decoded tokens
+// miss 3-5 times as often as later ones. In the prompt's last full tile every
+// cold expert of a layer passes through stg anyway: once the layer's FFN is
+// done, the hot ones are copied from there over the least used residents of
+// the same layer, whose records go to the hosts' holes first (the store is
+// exclusive). All of it runs on the staging queue behind the compute.
+static void ml_t_seed_layer(ml_ctx *C, ml_store *S, ml_tile *B, uint32_t il) {
+    const int sb = il & 1;
+    if (!B->seed || B->stg_layer[sb] != (int32_t)il) return;
+    const uint32_t c = S->cls_of_layer[il], ne = C->h->n_expert;
+    const uint64_t rec = S->cls[c].slot_bytes;
+    const float *f = S->pfreq + (size_t)il * 256;
+    ml_loc *loc = S->loc + (size_t)il * 256;
+    id<MTLCommandBuffer> cb = nil;
+    id<MTLBlitCommandEncoder> out = nil;
+    uint32_t in_e[256], n = 0;
+    bool used[256] = { false };
+    for (;;) {
+        int32_t hot = -1, cold = -1;   // hottest staged host record, least used resident
+        for (uint32_t e = 0; e < ne; e++) {
+            if (used[e]) continue;
+            if (loc[e].tier != 1) {
+                if (B->stg_idx[sb][e] >= 0 && (hot < 0 || f[e] > f[hot])) hot = (int32_t)e;
+            } else if (!S->slots[c][loc[e].slot].pinned && (cold < 0 || f[e] < f[cold])) cold = (int32_t)e;
+        }
+        if (hot < 0 || cold < 0 || f[hot] <= f[cold]) break;
+        used[hot] = used[cold] = true;
+        if (cb == nil) {
+            cb = [B->stq commandBuffer];
+            [cb encodeWaitForEvent:B->seed_ev value:B->seed_v + il + 1];
+            out = [cb blitCommandEncoder];
+        }
+        const uint64_t hole = loc[hot].host_off;
+        const uint32_t slot = loc[cold].slot;
+        [out copyFromBuffer:S->arena sourceOffset:(NSUInteger)(S->cls[c].base + (uint64_t)slot * rec)
+                   toBuffer:S->host_chunks[hole / ML_HOST_CHUNK] destinationOffset:(NSUInteger)(hole % ML_HOST_CHUNK)
+                       size:(NSUInteger)rec];
+        loc[cold].tier = 0;
+        loc[cold].host_off = hole;
+        loc[hot].tier = 1;
+        loc[hot].cls = (uint8_t)c;
+        loc[hot].slot = slot;
+        S->slots[c][slot].own = (ml_owner){ (uint16_t)il, (uint16_t)hot };
+        in_e[n++] = (uint32_t)hot;
+        S->bytes_d2h += rec;
+    }
+    if (cb == nil) return;
+    [out updateFence:S->fence];
+    [out endEncoding];
+    id<MTLBlitCommandEncoder> in = [cb blitCommandEncoder];
+    [in waitForFence:S->fence];
+    for (uint32_t i = 0; i < n; i++) {
+        [in copyFromBuffer:B->stg[sb] sourceOffset:(NSUInteger)B->stg_idx[sb][in_e[i]] * B->stg_rec
+                  toBuffer:S->arena
+         destinationOffset:(NSUInteger)(S->cls[c].base + (uint64_t)loc[in_e[i]].slot * rec) size:(NSUInteger)rec];
+    }
+    [in updateFence:S->fence];
+    [in endEncoding];
+    [cb commit];
+    B->seed_cb = cb;
+    B->seed_n += n;
+}
+
+// Waits for the swaps and orders the residents for the decode's LRU: the less
+// the prompt used an expert, the sooner it is evicted.
+static bool ml_t_seed_finish(ml_ctx *C, ml_store *S, ml_tile *B) {
+    if (!B->seed) return true;
+    B->seed = false;
+    B->seed_v += C->h->n_layer + 1;
+    if (B->seed_cb != nil) {
+        [B->seed_cb waitUntilCompleted];   // the staging queue runs them in order
+        const bool ok = B->seed_cb.status != MTLCommandBufferStatusError;
+        B->seed_cb = nil;
+        if (!ok) { S->poisoned = true; return false; }
+    }
+    typedef struct { float f; uint32_t c, i; } ent;
+    const uint32_t total = S->cls[0].n_slots + S->cls[1].n_slots;
+    ent *v = malloc((total ? total : 1) * sizeof(ent));
+    if (v == NULL) return false;
+    uint32_t n = 0;
+    for (uint32_t c = 0; c < 2; c++)
+        for (uint32_t i = 0; i < S->cls[c].n_slots; i++)
+            if (S->slots[c][i].valid) {
+                const ml_owner o = S->slots[c][i].own;
+                v[n++] = (ent){ S->pfreq[(size_t)o.layer * 256 + o.expert], c, i };
+            }
+    qsort_b(v, n, sizeof(ent), ^int(const void *a, const void *b) {
+        const ent *x = a, *y = b;
+        if (x->f != y->f) return x->f < y->f ? -1 : 1;
+        if (x->c != y->c) return x->c < y->c ? -1 : 1;
+        return x->i < y->i ? -1 : x->i > y->i;
+    });
+    for (uint32_t i = 0; i < n; i++) S->slots[v[i].c][v[i].i].use_gen = ++S->gen;
+    free(v);
+    printf("tile: %u experts swapped into VRAM for decode\n", B->seed_n);
+    B->seed_n = 0;
+    return true;
+}
+
 // Completes the pending FFN command buffer (if any).
 static bool ml_t_ffn_wait(ml_ctx *C, ml_tile *B) {
     id<MTLCommandBuffer> cb = B->ffn_cb;
@@ -5143,6 +5250,11 @@ static bool ml_t_ffn(ml_ctx *C, ml_layer *L, ml_store *S, ml_tile *B, uint32_t T
     }
     uint32_t counts[256] = {0}, off[257], cur[256];
     for (uint32_t i = 0; i < m; i++) counts[tk[i]]++;
+    for (uint32_t e = 0; e < ne && !ml_tile_warming; e++) {
+        float *f = &S->pfreq[(size_t)L->il * 256 + e];
+        *f = *f * 0.5f + (float)counts[e];
+        S->usage[(size_t)L->il * 256 + e] += counts[e];
+    }
     off[0] = 0;
     for (uint32_t e = 0; e < ne; e++) { off[e + 1] = off[e] + counts[e]; cur[e] = off[e]; }
     uint32_t *tok_idx = (uint32_t *)[B->tok_idx contents], *inv = (uint32_t *)[B->inv contents];
@@ -5270,6 +5382,7 @@ static bool ml_t_ffn(ml_ctx *C, ml_layer *L, ml_store *S, ml_tile *B, uint32_t T
     ml_t_grid(enc, n, T);
     ml_tp(enc, "s: ffn combine", 0);
     [enc endEncoding];
+    if (B->seed) [cb encodeSignalEvent:B->seed_ev value:B->seed_v + L->il + 1];
     [cb commit];
     B->ffn_cb = cb;
     B->ffn_il = L->il;
@@ -5471,9 +5584,10 @@ static bool ml_prefill_tile(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state
         // driver). The buffer it fills was last read by the previous FFN,
         // which finished before this layer's mixer wait returned.
         ml_t_stage(C, S, B, il + 1, T);
+        ml_t_seed_layer(C, S, B, il);
         C->prof_ffn += now_s() - tf;
     }
-    if (!ml_t_ffn_wait(C, B)) return false;
+    if (!ml_t_ffn_wait(C, B) || !ml_t_seed_finish(C, S, B)) return false;
     // last token's residual into A->res for the head
     id<MTLCommandBuffer> cb = [C->queue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -6879,6 +6993,7 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
                 S->bytes_cold += S->cls[c].slot_bytes;
             }
             if (C->promo_ents == nil) ml_freq_bump(S, il, e);
+            S->usage[(size_t)il * 256 + e]++;
         }
     }
     // SG_ROUTE_DUMP=file: per token, every layer's top-k (uint32 n_layer x k);
@@ -7722,6 +7837,10 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
         const uint32_t left = (n_pre - t0 + tile_len - 1) / tile_len;   // tiles from here on
         if (Z.path != NULL && t0 > 0 && left <= 2 && !ml_sess_ckpt(C, &Z, ST, (int)left - 1, t0, prev_tok)) failures++;
         const double tt = now_s();
+        // SG_SEED=0: decode keeps the residents it finds
+        TB.seed = left == 1 && tn >= ml_t_stage_min() && n_gen > 1 && TB.stq != nil && S->slots[0] != NULL &&
+                  (getenv("SG_SEED") == NULL || atoi(getenv("SG_SEED")) != 0);
+        if (TB.seed && TB.seed_ev == nil && (TB.seed_ev = [C->dev newSharedEvent]) == nil) TB.seed = false;
         g_ple_ahead.want = prompt + t0 + tn;
         g_ple_ahead.want_T = t0 + tn >= n_pre ? 0 : n_pre - t0 - tn < tile_len ? n_pre - t0 - tn : tile_len;
         if (!ml_prefill_tile(C, S, LS, ST, &A, &TB, prompt + t0, tn, t0, prev_tok)) {
@@ -8271,6 +8390,19 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
                       (unsigned long long)MT.accepted, (unsigned long long)MT.drafts,
                       MT.drafts ? 100.0 * MT.accepted / MT.drafts : 0.0,
                       MT.drafts ? mtp_time * 1e3 / MT.drafts : 0.0);
+    if (getenv("SG_USAGE") != NULL && failures == 0) {
+        // old counts fade, so the profile follows what the model is used for
+        const size_t want_n = (size_t)h->n_layer_all * 256;
+        uint64_t sum = 0;
+        for (size_t i = 0; i < want_n; i++) sum += S->usage[i];
+        for (size_t i = 0; sum > 64000000 && i < want_n; i++) S->usage[i] /= 2;
+        char tmp[1024];
+        snprintf(tmp, sizeof(tmp), "%s.tmp", getenv("SG_USAGE"));
+        FILE *f = fopen(tmp, "wb");
+        const bool ok = f != NULL && fwrite(S->usage, 4, want_n, f) == want_n;
+        if ((f != NULL && fclose(f) != 0) || !ok || rename(tmp, getenv("SG_USAGE")) != 0)
+            fprintf(stderr, "usage: could not write %s\n", getenv("SG_USAGE"));
+    }
     if (C->onecb) printf("onecb: %u of %u decode positions ran as one command buffer\n",
                          onecb_tokens, pos - pos_dec0);
     sg_prof_end(C->dev, pos - pos_dec0);   // every decode buffer has been waited
@@ -8636,12 +8768,34 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
             for (; c < 3; c++) if (sg_align_up(b / n_exp, SG_SLAB_ALIGN) == slot_bytes[c]) break;
             S.cls_of_layer[il] = c < 3 ? c : 0;
         }
+        // SG_USAGE=file: expert use counts of earlier runs. The most used
+        // experts of each layer start in VRAM; without it, the first ones.
+        S.usage = calloc((size_t)h->n_layer_all * 256, sizeof(uint32_t));
+        if (S.usage == NULL) return 1;
+        const char *usage_path = getenv("SG_USAGE");
+        if (usage_path != NULL) {
+            FILE *f = fopen(usage_path, "rb");
+            const size_t want_n = (size_t)h->n_layer_all * 256;
+            const bool ok = f != NULL && fread(S.usage, 4, want_n, f) == want_n && fgetc(f) == EOF;
+            if (f != NULL) fclose(f);
+            if (!ok) memset(S.usage, 0, want_n * 4);
+            printf("usage: %s %s\n", usage_path, ok ? "read" : f != NULL ? "does not fit this model, ignored" : "starts empty");
+        }
         uint64_t host_bytes = 0;
         for (uint32_t il = 0; il < h->n_layer_all; il++) {
             const uint32_t c = S.cls_of_layer[il];
             const uint64_t rec = slot_bytes[c];
             uint32_t layer_slots = 0;
-            for (uint32_t e = 0; e < n_exp; e++) {
+            uint32_t by_use[256];
+            const uint32_t *lu = S.usage + (size_t)il * 256;
+            for (uint32_t e = 0; e < n_exp; e++) by_use[e] = e;
+            qsort_b(by_use, n_exp, sizeof(uint32_t), ^int(const void *a, const void *b) {
+                const uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+                if (lu[x] != lu[y]) return lu[x] > lu[y] ? -1 : 1;
+                return x < y ? -1 : x > y;
+            });
+            for (uint32_t o = 0; o < n_exp; o++) {
+                const uint32_t e = by_use[o];
                 ml_loc *l = &S.loc[(size_t)il * n_exp + e];
                 if (il < h->n_layer && layer_slots < per_layer &&
                     S.cls_used[c] < S.cls[c].n_slots - 2) {
@@ -8839,6 +8993,8 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
         ml_hold(S.fence);
         S.n_layer = h->n_layer_all;   // the store also holds the MTP block's experts
         S.freq = calloc((size_t)S.n_layer * 256, sizeof(uint16_t));
+        S.pfreq = calloc((size_t)S.n_layer * 256, sizeof(float));
+        if (S.freq == NULL || S.pfreq == NULL) return 1;
         S.decay_every = (uint64_t)h->n_layer * h->n_expert_used * 32;   // ~32 tokens
         S.cold_on = getenv("SG_COLD") != NULL && atoi(getenv("SG_COLD")) != 0;
         printf("cache: decode misses %s\n", S.cold_on
