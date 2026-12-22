@@ -1073,8 +1073,15 @@ static bool ml_load(id<MTLDevice> dev, id<MTLCommandQueue> q, sg_model *m, const
     }
     id<MTLBuffer> b = nil;
     gx_layout l;
-    if (ml_repack_on() && (v.type == 8 || (v.type == 14 && v.n_out >= 65536)) && v.n_in % 256 == 0 &&
-        v.n_in >= 1024 && v.n_out % 4 == 0 && gx_layout_of(v.type, v.n_in, &l)) {
+    // SG_REPACK_ALL: 2 every Q6_K and Q5_K matrix, 1 only Q6_K, 0 only the output
+    // matrix. 4-token steps go from 42 to 26.5 ms of matrix work with 2, but a
+    // prompt reads 10% slower, so it is the default only with SG_DFLASH_SPEC.
+    static int rp_all = -1;
+    if (rp_all < 0) rp_all = getenv("SG_REPACK_ALL") != NULL ? atoi(getenv("SG_REPACK_ALL")) :
+                             getenv("SG_DFLASH_SPEC") != NULL && atoi(getenv("SG_DFLASH_SPEC")) != 0 ? 2 : 0;
+    const bool rp_small = (v.type == 14 && rp_all >= 1) || (v.type == 13 && rp_all >= 2);
+    if (ml_repack_on() && (v.type == 8 || ((v.type == 14 || v.type == 13) && (v.n_out >= 65536 || rp_small))) && v.n_in % 256 == 0 &&
+        (v.n_in >= 1024 || (v.type == 14 && rp_small)) && v.n_out % 4 == 0 && gx_layout_of(v.type, v.n_in, &l)) {
         uint8_t *tmp = NULL;
         if (posix_memalign((void **)&tmp, 4096, (size_t)v.n_out * l.row_bytes) != 0) return false;
         const uint8_t *src = v.data;
@@ -1231,6 +1238,7 @@ typedef struct {
 // mm_few for one weight type (type >= 200 also carries the row length: the
 // kernel then keeps the run-time test). SG_MM_FEW: most tokens it takes.
 static uint32_t g_mm_few_max = 8;
+static bool g_mm_few_rp = true;   // SG_MM_FEW_RP=0: mm_few for repacked rows too
 static id<MTLLibrary> g_mm_lib;
 static id<MTLComputePipelineState> ml_mm_few(uint32_t type) {
     static id<MTLComputePipelineState> p[256];
@@ -1239,9 +1247,10 @@ static id<MTLComputePipelineState> ml_mm_few(uint32_t type) {
     tried[type] = true;
     if (g_mm_lib == nil) return nil;
     MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
-    if (type < 200) [cv setConstantValue:&type type:MTLDataTypeUInt atIndex:23];
+    const bool rp = type >= 200 && g_mm_few_rp;
+    if (type < 200 || rp) [cv setConstantValue:&type type:MTLDataTypeUInt atIndex:23];
     NSError *err = nil;
-    id<MTLFunction> f = [g_mm_lib newFunctionWithName:@"mm_few" constantValues:cv error:&err];
+    id<MTLFunction> f = [g_mm_lib newFunctionWithName:(rp ? @"mm_few_rp" : @"mm_few") constantValues:cv error:&err];
     if (f != nil) p[type] = [g_mm_lib.device newComputePipelineStateWithFunction:f error:&err];
     if (p[type] == nil) fprintf(stderr, "mm_few, type %u: %s\n", type, err.localizedDescription.UTF8String);
     return p[type];
@@ -1263,15 +1272,16 @@ static void ml_mm(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> 
         id<MTLComputePipelineState> fp = ml_mm_few(w->type & 0xff);
         if (fp != nil) {
             uint32_t G = 1;   // enough simdgroups to fill 40 CUs
-            while (G < 8 && w->n_out / 4 * ((T + 3) / 4) * G < 1024 && w->n_in / 256 >= 2 * G) G *= 2;
+            const uint32_t R = (w->type & 0xff) >= 200 && g_mm_few_rp ? 12 : 4, nb = w->n_in / (R == 12 ? 512 : 256);
+            while (G < 8 && w->n_out / R * ((T + 3) / 4) * G < (R == 12 ? 320 : 1024) && nb >= 2 * G) G *= 2;
             const ml_mm_args a = { w->type, w->n_in, w->n_out, T, x_stride, y_stride, 0, 0, w->row_bytes };
             [enc setComputePipelineState:fp];
             [enc setBuffer:w->buf offset:w->off atIndex:0];
             [enc setBuffer:x offset:xoff atIndex:1];
             [enc setBuffer:y offset:yoff atIndex:2];
             [enc setBytes:&a length:sizeof(a) atIndex:3];
-            [enc setThreadgroupMemoryLength:G * 64 atIndex:0];
-            [enc dispatchThreadgroups:MTLSizeMake((w->n_out + 3) / 4, (T + 3) / 4, 1) threadsPerThreadgroup:MTLSizeMake(32 * G, 1, 1)];
+            [enc setThreadgroupMemoryLength:G * R * 16 atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake((w->n_out + R - 1) / R, (T + 3) / 4, 1) threadsPerThreadgroup:MTLSizeMake(32 * G, 1, 1)];
             return;
         }
     }
@@ -1768,6 +1778,7 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
     g_mmqh = C->mmqh;
     g_mmq = C->mmq;
     g_mm_lib = lib;
+    if (getenv("SG_MM_FEW_RP") != NULL) g_mm_few_rp = atoi(getenv("SG_MM_FEW_RP")) != 0;
     if (getenv("SG_MM_FEW") != NULL) g_mm_few_max = (uint32_t)atoi(getenv("SG_MM_FEW"));
     g_mmqsk = ml_pipe(dev, lib, @"mm_qsk", &err);
     g_mmqskp = ml_pipe(dev, lib, @"mm_qskp", &err);

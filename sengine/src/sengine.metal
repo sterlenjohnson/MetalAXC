@@ -2604,6 +2604,53 @@ kernel void mm_few(device const uchar *w       [[buffer(0)]],
     for (uint c = 0; c < C; c++) if (t0 + c < a.T) y[(ulong)(t0 + c) * a.y_stride + r0 + lane] = q[c];
 }
 
+// mm_few for repacked rows: 12 rows and 4 tokens a simdgroup; a lane takes
+// half a chunk (16 weights) of every row at a time.
+kernel void mm_few_rp(device const uchar *w       [[buffer(0)]],
+                      device const float *x       [[buffer(1)]],
+                      device float       *y       [[buffer(2)]],
+                      constant mm_args   &a       [[buffer(3)]],
+                      threadgroup float4 *red     [[threadgroup(0)]],
+                      uint2 tg   [[threadgroup_position_in_grid]],
+                      uint  lane [[thread_index_in_simdgroup]],
+                      uint  sg   [[simdgroup_index_in_threadgroup]],
+                      uint  nsg  [[simdgroups_per_threadgroup]]) {
+    constexpr uint R = 12, C = 4;
+    const uint r0 = tg.x * R, t0 = tg.y * C, nc = a.n_in / 32, ty = mm_ty(a.type & 0xffu);
+    device const float4 *xp[C];
+#pragma clang loop unroll(full)
+    for (uint c = 0; c < C; c++) xp[c] = (device const float4 *)(x + (ulong)min(t0 + c, a.T - 1) * a.x_stride);
+    float4 acc[R];
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < R; r++) acc[r] = 0.0f;
+    for (uint u = sg * 32 + lane; u < nc * 2; u += nsg * 32) {
+        rp_chunk ch[R];
+#pragma clang loop unroll(full)
+        for (uint r = 0; r < R; r++) ch[r] = rp_load(ty, w + (ulong)min(r0 + r, a.n_out - 1) * a.row_bytes, nc, u / 2);
+#pragma clang loop unroll(full)
+        for (uint i = 0; i < 4; i++) {
+            const float4 x0 = xp[0][u * 4 + i], x1 = xp[1][u * 4 + i], x2 = xp[2][u * 4 + i], x3 = xp[3][u * 4 + i];
+#pragma clang loop unroll(full)
+            for (uint r = 0; r < R; r++) {
+                const float4 v = rp_w4(ty, ch[r], u & 1, i);
+                acc[r] += float4(dot(v, x0), dot(v, x1), dot(v, x2), dot(v, x3));
+            }
+        }
+    }
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < R; r++) {
+        const float4 q = simd_sum(acc[r]);
+        if (lane == 0) red[sg * R + r] = q;
+    }
+    if (nsg > 1) threadgroup_barrier(mem_flags::mem_threadgroup);
+    else simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0 || lane >= R || r0 + lane >= a.n_out) return;
+    float4 q = 0.0f;
+    for (uint g = 0; g < nsg; g++) q += red[g * R + lane];
+#pragma clang loop unroll(full)
+    for (uint c = 0; c < C; c++) if (t0 + c < a.T) y[(ulong)(t0 + c) * a.y_stride + r0 + lane] = q[c];
+}
+
 // Double-buffered mm_tile_t: the next k step's weights and x are dequantized
 // into the other buffer while the current step's FMA loop runs, and one
 // barrier per step separates them instead of two. Same tile, same math.
