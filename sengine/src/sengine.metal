@@ -1079,7 +1079,27 @@ static inline bool rp_is(uint type) { return (type & 0xffu) >= 200u; }
 constant uint mm_ty_c [[function_constant(23)]];
 constant bool mm_ty_on = is_function_constant_defined(mm_ty_c);
 static inline uint mm_ty(uint type) { return mm_ty_on ? mm_ty_c : type; }
+// Types 245 and 246: Q5_K and Q6_K rows that keep the A, B, S and D of each 256
+// weights together (RP_B5, RP_B6 bytes). With whole-row arrays the 64 rows of a
+// prompt tile touch four cache lines each, more than the 16 KB L0 cache holds
+// (2048 -> 12288, 1024 tokens: 18.9 against 12.2 ms for the ggml blocks and 11.9
+// for these). The output matrix keeps the arrays, which the drafter reads too.
+#define RP_B5 184
+#define RP_B6 216
+static inline bool rp5(uint t) { return t == 213u || t == 245u; }
+static inline bool rp6(uint t) { return t == 214u || t == 246u; }
 struct rp_chunk { uint4 a, b; uint2 h; float2 s, m; };
+// where chunk c of a Q5_K or Q6_K row keeps its parts
+struct rp_at { device const uint2 *a; device const uchar *b, *s, *d; };
+static inline rp_at rp_where(uint t, device const uchar *row, uint nc, uint c) {
+    const uint hb = rp5(t) ? 4 : 8, db = rp5(t) ? 4 : 2;   // bytes of high bits a chunk, of scales a block
+    if (t >= 240) {
+        device const uchar *p = row + (c / 8) * (rp5(t) ? RP_B5 : RP_B6);
+        const uint k = c & 7;
+        return { (device const uint2 *)(p + k * 16), p + 128 + k * hb, p + 128 + 8 * hb + k * 2, p + 144 + 8 * hb };
+    }
+    return { (device const uint2 *)(row + c * 16), row + nc * 16 + c * hb, row + nc * (16 + hb) + c * 2, row + nc * (18 + hb) + c / 8 * db };
+}
 static inline rp_chunk rp_load(uint t, device const uchar *row, uint nc, uint c) {
     rp_chunk r;
     r.b = 0; r.h = 0; r.m = 0.0f;
@@ -1087,16 +1107,17 @@ static inline rp_chunk rp_load(uint t, device const uchar *row, uint nc, uint c)
         r.a = ((device const uint4 *)row)[2 * c];
         r.b = ((device const uint4 *)row)[2 * c + 1];
         r.s = float2(float(((device const half *)(row + nc * 32))[c]));
-    } else if (t == 213) {
-        r.a = ((device const uint4 *)row)[c];
-        r.h.x = ((device const uint *)(row + nc * 16))[c];
-        const float2 sm = float2(((device const uchar2 *)(row + nc * 20))[c]) *
-                          float2(((device const half2 *)(row + nc * 22))[c / 8]);
+        return r;
+    }
+    const rp_at p = rp_where(t, row, nc, c);
+    r.a = uint4(p.a[0], p.a[1]);
+    if (rp5(t)) {
+        r.h.x = *(device const uint *)p.b;
+        const float2 sm = float2(*(device const uchar2 *)p.s) * float2(*(device const half2 *)p.d);
         r.s = sm.xx; r.m = sm.yy;
     } else {
-        r.a = ((device const uint4 *)row)[c];
-        r.h = ((device const uint2 *)(row + nc * 16))[c];
-        r.s = float2(((device const char2 *)(row + nc * 24))[c]) * float(((device const half *)(row + nc * 26))[c / 8]);
+        r.h = *(device const uint2 *)p.b;
+        r.s = float2(*(device const char2 *)p.s) * float(*(device const half *)p.d);
     }
     return r;
 }
@@ -1104,12 +1125,12 @@ static inline rp_chunk rp_load(uint t, device const uchar *row, uint nc, uint c)
 static inline float4 rp_q4(uint t, thread const rp_chunk &r, uint hf, uint i) {
     if (t == 208) return float4(as_type<char4>(hf ? r.b[i] : r.a[i]));
     const uint n = (r.a[i] >> (4 * hf)) & 0x0F0F0F0Fu;
-    if (t == 213) return float4(as_type<uchar4>(n | (((r.h.x >> (4 * hf + i)) & 0x01010101u) << 4)));
+    if (rp5(t)) return float4(as_type<uchar4>(n | (((r.h.x >> (4 * hf + i)) & 0x01010101u) << 4)));
     return float4(as_type<uchar4>(n | (((r.h[hf] >> (2 * i)) & 0x03030303u) << 4)));
 }
 static inline float4 rp_w4(uint t, thread const rp_chunk &r, uint hf, uint i) {
     const float4 q = rp_q4(t, r, hf, i);
-    return t == 213 ? r.s.x * q - r.m.x : t == 214 ? r.s[hf] * (q - 32.0f) : r.s.x * q;
+    return rp5(t) ? r.s.x * q - r.m.x : rp6(t) ? r.s[hf] * (q - 32.0f) : r.s.x * q;
 }
 
 // One lane's partial dot product of a weight row with x, over blocks
@@ -2054,8 +2075,8 @@ kernel void matvec_rp(device const uchar *w         [[buffer(0)]],
                 d[hf] = t.x + t.y + t.z + t.w;
             }
             acc[r] += dot(k.s, d);
-            if (rp_t == 213) acc[r] -= k.m.x * (sx.x + sx.y);
-            if (rp_t == 214) acc[r] -= 32.0f * dot(k.s, sx);
+            if (rp5(rp_t)) acc[r] -= k.m.x * (sx.x + sx.y);
+            if (rp6(rp_t)) acc[r] -= 32.0f * dot(k.s, sx);
         }
     }
     if (rp_g == 1) {
@@ -2604,38 +2625,95 @@ kernel void mm_few(device const uchar *w       [[buffer(0)]],
     for (uint c = 0; c < C; c++) if (t0 + c < a.T) y[(ulong)(t0 + c) * a.y_stride + r0 + lane] = q[c];
 }
 
-// mm_few for repacked rows: 12 rows and 4 tokens a simdgroup; a lane takes
-// half a chunk (16 weights) of every row at a time.
-kernel void mm_few_rp(device const uchar *w       [[buffer(0)]],
-                      device const float *x       [[buffer(1)]],
-                      device float       *y       [[buffer(2)]],
-                      constant mm_args   &a       [[buffer(3)]],
-                      threadgroup float4 *red     [[threadgroup(0)]],
-                      uint2 tg   [[threadgroup_position_in_grid]],
-                      uint  lane [[thread_index_in_simdgroup]],
-                      uint  sg   [[simdgroup_index_in_threadgroup]],
-                      uint  nsg  [[simdgroups_per_threadgroup]]) {
-    constexpr uint R = 12, C = 4;
-    const uint r0 = tg.x * R, t0 = tg.y * C, nc = a.n_in / 32, ty = mm_ty(a.type & 0xffu);
+// 16 weights of a chunk as 2 of its 4 words, both nibbles: threads that take half a chunk each load no byte twice
+struct rpw_c { uint2 a, b; uint2 h; float2 s, m; };
+static inline rpw_c rpw_load(uint t, device const uchar *row, uint nc, uint u) {
+    rpw_c r; const uint c = u / 2; r.b = 0; r.h = 0; r.m = 0.0f;
+    if (t == 208) {
+        const uint4 v = ((device const uint4 *)row)[u];
+        r.a = v.xy; r.b = v.zw; r.s = float2(float(((device const half *)(row + nc * 32))[c]));
+        return r;
+    }
+    const rp_at p = rp_where(t, row, nc, c);
+    r.a = p.a[u & 1];
+    if (rp5(t)) {
+        r.h.x = *(device const uint *)p.b >> (2 * (u & 1));
+        const float2 sm = float2(*(device const uchar2 *)p.s) * float2(*(device const half2 *)p.d);
+        r.s = sm.xx; r.m = sm.yy;
+    } else {
+        r.h = *(device const uint2 *)p.b >> (4 * (u & 1));
+        r.s = float2(*(device const char2 *)p.s) * float(*(device const half *)p.d);
+    }
+    return r;
+}
+static inline float4 rpw_q(uint t, thread const rpw_c &r, uint hf, uint i) {   // weights 16 hf + 8 (u&1) + 4 i ..
+    if (t == 208) return float4(as_type<char4>(hf ? r.b[i] : r.a[i]));
+    const uint n = (r.a[i] >> (4 * hf)) & 0x0F0F0F0Fu;
+    if (rp5(t)) return float4(as_type<uchar4>(n | (((r.h.x >> (4 * hf + i)) & 0x01010101u) << 4)));
+    return float4(as_type<uchar4>(n | (((r.h[hf] >> (2 * i)) & 0x03030303u) << 4)));
+}
+// mm_few for repacked rows: R rows and 4 tokens a simdgroup, 16 weights of every
+// row a lane. The integer weights are summed first and scaled once per 16 (R = 8:
+// 12 rows of whole float4 decodes ran out of registers, 178 against 124 us for
+// 2048 -> 12288). SPLIT: n_in 256 has work for 16 lanes, the others take the next R rows.
+template <uint R, bool SPLIT>
+static inline void mm_few_rows(device const uchar *w, device const float *x, device float *y, constant mm_args &a, threadgroup float4 *red, uint2 tg, uint lane, uint sg, uint nsg) {
+    constexpr uint C = 4;
+    const uint r0 = SPLIT ? (tg.x * 2 + (lane >> 4)) * R : tg.x * R, t0 = tg.y * C, nc = a.n_in / 32, ty = mm_ty(a.type & 0xffu);
     device const float4 *xp[C];
 #pragma clang loop unroll(full)
     for (uint c = 0; c < C; c++) xp[c] = (device const float4 *)(x + (ulong)min(t0 + c, a.T - 1) * a.x_stride);
     float4 acc[R];
 #pragma clang loop unroll(full)
     for (uint r = 0; r < R; r++) acc[r] = 0.0f;
-    for (uint u = sg * 32 + lane; u < nc * 2; u += nsg * 32) {
-        rp_chunk ch[R];
+    for (uint u = SPLIT ? (lane & 15) : sg * 32 + lane; u < nc * 2; u += SPLIT ? 16 : nsg * 32) {
+        rpw_c ch[R];
 #pragma clang loop unroll(full)
-        for (uint r = 0; r < R; r++) ch[r] = rp_load(ty, w + (ulong)min(r0 + r, a.n_out - 1) * a.row_bytes, nc, u / 2);
+        for (uint r = 0; r < R; r++) ch[r] = rpw_load(ty, w + (ulong)min(r0 + r, a.n_out - 1) * a.row_bytes, nc, u);
+        float4 s[R], sx = 0.0f;
 #pragma clang loop unroll(full)
-        for (uint i = 0; i < 4; i++) {
-            const float4 x0 = xp[0][u * 4 + i], x1 = xp[1][u * 4 + i], x2 = xp[2][u * 4 + i], x3 = xp[3][u * 4 + i];
+        for (uint hf = 0; hf < 2; hf++) {
 #pragma clang loop unroll(full)
-            for (uint r = 0; r < R; r++) {
-                const float4 v = rp_w4(ty, ch[r], u & 1, i);
-                acc[r] += float4(dot(v, x0), dot(v, x1), dot(v, x2), dot(v, x3));
+            for (uint i = 0; i < 2; i++) {
+                // Q8_0 chunks are in weight order: 16 weights from 16 u
+                const uint at = ty == 208 ? u * 4 + hf * 2 + i : (u / 2) * 8 + hf * 4 + (u & 1) * 2 + i;
+                const float4 x0 = xp[0][at], x1 = xp[1][at], x2 = xp[2][at], x3 = xp[3][at];
+                if (ty != 208) sx += float4(x0.x + x0.y + x0.z + x0.w, x1.x + x1.y + x1.z + x1.w, x2.x + x2.y + x2.z + x2.w, x3.x + x3.y + x3.z + x3.w);
+#pragma clang loop unroll(full)
+                for (uint r = 0; r < R; r++) {
+                    const float4 q = rpw_q(ty, ch[r], hf, i);
+                    const bool first = i == 0 && (hf == 0 || rp6(ty));
+                    float4 z = first ? q.x * float4(x0.x, x1.x, x2.x, x3.x) : fma(float4(q.x), float4(x0.x, x1.x, x2.x, x3.x), s[r]);
+                    z = fma(float4(q.y), float4(x0.y, x1.y, x2.y, x3.y), z);
+                    z = fma(float4(q.z), float4(x0.z, x1.z, x2.z, x3.z), z);
+                    s[r] = fma(float4(q.w), float4(x0.w, x1.w, x2.w, x3.w), z);
+                }
+            }
+            if (rp6(ty)) {
+                sx *= 32.0f;
+#pragma clang loop unroll(full)
+                for (uint r = 0; r < R; r++) acc[r] = fma(float4(ch[r].s[hf]), s[r] - sx, acc[r]);
+                sx = 0.0f;
             }
         }
+#pragma clang loop unroll(full)
+        for (uint r = 0; r < R && !rp6(ty); r++) {
+            if (rp5(ty)) acc[r] = fma(float4(ch[r].s.x), s[r], fma(float4(-ch[r].m.x), sx, acc[r]));
+            else acc[r] = fma(float4(ch[r].s.x), s[r], acc[r]);
+        }
+    }
+    if (SPLIT) {
+#pragma clang loop unroll(full)
+        for (uint r = 0; r < R; r++) {
+            float4 q = acc[r];
+            q += simd_shuffle_xor(q, 8); q += simd_shuffle_xor(q, 4); q += simd_shuffle_xor(q, 2); q += simd_shuffle_xor(q, 1);
+            acc[r] = q;
+        }
+        const uint l = lane & 15;
+        if (l >= C || t0 + l >= a.T) return;
+#pragma clang loop unroll(full)
+        for (uint r = 0; r < R; r++) if (r0 + r < a.n_out) y[(ulong)(t0 + l) * a.y_stride + r0 + r] = l == 0 ? acc[r].x : l == 1 ? acc[r].y : l == 2 ? acc[r].z : acc[r].w;
+        return;
     }
 #pragma clang loop unroll(full)
     for (uint r = 0; r < R; r++) {
@@ -2650,6 +2728,15 @@ kernel void mm_few_rp(device const uchar *w       [[buffer(0)]],
 #pragma clang loop unroll(full)
     for (uint c = 0; c < C; c++) if (t0 + c < a.T) y[(ulong)(t0 + c) * a.y_stride + r0 + lane] = q[c];
 }
+#define MM_FEW_RP(NAME, R, SPLIT) \
+kernel void NAME(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]], device float *y [[buffer(2)]], constant mm_args &a [[buffer(3)]], \
+                 threadgroup float4 *red [[threadgroup(0)]], uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], \
+                 uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]]) { \
+    mm_few_rows<R, SPLIT>(w, x, y, a, red, tg, lane, sg, nsg); \
+}
+MM_FEW_RP(mm_few_rp, 8, false)
+MM_FEW_RP(mm_few_rp12, 12, false)   // the output matrix
+MM_FEW_RP(mm_few_rps, 8, true)
 
 // Double-buffered mm_tile_t: the next k step's weights and x are dequantized
 // into the other buffer while the current step's FMA loop runs, and one
@@ -3164,12 +3251,45 @@ kernel void gdn_seq_row(device float        *S     [[buffer(0)]],
     for (uint i = 0; i < 32; i++) Mr[i] = m[i];
 }
 
+// gdn_seq for head 128 and few tokens: 4 state rows a simdgroup, 4 columns a
+// lane, so a row is one contiguous load (gdn_seq_row: 72 us for 4 tokens, this
+// 24). The new state goes to D, which may be S.
+kernel void gdn_few(device const float4 *S     [[buffer(0)]],
+                    device const float  *k     [[buffer(1)]],
+                    device const float  *q     [[buffer(2)]],
+                    device const float  *v     [[buffer(3)]],
+                    device const float  *decay [[buffer(4)]],
+                    device const float  *beta  [[buffer(5)]],
+                    device float        *out   [[buffer(6)]],
+                    constant gdn_seq_args &a   [[buffer(7)]],
+                    device float4       *D     [[buffer(8)]],
+                    uint tg   [[threadgroup_position_in_grid]],
+                    uint lane [[thread_index_in_simdgroup]]) {
+    const uint hh = tg / 32, j = (tg % 32) * 4, g = hh % a.n_k;
+    const ulong at = ((ulong)hh * 128 + j) * 32 + lane;
+    float4 m0 = S[at], m1 = S[at + 32], m2 = S[at + 64], m3 = S[at + 96];
+    for (uint t = 0; t < a.T; t++) {
+        const float4 kv = ((device const float4 *)(k + (ulong)t * a.k_stride + (ulong)g * 128))[lane];
+        const float4 qv = ((device const float4 *)(q + (ulong)t * a.q_stride + (ulong)g * 128))[lane];
+        const float dcy = decay[(ulong)t * a.d_stride + hh], bt = beta[(ulong)t * a.d_stride + hh];
+        const float4 vv = *(device const float4 *)(v + (ulong)t * a.v_stride + (ulong)hh * 128 + j);
+        m0 *= dcy; m1 *= dcy; m2 *= dcy; m3 *= dcy;
+        const float4 dj = (vv - simd_sum(float4(dot(m0, kv), dot(m1, kv), dot(m2, kv), dot(m3, kv)))) * bt;
+        m0 = fma(float4(dj.x), kv, m0); m1 = fma(float4(dj.y), kv, m1);
+        m2 = fma(float4(dj.z), kv, m2); m3 = fma(float4(dj.w), kv, m3);
+        const float4 o = simd_sum(float4(dot(m0, qv), dot(m1, qv), dot(m2, qv), dot(m3, qv))) * a.scale;
+        if (lane == 0) *(device float4 *)(out + (ulong)t * a.o_stride + (ulong)hh * 128 + j) = o;
+    }
+    D[at] = m0; D[at + 32] = m1; D[at + 64] = m2; D[at + 96] = m3;
+}
+
 // conv1d_step over T tokens: one thread per channel walks the tokens with its
 // history in registers (k <= 8, (k-1)*dil <= 32). x and y are [T][...] at
-// x_stride / y_stride floats. Same per-step sum order as conv1d_step.
+// x_stride / y_stride floats. Same per-step sum order as conv1d_step. The new
+// history goes to hnew, which may be hist.
 kernel void conv1d_seq(device const float *x    [[buffer(0)]],
                        device const float *w    [[buffer(1)]],
-                       device float       *hist [[buffer(2)]],
+                       device const float *hist [[buffer(2)]],
                        device float       *y    [[buffer(3)]],
                        constant uint      &n_ch [[buffer(4)]],
                        constant uint      &k    [[buffer(5)]],
@@ -3177,11 +3297,12 @@ kernel void conv1d_seq(device const float *x    [[buffer(0)]],
                        constant uint      &x_stride [[buffer(7)]],
                        constant uint      &y_stride [[buffer(8)]],
                        constant uint      &dil  [[buffer(9)]],
+                       device float       *hnew [[buffer(10)]],
                        uint c [[thread_position_in_grid]]) {
     const uint hlen = (k - 1) * dil;
     if (c >= n_ch || k > 8 || k < 1 || hlen > 32) return;
     device const float *wc = w + (ulong)c * k;
-    device float *hc = hist + (ulong)c * hlen;
+    device const float *hc = hist + (ulong)c * hlen;
     float wr[8], hr[32];
     for (uint i = 0; i < k; i++) wr[i] = wc[i];
     for (uint i = 0; i < hlen; i++) hr[i] = hc[i];
@@ -3194,7 +3315,7 @@ kernel void conv1d_seq(device const float *x    [[buffer(0)]],
         if (hlen > 0) hr[hlen - 1] = xv;
         y[(ulong)t * y_stride + c] = acc;
     }
-    for (uint i = 0; i < hlen; i++) hc[i] = hr[i];
+    for (uint i = 0; i < hlen; i++) hnew[(ulong)c * hlen + i] = hr[i];
 }
 
 // ---- prefill tiles: per-token small ops over T tokens (grid.y = token) -----
@@ -3325,6 +3446,29 @@ kernel void t_router_topk(device const float *logits   [[buffer(0)]],
             prob_out[(ulong)t * n_used + r] = exp(sel_val[r] - mx) / sum;
         }
     }
+}
+
+// t_router_topk for 256 experts with the values in registers that are never
+// indexed at run time: 5 us for 4 tokens instead of 39. Same bits out.
+kernel void t_router_topk8(device const float *logits   [[buffer(0)]], device uint *idx_out [[buffer(1)]], device float *prob_out [[buffer(2)]],
+                           constant uint &n_expert [[buffer(3)]], constant uint &n_used [[buffer(4)]],
+                           uint t [[threadgroup_position_in_grid]], uint lane [[thread_position_in_threadgroup]]) {
+    device const float *lg = logits + (ulong)t * n_expert + lane;
+    float4 a = float4(lg[0], lg[32], lg[64], lg[96]), b = float4(lg[128], lg[160], lg[192], lg[224]);
+    const uint4 ia = uint4(0, 32, 64, 96) + lane, ib = uint4(128, 160, 192, 224) + lane;
+    float top = 0.0f, mine = 0.0f, sum = 0.0f;   // lane r keeps round r's value
+    uint id = 0;
+    for (uint r = 0; r < n_used; r++) {
+        const float4 m2 = max(a, b);
+        const float mx = simd_max(max(max(m2.x, m2.y), max(m2.z, m2.w)));
+        const uint4 c2 = min(select(uint4(0xffffffffu), ia, a == mx), select(uint4(0xffffffffu), ib, b == mx));
+        const uint best = simd_min(min(min(c2.x, c2.y), min(c2.z, c2.w)));
+        a = select(a, float4(-INFINITY), ia == best); b = select(b, float4(-INFINITY), ib == best);
+        if (r == 0) top = mx;
+        sum += exp(mx - top);
+        if (lane == r) { mine = mx; id = best; }
+    }
+    if (lane < n_used) { idx_out[(ulong)t * n_used + lane] = id; prob_out[(ulong)t * n_used + lane] = exp(mine - top) / sum; }
 }
 
 // FFN combine for T tokens: m = sum_r p[t,r] out[inv[t,r]] + sd[t] sigmoid(g[t]),
