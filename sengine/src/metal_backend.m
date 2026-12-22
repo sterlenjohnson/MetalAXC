@@ -5246,6 +5246,18 @@ static bool ml_t_ffn(ml_ctx *C, ml_layer *L, ml_store *S, ml_tile *B, uint32_t T
 // needs only the token ids), joined when the PLE layer's mixer is encoded.
 static dispatch_group_t g_ple_group;
 static bool g_ple_ok;
+// The next tile's rows, gathered while this tile runs: ple_sh is free once the
+// PLE layer's mixer is done. It works on its own copy of the n-gram history
+// (a session checkpoint reads prev_tok between tiles); the join hands it over.
+static struct {
+    dispatch_group_t g;
+    const uint32_t *tokens;   // what is being gathered
+    uint32_t T;
+    int64_t prev[8];
+    bool joins;               // g_ple_group is this gather
+    const uint32_t *want;     // set by the tile loop: the tile after this one
+    uint32_t want_T;
+} g_ple_ahead;
 
 static bool ml_t_ple_tiled(ml_ctx *C, ml_layer *L, ml_tile *B, uint32_t il) {
     const sg_hparams *h = C->h;
@@ -5274,6 +5286,8 @@ static id<MTLCommandBuffer> ml_t_mix_commit(ml_ctx *C, ml_layer *LS, ml_layer_st
             dispatch_group_wait(g_ple_group, DISPATCH_TIME_FOREVER);
             g_ple_group = nil;
             if (!g_ple_ok) { *fail = true; return nil; }
+            if (g_ple_ahead.joins) memcpy(prev_tok, g_ple_ahead.prev, sizeof(g_ple_ahead.prev));
+            g_ple_ahead.joins = false;
         } else if (!ml_t_ple_gather(C, L, B, tokens, T, prev_tok)) { *fail = true; return nil; }
         C->prof_tile_ple_gather += now_s() - tg;   // the wait only, when started early
     }
@@ -5313,12 +5327,19 @@ static bool ml_prefill_tile(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state
         getenv("SG_PLE_SYNC") == NULL) {
         // prev_tok is read and updated only by the gather until the PLE layer
         ml_layer *LP = &LS[h->ple_layer];
-        dispatch_group_t g = dispatch_group_create();
-        g_ple_ok = false;
-        dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            g_ple_ok = ml_t_ple_gather(C, LP, B, tokens, T, prev_tok);
-        });
-        g_ple_group = g;
+        if (g_ple_ahead.g != nil && g_ple_ahead.tokens == tokens && g_ple_ahead.T == T) {
+            g_ple_group = g_ple_ahead.g;
+            g_ple_ahead.joins = true;
+        } else {
+            if (g_ple_ahead.g != nil) dispatch_group_wait(g_ple_ahead.g, DISPATCH_TIME_FOREVER);
+            dispatch_group_t g = dispatch_group_create();
+            g_ple_ok = false;
+            dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                g_ple_ok = ml_t_ple_gather(C, LP, B, tokens, T, prev_tok);
+            });
+            g_ple_group = g;
+        }
+        g_ple_ahead.g = nil;
     }
     ml_t_stage_init(C, S, B);
     ml_t_stage(C, S, B, 0, T);
@@ -5345,6 +5366,18 @@ static bool ml_prefill_tile(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state
             if (mcb.status == MTLCommandBufferStatusError) {
                 fprintf(stderr, "tile: layer %u failed: %s\n", il, mcb.error.localizedDescription.UTF8String);
                 return false;
+            }
+            if (h->has_ple && il == h->ple_layer && g_ple_ahead.want_T > 0 && ml_t_ple_tiled(C, L, B, il) &&
+                getenv("SG_PLE_SYNC") == NULL) {
+                dispatch_group_t g = dispatch_group_create();
+                const uint32_t *nt = g_ple_ahead.want;
+                const uint32_t nT = g_ple_ahead.want_T;
+                memcpy(g_ple_ahead.prev, prev_tok, sizeof(g_ple_ahead.prev));
+                g_ple_ok = false;
+                dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    g_ple_ok = ml_t_ple_gather(C, L, B, nt, nT, g_ple_ahead.prev);
+                });
+                g_ple_ahead.g = g; g_ple_ahead.tokens = nt; g_ple_ahead.T = nT;
             }
             C->prof_gpu_mix += mcb.GPUEndTime - mcb.GPUStartTime;
             if (!L->is_recr && h->compress_ratio[il] > 0) {
@@ -7512,6 +7545,8 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
         const uint32_t left = (n_pre - t0 + tile_len - 1) / tile_len;   // tiles from here on
         if (Z.path != NULL && t0 > 0 && left <= 2 && !ml_sess_ckpt(C, &Z, ST, (int)left - 1, t0, prev_tok)) failures++;
         const double tt = now_s();
+        g_ple_ahead.want = prompt + t0 + tn;
+        g_ple_ahead.want_T = t0 + tn >= n_pre ? 0 : n_pre - t0 - tn < tile_len ? n_pre - t0 - tn : tile_len;
         if (!ml_prefill_tile(C, S, LS, ST, &A, &TB, prompt + t0, tn, t0, prev_tok)) {
             printf("\ngen: tile prefill failed at pos %u\n", t0);
             failures++;
