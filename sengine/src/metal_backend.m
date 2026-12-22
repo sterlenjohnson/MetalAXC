@@ -4824,6 +4824,8 @@ typedef struct {
     bool seed;                     // this tile leaves the prompt's hot experts in VRAM (SG_SEED)
     id<MTLSharedEvent> seed_ev;    // layer il's FFN is done: value seed_v + il + 1
     uint64_t seed_v;
+    id<MTLSharedEvent> seed_ev2;   // layer il's swaps have read stg: the same value
+    uint64_t seed_wait[2];         // ... which a demand copy into stg[b] waits for, 0 = none
     id<MTLCommandBuffer> seed_cb;  // the last swap
     uint32_t seed_n;
     id<MTLCommandBuffer> stg_cb[2][64];   // chunked copies of each buffer (all waited)
@@ -5414,8 +5416,9 @@ static void ml_mmg(id<MTLComputeCommandEncoder> enc, ml_ctx *C, const ml_mat *ge
 
 // SG_SEED: decode starts with the experts the prompt used most. Which ones are
 // resident at load says nothing about the text, so the first decoded tokens
-// miss 3-5 times as often as later ones. In the prompt's last full tile every
-// cold expert of a layer passes through stg anyway: once the layer's FFN is
+// miss 3-5 times as often as later ones. In the prompt's last tile every cold
+// expert the text uses passes through stg anyway (a full tile stages them all,
+// a short one copies those it routes to): once the layer's FFN is
 // done, the hot ones are copied from there over the least used residents of
 // the same layer, whose records go to the hosts' holes first (the store is
 // exclusive). All of it runs on the staging queue behind the compute.
@@ -5471,6 +5474,8 @@ static void ml_t_seed_layer(ml_ctx *C, ml_store *S, ml_tile *B, uint32_t il) {
     }
     [in updateFence:S->fence];
     [in endEncoding];
+    B->seed_wait[sb] = B->seed_v + il + 1;
+    [cb encodeSignalEvent:B->seed_ev2 value:B->seed_wait[sb]];
     [cb commit];
     B->seed_cb = cb;
     B->seed_n += n;
@@ -5481,6 +5486,7 @@ static void ml_t_seed_layer(ml_ctx *C, ml_store *S, ml_tile *B, uint32_t il) {
 static bool ml_t_seed_finish(ml_ctx *C, ml_store *S, ml_tile *B) {
     if (!B->seed) return true;
     B->seed = false;
+    B->seed_wait[0] = B->seed_wait[1] = 0;   // the queue below is waited for
     B->seed_v += C->h->n_layer + 1;
     if (B->seed_cb != nil) {
         [B->seed_cb waitUntilCompleted];   // the staging queue runs them in order
@@ -5596,8 +5602,14 @@ static bool ml_t_ffn(ml_ctx *C, ml_layer *L, ml_store *S, ml_tile *B, uint32_t T
     static int demand = -1;
     if (demand < 0) demand = getenv("SG_TILE_DEMAND") == NULL || atoi(getenv("SG_TILE_DEMAND")) != 0;
     const bool dem = demand && !staged_l && B->stq != nil && B->stg[sb] != nil;
-    if (dem) B->stg_layer[sb] = -1;
     id<MTLCommandBuffer> cb = [C->queue commandBuffer];
+    if (dem) {
+        B->stg_layer[sb] = -1;
+        if (B->seed) {
+            for (uint32_t e = 0; e < ne; e++) B->stg_idx[sb][e] = -1;
+            if (B->seed_wait[sb] > 0) [cb encodeWaitForEvent:B->seed_ev2 value:B->seed_wait[sb]];
+        }
+    }
     id<MTLBlitCommandEncoder> be = nil;
     uint32_t n_dem = 0;
     for (uint32_t e = 0; e < ne; e++) {
@@ -5614,6 +5626,7 @@ static bool ml_t_ffn(ml_ctx *C, ml_layer *L, ml_store *S, ml_tile *B, uint32_t T
             [be copyFromBuffer:S->host_chunks[l->host_off / ML_HOST_CHUNK]
                   sourceOffset:(NSUInteger)(l->host_off % ML_HOST_CHUNK)
                       toBuffer:B->stg[sb] destinationOffset:(NSUInteger)n_dem * B->stg_rec size:(NSUInteger)rec];
+            if (B->seed) B->stg_idx[sb][e] = (int32_t)n_dem;
             base = B->stg[sb].gpuAddress + (uint64_t)n_dem++ * B->stg_rec;
         } else if (getenv("SG_TILE_FAKE_HOT") != NULL) {
             // timing experiment only (wrong output): a resident record stands in for every host record
@@ -5641,6 +5654,7 @@ static bool ml_t_ffn(ml_ctx *C, ml_layer *L, ml_store *S, ml_tile *B, uint32_t T
     }
 
     if (be != nil) [be endEncoding];
+    if (dem && B->seed) B->stg_layer[sb] = (int32_t)L->il;   // for ml_t_seed_layer
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     [enc useResource:S->arena usage:MTLResourceUsageRead];
     if (staged_l || n_dem > 0) [enc useResource:B->stg[sb] usage:MTLResourceUsageRead];
@@ -7500,7 +7514,7 @@ typedef struct {
     id<MTLBuffer> idxraw[SG_MAX_LAYERS], pkey;
     id<MTLComputePipelineState> plan, x[32];
     int64_t prev[8];
-    double gpu, enc, replay;
+    double gpu, enc, replay, gpu1;   // gpu1: the last step alone
     uint64_t n_exp, n_cold;   // distinct experts run, and those read from host memory
 } ml_few;
 
@@ -7567,7 +7581,9 @@ static void ml_few_experts(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_store
     [enc setBuffer:C->xtab offset:xo atIndex:0]; [enc setBuffer:F->route_i offset:ro atIndex:1];
     [enc setBuffer:F->ents offset:eo atIndex:2]; [enc setBuffer:C->cap_ctr offset:0 atIndex:3];
     [enc setBytes:&pa length:sizeof(pa) atIndex:4]; [enc setBuffer:F->ind offset:io atIndex:5];
+    ml_tp(enc, "few before", 0);
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    ml_tp(enc, "few plan", 0);
     for (int p = 0; p < 3 && skip != 1; p++) {
         const ml_mat *w = &L->geom[p];
         const struct { uint32_t n_in, n_out, rb, xs, xd, pad; uint64_t off; } a = {
@@ -7577,7 +7593,9 @@ static void ml_few_experts(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_store
         [enc setBuffer:(p == 0 ? B->h1 : p == 1 ? B->h2 : B->eout) offset:0 atIndex:2]; [enc setBytes:&a length:sizeof(a) atIndex:3];
         [enc setBuffer:F->ents offset:eo atIndex:4]; [enc setBuffer:C->promo_temp offset:0 atIndex:5];
         [enc dispatchThreadgroupsWithIndirectBuffer:F->ind indirectBufferOffset:io + (p == 2 ? 12 : 0) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        ml_tp(enc, p == 0 ? "few gate" : p == 1 ? "few up" : "few down", (double)L->il + 1);
         if (p == 1) ml_un(enc, C->silumul, B->h1, B->h2, T * k * ff);
+        if (p == 1) ml_tp(enc, "few silu", 0);
     }
     ml_mm(enc, C->mmq, &L->sg, B->mixed, 0, ml_mixed_stride(n), B->so, 0, ffs, T, nil, 0);
     ml_mm(enc, C->mmq, &L->su, B->mixed, 0, ml_mixed_stride(n), B->su, 0, ffs, T, nil, 0);
@@ -7674,6 +7692,7 @@ static bool ml_few_step(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST
     const double t1 = now_s();
     F->enc += t1 - t0;
     [cbs[nc - 1] waitUntilCompleted];
+    F->gpu1 = cbs[nc - 1].GPUEndTime - cbs[0].GPUStartTime;
     for (uint32_t i = 0; i < nc; i++) {
         if (cbs[i].status == MTLCommandBufferStatusError) {
             fprintf(stderr, "few: pos %u: %s\n", pos0, cbs[i].error.localizedDescription.UTF8String);
@@ -7682,6 +7701,52 @@ static bool ml_few_step(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST
         F->gpu += cbs[i].GPUEndTime - cbs[i].GPUStartTime;
     }
     return true;
+}
+
+// SG_FEW_TRACE=file: the slots before the first step (class, layer, expert,
+// use order), then every step's size, GPU time, routes and expert list, for
+// trying cache policies offline.
+static void ml_few_trace(const ml_store *S, const ml_few *F, uint32_t n_layer, uint32_t keep) {
+    static FILE *f;
+    static int on = -1;
+    if (on < 0) {
+        const char *p = getenv("SG_FEW_TRACE");
+        on = p != NULL && (f = fopen(p, "wb")) != NULL;
+        for (uint32_t c = 0; on && c < 3; c++) {
+            fwrite(&S->cls[c].n_slots, 4, 1, f);
+            for (uint32_t i = 0; i < S->cls[c].n_slots; i++) {
+                const ml_slot *s = &S->slots[c][i];
+                const uint64_t r[2] = { s->valid ? ((uint64_t)s->own.layer << 32 | s->own.expert) : UINT64_MAX, s->use_gen };
+                fwrite(r, 8, 2, f);
+            }
+        }
+        if (on) {
+            fwrite(S->pfreq, 4, (size_t)n_layer * 256, f);
+            fwrite(S->freq, 2, (size_t)n_layer * 256, f);
+        }
+    }
+    if (!on) return;
+    const uint32_t hd[2] = { F->T, keep };
+    fwrite(hd, 4, 2, f); fwrite(&F->gpu1, 8, 1, f);
+    fwrite([F->h_route contents], 4, (size_t)n_layer * 32, f);
+    fwrite([F->h_ind contents], 4, (size_t)n_layer * 8, f);
+    fwrite([F->h_ents contents], sizeof(ml_few_ent), (size_t)n_layer * 32, f);
+    fflush(f);
+    if (TP.on) {   // with SG_TILE_PROF=1: each expert product's time, to fit hot and cold costs
+        NSData *data = [TP.sb resolveCounterRange:NSMakeRange(0, TP.n)];
+        const MTLCounterResultTimestamp *r = (const MTLCounterResultTimestamp *)data.bytes;
+        const uint32_t *hi = (const uint32_t *)[F->h_ind contents];
+        for (uint32_t i = 1; i < TP.n; i++) {
+            const char *nm = TP.lab[i] >= 0 ? TP.names[TP.lab[i]] : "";
+            if (strncmp(nm, "few ", 4) != 0) continue;
+            const uint32_t il = TP.flop[i] > 0 ? (uint32_t)TP.flop[i] - 1 : 0;
+            uint32_t ng = hi[il * 8 + 6], nc = 0;
+            const ml_few_ent *e = (const ml_few_ent *)[F->h_ents contents] + il * 32;
+            for (uint32_t j = 0; j < ng; j++) nc += e[j].cap != 0;
+            fprintf(stderr, "TP %s %u T%u ng %u nc %u us %.1f\n", nm + 4, il, F->T, ng, nc, (r[i].timestamp - r[i - 1].timestamp) * TP.ns_per_tick * 1e-3);
+        }
+        TP.n = 0;
+    }
 }
 
 // The expert cache after a step: the first `keep` tokens' routes count, and up
@@ -7752,6 +7817,7 @@ static bool ml_few_keep(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST
     }
     // every token's experts count, a rejected draft's too: counting only the kept
     // ones raised cold reads from 144 to 182 a step
+    ml_few_trace(S, F, h->n_layer, keep);
     if (!ml_few_plan(C, S, F, getenv("SG_FEW_KEPT") != NULL ? keep : F->T)) return false;
     if (keep == F->T) return true;
     id<MTLCommandBuffer> cb = [C->queue commandBuffer];
@@ -8556,10 +8622,10 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
         const uint32_t left = (n_pre - t0 + tile_len - 1) / tile_len;   // tiles from here on
         if (Z.path != NULL && t0 > 0 && left <= 2 && !ml_sess_ckpt(C, &Z, ST, (int)left - 1, t0, prev_tok)) failures++;
         const double tt = now_s();
-        // SG_SEED=0: decode keeps the residents it finds
-        TB.seed = left == 1 && tn >= ml_t_stage_min() && n_gen > 1 && TB.stq != nil && S->slots[0] != NULL &&
-                  (getenv("SG_SEED") == NULL || atoi(getenv("SG_SEED")) != 0);
-        if (TB.seed && TB.seed_ev == nil && (TB.seed_ev = [C->dev newSharedEvent]) == nil) TB.seed = false;
+        // SG_SEED=0: decode keeps the residents it finds; 1: only after a full tile
+        const int seed_on = getenv("SG_SEED") != NULL ? atoi(getenv("SG_SEED")) : 2;
+        TB.seed = left == 1 && seed_on > (tn < ml_t_stage_min()) && n_gen > 1 && TB.stq != nil && S->slots[0] != NULL;
+        if (TB.seed && TB.seed_ev == nil && ((TB.seed_ev = [C->dev newSharedEvent]) == nil || (TB.seed_ev2 = [C->dev newSharedEvent]) == nil)) TB.seed = false;
         g_ple_ahead.want = prompt + t0 + tn;
         g_ple_ahead.want_T = t0 + tn >= n_pre ? 0 : n_pre - t0 - tn < tile_len ? n_pre - t0 - tn : tile_len;
         if (!ml_prefill_tile(C, S, LS, ST, &A, &TB, prompt + t0, tn, t0, prev_tok)) {
