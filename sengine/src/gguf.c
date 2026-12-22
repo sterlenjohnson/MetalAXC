@@ -517,6 +517,9 @@ static const type_traits TYPES[] = {
     [34] = { "TQ1_0",   256, 54 },
     [35] = { "TQ2_0",   256, 66 },
     [39] = { "MXFP4",    32, 17 },
+    [41] = { "Q1_0",    128, 18 },
+    [42] = { "Q2_0",     64, 18 },
+    [143] = { "PTQ1_0", 128, 28 },
 };
 
 const char *sg_ggml_type_name(uint32_t type) {

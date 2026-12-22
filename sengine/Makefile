@@ -38,6 +38,11 @@ build/msl_source.h: src/sengine.metal src/quant_tables.h tools/embed.py | build
 
 build/metal_backend.o: build/msl_source.h
 
+build/genx_source.h: src/genx.metal src/quant_tables.h tools/embed.py | build
+	python3 tools/embed.py src/genx.metal src/quant_tables.h GX_MSL_SOURCE > $@
+
+build/genx.o: build/msl_source.h build/genx_source.h
+
 # AVX2 + FMA + F16C only in the CPU expert kernels (Haswell and later)
 build/cpu_expert.o: CFLAGS += -mavx2 -mfma -mf16c -O3
 
@@ -85,6 +90,16 @@ build/test_kvq: tests/test_kvq.m | build
 test-kvq: build/test_kvq build/sengine_inlined.metal
 	./build/test_kvq build/sengine_inlined.metal
 
+# The general backend's matrix kernels against the CPU dequantizer: GPU, no model file.
+build/genx_inlined.metal: src/genx.metal src/quant_tables.h | build
+	awk '/^\#include "quant_tables.h"/ { while ((getline l < "src/quant_tables.h") > 0) print l; next } { print }' $< > $@
+
+build/bench_genx: tests/bench_genx.m src/gx_format.c src/gx_format.h src/dequant.c src/gguf.c src/quant_tables.h | build
+	$(CC) -O2 -Wall -Wextra -Wno-deprecated-declarations -Isrc -fobjc-arc -o $@ tests/bench_genx.m src/gx_format.c src/dequant.c src/gguf.c $(FRAMEWORKS)
+
+bench-genx: build/bench_genx build/genx_inlined.metal
+	lockf /private/tmp/sengine-gpu.lock ./build/bench_genx build/genx_inlined.metal $(ARGS)
+
 # Host-only tests: no model file, no GPU.
 test: test-ple-cache
 
@@ -93,4 +108,4 @@ clean:
 
 -include $(wildcard build/*.d)
 
-.PHONY: all clean test test-dequant test-ple-cache test-kvq bench-attn
+.PHONY: all clean test test-dequant test-ple-cache test-kvq bench-attn bench-genx

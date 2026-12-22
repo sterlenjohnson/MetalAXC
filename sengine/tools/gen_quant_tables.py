@@ -10,7 +10,7 @@ a function can spill to VGPRs/scratch on RDNA1).
 import re
 import sys
 
-TABLES = ["kmask_iq2xs", "ksigns_iq2xs", "iq2xs_grid", "iq2s_grid", "iq3xxs_grid", "kvalues_iq4nl"]
+TABLES = ["kmask_iq2xs", "ksigns_iq2xs", "iq2xxs_grid", "iq2xs_grid", "iq2s_grid", "iq3xxs_grid", "kvalues_iq4nl"]
 CTYPE = {"uint8_t": "sg_u8", "int8_t": "sg_i8", "uint32_t": "sg_u32",
          "int32_t": "sg_i32", "uint64_t": "sg_u64", "int64_t": "sg_i64"}
 

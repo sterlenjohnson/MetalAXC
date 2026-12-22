@@ -11,15 +11,21 @@
 
 #define SG_GGML_TYPE_F32     0
 #define SG_GGML_TYPE_F16     1
+#define SG_GGML_TYPE_Q4_0    2
 #define SG_GGML_TYPE_Q8_0    8
 #define SG_GGML_TYPE_Q4_K   12
 #define SG_GGML_TYPE_Q5_K   13
 #define SG_GGML_TYPE_Q6_K   14
+#define SG_GGML_TYPE_IQ2_XXS 16
 #define SG_GGML_TYPE_IQ2_XS 17
 #define SG_GGML_TYPE_IQ3_XXS 18
 #define SG_GGML_TYPE_IQ4_NL 20
 #define SG_GGML_TYPE_IQ2_S  22
+#define SG_GGML_TYPE_IQ4_XS 23
 #define SG_GGML_TYPE_BF16   30
+#define SG_GGML_TYPE_Q1_0   41
+#define SG_GGML_TYPE_Q2_0   42
+#define SG_GGML_TYPE_PTQ1_0 143
 
 // Dequantizes n elements from one packed row into dst as floats.
 // src holds the packed blocks back to back; n must be a multiple of the

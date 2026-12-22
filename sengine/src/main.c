@@ -1,6 +1,7 @@
 // sengine CLI. M0: `sengine info MODEL.gguf [--tensors]`.
 // M1: `sengine tok MODEL.gguf --text "..." | --file FILE [--roundtrip]`.
 
+#include "genx.h"
 #include "gguf.h"
 #include "model.h"
 #include "forward.h"
@@ -808,6 +809,9 @@ int main(int argc, char **argv) {
 
     if (argc >= 2 && strcmp(argv[1], "metal-probe") == 0) {
         return sg_metal_probe() == 0 ? 0 : 1;
+    }
+    if (argc >= 2 && strcmp(argv[1], "run") == 0) {
+        return gx_main(argc - 2, argv + 2);
     }
     if (argc >= 2 && strcmp(argv[1], "metal-bw") == 0) {
         return cmd_metal_bw(argc - 2, argv + 2);

@@ -331,6 +331,73 @@ static void dequant_row_iq4_nl(const block_iq4_nl *x, float *y, uint64_t nb) {
 // Dispatch
 // ---------------------------------------------------------------------------
 
+// Formats used only by the general graph backend (genx).
+static bool dequant_row_small(uint32_t type, const uint8_t *p, float *y, uint64_t n) {
+    const uint32_t bs = type == SG_GGML_TYPE_Q4_0 ? 32 : type == SG_GGML_TYPE_Q2_0 ? 64 :
+                        type == SG_GGML_TYPE_Q1_0 || type == SG_GGML_TYPE_PTQ1_0 ? 128 : 256;
+    const uint32_t bb = type == SG_GGML_TYPE_IQ2_XXS ? 66 : type == SG_GGML_TYPE_IQ4_XS ? 136 :
+                        type == SG_GGML_TYPE_PTQ1_0 ? 28 : 18;
+    if (n % bs != 0) return false;
+    for (uint64_t b = 0; b < n / bs; b++, p += bb, y += bs) {
+        uint16_t dh;
+        memcpy(&dh, type == SG_GGML_TYPE_PTQ1_0 ? p + 26 : p, 2);
+        const float d = sg_fp16_to_fp32(dh);
+        const uint8_t *q = p + 2;
+        switch (type) {
+        case SG_GGML_TYPE_Q4_0:
+            for (int j = 0; j < 16; j++) {
+                y[j] = d * (float)((q[j] & 15) - 8);
+                y[j + 16] = d * (float)((q[j] >> 4) - 8);
+            }
+            break;
+        case SG_GGML_TYPE_Q1_0:
+            for (int j = 0; j < 128; j++) y[j] = (q[j / 8] >> (j % 8)) & 1 ? d : -d;
+            break;
+        case SG_GGML_TYPE_Q2_0:
+            for (int j = 0; j < 64; j++) y[j] = d * (float)(((q[j / 4] >> (2 * (j % 4))) & 3) - 1);
+            break;
+        case SG_GGML_TYPE_PTQ1_0: {   // stages of 16 and 8 bytes, 5 trits each; then 2 bytes of 4
+            static const uint8_t pow3[5] = { 1, 3, 9, 27, 81 };
+            float *o = y;
+            for (uint32_t j = 0, c = 16; j < 24; j += c, c = 8)
+                for (int t = 0; t < 5; t++)
+                    for (uint32_t m = 0; m < c; m++)
+                        *o++ = d * (float)(((uint8_t)(p[j + m] * pow3[t]) * 3 >> 8) - 1);
+            for (int t = 0; t < 4; t++)
+                for (int h = 0; h < 2; h++) *o++ = d * (float)(((uint8_t)(p[24 + h] * pow3[t]) * 3 >> 8) - 1);
+            break;
+        }
+        case SG_GGML_TYPE_IQ2_XXS:
+            for (int i = 0; i < 8; i++) {
+                uint32_t s;
+                memcpy(&s, q + 8 * i + 4, 4);
+                const float db = d * (0.5f + (float)(s >> 28)) * 0.25f;
+                for (int l = 0; l < 4; l++) {
+                    const uint64_t g = iq2xxs_grid[q[8 * i + l]];
+                    const uint8_t sg = ksigns_iq2xs[(s >> (7 * l)) & 127];
+                    for (int j = 0; j < 8; j++)
+                        y[32 * i + 8 * l + j] = db * (float)((g >> (8 * j)) & 255) * (sg & (1 << j) ? -1.0f : 1.0f);
+                }
+            }
+            break;
+        case SG_GGML_TYPE_IQ4_XS:   // d, scales_h u16, scales_l[4], qs[128]
+            for (int i = 0; i < 8; i++) {
+                uint16_t sh;
+                memcpy(&sh, p + 2, 2);
+                const int ls = ((p[4 + i / 2] >> (4 * (i % 2))) & 15) | (((sh >> (2 * i)) & 3) << 4);
+                const float dl = d * (float)(ls - 32);
+                for (int j = 0; j < 16; j++) {
+                    y[32 * i + j] = dl * (float)kvalues_iq4nl[p[8 + 16 * i + j] & 15];
+                    y[32 * i + j + 16] = dl * (float)kvalues_iq4nl[p[8 + 16 * i + j] >> 4];
+                }
+            }
+            break;
+        default: return false;
+        }
+    }
+    return true;
+}
+
 bool sg_dequant_row(uint32_t type, const void *src, float *dst, uint64_t n) {
     if (n > 0 && (src == NULL || dst == NULL)) {
         return false;
@@ -384,6 +451,9 @@ bool sg_dequant_row(uint32_t type, const void *src, float *dst, uint64_t n) {
         if (n % QK4_NL) return false;
         dequant_row_iq4_nl(src, dst, n / QK4_NL);
         return true;
+    case SG_GGML_TYPE_Q4_0: case SG_GGML_TYPE_IQ2_XXS: case SG_GGML_TYPE_IQ4_XS:
+    case SG_GGML_TYPE_Q1_0: case SG_GGML_TYPE_Q2_0: case SG_GGML_TYPE_PTQ1_0:
+        return dequant_row_small(type, src, dst, n);
     default:
         return false;
     }

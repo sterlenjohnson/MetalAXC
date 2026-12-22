@@ -1,0 +1,762 @@
+// General graph backend.
+//
+// Runs any model whose layers are built from a small set of blocks: causal
+// attention (with optional q/k norms, output gate, sliding window), gated
+// linear attention, short convolution, dense and mixture-of-experts feed-
+// forward. Each architecture only fills a layer table (gx_open); the encoder
+// (gx_encode) is shared. One command buffer carries a whole prompt tile or
+// decode token, and the next token's id stays on the GPU, so decode command
+// buffers are queued ahead without a CPU round trip.
+//
+//   sengine run MODEL --prompt-ids "1 2 3" [--gen N] [--dump FILE] [--tile N]
+//   sengine run MODEL --bench PP TG
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/time.h>
+#include "dequant.h"
+#include "genx.h"
+#include "gguf.h"
+#include "gx_format.h"
+#include "msl_source.h"
+#include "genx_source.h"
+
+#define GX_MAXL 128
+#define GX_SLAB (1ull << 30)
+#define GX_AHEAD 3
+
+typedef struct { uint32_t n_in, n_out, T, xs, ys, row_bytes, off_b, off_s, off_d, flags; } gx_mat_args;
+typedef struct { uint32_t n, xs, ys, has_w; float eps; } gx_rms_args;
+typedef struct { uint32_t hd, xh, xs, yh, ys, pos0, norm, rope, half_out; float eps, mscale; } gx_qk_args;
+typedef struct { uint32_t hd, nh, nkv, pos0, win; float scale; } gx_attn_args;
+typedef struct { uint32_t n, as, bs, ys, op; float s; } gx_ew_args;
+typedef struct { uint32_t n_exp, k, T, sigmoid, bias, norm; float scale; uint32_t tt, tr, n_ff, n_embd; } gx_moe_args;
+enum { EW_ADD, EW_SILU_MUL, EW_GELU_MUL, EW_MUL, EW_RELU2, EW_GATE, EW_SCALE, EW_SILU };
+
+typedef struct { __unsafe_unretained id<MTLBuffer> buf; NSUInteger off; } gx_ref;
+typedef struct { gx_ref r; gx_layout l; uint32_t n_in, n_out, n_exp; uint64_t stride; bool on; } gx_w;
+enum { MIX_ATTN = 1, MIX_GDN, MIX_CONV };
+
+typedef struct {
+    int mix;
+    bool moe;
+    // attention
+    uint32_t hd, nh, nkv, win, freq;   // freq: index of the inverse-frequency table
+    gx_w q, k, v, o;
+    gx_ref qn, kn; bool has_qkn;
+    gx_ref kc, vc;                     // fp16 KV rows
+    // gated linear attention / short convolution
+    gx_w qkv, z, alpha, beta, in_proj;
+    gx_ref conv_w, dt, a, ssm_norm, conv_state, ssm_state;
+    // feed-forward
+    gx_w up, gate, down, route;
+    gx_ref ebias; bool has_ebias;
+    gx_ref attn_norm, ffn_norm, post_attn, post_ffn;
+    bool has_post_attn, has_post_ffn;
+    float out_scale;
+} gx_layer;
+
+typedef struct {
+    sg_gguf *g;
+    char arch[64];
+    uint32_t n_layer, n_embd, n_vocab, n_ctx, tile;
+    float eps, embd_scale, softcap, mscale;
+    bool qk_full, v_norm, q_gate, softmax_norm_w, moe_sigmoid;
+    float attn_scale;                  // 0: 1/sqrt(hd)
+    int act;
+    uint32_t n_exp, n_used; float exp_scale;
+    uint32_t s_head, s_nv, s_nk;       // gated linear attention
+    gx_w embd, head;
+    gx_ref out_norm;
+    gx_layer L[GX_MAXL];
+    uint64_t vram;
+} gx_model;
+
+static id<MTLDevice> G_dev;
+static id<MTLLibrary> G_lib, G_lib0;
+static id<MTLCommandQueue> G_q;
+static NSMutableArray *G_hold;
+static NSMutableDictionary<NSNumber *, id<MTLComputePipelineState>> *G_ps;
+static id<MTLBuffer> G_inv[2];
+static gx_model M;
+
+static double now_s(void) { struct timeval t; gettimeofday(&t, NULL); return (double)t.tv_sec + (double)t.tv_usec * 1e-6; }
+static void die(const char *what, const char *why) { fprintf(stderr, "genx: %s: %s\n", what, why ? why : "failed"); exit(1); }
+
+// ---- pipelines --------------------------------------------------------------
+enum { P_MV, P_MM_L, P_MM_M, P_MM_S, P_MMX, P_MVX, P_EMBED, P_RMS, P_QK, P_AT64, P_AT128, P_AT256, P_AT512, P_EW, P_ARGMAX,
+       P_ROUTE, P_COUNT, P_TILES, P_SLOTS, P_COMB, P_GDN, P_CONV, P_GATES, P_L2N, P_N };
+static const char *P_NAME[P_N] = { "gx_mv", "gx_mm_l", "gx_mm_m", "gx_mm_s", "gx_mmx", "gx_mvx", "gx_embed", "gx_rms", "gx_qk",
+    "gx_attn_64", "gx_attn_128", "gx_attn_256", "gx_attn_512", "gx_ew", "gx_argmax", "gx_route", "gx_moe_count", "gx_moe_tiles",
+    "gx_moe_slots", "gx_moe_comb", "gdn_seq", "conv1d_seq", "t_ssm_gates", "t_l2norm" };
+
+static id<MTLLibrary> compile(const char *src) {
+    MTLCompileOptions *o = [MTLCompileOptions new];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    o.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+    NSError *e = nil;
+    id<MTLLibrary> l = [G_dev newLibraryWithSource:[NSString stringWithUTF8String:src] options:o error:&e];
+    if (l == nil) die("kernel library", e.localizedDescription.UTF8String);
+    return l;
+}
+
+static id<MTLComputePipelineState> P(int p, uint32_t type) {
+    NSNumber *key = @(p * 1024 + (int)type);
+    id<MTLComputePipelineState> ps = G_ps[key];
+    if (ps != nil) return ps;
+    id<MTLLibrary> lib = G_lib;
+    MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+    if (p >= P_GDN) {
+        if (G_lib0 == nil) G_lib0 = compile(SG_MSL_SOURCE);
+        lib = G_lib0;
+    } else {
+        const uint32_t R = 4;
+        [cv setConstantValue:&type type:MTLDataTypeUInt atIndex:0];
+        [cv setConstantValue:&R type:MTLDataTypeUInt atIndex:1];
+    }
+    NSError *e = nil;
+    id<MTLFunction> f = [lib newFunctionWithName:@(P_NAME[p]) constantValues:cv error:&e];
+    if (f != nil) ps = [G_dev newComputePipelineStateWithFunction:f error:&e];
+    if (ps == nil) die(P_NAME[p], e.localizedDescription.UTF8String);
+    G_ps[key] = ps;
+    if (getenv("GX_DEBUG") != NULL) fprintf(stderr, "pipeline %s type %u: simd width %lu, max threads %lu\n", P_NAME[p], type,
+                                           (unsigned long)ps.threadExecutionWidth, (unsigned long)ps.maxTotalThreadsPerThreadgroup);
+    return ps;
+}
+
+// ---- memory and weights -------------------------------------------------------
+// Only the weight slabs (written once, waited for) skip hazard tracking:
+// scratch and state are read by later encoders and copied out by blits.
+static id<MTLBuffer> vram_opt(NSUInteger n, MTLResourceOptions o) {
+    id<MTLBuffer> b = [G_dev newBufferWithLength:n options:MTLResourceStorageModePrivate | o];
+    if (b == nil) die("VRAM allocation", "out of memory");
+    [G_hold addObject:b];
+    M.vram += n;
+    return b;
+}
+static id<MTLBuffer> vram(NSUInteger n) { return vram_opt(n, 0); }
+static id<MTLBuffer> zeroed(NSUInteger n) {
+    id<MTLBuffer> b = vram(n);
+    id<MTLCommandBuffer> cb = [G_q commandBuffer];
+    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+    [bl fillBuffer:b range:NSMakeRange(0, n) value:0];
+    [bl endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    return b;
+}
+
+// Weights go into 1 GiB private slabs. A tensor is repacked by all cores into
+// one of two shared staging buffers while the GPU copies the other.
+static struct { __unsafe_unretained id<MTLBuffer> slab; uint64_t used, cap; id<MTLBuffer> st[2]; id<MTLCommandBuffer> cb[2]; int cur; uint64_t left; } U;
+#define GX_STAGE (64ull << 20)
+static gx_ref place(uint64_t n) {
+    n = (n + 255) & ~255ull;
+    if (U.slab == nil || U.used + n > U.cap) {
+        uint64_t cap = U.left < GX_SLAB ? U.left : GX_SLAB;
+        if (cap < n) cap = n;
+        U.slab = vram_opt(cap, MTLResourceHazardTrackingModeUntracked); U.cap = cap; U.used = 0;
+    }
+    gx_ref r = { U.slab, U.used };
+    U.used += n;
+    U.left -= U.left < n ? U.left : n;
+    return r;
+}
+static void upload(gx_ref r, const gx_layout *l, const uint8_t *src, uint64_t src_rb, uint64_t rows, uint32_t src_type) {
+    const uint64_t per = GX_STAGE / l->row_bytes;
+    for (uint64_t r0 = 0; r0 < rows; r0 += per) {
+        const uint64_t n = rows - r0 < per ? rows - r0 : per;
+        const int c = U.cur ^= 1;
+        if (U.cb[c] != nil) [U.cb[c] waitUntilCompleted];
+        uint8_t *dst = U.st[c].contents;
+        dispatch_apply((size_t)(n + 63) / 64, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t k) {
+            for (uint64_t i = k * 64; i < n && i < (k + 1) * 64; i++) {
+                const uint8_t *s = src + (r0 + i) * src_rb;
+                uint8_t *d = dst + i * l->row_bytes;
+                if (src_type == l->type) gx_repack_row(l, s, d);
+                else sg_dequant_row(src_type, s, (float *)d, l->n_in);
+            }
+        });
+        id<MTLCommandBuffer> cb = [G_q commandBuffer];
+        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+        [bl copyFromBuffer:U.st[c] sourceOffset:0 toBuffer:r.buf destinationOffset:r.off + r0 * l->row_bytes size:n * l->row_bytes];
+        [bl endEncoding]; [cb commit];
+        U.cb[c] = cb;
+    }
+}
+
+static const sg_gguf_tensor_info *tensor(const char *name, bool must) {
+    const sg_gguf_tensor_info *t = sg_gguf_find_tensor(M.g, name);
+    if (t == NULL && must) die(name, "tensor missing");
+    return t;
+}
+static gx_w matrix(const char *name, bool must) {
+    gx_w w; memset(&w, 0, sizeof(w));
+    const sg_gguf_tensor_info *t = tensor(name, must);
+    if (t == NULL) return w;
+    w.n_in = (uint32_t)t->dims[0]; w.n_out = (uint32_t)t->dims[1]; w.n_exp = t->n_dims > 2 ? (uint32_t)t->dims[2] : 1;
+    uint32_t bs, bb;
+    if (!sg_ggml_type_traits(t->type, &bs, &bb)) die(name, "unknown weight type");
+    if (!gx_layout_of(t->type, w.n_in, &w.l) && !gx_layout_of(0, w.n_in, &w.l)) die(name, "row length is not a multiple of 32");
+    if (w.l.type != t->type) { float probe[256]; uint8_t z[1024] = { 0 }; if (!sg_dequant_row(t->type, z, probe, bs > 256 ? bs : 256)) die(name, sg_ggml_type_name(t->type)); }
+    w.stride = (uint64_t)w.l.row_bytes * w.n_out;
+    w.r = place(w.stride * w.n_exp);
+    upload(w.r, &w.l, sg_gguf_tensor_data(M.g, t), (uint64_t)w.n_in / bs * bb, (uint64_t)w.n_out * w.n_exp, t->type);
+    w.on = true;
+    return w;
+}
+static gx_ref vecf(const float *v, uint32_t n) {
+    gx_ref r = place(((uint64_t)n * 4 + 15) & ~15ull);
+    id<MTLBuffer> s = [G_dev newBufferWithBytes:v length:n * 4 options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = [G_q commandBuffer];
+    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+    [bl copyFromBuffer:s sourceOffset:0 toBuffer:r.buf destinationOffset:r.off size:n * 4];
+    [bl endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    return r;
+}
+static bool vec(const char *name, gx_ref *r, bool must) {
+    const sg_gguf_tensor_info *t = tensor(name, must);
+    if (t == NULL) return false;
+    const uint32_t n = (uint32_t)sg_gguf_tensor_nelements(t);
+    float *f = malloc((size_t)n * 4);
+    if (!sg_dequant_row(t->type, sg_gguf_tensor_data(M.g, t), f, n)) die(name, "unsupported vector type");
+    *r = vecf(f, n);
+    free(f);
+    return true;
+}
+
+// ---- metadata -----------------------------------------------------------------
+static const sg_gguf_value *kv(const char *key) {
+    char k[160]; snprintf(k, sizeof(k), "%s.%s", M.arch, key);
+    return sg_gguf_find(M.g, k);
+}
+static double num(const sg_gguf_value *v, double dflt) {
+    if (v == NULL) return dflt;
+    switch (v->type) {
+    case SG_GGUF_TYPE_UINT8: return v->v.u8; case SG_GGUF_TYPE_INT8: return v->v.i8;
+    case SG_GGUF_TYPE_UINT16: return v->v.u16; case SG_GGUF_TYPE_INT16: return v->v.i16;
+    case SG_GGUF_TYPE_UINT32: return v->v.u32; case SG_GGUF_TYPE_INT32: return v->v.i32;
+    case SG_GGUF_TYPE_UINT64: return (double)v->v.u64; case SG_GGUF_TYPE_INT64: return (double)v->v.i64;
+    case SG_GGUF_TYPE_FLOAT32: return (double)v->v.f32; case SG_GGUF_TYPE_FLOAT64: return v->v.f64;
+    case SG_GGUF_TYPE_BOOL: return v->v.b;
+    default: return dflt;
+    }
+}
+static double kvn(const char *key, double dflt) { return num(kv(key), dflt); }
+static double kvi(const char *key, uint32_t i, double dflt) {   // scalar or per-layer array
+    const sg_gguf_value *v = kv(key);
+    if (v != NULL && v->type == SG_GGUF_TYPE_ARRAY) return i < v->v.arr.n ? num(&v->v.arr.items[i], dflt) : dflt;
+    return num(v, dflt);
+}
+static bool kvs(const char *key, const char *want) {
+    const sg_gguf_value *v = kv(key);
+    return v != NULL && v->type == SG_GGUF_TYPE_STRING && v->v.str.len == strlen(want) && memcmp(v->v.str.data, want, strlen(want)) == 0;
+}
+
+// theta_i = pos * inv[i]; yarn blends the scaled and unscaled frequencies as
+// ggml_rope does and scales the rotated vectors by mscale
+static void inv_table(int slot, uint32_t hd, double base, const float *factors) {
+    G_inv[slot] = [G_dev newBufferWithLength:hd * 2 options:MTLResourceStorageModeShared];
+    float *t = G_inv[slot].contents;
+    const bool yarn = kvs("rope.scaling.type", "yarn");
+    const double fac = kvn("rope.scaling.factor", 1), fs = kvs("rope.scaling.type", "linear") || yarn ? 1.0 / fac : 1.0;
+    const double orig = kvn("rope.scaling.original_context_length", kvn("context_length", 4096));
+    double lo = 0, hi = 0;
+    if (yarn) {
+        lo = fmax(0, floor(hd * log(orig / (32.0 * 2 * M_PI)) / (2 * log(base))));
+        hi = fmin(hd - 1, ceil(hd * log(orig / (1.0 * 2 * M_PI)) / (2 * log(base))));
+        M.mscale = (float)(1.0 + 0.1 * log(fac));
+    }
+    for (uint32_t i = 0; i < hd / 2; i++) {
+        double f = pow(base, -2.0 * i / hd);
+        if (factors != NULL) f /= factors[i];
+        if (yarn) {
+            const double y = fmin(1, fmax(0, (i - lo) / fmax(0.001, hi - lo))), mix = 1 - y;
+            f = f * fs * (1 - mix) + f * mix;
+        } else f *= fs;
+        t[i] = (float)f;
+    }
+}
+
+static void gx_open(const char *path, uint32_t ctx, uint32_t tile) {
+    char err[256];
+    M.g = sg_gguf_open(path, err, sizeof(err));
+    if (M.g == NULL) die(path, err);
+    const sg_gguf_value *a = sg_gguf_find(M.g, "general.architecture");
+    if (a == NULL || a->type != SG_GGUF_TYPE_STRING || a->v.str.len >= sizeof(M.arch)) die(path, "no architecture");
+    memcpy(M.arch, a->v.str.data, a->v.str.len);
+    const bool qwen3 = !strcmp(M.arch, "qwen3"), qwen35 = !strcmp(M.arch, "qwen35"), gemma = !strcmp(M.arch, "gemma4"),
+               olmoe = !strcmp(M.arch, "olmoe"), lfm = !strcmp(M.arch, "lfm2moe") || !strcmp(M.arch, "lfm2");
+    if (!(qwen3 || qwen35 || gemma || olmoe || lfm)) die(M.arch, "architecture not supported by this backend");
+
+    for (id<MTLDevice> d in MTLCopyAllDevices()) if (!d.isLowPower) G_dev = d;
+    if (G_dev == nil) die("GPU", "no discrete GPU found");
+    G_q = [G_dev newCommandQueue]; G_hold = [NSMutableArray new]; G_ps = [NSMutableDictionary new];
+    G_lib = compile(GX_MSL_SOURCE);
+    for (int i = 0; i < 2; i++) U.st[i] = [G_dev newBufferWithLength:GX_STAGE options:MTLResourceStorageModeShared];
+    for (uint64_t i = 0; i < sg_gguf_n_tensors(M.g); i++) {   // an upper bound of what place() will hand out
+        const sg_gguf_tensor_info *t = sg_gguf_tensor_at(M.g, i);
+        U.left += sg_gguf_tensor_nbytes(t) + sg_gguf_tensor_nbytes(t) / 28 + 512;
+    }
+
+    M.n_layer = (uint32_t)kvn("block_count", 0); M.n_embd = (uint32_t)kvn("embedding_length", 0);
+    M.eps = (float)kvn("attention.layer_norm_rms_epsilon", 1e-5);
+    M.n_ctx = ctx; M.tile = tile; M.mscale = 1; M.embd_scale = 1; M.act = EW_SILU_MUL;
+    M.n_exp = (uint32_t)kvn("expert_count", 0); M.n_used = (uint32_t)kvn("expert_used_count", 0);
+    M.exp_scale = (float)kvn("expert_weights_scale", 1); if (M.exp_scale == 0) M.exp_scale = 1;
+    M.moe_sigmoid = kvn("expert_gating_func", 1) == 2;
+    if (M.n_layer == 0 || M.n_layer > GX_MAXL || M.n_embd == 0) die(path, "bad layer count or width");
+    if (M.n_used > 16 || M.n_exp > 256 || M.n_exp % 32 != 0) die(path, "expert counts out of range");
+    if (gemma && (M.n_exp || kvn("embedding_length_per_layer_input", 0) || kvn("attention.shared_kv_layers", 0)))
+        die(path, "gemma4 with experts, per-layer embeddings or shared KV is not supported");
+    const uint32_t nh = (uint32_t)kvn("attention.head_count", 0);
+    const uint32_t hd = (uint32_t)kvn("attention.key_length", nh ? M.n_embd / nh : 0);
+    const double base = kvn("rope.freq_base", 10000);
+    M.qk_full = olmoe; M.softmax_norm_w = lfm; M.q_gate = qwen35;
+    if (gemma) {
+        M.embd_scale = sqrtf((float)M.n_embd); M.softcap = (float)kvn("final_logit_softcapping", 0);
+        M.attn_scale = 1; M.v_norm = true; M.act = EW_GELU_MUL;
+        const sg_gguf_tensor_info *rf = tensor("rope_freqs.weight", false);
+        inv_table(0, hd, base, rf ? sg_gguf_tensor_data(M.g, rf) : NULL);
+        inv_table(1, (uint32_t)kvn("attention.key_length_swa", hd), kvn("rope.freq_base_swa", base), NULL);
+    } else inv_table(0, hd, base, NULL);
+    if (qwen35) { M.s_head = (uint32_t)kvn("ssm.state_size", 0); M.s_nv = (uint32_t)kvn("ssm.time_step_rank", 0); M.s_nk = (uint32_t)kvn("ssm.group_count", 0); }
+
+    M.embd = matrix("token_embd.weight", true);
+    M.n_vocab = M.embd.n_out;
+    M.head = matrix("output.weight", false);
+    if (!M.head.on) M.head = M.embd;
+    if (!vec("output_norm.weight", &M.out_norm, false)) vec("token_embd_norm.weight", &M.out_norm, true);
+
+    char nm[128];
+#define N(suffix) (snprintf(nm, sizeof(nm), "blk.%u." suffix, il), nm)
+    for (uint32_t il = 0; il < M.n_layer; il++) {
+        gx_layer *L = &M.L[il];
+        L->out_scale = 1;
+        vec(N("attn_norm.weight"), &L->attn_norm, true);
+        L->nh = nh; L->nkv = (uint32_t)kvi("attention.head_count_kv", il, nh); L->hd = hd;
+        L->mix = MIX_ATTN;
+        if (lfm && L->nkv == 0) L->mix = MIX_CONV;
+        if (qwen35 && tensor(N("ssm_a"), false) != NULL) L->mix = MIX_GDN;
+        if (gemma && kvi("attention.sliding_window_pattern", il, 0) != 0) {
+            L->win = (uint32_t)kvn("attention.sliding_window", 0); L->freq = 1;
+            L->hd = (uint32_t)kvn("attention.key_length_swa", hd);
+        }
+        if (L->mix == MIX_ATTN) {
+            if (L->hd != 64 && L->hd != 128 && L->hd != 256 && L->hd != 512) die(path, "head size not supported");
+            if (L->nkv == 0 || L->nh % L->nkv != 0 || L->nh / L->nkv > 16) die(path, "head grouping not supported");
+            L->q = matrix(N("attn_q.weight"), true); L->k = matrix(N("attn_k.weight"), true);
+            L->v = matrix(N("attn_v.weight"), !gemma); L->o = matrix(N("attn_output.weight"), true);
+            L->has_qkn = vec(N("attn_q_norm.weight"), &L->qn, false) && vec(N("attn_k_norm.weight"), &L->kn, true);
+            const NSUInteger kvb = (NSUInteger)ctx * L->nkv * L->hd * 2;
+            L->kc.buf = vram(kvb); L->vc.buf = vram(kvb);
+        } else if (L->mix == MIX_CONV) {
+            L->in_proj = matrix(N("shortconv.in_proj.weight"), true); L->o = matrix(N("shortconv.out_proj.weight"), true);
+            vec(N("shortconv.conv.weight"), &L->conv_w, true);
+            L->conv_state.buf = zeroed((NSUInteger)M.n_embd * 2 * 4);
+        } else {
+            L->qkv = matrix(N("attn_qkv.weight"), true); L->z = matrix(N("attn_gate.weight"), true);
+            L->alpha = matrix(N("ssm_alpha.weight"), true); L->beta = matrix(N("ssm_beta.weight"), true);
+            L->o = matrix(N("ssm_out.weight"), true);
+            vec(N("ssm_conv1d.weight"), &L->conv_w, true); vec(N("ssm_dt.bias"), &L->dt, true);
+            vec(N("ssm_a"), &L->a, true); vec(N("ssm_norm.weight"), &L->ssm_norm, true);
+            L->conv_state.buf = zeroed((NSUInteger)L->qkv.n_out * 3 * 4);
+            L->ssm_state.buf = zeroed((NSUInteger)M.s_nv * M.s_head * M.s_head * 4);
+        }
+        if (gemma) {
+            L->has_post_attn = vec(N("post_attention_norm.weight"), &L->post_attn, true);
+            L->has_post_ffn = vec(N("post_ffw_norm.weight"), &L->post_ffn, true);
+            const sg_gguf_tensor_info *s = tensor(N("layer_output_scale.weight"), false);
+            if (s != NULL && s->type == 0) L->out_scale = *(const float *)sg_gguf_tensor_data(M.g, s);
+        }
+        if (qwen35) vec(N("post_attention_norm.weight"), &L->ffn_norm, true);
+        else vec(N("ffn_norm.weight"), &L->ffn_norm, true);
+        L->route = matrix(N("ffn_gate_inp.weight"), false);
+        L->moe = L->route.on;
+        if (L->moe) {
+            L->up = matrix(N("ffn_up_exps.weight"), true); L->gate = matrix(N("ffn_gate_exps.weight"), true);
+            L->down = matrix(N("ffn_down_exps.weight"), true);
+            L->has_ebias = vec(N("exp_probs_b.bias"), &L->ebias, false);
+        } else {
+            L->up = matrix(N("ffn_up.weight"), true); L->gate = matrix(N("ffn_gate.weight"), true);
+            L->down = matrix(N("ffn_down.weight"), true);
+        }
+    }
+#undef N
+    for (int i = 0; i < 2; i++) { [U.cb[i] waitUntilCompleted]; U.cb[i] = nil; U.st[i] = nil; }
+}
+
+// ---- encoding -------------------------------------------------------------------
+static struct {
+    id<MTLBuffer> x, nrm, a, b, c, d, e, f, logits, out_id, ids, moe_ids, moe_w, slot, tok, cnt, off, tiles, ind, dump;
+} S;
+static id<MTLComputeCommandEncoder> E;
+
+static void scratch(bool all_logits) {
+    const NSUInteger T = M.tile, n = M.n_embd;
+    NSUInteger wide = n * 3, ff = 0;   // widest row of a..d
+    bool moe = false;
+    for (uint32_t i = 0; i < M.n_layer; i++) {
+        const gx_layer *L = &M.L[i];
+        const NSUInteger k = L->moe ? M.n_used : 1;
+        if (L->up.n_out * k > ff) ff = L->up.n_out * k;
+        if (L->q.n_out > wide) wide = L->q.n_out;
+        if (L->qkv.n_out > wide) wide = L->qkv.n_out;
+        moe |= L->moe;
+    }
+    if (ff > wide) wide = ff;
+    S.x = vram(T * n * 4); S.nrm = vram(T * n * 4);
+    S.a = vram(T * wide * 4); S.b = vram(T * wide * 4);
+    S.c = vram(T * (moe && n * M.n_used > wide ? n * M.n_used : wide) * 4); S.d = vram(T * wide * 4);
+    S.e = vram(T * 4096); S.f = vram(T * n * 4);
+    S.logits = vram((all_logits ? T : 1) * M.n_vocab * 4);
+    S.ids = [G_dev newBufferWithLength:(M.n_ctx + 8) * 4 options:MTLResourceStorageModeShared];
+    S.out_id = [G_dev newBufferWithLength:(M.n_ctx + 8) * 4 options:MTLResourceStorageModeShared];
+    if (all_logits) S.dump = [G_dev newBufferWithLength:T * M.n_vocab * 4 options:MTLResourceStorageModeShared];
+    if (moe) {
+        const NSUInteger s = T * M.n_used;
+        S.moe_ids = vram(s * 4); S.moe_w = vram(s * 4); S.slot = vram(s * 4); S.tok = vram(s * 4);
+        S.cnt = zeroed(256 * 4); S.off = vram(256 * 4); S.tiles = vram((s / 32 + 257) * 16); S.ind = vram(64);
+    }
+}
+
+static MTLSize sz(NSUInteger a, NSUInteger b, NSUInteger c) { return MTLSizeMake(a, b, c); }
+static gx_mat_args margs(const gx_w *w, uint32_t T, uint32_t xs, uint32_t ys, uint32_t flags) {
+    return (gx_mat_args){ w->n_in, w->n_out, T, xs, ys, w->l.row_bytes, w->l.off_b, w->l.off_s, w->l.off_d, flags };
+}
+static void mm(const gx_w *w, id<MTLBuffer> x, NSUInteger xo, uint32_t xs, id<MTLBuffer> y, NSUInteger yo, uint32_t ys, uint32_t T) {
+    const gx_mat_args a = margs(w, T, xs, ys, 0);
+    const int p = T == 1 ? P_MV : T > 48 ? P_MM_L : T > 16 ? P_MM_M : P_MM_S;
+    [E setComputePipelineState:P(p, w->l.type)];
+    [E setBuffer:w->r.buf offset:w->r.off atIndex:0]; [E setBuffer:x offset:xo * 4 atIndex:1];
+    [E setBuffer:y offset:yo * 4 atIndex:2]; [E setBytes:&a length:sizeof(a) atIndex:3];
+    if (T == 1) [E dispatchThreadgroups:sz((w->n_out + 3) / 4, 1, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+    else if (p == P_MM_L) [E dispatchThreadgroups:sz((w->n_out + 63) / 64, (T + 63) / 64, 1) threadsPerThreadgroup:sz(128, 1, 1)];
+    else if (p == P_MM_M) [E dispatchThreadgroups:sz((w->n_out + 31) / 32, (T + 63) / 64, 1) threadsPerThreadgroup:sz(64, 1, 1)];
+    else [E dispatchThreadgroups:sz((w->n_out + 63) / 64, (T + 15) / 16, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+}
+static void rms(id<MTLBuffer> x, gx_ref w, id<MTLBuffer> y, uint32_t n, uint32_t rows) {
+    const gx_rms_args a = { n, n, n, w.buf != nil, M.eps };
+    [E setComputePipelineState:P(P_RMS, 0)];
+    [E setBuffer:x offset:0 atIndex:0]; [E setBuffer:w.buf ? w.buf : x offset:w.off atIndex:1];
+    [E setBuffer:y offset:0 atIndex:2]; [E setBytes:&a length:sizeof(a) atIndex:3];
+    [E dispatchThreadgroups:sz(rows, 1, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+}
+static void ew(int op, id<MTLBuffer> a, NSUInteger ao, uint32_t as, id<MTLBuffer> b, NSUInteger bo, uint32_t bs,
+               id<MTLBuffer> y, uint32_t ys, uint32_t n, uint32_t T, float s) {
+    const gx_ew_args p = { n, as, bs, ys, (uint32_t)op, s };
+    [E setComputePipelineState:P(P_EW, 0)];
+    [E setBuffer:a offset:ao * 4 atIndex:0]; [E setBuffer:b offset:bo * 4 atIndex:1];
+    [E setBuffer:y offset:0 atIndex:2]; [E setBytes:&p length:sizeof(p) atIndex:3];
+    [E dispatchThreads:sz(n / 4, T, 1) threadsPerThreadgroup:sz(64, 1, 1)];
+}
+static void qk(id<MTLBuffer> x, uint32_t xh, uint32_t xs, gx_ref w, gx_ref y, uint32_t yh, uint32_t ys, uint32_t heads,
+               const gx_layer *L, uint32_t pos0, uint32_t T, int norm, bool rope, bool half_out) {
+    const gx_qk_args a = { L->hd, xh, xs, yh, ys, pos0, (uint32_t)norm, rope, half_out, M.eps, M.mscale };
+    [E setComputePipelineState:P(P_QK, 0)];
+    [E setBuffer:x offset:0 atIndex:0]; [E setBuffer:w.buf ? w.buf : x offset:w.buf ? w.off : 0 atIndex:1];
+    [E setBuffer:G_inv[L->freq] offset:0 atIndex:2]; [E setBuffer:y.buf offset:y.off atIndex:3];
+    [E setBytes:&a length:sizeof(a) atIndex:4];
+    [E dispatchThreadgroups:sz(heads, T, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+}
+
+// GX_DEBUG=1: stop the encoder, run what is queued and print a buffer's stats
+static id<MTLCommandBuffer> G_cb;
+static void probe(const char *what, id<MTLBuffer> b, NSUInteger n) {
+    static int on = -1;
+    if (on < 0) on = getenv("GX_DEBUG") != NULL;
+    if (!on) return;
+    [E endEncoding];
+    id<MTLBuffer> s = [G_dev newBufferWithLength:n * 4 options:MTLResourceStorageModeShared];
+    id<MTLBlitCommandEncoder> bl = [G_cb blitCommandEncoder];
+    [bl copyFromBuffer:b sourceOffset:0 toBuffer:s destinationOffset:0 size:n * 4];
+    [bl endEncoding]; [G_cb commit]; [G_cb waitUntilCompleted];
+    const float *f = s.contents;
+    double q = 0, m = 0; size_t bad = 0;
+    for (NSUInteger i = 0; i < n; i++) { if (!isfinite(f[i])) { bad++; continue; } q += (double)f[i] * f[i]; m = fmax(m, fabsf(f[i])); }
+    fprintf(stderr, "%-12s rms %.5g max %.5g bad %zu | %.5g %.5g %.5g %.5g\n", what, sqrt(q / n), m, bad, f[0], f[1], f[2], f[3]);
+    G_cb = [G_q commandBuffer];
+    E = [G_cb computeCommandEncoder];
+}
+
+// each mixer reads S.nrm and leaves its output in S.f
+static void mix_attn(const gx_layer *L, uint32_t pos0, uint32_t T) {
+    const uint32_t n = M.n_embd, hd = L->hd, qd = L->nh * hd, kd = L->nkv * hd, qs = L->q.n_out;
+    const gx_ref none = { nil, 0 };
+    mm(&L->q, S.nrm, 0, n, S.a, 0, qs, T);
+    mm(&L->k, S.nrm, 0, n, S.b, 0, kd, T);
+    if (L->v.on) mm(&L->v, S.nrm, 0, n, S.c, 0, kd, T);
+    probe("q", S.a, (NSUInteger)T * qs); probe("k", S.b, (NSUInteger)T * kd);
+    if (M.qk_full) { rms(S.a, L->qn, S.a, qd, T); rms(S.b, L->kn, S.b, kd, T); }
+    const int norm = L->has_qkn && !M.qk_full;
+    const gx_ref qo = { S.d, 0 }, ko = { L->kc.buf, (NSUInteger)pos0 * kd * 2 }, vo = { L->vc.buf, (NSUInteger)pos0 * kd * 2 };
+    qk(S.a, M.q_gate ? 2 * hd : hd, qs, L->qn, qo, hd, qd, L->nh, L, pos0, T, norm, true, false);
+    qk(S.b, hd, kd, L->kn, ko, hd, kd, L->nkv, L, pos0, T, norm, true, true);
+    qk(L->v.on ? S.c : S.b, hd, kd, none, vo, hd, kd, L->nkv, L, pos0, T, M.v_norm ? 2 : 0, false, true);
+    const gx_attn_args a = { hd, L->nh, L->nkv, pos0, L->win, M.attn_scale ? M.attn_scale : 1.0f / sqrtf((float)hd) };
+    [E setComputePipelineState:P(hd == 64 ? P_AT64 : hd == 128 ? P_AT128 : hd == 256 ? P_AT256 : P_AT512, 0)];
+    [E setBuffer:S.d offset:0 atIndex:0]; [E setBuffer:L->kc.buf offset:0 atIndex:1]; [E setBuffer:L->vc.buf offset:0 atIndex:2];
+    [E setBuffer:S.c offset:0 atIndex:3]; [E setBytes:&a length:sizeof(a) atIndex:4];
+    [E dispatchThreadgroups:sz(L->nkv, T, 1) threadsPerThreadgroup:sz(32 * (L->nh / L->nkv), 1, 1)];
+    probe("q rope", S.d, (NSUInteger)T * qd); probe("k cache", L->kc.buf, (NSUInteger)(pos0 + T) * kd / 2);
+    probe("attn", S.c, (NSUInteger)T * qd);
+    if (M.q_gate)   // gate values sit behind each head's query
+        ew(EW_GATE, S.c, 0, hd, S.a, hd, 2 * hd, S.c, hd, hd, T * L->nh, 0);
+    mm(&L->o, S.c, 0, qd, S.f, 0, n, T);
+}
+static void conv(id<MTLBuffer> x, uint32_t xs, const gx_layer *L, id<MTLBuffer> y, uint32_t ch, uint32_t k, uint32_t T) {
+    const uint32_t dil = 1;
+    [E setComputePipelineState:P(P_CONV, 0)];
+    [E setBuffer:x offset:0 atIndex:0]; [E setBuffer:L->conv_w.buf offset:L->conv_w.off atIndex:1];
+    [E setBuffer:L->conv_state.buf offset:0 atIndex:2]; [E setBuffer:y offset:0 atIndex:3];
+    [E setBytes:&ch length:4 atIndex:4]; [E setBytes:&k length:4 atIndex:5]; [E setBytes:&T length:4 atIndex:6];
+    [E setBytes:&xs length:4 atIndex:7]; [E setBytes:&ch length:4 atIndex:8]; [E setBytes:&dil length:4 atIndex:9];
+    [E dispatchThreads:sz(ch, 1, 1) threadsPerThreadgroup:sz(64, 1, 1)];
+}
+static void mix_conv(const gx_layer *L, uint32_t T) {   // in_proj -> b, c, x; out_proj(c * conv(b * x))
+    const uint32_t n = M.n_embd;
+    mm(&L->in_proj, S.nrm, 0, n, S.a, 0, 3 * n, T);
+    ew(EW_MUL, S.a, 0, 3 * n, S.a, 2 * n, 3 * n, S.b, n, n, T, 0);
+    conv(S.b, n, L, S.c, n, 3, T);
+    ew(EW_MUL, S.a, n, 3 * n, S.c, 0, n, S.b, n, n, T, 0);
+    mm(&L->o, S.b, 0, n, S.f, 0, n, T);
+}
+static void mix_gdn(const gx_layer *L, uint32_t T) {
+    const uint32_t n = M.n_embd, cd = L->qkv.n_out, head = M.s_head, nv = M.s_nv, nk = M.s_nk, kd = nk * head, vd = nv * head;
+    mm(&L->qkv, S.nrm, 0, n, S.a, 0, cd, T);
+    mm(&L->z, S.nrm, 0, n, S.b, 0, vd, T);
+    mm(&L->beta, S.nrm, 0, n, S.d, 0, 2 * nv, T);
+    mm(&L->alpha, S.nrm, 0, n, S.d, nv, 2 * nv, T);
+    const NSUInteger beta = 0, decay = (NSUInteger)M.tile * nv * 4;
+    [E setComputePipelineState:P(P_GATES, 0)];
+    [E setBuffer:S.d offset:0 atIndex:0]; [E setBuffer:L->dt.buf offset:L->dt.off atIndex:1];
+    [E setBuffer:L->a.buf offset:L->a.off atIndex:2]; [E setBuffer:S.e offset:decay atIndex:3];
+    [E setBuffer:S.e offset:beta atIndex:4]; [E setBytes:&nv length:4 atIndex:5];
+    [E dispatchThreads:sz(nv, T, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+    conv(S.a, cd, L, S.c, cd, 4, T);
+    ew(EW_SILU, S.c, 0, cd, S.c, 0, cd, S.c, cd, cd, T, 0);
+    [E setComputePipelineState:P(P_L2N, 0)];
+    [E setBuffer:S.c offset:0 atIndex:0]; [E setBytes:&head length:4 atIndex:1];
+    [E setBytes:&M.eps length:4 atIndex:2]; [E setBytes:&cd length:4 atIndex:3];
+    [E dispatchThreadgroups:sz(2 * nk, T, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+    const struct { uint32_t head, n_k, n_v, T, k_stride, q_stride, v_stride, d_stride, o_stride; float scale; }
+        ga = { head, nk, nv, T, cd, cd, cd, nv, vd, 1.0f / sqrtf((float)head) };
+    [E setComputePipelineState:P(P_GDN, 0)];
+    [E setBuffer:L->ssm_state.buf offset:0 atIndex:0]; [E setBuffer:S.c offset:(NSUInteger)kd * 4 atIndex:1];
+    [E setBuffer:S.c offset:0 atIndex:2]; [E setBuffer:S.c offset:(NSUInteger)2 * kd * 4 atIndex:3];
+    [E setBuffer:S.e offset:decay atIndex:4]; [E setBuffer:S.e offset:beta atIndex:5];
+    [E setBuffer:S.a offset:0 atIndex:6]; [E setBytes:&ga length:sizeof(ga) atIndex:7];
+    [E dispatchThreadgroups:sz((nv * head + 7) / 8, 1, 1) threadsPerThreadgroup:sz(256, 1, 1)];
+    rms(S.a, L->ssm_norm, S.a, head, T * nv);
+    ew(EW_SILU_MUL, S.b, 0, vd, S.a, 0, vd, S.a, vd, vd, T, 0);
+    mm(&L->o, S.a, 0, vd, S.f, 0, n, T);
+}
+
+static void ffn_dense(const gx_layer *L, uint32_t T) {
+    const uint32_t n = M.n_embd, ff = L->up.n_out;
+    mm(&L->gate, S.nrm, 0, n, S.a, 0, ff, T);
+    mm(&L->up, S.nrm, 0, n, S.b, 0, ff, T);
+    ew(M.act, S.a, 0, ff, S.b, 0, ff, S.a, ff, ff, T, 0);
+    mm(&L->down, S.a, 0, ff, S.f, 0, n, T);
+}
+static void xmul(const gx_w *w, id<MTLBuffer> x, id<MTLBuffer> y, uint32_t T, bool gather, NSUInteger ind) {
+    const gx_mat_args a = margs(w, T, w->n_in, w->n_out, gather);
+    [E setComputePipelineState:P(T == 1 ? P_MVX : P_MMX, w->l.type)];
+    [E setBuffer:w->r.buf offset:w->r.off atIndex:0]; [E setBuffer:x offset:0 atIndex:1]; [E setBuffer:y offset:0 atIndex:2];
+    [E setBytes:&a length:sizeof(a) atIndex:3]; [E setBytes:&w->stride length:8 atIndex:6];
+    if (T == 1) {
+        [E setBuffer:S.moe_ids offset:0 atIndex:4];
+        [E dispatchThreadgroups:sz((w->n_out + 3) / 4, M.n_used, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+    } else {
+        [E setBuffer:S.tiles offset:0 atIndex:4]; [E setBuffer:S.tok offset:0 atIndex:5];
+        [E dispatchThreadgroupsWithIndirectBuffer:S.ind indirectBufferOffset:ind threadsPerThreadgroup:sz(64, 1, 1)];
+    }
+}
+static void ffn_moe(const gx_layer *L, uint32_t T) {
+    const uint32_t n = M.n_embd, ff = L->up.n_out;
+    const gx_moe_args a = { M.n_exp, M.n_used, T, M.moe_sigmoid, L->has_ebias, M.softmax_norm_w, M.exp_scale, 32, 64, ff, n };
+    mm(&L->route, S.nrm, 0, n, S.a, 0, M.n_exp, T);
+    [E setComputePipelineState:P(P_ROUTE, 0)];
+    [E setBuffer:S.a offset:0 atIndex:0]; [E setBuffer:L->has_ebias ? L->ebias.buf : S.a offset:L->has_ebias ? L->ebias.off : 0 atIndex:1];
+    [E setBuffer:S.moe_ids offset:0 atIndex:2]; [E setBuffer:S.moe_w offset:0 atIndex:3]; [E setBytes:&a length:sizeof(a) atIndex:4];
+    [E dispatchThreadgroups:sz(T, 1, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+    if (T > 1) {
+        [E setComputePipelineState:P(P_COUNT, 0)];
+        [E setBuffer:S.moe_ids offset:0 atIndex:0]; [E setBuffer:S.cnt offset:0 atIndex:1]; [E setBuffer:S.slot offset:0 atIndex:2];
+        [E dispatchThreads:sz(T * M.n_used, 1, 1) threadsPerThreadgroup:sz(64, 1, 1)];
+        [E setComputePipelineState:P(P_TILES, 0)];
+        [E setBuffer:S.cnt offset:0 atIndex:0]; [E setBuffer:S.off offset:0 atIndex:1];
+        [E setBuffer:S.tiles offset:0 atIndex:2]; [E setBuffer:S.ind offset:0 atIndex:3];
+        [E dispatchThreads:sz(1, 1, 1) threadsPerThreadgroup:sz(1, 1, 1)];
+        [E setComputePipelineState:P(P_SLOTS, 0)];
+        [E setBuffer:S.moe_ids offset:0 atIndex:0]; [E setBuffer:S.off offset:0 atIndex:1];
+        [E setBuffer:S.slot offset:0 atIndex:2]; [E setBuffer:S.tok offset:0 atIndex:3];
+        [E dispatchThreads:sz(T * M.n_used, 1, 1) threadsPerThreadgroup:sz(64, 1, 1)];
+    }
+    xmul(&L->gate, S.nrm, S.a, T, true, 0);
+    xmul(&L->up, S.nrm, S.b, T, true, 0);
+    ew(M.act, S.a, 0, ff, S.b, 0, ff, S.a, ff, ff, T * M.n_used, 0);
+    xmul(&L->down, S.a, S.c, T, false, 12);
+    [E setComputePipelineState:P(P_COMB, 0)];
+    [E setBuffer:S.c offset:0 atIndex:0]; [E setBuffer:S.slot offset:0 atIndex:1]; [E setBuffer:S.moe_w offset:0 atIndex:2];
+    [E setBuffer:S.f offset:0 atIndex:3]; [E setBytes:&a length:sizeof(a) atIndex:4];
+    [E dispatchThreads:sz(n / 4, T, 1) threadsPerThreadgroup:sz(64, 1, 1)];
+}
+
+// Encode T tokens at pos0. ids[idx0..] hold them; the greedy next token goes to
+// out[out_idx]. all: logits of every position into S.dump.
+static id<MTLCommandBuffer> gx_encode(id<MTLBuffer> ids, uint32_t idx0, uint32_t pos0, uint32_t T, uint32_t out_idx, bool all, bool want) {
+    const uint32_t n = M.n_embd;
+    G_cb = [G_q commandBuffer];
+    E = [G_cb computeCommandEncoder];
+    gx_mat_args ea = margs(&M.embd, T, 0, n, 0);
+    [E setComputePipelineState:P(P_EMBED, M.embd.l.type)];
+    [E setBuffer:M.embd.r.buf offset:M.embd.r.off atIndex:0]; [E setBuffer:ids offset:(NSUInteger)idx0 * 4 atIndex:1];
+    [E setBuffer:S.x offset:0 atIndex:2]; [E setBytes:&ea length:sizeof(ea) atIndex:3]; [E setBytes:&M.embd_scale length:4 atIndex:4];
+    [E dispatchThreads:sz(n / 16, T, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+    probe("embed", S.x, (NSUInteger)T * n);
+    for (uint32_t il = 0; il < M.n_layer; il++) {
+        const gx_layer *L = &M.L[il];
+        rms(S.x, L->attn_norm, S.nrm, n, T);
+        probe("attn_norm", S.nrm, (NSUInteger)T * n);
+        if (L->mix == MIX_ATTN) mix_attn(L, pos0, T);
+        else if (L->mix == MIX_CONV) mix_conv(L, T);
+        else mix_gdn(L, T);
+        if (L->has_post_attn) rms(S.f, L->post_attn, S.f, n, T);
+        probe("mixer", S.f, (NSUInteger)T * n);
+        ew(EW_ADD, S.x, 0, n, S.f, 0, n, S.x, n, n, T, 0);
+        rms(S.x, L->ffn_norm, S.nrm, n, T);
+        if (L->moe) ffn_moe(L, T); else ffn_dense(L, T);
+        probe("ffn", S.f, (NSUInteger)T * n);
+        if (L->has_post_ffn) rms(S.f, L->post_ffn, S.f, n, T);
+        ew(EW_ADD, S.x, 0, n, S.f, 0, n, S.x, n, n, T, 0);
+        if (L->out_scale != 1) ew(EW_SCALE, S.x, 0, n, S.x, 0, n, S.x, n, n, T, L->out_scale);
+    }
+    if (all) {
+        rms(S.x, M.out_norm, S.nrm, n, T);
+        mm(&M.head, S.nrm, 0, n, S.logits, 0, M.n_vocab, T);
+    } else if (want) {
+        const gx_rms_args a = { n, n, n, 1, M.eps };
+        [E setComputePipelineState:P(P_RMS, 0)];
+        [E setBuffer:S.x offset:(NSUInteger)(T - 1) * n * 4 atIndex:0]; [E setBuffer:M.out_norm.buf offset:M.out_norm.off atIndex:1];
+        [E setBuffer:S.nrm offset:0 atIndex:2]; [E setBytes:&a length:sizeof(a) atIndex:3];
+        [E dispatchThreadgroups:sz(1, 1, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+        mm(&M.head, S.nrm, 0, n, S.logits, 0, M.n_vocab, 1);
+    }
+    if (all || want) {
+        [E setComputePipelineState:P(P_ARGMAX, 0)];
+        [E setBuffer:S.logits offset:all ? (NSUInteger)(T - 1) * M.n_vocab * 4 : 0 atIndex:0];
+        [E setBuffer:S.out_id offset:(NSUInteger)out_idx * 4 atIndex:1]; [E setBytes:&M.n_vocab length:4 atIndex:2];
+        [E setThreadgroupMemoryLength:256 * 8 atIndex:0];
+        [E dispatchThreadgroups:sz(1, 1, 1) threadsPerThreadgroup:sz(256, 1, 1)];
+    }
+    [E endEncoding]; E = nil;
+    id<MTLCommandBuffer> cb = G_cb;
+    G_cb = nil;
+    if (all) {
+        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+        [bl copyFromBuffer:S.logits sourceOffset:0 toBuffer:S.dump destinationOffset:0 size:(NSUInteger)T * M.n_vocab * 4];
+        [bl endEncoding];
+    }
+    [cb commit];
+    return cb;
+}
+static void done(id<MTLCommandBuffer> cb) {
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) die("GPU command buffer", cb.error.localizedDescription.UTF8String);
+}
+static void dump_rows(FILE *f, uint32_t T) {
+    float *l = S.dump.contents;
+    if (M.softcap > 0) for (size_t i = 0; i < (size_t)T * M.n_vocab; i++) l[i] = M.softcap * tanhf(l[i] / M.softcap);
+    fwrite(l, 4, (size_t)T * M.n_vocab, f);
+}
+
+// prefill ids[0..np), then ng greedy tokens; returns seconds in *tp, *tg
+static void gx_run(uint32_t np, uint32_t ng, FILE *dump, double *tp, double *tg) {
+    double t0 = now_s();
+    for (uint32_t p = 0; p < np; p += M.tile) @autoreleasepool {
+        const uint32_t T = np - p < M.tile ? np - p : M.tile;
+        id<MTLCommandBuffer> cb = gx_encode(S.ids, p, p, T, 0, dump != NULL, p + T == np);
+        done(cb);
+        if (dump != NULL) dump_rows(dump, T);
+    }
+    *tp = now_s() - t0;
+    t0 = now_s();
+    id<MTLCommandBuffer> fly[GX_AHEAD] = { nil };
+    for (uint32_t i = 0; i < ng; i++) @autoreleasepool {
+        if (fly[i % GX_AHEAD] != nil) done(fly[i % GX_AHEAD]);
+        fly[i % GX_AHEAD] = gx_encode(S.out_id, i, np + i, 1, i + 1, dump != NULL, true);
+        if (dump != NULL) { done(fly[i % GX_AHEAD]); dump_rows(dump, 1); }
+    }
+    for (int i = 0; i < GX_AHEAD; i++) if (fly[i] != nil) done(fly[i]);
+    *tg = now_s() - t0;
+}
+
+int gx_main(int argc, char **argv) { @autoreleasepool {
+    if (argc < 1) {
+        fprintf(stderr, "usage: sengine run MODEL (--prompt-ids \"...\" | --ids-file F) [--gen N] [--dump F] [--tile N]\n"
+                        "       sengine run MODEL --bench PP TG [REPS]\n");
+        return 2;
+    }
+    const char *path = argv[0], *ids = NULL, *dumpf = NULL, *idf = NULL;
+    uint32_t gen = 0, tile = 512, pp = 0, tg = 0, reps = 2;
+    for (int i = 1; i < argc; i++) {
+        const bool more = i + 1 < argc;
+        if (!strcmp(argv[i], "--prompt-ids") && more) ids = argv[++i];
+        else if (!strcmp(argv[i], "--ids-file") && more) idf = argv[++i];
+        else if (!strcmp(argv[i], "--gen") && more) gen = (uint32_t)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--dump") && more) dumpf = argv[++i];
+        else if (!strcmp(argv[i], "--tile") && more) tile = (uint32_t)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--bench") && i + 2 < argc) {
+            pp = (uint32_t)atoi(argv[++i]); tg = (uint32_t)atoi(argv[++i]);
+            if (i + 1 < argc && argv[i + 1][0] != '-') reps = (uint32_t)atoi(argv[++i]);
+        } else die(argv[i], "unknown or incomplete option");
+    }
+    uint32_t *tok = NULL, n = 0, cap = 0;
+    if (pp == 0) {
+        FILE *f = idf ? fopen(idf, "r") : NULL;
+        if (idf && f == NULL) die(idf, "cannot open");
+        if (!idf && !ids) die("run", "no prompt ids");
+        const char *s = ids;
+        for (;;) {
+            long v;
+            if (f) { if (fscanf(f, "%ld", &v) != 1) break; }
+            else { char *e; v = strtol(s, &e, 10); if (e == s) break; s = e; }
+            if (n == cap) tok = realloc(tok, (cap = cap ? 2 * cap : 256) * 4ul);
+            tok[n++] = (uint32_t)v;
+        }
+        if (f) fclose(f);
+        if (n == 0) die("run", "empty prompt");
+    } else n = pp > tg ? pp : tg;
+    if (tile < 1 || tile > 2048) die("--tile", "must be 1..2048");
+    const double t0 = now_s();
+    gx_open(path, (n + gen + tg + 31) / 32 * 32, tile);
+    scratch(dumpf != NULL);
+    printf("genx: %s, %u layers, %.2f GiB VRAM, loaded in %.1f s\n", M.arch, M.n_layer, (double)M.vram / 1073741824.0, now_s() - t0);
+    double a, b;
+    uint32_t *sid = S.ids.contents, *oid = S.out_id.contents;
+    if (pp) {
+        for (uint32_t i = 0; i < pp; i++) sid[i] = (uint32_t)((i * 7919ull + 13) % (M.n_vocab < 50000 ? M.n_vocab : 50000));
+        double bp = 1e9, bg = 1e9;
+        gx_run(pp < 32 ? pp : 32, 4, NULL, &a, &b);   // pipelines and first-touch
+        for (uint32_t r = 0; r < reps; r++) {
+            gx_run(pp, 0, NULL, &a, &b); bp = fmin(bp, a);
+            double c; gx_run(1, tg, NULL, &c, &b); bg = fmin(bg, b);
+        }
+        printf("genx: pp%u %.1f tok/s   tg%u %.2f tok/s\n", pp, pp / bp, tg, tg / bg);
+        return 0;
+    }
+    for (uint32_t i = 0; i < n; i++) { if (tok[i] >= M.n_vocab) die("run", "token id out of range"); sid[i] = tok[i]; }
+    FILE *df = dumpf ? fopen(dumpf, "wb") : NULL;
+    if (dumpf && df == NULL) die(dumpf, "cannot write");
+    gx_run(n, gen, df, &a, &b);
+    if (df) fclose(df);
+    printf("genx: prompt %u tokens %.3f s (%.1f tok/s), %u tokens %.3f s (%.2f tok/s)\n", n, a, n / a, gen, b, gen / fmax(b, 1e-9));
+    printf("genx: ids");
+    for (uint32_t i = 0; i <= gen; i++) printf(" %u", oid[i]);
+    printf("\n");
+    return 0;
+} }
