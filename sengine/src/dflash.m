@@ -176,6 +176,19 @@ static bool df_params(df_model *d, uint32_t n_embd, uint32_t n_vocab) {
     d->succ = sg_gguf_find_tensor(g, "selector_successor.weight");
     if (d->prev == NULL || d->succ == NULL || d->prev->dims[0] != d->rank || d->succ->dims[0] != d->rank ||
         d->prev->dims[1] != n_vocab || d->succ->dims[1] != n_vocab) return df_fail("selector tables", "missing or for another vocabulary");
+    // Read both tables in once, beside the load: a choice looks up some 50 rows
+    // all over them, each otherwise a page fault. SG_DFLASH_TOUCH=0: not.
+    if (getenv("SG_DFLASH_TOUCH") == NULL || atoi(getenv("SG_DFLASH_TOUCH")) != 0) {
+        const sg_gguf_tensor_info *tab[2] = { d->prev, d->succ };
+        for (int i = 0; i < 2; i++) {
+            const uint8_t *p = sg_gguf_tensor_data(g, tab[i]);
+            const uint64_t n = sg_gguf_tensor_nbytes(tab[i]);
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                volatile uint8_t x = 0;
+                for (uint64_t b = 0; p != NULL && b < n; b += 4096) x = (uint8_t)(x ^ p[b]);
+            });
+        }
+    }
     return true;
 }
 
