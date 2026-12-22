@@ -4510,6 +4510,12 @@ typedef struct { uint64_t addr; uint32_t t0, cnt; } ml_mm_group;   // mm_group i
 // keeps Metal's hazard tracking between stages and command buffers.
 #define ML_STAGES 5
 #define ML_XN_PAD_MAX 512u   // see ml_xn_pad
+// Floats from one row of a tile's B->mixed to the next (padded like B->xn).
+static uint32_t ml_mixed_stride(uint32_t n) {
+    static int pad = -1;
+    if (pad < 0) pad = getenv("SG_MIX_PAD") ? atoi(getenv("SG_MIX_PAD")) & ~31 : 32;
+    return n + (pad < 0 ? 0 : (uint32_t)pad > ML_XN_PAD_MAX ? ML_XN_PAD_MAX : (uint32_t)pad);
+}
 typedef struct { __strong id<MTLBuffer> *dst; size_t n; } ml_want;
 typedef struct { ml_want w[ML_STAGES][8]; uint32_t n[ML_STAGES]; } ml_shares;
 static void ml_share(ml_shares *Q, int stage, __strong id<MTLBuffer> *dst, size_t n_floats) {
@@ -4537,7 +4543,7 @@ static bool ml_tile_init(ml_ctx *C, ml_tile *B, uint32_t cap) {
     ml_shares Q; memset(&Q, 0, sizeof(Q));   // stages: recurrent, attention, FFN, PLE, HC mix
     B->cap = cap;
     B->res = ml_alloc_act(C, T * hcd);   ml_share(&Q, 4, &B->xn, T * (hcd + ML_XN_PAD_MAX));   ml_share(&Q, 4, &B->gate, T * hcd);
-    B->di_a = ml_alloc_act(C, T * lrh);  B->di_f = ml_alloc_act(C, T * lrh); B->mixed = ml_alloc_act(C, T * n);
+    B->di_a = ml_alloc_act(C, T * lrh);  B->di_f = ml_alloc_act(C, T * lrh); B->mixed = ml_alloc_act(C, T * (n + ML_XN_PAD_MAX));
     ml_share(&Q, 0, &B->qkvz, T * (cd + vd)); ml_share(&Q, 0, &B->ba, T * 2 * nv);
     ml_share(&Q, 0, &B->decay, T * nv);  ml_share(&Q, 0, &B->beta, T * nv);  ml_share(&Q, 0, &B->conv, T * cd);
     ml_share(&Q, 0, &B->attn, T * vd);   ml_share(&Q, 0, &B->tmp, T * vd);   ml_share(&Q, 0, &B->normed, T * vd);
@@ -4653,6 +4659,8 @@ static void ml_t_hc_mix(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_tile *B,
     [enc setBuffer:B->mixed offset:0 atIndex:2];
     const uint32_t pad = ml_xn_pad();
     [enc setBytes:&n length:4 atIndex:3]; [enc setBytes:&hc length:4 atIndex:4]; [enc setBytes:&pad length:4 atIndex:5];
+    const uint32_t ms = ml_mixed_stride(n);
+    [enc setBytes:&ms length:4 atIndex:6];
     ml_t_grid(enc, n, T);
     ml_tp(enc, "s: hcmix", 0);
 }
@@ -4660,7 +4668,7 @@ static void ml_t_hc_mix(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_tile *B,
 static void ml_t_ffn_pre(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, ml_tile *B, uint32_t T) {
     const sg_hparams *h = C->h;
     ml_t_hc_mix(enc, C, B, L->hc_ffn_norm, &L->hc_ffn_up, &L->hc_ffn_di, B->di_f, T);
-    ml_mm(enc, C->mmq, &L->router, B->mixed, 0, h->n_embd, B->logits, 0, h->n_expert, T, nil, 0);
+    ml_mm(enc, C->mmq, &L->router, B->mixed, 0, ml_mixed_stride(h->n_embd), B->logits, 0, h->n_expert, T, nil, 0);
     ml_tp(enc, "mm router", ml_mmf(&L->router, T));
     [enc setComputePipelineState:C->t_topk];
     [enc setBuffer:B->logits offset:0 atIndex:0]; [enc setBuffer:B->topk_i offset:0 atIndex:1];
@@ -4678,9 +4686,9 @@ static void ml_t_ssm(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, m
     const uint32_t kd = h->ssm_d_key, cd = h->ssm_conv_dim, vd = h->ssm_d_value, qd = cd + vd;
     const float eps = h->eps;
     ml_t_hc_mix(enc, C, B, L->hc_attn_norm, &L->hc_attn_up, &L->hc_attn_di, B->di_a, T);
-    ml_mm(enc, C->mmq, &L->qkv, B->mixed, 0, n, B->qkvz, 0, qd, T, nil, 0);
+    ml_mm(enc, C->mmq, &L->qkv, B->mixed, 0, ml_mixed_stride(n), B->qkvz, 0, qd, T, nil, 0);
     ml_tp(enc, "mm ssm qkv", ml_mmf(&L->qkv, T));
-    ml_mm(enc, C->mmq, &L->ba, B->mixed, 0, n, B->ba, 0, 2 * nv, T, nil, 0);
+    ml_mm(enc, C->mmq, &L->ba, B->mixed, 0, ml_mixed_stride(n), B->ba, 0, 2 * nv, T, nil, 0);
     ml_tp(enc, "mm ssm ba", ml_mmf(&L->ba, T));
     [enc setComputePipelineState:C->t_ssmg];
     [enc setBuffer:B->ba offset:0 atIndex:0]; [enc setBuffer:L->dt_b offset:0 atIndex:1];
@@ -4758,15 +4766,15 @@ static void ml_t_attn(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, 
     const float eps = h->eps, scale = 1.0f / sqrtf((float)hd), fb = h->rope_freq_base;
     const uint32_t nrot = h->n_rot;
     ml_t_hc_mix(enc, C, B, L->hc_attn_norm, &L->hc_attn_up, &L->hc_attn_di, B->di_a, T);
-    ml_mm(enc, C->mmq, &L->wq, B->mixed, 0, n, B->qfull, 0, 2 * nq, T, nil, 0);
+    ml_mm(enc, C->mmq, &L->wq, B->mixed, 0, ml_mixed_stride(n), B->qfull, 0, 2 * nq, T, nil, 0);
     ml_tp(enc, "mm attn q", ml_mmf(&L->wq, T));
-    ml_mm(enc, C->mmq, &L->wk, B->mixed, 0, n, B->kn, 0, kvd, T, nil, 0);
-    ml_mm(enc, C->mmq, &L->wv, B->mixed, 0, n, B->vnew, 0, kvd, T, nil, 0);
+    ml_mm(enc, C->mmq, &L->wk, B->mixed, 0, ml_mixed_stride(n), B->kn, 0, kvd, T, nil, 0);
+    ml_mm(enc, C->mmq, &L->wv, B->mixed, 0, ml_mixed_stride(n), B->vnew, 0, kvd, T, nil, 0);
     ml_tp(enc, "mm attn k v", ml_mmf(&L->wk, T) + ml_mmf(&L->wv, T));
-    if (ratio > 0) ml_mm(enc, C->mmq, &L->wik, B->mixed, 0, n, B->idxraw, 0, idx_dim, T, nil, 0);
+    if (ratio > 0) ml_mm(enc, C->mmq, &L->wik, B->mixed, 0, ml_mixed_stride(n), B->idxraw, 0, idx_dim, T, nil, 0);
     const bool sel = !ml_attn_selects_all(h, L->il, pos0 + T - 1);
     ml_sel_args sa = { pos0, ratio, ratio ? h->indexer_top_k / ratio : 0, ml_max_pools(h), h->indexer_n_head };
-    if (sel) ml_mm(enc, C->mmq, &L->wiq, B->mixed, 0, n, B->idxq, 0, 4 * idx_dim, T, nil, 0);
+    if (sel) ml_mm(enc, C->mmq, &L->wiq, B->mixed, 0, ml_mixed_stride(n), B->idxq, 0, 4 * idx_dim, T, nil, 0);
     ml_tp(enc, "mm attn indexer", ratio > 0 ? ml_mmf(&L->wik, T) : 0);
     [enc setComputePipelineState:C->t_qgn];
     [enc setBuffer:B->qfull offset:0 atIndex:0]; [enc setBuffer:L->q_norm offset:0 atIndex:1];
@@ -5175,7 +5183,8 @@ static bool ml_t_ffn(ml_ctx *C, ml_layer *L, ml_store *S, ml_tile *B, uint32_t T
     }
     if (staged) {
         ml_vcopy(enc, C->vcopy, B->st_res, 0, B->res, 0, T * hcd);
-        ml_vcopy(enc, C->vcopy, B->st_mixed, 0, B->mixed, 0, T * n);
+        for (uint32_t t = 0; t < T; t++)
+            ml_vcopy(enc, C->vcopy, B->st_mixed, (NSUInteger)t * n * 4, B->mixed, (NSUInteger)t * ml_mixed_stride(n) * 4, n);
         ml_vcopy(enc, C->vcopy, B->st_dif, 0, B->di_f, 0, T * lrh);
     }
     const NSUInteger gs = 256 * sizeof(ml_mm_group);
@@ -5186,7 +5195,7 @@ static bool ml_t_ffn(ml_ctx *C, ml_layer *L, ml_store *S, ml_tile *B, uint32_t T
     if (!split) { ng_s = ng; maxcnt_s = maxcnt; }
     for (int p = 0; p < 3; p++) {
         id<MTLBuffer> xin = p == 2 ? B->h1 : B->mixed, yout = p == 0 ? B->h1 : p == 1 ? B->h2 : B->eout;
-        const uint32_t xs = p == 2 ? ff : n, ys = p == 2 ? n : ff;
+        const uint32_t xs = p == 2 ? ff : ml_mixed_stride(n), ys = p == 2 ? n : ff;
         if (ng_s > 0) ml_mmg(enc, C, &L->geom[p], B->grp, p * gs, ng_s, maxcnt_s, xin, xs, yout, ys, p != 2, B->tok_idx);
         if (split && ng_b > 0) ml_mmg_big(enc, C, &L->geom[p], B->grp, p * gs + bo, ng_b, maxcnt_b, xin, xs, yout, ys, p != 2, B->tok_idx);
         ml_tp(enc, p == 0 ? "experts gate" : p == 1 ? "experts up" : "experts down", ef);
@@ -5196,13 +5205,13 @@ static bool ml_t_ffn(ml_ctx *C, ml_layer *L, ml_store *S, ml_tile *B, uint32_t T
         }
     }
     // shared expert and its gate
-    ml_mm(enc, C->mmq, &L->sg, B->mixed, 0, n, B->so, 0, ffs, T, nil, 0);
-    ml_mm(enc, C->mmq, &L->su, B->mixed, 0, n, B->su, 0, ffs, T, nil, 0);
+    ml_mm(enc, C->mmq, &L->sg, B->mixed, 0, ml_mixed_stride(n), B->so, 0, ffs, T, nil, 0);
+    ml_mm(enc, C->mmq, &L->su, B->mixed, 0, ml_mixed_stride(n), B->su, 0, ffs, T, nil, 0);
     ml_un(enc, C->silumul, B->so, B->su, T * ffs);
     ml_mm(enc, C->mmq, &L->sd, B->so, 0, ffs, B->sd, 0, n, T, nil, 0);
     {
         const ml_mat gw = { L->shexp_inp, 0, 0, n, 1, (uint64_t)n * 4 };
-        ml_mm(enc, C->mmq, &gw, B->mixed, 0, n, B->preg, 0, 1, T, nil, 0);
+        ml_mm(enc, C->mmq, &gw, B->mixed, 0, ml_mixed_stride(n), B->preg, 0, 1, T, nil, 0);
     }
     ml_tp(enc, "mm shared expert", ml_mmf(&L->sg, T) * 3);
     [enc setComputePipelineState:C->t_ffncomb];

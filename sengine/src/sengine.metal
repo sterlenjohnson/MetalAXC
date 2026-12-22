@@ -2814,6 +2814,7 @@ kernel void t_scale_silu(device float *x [[buffer(0)]], constant float &s [[buff
 kernel void t_hcmix(device const float *xn [[buffer(0)]], device const float *gate [[buffer(1)]],
                     device float *mixed [[buffer(2)]], constant uint &n [[buffer(3)]],
                     constant uint &hc [[buffer(4)]], constant uint &pad [[buffer(5)]],   // after each xn row
+                    constant uint &ms [[buffer(6)]],    // floats from one mixed row to the next
                     uint2 g [[thread_position_in_grid]]) {
     const uint j = g.x, t = g.y;
     if (j >= n) return;
@@ -2823,7 +2824,7 @@ kernel void t_hcmix(device const float *xn [[buffer(0)]], device const float *ga
         const ulong i = base + j + s * n;
         acc += xn[i + (ulong)t * pad] / (1.0f + exp(-gate[i]));
     }
-    mixed[(ulong)t * n + j] = acc / float(hc);
+    mixed[(ulong)t * ms + j] = acc / float(hc);
 }
 
 // ssm_gates + gdn_params: ba [T][2 n_v] -> decay, beta [T][n_v]
