@@ -758,7 +758,10 @@ static void ref_router(const float *logits, uint32_t ne, uint32_t k, uint32_t *i
 // Positions the KV, indexer and selection buffers hold. A generation run sizes
 // it to its own prompt + output (SG_CTX overrides), because every reserved
 // position takes VRAM from the expert arena; other harnesses use the maximum.
-#define ML_TILE_MAX 2048    // prompt tokens per tile (SG_TILE)
+#define ML_TILE_MAX 4096    // prompt tokens per tile (SG_TILE)
+// The default limit. Tiles of 4096 halve the expert copies of an 8000-token
+// prompt but save only 3% of its time, and sessions resume at tile starts.
+#define ML_TILE_AUTO 2048
 #define ML_CTX_MAX 262144   // a bound for arrays; VRAM decides (the budget in sg_metal_slabs)
 static uint32_t g_ctx = 32768;
 // Row formats of the decode KV (kv_elem in sengine.metal).
@@ -1899,10 +1902,10 @@ static bool ml_layer_load(ml_ctx *C, ml_layer *L, uint32_t il, ml_store *store) 
 static id<MTLBuffer> ml_alloc0(id<MTLDevice> dev, size_t n_floats);
 static uint64_t g_act_bytes;   // VRAM taken by ml_alloc_act so far
 // Most prompt tokens per tile: SG_TILE, or the size of the equal tiles the
-// prompt is cut into (at most ML_TILE_MAX), so short prompts take less VRAM.
+// prompt is cut into (at most ML_TILE_AUTO), so short prompts take less VRAM.
 static uint32_t g_tile_auto = 1024;
 static void ml_tile_size_for(uint32_t n_prompt) {
-    const uint32_t nt = n_prompt ? (n_prompt + ML_TILE_MAX - 1) / ML_TILE_MAX : 1;
+    const uint32_t nt = n_prompt ? (n_prompt + ML_TILE_AUTO - 1) / ML_TILE_AUTO : 1;
     g_tile_auto = ((n_prompt + nt - 1) / nt + 63) / 64 * 64;
     if (g_tile_auto < 64) g_tile_auto = 64;
 }
