@@ -295,6 +295,21 @@ kernel void gx_rms(device const float *x [[buffer(0)]], device const float *w [[
     for (uint i = lane; i < a.n / 4; i += 32) yr[i] = a.has_w ? xr[i] * s * wr[i] : xr[i] * s;
 }
 
+// x += f, then y = x / rms(x) * w: the residual add and the norm after it
+kernel void gx_addrms(device float *x [[buffer(0)]], device const float *w [[buffer(1)]],
+                      device float *y [[buffer(2)]], constant gx_rms_args &a [[buffer(3)]],
+                      device const float *f [[buffer(4)]], constant float &scale [[buffer(5)]],
+                      uint t [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    device float4 *xr = (device float4 *)(x + (ulong)t * a.xs);
+    device const float4 *fr = (device const float4 *)(f + (ulong)t * a.xs);
+    device float4 *yr = (device float4 *)(y + (ulong)t * a.ys);
+    device const float4 *wr = (device const float4 *)w;
+    float s = 0.0f;
+    for (uint i = lane; i < a.n / 4; i += 32) { const float4 v = (xr[i] + fr[i]) * scale; xr[i] = v; s += dot(v, v); }
+    s = 1.0f / sqrt(simd_sum(s) / float(a.n) + a.eps);
+    for (uint i = lane; i < a.n / 4; i += 32) yr[i] = xr[i] * s * wr[i];
+}
+
 // Per-head rms norm (optional weight) and rotary embedding, for Q (fp32 out)
 // or K/V (fp16 rows of the cache). hd <= 512.
 struct gx_qk_args { uint hd, xh, xs, yh, ys, pos0, norm, rope, half_out; float eps, mscale; };
