@@ -606,24 +606,40 @@ kernel void q_gate_norm(device const float *qfull [[buffer(0)]],
 #define ATTN_MAX_SEL 4096
 #define ATTN_MAX_WARPS 8
 
-// ---- q4 KV (SG_KV_Q4): 32 values per block as a half scale and 16 nibble
-// bytes (value = (nibble - 8) * scale), 18 bytes a block. Rows of kv_dim
-// values are kv_dim/32 blocks. The scale is one per block, so decode is a
-// nibble extract and one multiply - the cheap-decoder shape this GPU wants.
-static inline float kv_elem(device const float *pf, uint q4, uint kv_dim, ulong row, uint col) {
-    if (q4 == 0) return pf[row * kv_dim + col];
-    device const uchar *bp = (device const uchar *)pf + row * (kv_dim / 32 * 18) + (col / 32) * 18;
+// ---- quantized KV rows (SG_KV_TYPE) ----
+// fmt 0: f32. fmt 1 (q4): 32 values as a half scale and 16 nibble bytes, value
+// = (nibble - 8) * scale, 18 bytes. fmt 2 (q8): a half scale and 32 signed
+// bytes, 34 bytes. Rows of kv_dim values are kv_dim/32 blocks.
+static inline uint kv_block(uint fmt) { return fmt == 1 ? 18 : 34; }
+static inline float kv_elem(device const float *pf, uint fmt, uint kv_dim, ulong row, uint col) {
+    if (fmt == 0) return pf[row * kv_dim + col];
+    device const uchar *bp = (device const uchar *)pf + (row * (kv_dim / 32) + col / 32) * kv_block(fmt);
+    const float d = float(*(device const half *)bp);
+    if (fmt == 2) return float(as_type<char>(bp[2 + col % 32])) * d;
     const uchar byte = bp[2 + (col % 32) / 2];
-    const uint nib = (col & 1) ? (byte >> 4) : (byte & 0xF);
-    return (float(nib) - 8.0f) * float(*(device const half *)bp);
+    return (float((col & 1) ? (byte >> 4) : (byte & 0xF)) - 8.0f) * d;
+}
+// Values 4*c4 .. 4*c4+3 of a row.
+static inline float4 kv_elem4(device const float *pf, uint fmt, uint kv_dim, ulong row, uint c4) {
+    if (fmt == 0) return *(device const float4 *)(pf + row * kv_dim + c4 * 4);
+    device const uchar *bp = (device const uchar *)pf + (row * (kv_dim / 32) + c4 / 8) * kv_block(fmt);
+    const float d = float(*(device const half *)bp);
+    const uint j = c4 % 8;
+    if (fmt == 2) {
+        device const uchar *b = bp + 2 + j * 4;
+        return float4(as_type<char>(b[0]), as_type<char>(b[1]), as_type<char>(b[2]), as_type<char>(b[3])) * d;
+    }
+    const uint w = *(device const ushort *)(bp + 2 + j * 2);
+    return (float4(w & 0xF, (w >> 4) & 0xF, (w >> 8) & 0xF, w >> 12) - 8.0f) * d;
 }
 
 // Quantize one 32-value block of a row: tg.x = block, tg.y = row. The scale is
-// the block's max magnitude over 8, so codes land in [-8, 7].
+// the block's max magnitude over 8 (codes in [-8, 7]) or 127.
 kernel void kvq_store(device const float *src [[buffer(0)]],
                       device uchar       *dst [[buffer(1)]],
                       constant uint      &kv_dim [[buffer(2)]],
                       constant uint      &row0 [[buffer(3)]],
+                      constant uint      &fmt  [[buffer(4)]],
                       uint2 tg [[threadgroup_position_in_grid]],
                       uint lane [[thread_index_in_threadgroup]]) {
     const uint nb = kv_dim / 32;
@@ -633,32 +649,30 @@ kernel void kvq_store(device const float *src [[buffer(0)]],
     device const float *x = src + (ulong)tg.y * kv_dim + tg.x * 32;
     st[lane] = x[lane];
     const float mx = simd_max(fabs(st[lane]));
-    const half d = half(mx / 8.0f);
+    const half d = half(mx / (fmt == 2 ? 127.0f : 8.0f));
+    const float inv = float(d) > 0.0f ? 1.0f / float(d) : 0.0f;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    device uchar *o = dst + (ulong)row * nb * 18 + tg.x * 18;
+    device uchar *o = dst + ((ulong)row * nb + tg.x) * kv_block(fmt);
     if (lane == 0) *(device half *)o = d;
-    if (lane < 16) {
-        const float inv = float(d) > 0.0f ? 1.0f / float(d) : 0.0f;
-        int q0 = (int)round(st[2 * lane] * inv), q1 = (int)round(st[2 * lane + 1] * inv);
-        q0 = q0 < -8 ? -8 : q0 > 7 ? 7 : q0;
-        q1 = q1 < -8 ? -8 : q1 > 7 ? 7 : q1;
+    if (fmt == 2) {
+        o[2 + lane] = as_type<uchar>((char)clamp((int)round(st[lane] * inv), -127, 127));
+    } else if (lane < 16) {
+        const int q0 = clamp((int)round(st[2 * lane] * inv), -8, 7);
+        const int q1 = clamp((int)round(st[2 * lane + 1] * inv), -8, 7);
         o[2 + lane] = (uchar)((q0 + 8) | ((q1 + 8) << 4));
     }
 }
 
-// The inverse, for handing a q4 mirror back to the host path: tg.x = block,
-// tg.y = row.
-kernel void kvq_load(device const uchar *src [[buffer(0)]],
+// The inverse, for handing a quantized mirror back to the host path.
+kernel void kvq_load(device const float *src [[buffer(0)]],
                      device float       *dst [[buffer(1)]],
                      constant uint      &kv_dim [[buffer(2)]],
+                     constant uint      &fmt [[buffer(3)]],
                      uint2 tg [[threadgroup_position_in_grid]],
                      uint lane [[thread_index_in_threadgroup]]) {
-    const uint nb = kv_dim / 32;
-    if (tg.x >= nb) return;
-    device const uchar *bp = src + (ulong)tg.y * nb * 18 + tg.x * 18;
-    const uchar byte = bp[2 + lane / 2];
-    const uint nib = (lane & 1) ? (byte >> 4) : (byte & 0xF);
-    dst[(ulong)tg.y * kv_dim + tg.x * 32 + lane] = (float(nib) - 8.0f) * float(*(device const half *)bp);
+    if (tg.x >= kv_dim / 32) return;
+    const uint col = tg.x * 32 + lane;
+    dst[(ulong)tg.y * kv_dim + col] = kv_elem(src, fmt, kv_dim, tg.y, col);
 }
 
 kernel void attn_sel(device const float *q   [[buffer(0)]],
@@ -3109,6 +3123,73 @@ kernel void NAME(device const float *q [[buffer(0)]], device const float *k [[bu
 }
 FLASH_KERNEL(t_attn_flash, false)
 FLASH_KERNEL(t_attn_flash_sel, true)   // keys from the block lists of t_idx_select
+
+// One decode token's attention over a key list, any KV format. The key list is
+// cut into ATTN_SEGS segments; one threadgroup per (KV head, segment) runs the
+// flash loop over its keys and leaves its running max, sum and unnormalized
+// output, and attn_merge combines the segments' softmaxes per query head.
+#define ATTN_SEGS 16
+#define ATTN_PART 258   // m, l, 256 values
+struct attn_args { uint n_sel, kv_dim, nh, fmt; float scale; };
+kernel void attn_part(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
+                      device const float *v [[buffer(2)]], device const uint *sel [[buffer(3)]],
+                      device float *part [[buffer(4)]], constant attn_args &a [[buffer(5)]],
+                      uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]], uint warp [[simdgroup_index_in_threadgroup]],
+                      uint nw [[simdgroups_per_threadgroup]]) {
+    threadgroup float4 ks[FLASH_CHUNK][64];
+    threadgroup float4 vs[FLASH_CHUNK][64];
+    if (nw != 8) return;
+    const uint kvh = tg.x, hh = kvh * 8 + warp;
+    const uint per = (a.n_sel + ATTN_SEGS * FLASH_CHUNK - 1) / (ATTN_SEGS * FLASH_CHUNK) * FLASH_CHUNK;
+    const uint kb = min(tg.y * per, a.n_sel), ke = min(kb + per, a.n_sel);
+    device const float4 *qh = (device const float4 *)(q + hh * 256 + lane * 8);
+    const float4 q0 = qh[0], q1 = qh[1];
+    float4 acc0 = 0.0f, acc1 = 0.0f;
+    float m = -INFINITY, l = 0.0f;
+    for (uint k0 = kb; k0 < ke; k0 += FLASH_CHUNK) {
+        const uint valid = min((uint)FLASH_CHUNK, ke - k0);
+        for (uint i = tid; i < valid * 64; i += 256) {
+            const uint row = i / 64, col = i % 64, key = sel[k0 + row];
+            ks[row][col] = kv_elem4(k, a.fmt, a.kv_dim, key, kvh * 64 + col);
+            vs[row][col] = kv_elem4(v, a.fmt, a.kv_dim, key, kvh * 64 + col);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float sc[FLASH_CHUNK];
+        float mn = m;
+        for (uint c = 0; c < FLASH_CHUNK; c++) {
+            const float d = simd_sum(dot(q0, ks[c][lane * 2]) + dot(q1, ks[c][lane * 2 + 1])) * a.scale;
+            sc[c] = c < valid ? d : -INFINITY;
+            mn = max(mn, sc[c]);
+        }
+        const float alpha = exp(m - mn);
+        l *= alpha; acc0 *= alpha; acc1 *= alpha;
+        m = mn;
+        for (uint c = 0; c < valid; c++) {
+            const float p = exp(sc[c] - mn);
+            l += p;
+            acc0 += p * vs[c][lane * 2];
+            acc1 += p * vs[c][lane * 2 + 1];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    device float *o = part + (tg.y * a.nh + hh) * ATTN_PART;
+    if (lane == 0) { o[0] = m; o[1] = l; }
+    for (uint j = 0; j < 4; j++) { o[2 + lane * 8 + j] = acc0[j]; o[6 + lane * 8 + j] = acc1[j]; }
+}
+kernel void attn_merge(device const float *part [[buffer(0)]], device float *out [[buffer(1)]],
+                       constant attn_args &a [[buffer(2)]], uint hh [[threadgroup_position_in_grid]],
+                       uint lane [[thread_index_in_threadgroup]]) {
+    float m = -INFINITY, l = 0.0f, x[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    for (uint g = 0; g < ATTN_SEGS; g++) m = max(m, part[(g * a.nh + hh) * ATTN_PART]);
+    for (uint g = 0; g < ATTN_SEGS; g++) {
+        device const float *p = part + (g * a.nh + hh) * ATTN_PART;
+        const float w = exp(p[0] - m);   // 0 for an empty segment
+        l += w * p[1];
+        for (uint j = 0; j < 8; j++) x[j] += w * p[2 + lane * 8 + j];
+    }
+    for (uint j = 0; j < 8; j++) out[hh * 256 + lane * 8 + j] = x[j] / l;
+}
 
 // ple_gate over T tokens: key/qry/gated [T][hc][n], val [T][n]
 kernel void t_ple_gate(device const float *key [[buffer(0)]], device const float *qry [[buffer(1)]],
