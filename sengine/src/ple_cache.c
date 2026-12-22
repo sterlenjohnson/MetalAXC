@@ -1,3 +1,5 @@
+#include <dispatch/dispatch.h>
+#include <stdatomic.h>
 #include "ple_cache.h"
 
 #include "dequant.h"
@@ -205,9 +207,12 @@ static void *ple_io(void *arg) {
         }
         pthread_mutex_unlock(&pc->mu);
 
-        bool ok = true;
+        // One token's rows are scattered single pages: read one after another
+        // they cost ~0.1 ms each, so the runs go to the SSD side by side.
+        __block atomic_bool failed = false;
         uint64_t bytes = 0;
-        for (uint32_t r = 0; r < pc->n_runs && ok; r++) {
+        for (uint32_t r = 0; r < pc->n_runs; r++) bytes += (uint64_t)pc->runs[r].count * PLE_PAGE;
+        dispatch_apply(pc->n_runs, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t r) {
             struct iovec iov[PLE_MAX_READS];
             const ple_run *run = &pc->runs[r];
             for (uint32_t k = 0; k < run->count; k++) {
@@ -216,13 +221,15 @@ static void *ple_io(void *arg) {
             }
             // A ubatch-sized gather can produce runs longer than IOV_MAX.
             const uint64_t off = pc->reads[run->first].page * PLE_PAGE;
-            for (uint32_t done = 0; done < run->count && ok; done += IOV_MAX) {
+            for (uint32_t done = 0; done < run->count; done += IOV_MAX) {
                 const uint32_t n = run->count - done > IOV_MAX ? IOV_MAX : run->count - done;
-                ok = ple_preadv_full(pc->fd, iov + done, (int)n,
-                                     off + (uint64_t)done * PLE_PAGE);
+                if (!ple_preadv_full(pc->fd, iov + done, (int)n, off + (uint64_t)done * PLE_PAGE)) {
+                    atomic_store(&failed, true);
+                    return;
+                }
             }
-            bytes += (uint64_t)run->count * PLE_PAGE;
-        }
+        });
+        const bool ok = !atomic_load(&failed);
 
         pthread_mutex_lock(&pc->mu);
         pc->c_calls += pc->n_runs;

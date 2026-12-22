@@ -9,6 +9,7 @@
 
 #include <fcntl.h>
 #include <mach/mach_time.h>
+#include <immintrin.h>
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
 
@@ -843,6 +844,12 @@ typedef struct {
     // layer's top-k (n_layer x k, Shared so the host reads them after the
     // token); xtab is the per-(layer, expert) GPU address of each record's home.
     bool onecb;
+    bool ple_defer;           // ml_ple encodes only; the host rows are filled in before the commit
+    bool pre_next;            // another plain decode token follows: build its command buffers early
+    struct ml_prebuilt *pre;  // those buffers (SG_PREBUILD)
+    bool free_run;            // the sampled token is the next input: its PLE rows are read at once
+    bool best_ok;             // best holds the argmax of the logits just computed
+    uint32_t best;
     id<MTLBuffer> route_i, route_p, xtab;
     id<MTLBuffer> route_i2, route_p2;   // SG_SPEC: the second token's routes
     // SG_PRED_STAT=1: layer l+1's router on layer l's FFN input, scored
@@ -1888,10 +1895,8 @@ static void ml_hc_mix(id<MTLComputeCommandEncoder> enc, ml_ctx *C,
 
 // PLE at the PLE layer: rows gathered on the host (the 10.77 GiB table cannot
 // be one buffer) exactly as sg_ple_layer does; the rest runs on the GPU.
-static bool ml_ple(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, ml_act *A,
-                   uint32_t token, int64_t *prev_tok) {
+static bool ml_ple_host(ml_ctx *C, ml_layer *L, ml_act *A, uint32_t token, int64_t *prev_tok) {
     const sg_hparams *h = C->h;
-    const uint32_t n = h->n_embd, hc = h->n_hc, hcd = h->n_embd_out;
     const uint32_t hd = h->ple_head_dim;
 
     // Prefetch uses the pre-shift history; the shift below belongs to the layer.
@@ -1942,7 +1947,16 @@ static bool ml_ple(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, ml_
     }
     memcpy([A->ple_emb contents], rows_host, (size_t)h->ple_n_heads * hd * sizeof(float));
     free(rows_host);
+    return true;
+}
 
+// The host gather, then the GPU part. With C->ple_defer the caller runs
+// ml_ple_host itself before it commits the command buffer.
+static bool ml_ple(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, ml_act *A,
+                   uint32_t token, int64_t *prev_tok) {
+    const sg_hparams *h = C->h;
+    const uint32_t n = h->n_embd, hc = h->n_hc, hcd = h->n_embd_out;
+    if (!C->ple_defer && !ml_ple_host(C, L, A, token, prev_tok)) return false;
     ml_mv_fast(C, enc, &L->ple_k, A->ple_emb, 0, A->ple_key, 0);
     ml_mv_fast(C, enc, &L->ple_v, A->ple_emb, 0, A->ple_val, 0);
     ml_grms(enc, C->grms, A->ple_key, L->ple_norm_k, A->ple_key, n, hc, h->eps, C->grms_tg);
@@ -3226,22 +3240,22 @@ static bool ml_cache_plan_build(ml_store *S, uint32_t il, const uint32_t *expert
                 return false;
             }
         }
+        // the first free slot and the least recently used resident, in one
+        // pass; the age test comes first because it rejects almost every slot
         int32_t free_slot = -1;
-        for (uint32_t i = 0; i < span; i++) {
-            if (S->slots[c][i].valid) continue;
-            bool used = false;
-            for (uint32_t k = 0; k < n_taken; k++) if (taken[k] == i) used = true;
-            if (!used) { free_slot = (int32_t)i; break; }
-        }
         int32_t victim = -1;
         uint64_t best = UINT64_MAX;
         uint32_t best_f = UINT32_MAX;
         for (uint32_t i = 0; i < span; i++) {
             const ml_slot *sl = &S->slots[c][i];
-            if (!sl->valid || sl->pinned) continue;
+            if (sl->valid ? sl->pinned || (!cold && sl->use_gen >= best) : free_slot >= 0) continue;
             bool used = false;
             for (uint32_t k = 0; k < n_taken; k++) if (taken[k] == i) used = true;
             if (used) continue;
+            if (!sl->valid) {
+                free_slot = (int32_t)i;
+                continue;
+            }
             const uint32_t f = cold ? ml_freq_of(S, sl->own) : 0;
             if (f < best_f || (f == best_f && sl->use_gen < best)) {
                 best_f = f;
@@ -5559,9 +5573,20 @@ static uint64_t ml_xaddr(const ml_store *S, uint32_t il, uint32_t e) {
 }
 
 static void ml_xtab_sync(ml_ctx *C, const ml_store *S) {
+    // ml_xaddr for every expert, with the buffer addresses asked for once: the
+    // driver takes ~0.1 us for each, 1.3 ms a token over 10496 experts
     uint64_t *tab = (uint64_t *)[C->xtab contents];
+    const uint64_t arena = S->arena.gpuAddress;
+    uint64_t chunk[ML_MAX_CHUNKS] = { 0 };
+    for (uint32_t c = 0; c < S->n_host_chunks; c++) chunk[c] = S->host_chunks[c].gpuAddress;
     for (uint32_t il = 0; il < C->h->n_layer_all; il++) {
-        for (uint32_t e = 0; e < C->h->n_expert; e++) tab[(size_t)il * 256 + e] = ml_xaddr(S, il, e);
+        const uint32_t c = S->cls_of_layer[il];
+        const uint64_t base = arena + S->cls[c].base, rec = S->cls[c].slot_bytes;
+        for (uint32_t e = 0; e < C->h->n_expert; e++) {
+            const ml_loc *l = &S->loc[(size_t)il * 256 + e];
+            tab[(size_t)il * 256 + e] = l->tier == 1 ? base + (uint64_t)l->slot * rec
+                                                     : chunk[l->host_off / ML_HOST_CHUNK] + l->host_off % ML_HOST_CHUNK;
+        }
     }
 }
 
@@ -6441,6 +6466,101 @@ typedef struct {
     id<MTLBuffer> idx_last, logits;
 } ml_tok2;
 
+// Index of the first largest value.
+static uint32_t ml_argmax(const float *x, uint32_t n) {
+    float m = x[0];
+    uint32_t best = 0;
+    for (uint32_t b = 0; b < n; b += 1024) {
+        const uint32_t e = b + 1024 < n ? b + 1024 : n;
+        uint32_t i = b;
+        __m128 a[4] = { _mm_set1_ps(x[b]), _mm_set1_ps(x[b]), _mm_set1_ps(x[b]), _mm_set1_ps(x[b]) };
+        for (; i + 16 <= e; i += 16)
+            for (int q = 0; q < 4; q++) a[q] = _mm_max_ps(a[q], _mm_loadu_ps(x + i + 4 * q));
+        float w[4], v = x[b];
+        _mm_storeu_ps(w, _mm_max_ps(_mm_max_ps(a[0], a[1]), _mm_max_ps(a[2], a[3])));
+        for (int q = 0; q < 4; q++) v = w[q] > v ? w[q] : v;
+        for (; i < e; i++) v = x[i] > v ? x[i] : v;
+        if (v > m) {
+            m = v;
+            for (best = b; x[best] != v; best++) {}
+        }
+    }
+    return best;
+}
+
+// A plain decode token's command buffers (one per run of layers of one expert
+// size class), encoded but not committed. Nothing in them depends on the token
+// itself: its embedding (res) and PLE rows are written to shared buffers just
+// before the commit, and the expert addresses are read from xtab when the GPU
+// gets there. So the next token is built while the current one runs.
+#define ML_PRE_CBS 8
+typedef struct ml_prebuilt {
+    bool valid;
+    uint32_t pos, n;
+    id<MTLCommandBuffer> cb[ML_PRE_CBS];
+} ml_prebuilt;
+
+// ahead = 1: for the token after the one now running (its promotion plan, the
+// temp half and the copies to wait for are those of one step later).
+static bool ml_onecb_build(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST, ml_act *A,
+                           uint32_t pos, id<MTLBuffer> idx_last, ml_out_head *H, uint32_t ahead,
+                           ml_prebuilt *P) {
+    const sg_hparams *h = C->h;
+    const uint32_t k = h->n_expert_used;
+    id<MTLBuffer> ti = A->topk_i, tp = A->topk_p;
+    const uint64_t seq = C->dma_seq + ahead;   // plans committed when this token starts
+    P->valid = false;
+    P->n = 0;
+    P->pos = pos;
+    C->tok += ahead;
+    C->ple_defer = true;
+    A->topk_i = C->route_i;
+    A->topk_p = C->route_p;
+    C->pair_routes = false;
+    bool ok = true;
+    id<MTLComputeCommandEncoder> enc = nil;
+    for (uint32_t il = 0; il < h->n_layer && ok; il++) {
+        if (il == 0 || S->cls_of_layer[il] != S->cls_of_layer[il - 1]) {
+            if (P->n == ML_PRE_CBS) { ok = false; break; }
+            [enc endEncoding];
+            id<MTLCommandBuffer> cb = [C->queue commandBuffer];
+            if (il == 0 && seq >= 2) [cb encodeWaitForEvent:C->dma_ev value:2 * (seq - 2) + 2];
+            enc = [cb computeCommandEncoder];
+            [enc useResource:S->arena usage:MTLResourceUsageRead];
+            const uint32_t mask = C->cls_chunks[S->cls_of_layer[il]];
+            for (uint32_t c = 0; c < S->n_host_chunks; c++)
+                if (mask & (1u << c)) [enc useResource:S->host_chunks[c] usage:MTLResourceUsageRead];
+            [enc useResource:C->promo_temp usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+            P->cb[P->n++] = cb;
+            if (il == 0 && seq >= 2) ml_promo_fill_encode(C, S, enc, seq - 2);
+        }
+        ml_layer *L = &LS[il];
+        ml_state_use(A, &ST[il], !h->is_recr[il]);
+        if (!h->is_recr[il] && ST[il].kv_dev != nil) {
+            A->kv = ST[il].kv_dev;
+            A->vv = ST[il].vv_dev;
+            A->kv_fmt = ST[il].kv_dev_fmt;
+            A->pool_dev = C->dsel_on ? ST[il].pool_dev : nil;
+        }
+        A->topk_off = (NSUInteger)il * k * sizeof(uint32_t);
+        if (L->is_recr) ok = ml_mix_ssm_encode(enc, C, L, A, 0, NULL, true);
+        else ml_attn_encode_gpu(enc, C, L, A, pos, idx_last);
+        if (ok) ml_ffn_encode_x(C, enc, L, A, 0);
+    }
+    if (ok && H != NULL) {
+        ml_hc_final(enc, C, H, A);
+        ml_mv_fast(C, enc, &H->lm_head, A->mixed, 0, H->logits, 0);
+    }
+    [enc endEncoding];
+    A->topk_i = ti;
+    A->topk_p = tp;
+    A->topk_off = 0;
+    C->ple_defer = false;
+    C->tok -= ahead;
+    P->valid = ok;
+    return ok;
+}
+
 // One decode position (or two, with t2), all layers, one command buffer, one wait.
 static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST, ml_act *A,
                            uint32_t token, uint32_t pos, int64_t *prev_tok, id<MTLBuffer> idx_last,
@@ -6450,6 +6570,15 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
     id<MTLBuffer> ti = A->topk_i, tp = A->topk_p;
     ml_io_flush(C);
     const double t0 = now_s();
+    // SG_PREBUILD=0: build every token's buffers after the previous token
+    static int prebuild = -1;
+    if (prebuild < 0) {
+        prebuild = (getenv("SG_PREBUILD") == NULL || atoi(getenv("SG_PREBUILD")) != 0) &&
+                   getenv("SG_ONECB_SPLIT") == NULL && getenv("SG_ONECB_CHUNKS") == NULL &&
+                   getenv("SG_PROMO_TIME") == NULL && getenv("SG_CAPTURE_VERIFY") == NULL;
+    }
+    const bool plain = prebuild && tk2 == NULL && C->promo_async && C->capture && !C->cpu_par &&
+                       C->pred_stat == 0 && !C->fills_last;
     // diagnostics: SG_ONECB_SPLIT=n commits (without waiting) every n layers;
     // SG_ONECB_CHUNKS=c makes only the first c host chunks resident
     static int split = -1, max_chunks = -1;
@@ -6481,6 +6610,31 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
         cbs[n_cbs++] = cb; \
     } while (0)
     uint32_t mask = C->cls_chunks[S->cls_of_layer[0]];
+    bool ok = true;
+    double t1;
+    id<MTLCommandBuffer> pcb = nil;
+    dispatch_group_t cpu_grp = NULL;
+    __block bool cpu_ok = true;
+    const uint64_t ev0 = C->ev_base;
+    if (plain) {
+        if (C->pre == NULL) C->pre = calloc(1, sizeof(ml_prebuilt));
+        ml_prebuilt *P = C->pre;
+        if (P == NULL) return false;
+        if (!P->valid || P->pos != pos) ok = ml_onecb_build(C, S, LS, ST, A, pos, idx_last, H, 0, P);
+        if (ok && h->has_ple) ok = ml_ple_host(C, &LS[h->ple_layer], A, token, prev_tok);
+        if (!ok) return false;
+        for (uint32_t i = 0; i < P->n; i++) {
+            cbs[n_cbs] = P->cb[i];
+            t_commit[n_cbs++] = mt_s();
+            [P->cb[i] commit];
+            P->cb[i] = nil;
+        }
+        P->valid = false;
+        cb = cbs[n_cbs - 1];
+        t1 = now_s();
+        if (C->pre_next && pos + 1 < g_ctx && ml_onecb_ok(C, LS, pos + 1) &&
+            !ml_onecb_build(C, S, LS, ST, A, pos + 1, idx_last, H, 1, P)) return false;
+    } else {
     // the CPU worker: per layer, wait for the router, compute its share of
     // the cold experts, release the GPU. Runs while this thread encodes.
     if (C->cpu_par && C->cpu_admit) {
@@ -6505,9 +6659,6 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
             }
         }
     }
-    dispatch_group_t cpu_grp = NULL;
-    __block bool cpu_ok = true;
-    const uint64_t ev0 = C->ev_base;
     if (C->cpu_par) {
         cpu_grp = dispatch_group_create();
         const float *xh = (const float *)[A->mixed contents];
@@ -6530,7 +6681,6 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
     }
     static int promo_t = -1;
     if (promo_t < 0) promo_t = getenv("SG_PROMO_TIME") != NULL;
-    id<MTLCommandBuffer> pcb = nil;
     if (promo_t && C->promo_pending) {
         // timing: the swaps in a buffer of their own
         pcb = [C->queue commandBuffer];
@@ -6553,7 +6703,6 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
     A->topk_i = C->route_i;
     A->topk_p = C->route_p;
     C->pair_routes = tk2 != NULL;
-    bool ok = true;
     for (uint32_t il = 0; il < h->n_layer && ok; il++) {
         ml_layer *L = &LS[il];
         ml_state_use(A, &ST[il], !h->is_recr[il]);
@@ -6663,9 +6812,10 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
     A->topk_p = tp;
     A->topk_off = 0;
     [enc endEncoding];
-    const double t1 = now_s();
+    t1 = now_s();
     t_commit[n_cbs - 1] = mt_s();
     [cb commit];
+    }
     [cb waitUntilCompleted];
     const double t_done = mt_s();
     if (pcb != nil && pcb.GPUEndTime > pcb.GPUStartTime) C->promo_time += pcb.GPUEndTime - pcb.GPUStartTime;
@@ -6703,6 +6853,12 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
     }
     C->prof_enc += t1 - t0;
     C->prof_wait += t_w2 - t1;
+    if (plain && H != NULL) {
+        C->best = ml_argmax((const float *)[H->logits contents], h->n_vocab);
+        C->best_ok = true;
+        if (C->free_run && C->pre_next && h->has_ple && LS[h->ple_layer].ple_cache != NULL)
+            (void)sg_ple_prefetch(LS[h->ple_layer].ple_cache, h, C->best, prev_tok);   // a failure shows at the wait
+    }
     // host bookkeeping: indexer pooling, then cache accounting from the routes
     const float *last = (const float *)[idx_last contents];
     for (uint32_t il = 0; il < h->n_layer; il++) {
@@ -7930,27 +8086,28 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
                spec_passes ? (double)(emitted - 1) / spec_passes : 0.0);
     }
     for (uint32_t i = 0; i < (spec ? 0 : n_gen) && failures == 0; i++) {
-        id<MTLCommandBuffer> cb = [C->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        id<MTLCommandBuffer> cb = nil;   // none when the token already computed its head
+        const double th0 = now_s();
         if (!head_ready) {
+            cb = [C->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             ml_hc_final(enc, C, &H, &A);
             ml_mv_fast(C, enc, &H.lm_head, A.mixed, 0, H.logits, 0);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
         }
         head_ready = false;
-        [enc endEncoding];
-        const double th0 = now_s();
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (getenv("SG_ONECB_TRACE") != NULL && i < 8) {
+        if (cb != nil && getenv("SG_ONECB_TRACE") != NULL && i < 8) {
             fprintf(stderr, "head trace: wall %.2f ms gpu %.2f ms\n", (now_s() - th0) * 1e3,
                     (cb.GPUEndTime - cb.GPUStartTime) * 1e3);
         }
-        if (cb.status == MTLCommandBufferStatusError) {
+        if (cb != nil && cb.status == MTLCommandBufferStatusError) {
             printf("\ngen: head command buffer failed at token %u\n", i);
             failures++;
             break;
         }
-        if (cb.GPUEndTime > cb.GPUStartTime) {
+        if (cb != nil && cb.GPUEndTime > cb.GPUStartTime) {
             C->prof_gpu_head += cb.GPUEndTime - cb.GPUStartTime;
         }
         if (pend_live) {
@@ -7972,10 +8129,8 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
                 fflush(dump);
             }
         }
-        uint32_t best = 0;
-        for (uint32_t v = 1; v < h->n_vocab; v++) {
-            if (logits[v] > logits[best]) best = v;
-        }
+        const uint32_t best = C->best_ok ? C->best : ml_argmax(logits, h->n_vocab);
+        C->best_ok = false;
         const uint32_t expect = oracle[i];
         ml_tok_out(best);
         if (MT.on && i > 0) {
@@ -8024,6 +8179,8 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
                 ok = ml_kv_unmirror(C, ST, pos);
             }
             if (ok && one) {
+                C->pre_next = i + 2 < n_gen && !MT.on;
+                C->free_run = free_run != 0;
                 ok = ml_token_onecb(C, S, LS, ST, &A, next, pos, prev_tok, idx_last,
                                     head_merge ? &H : NULL, NULL);
                 head_ready = ok && head_merge;
@@ -8370,6 +8527,12 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
         ml_store S;
         memset(&S, 0, sizeof(S));
         S.arena = arena_b;
+        // Tracked, a token's command buffer (which reads the chunks) is held until
+        // the last token's writebacks into them are done, 2-10 ms. The async
+        // promotions order those themselves (dma_ev, address overrides); the
+        // synchronous path (SG_PROMO_ASYNC=0) and SG_HOST_TRACK=1 keep tracking.
+        const bool host_track = (getenv("SG_HOST_TRACK") != NULL && atoi(getenv("SG_HOST_TRACK")) != 0) ||
+                                (getenv("SG_PROMO_ASYNC") != NULL && atoi(getenv("SG_PROMO_ASYNC")) == 0);
         for (uint32_t c = 0; c < ML_MAX_CHUNKS; c++) {
             if ((uint64_t)(c + 1) * ML_HOST_CHUNK > HOST_BUDGET) break;
             void *p = NULL;
@@ -8384,7 +8547,9 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
                 break;
             }
             id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:p length:ML_HOST_CHUNK
-                                                   options:MTLResourceStorageModeShared
+                                                   options:MTLResourceStorageModeShared |
+                                                           (host_track ? MTLResourceHazardTrackingModeTracked
+                                                                       : MTLResourceHazardTrackingModeUntracked)
                                                deallocator:nil];
             if (b == nil) {
                 fprintf(stderr, "host chunk %u: no-copy Metal buffer failed\n", c);
@@ -8586,8 +8751,11 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
         }
         const double t_load = now_s() - t0;
 
+        // The checks below read the whole model a second and third time (~35 s):
+        // a generation run skips them unless SG_SELFTEST=1.
+        const bool selftest = !gen || (getenv("SG_SELFTEST") != NULL && atoi(getenv("SG_SELFTEST")) != 0);
         // ---- verify: every host record against its source, a vram sample ----
-        for (uint32_t il = 0; il < h->n_layer_all; il++) {
+        for (uint32_t il = 0; selftest && il < h->n_layer_all; il++) {
             uint64_t proj_off = 0;
             for (int t = 0; t < 3; t++) {
                 const sg_gguf_tensor_info *ti = sg_model_findf(m, "blk.%u.%s", il, EXP[t]);
@@ -8626,7 +8794,7 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
         }
         uint32_t n_sample = 0, n_sample_bad = 0;
         uint32_t seed = 0x5eed;
-        for (uint32_t s = 0; s < 64; s++) {
+        for (uint32_t s = 0; selftest && s < 64; s++) {
             seed = seed * 1664525u + 1013904223u;
             const uint32_t il = seed % h->n_layer_all;
             const uint32_t e = (seed >> 8) % n_exp;
@@ -8655,8 +8823,9 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
             }
             n_sample++;
         }
-        printf("load %.1f s, host verify + %u vram samples: %u bad\n",
-               t_load, n_sample, n_bad + n_sample_bad);
+        if (selftest) printf("load %.1f s, host verify + %u vram samples: %u bad\n",
+                             t_load, n_sample, n_bad + n_sample_bad);
+        else printf("load %.1f s (SG_SELFTEST=1 checks every record)\n", t_load);
 
         // ---- cache exercise: forced evictions across every class ----
         for (int c = 0; c < 3; c++) {
@@ -8700,7 +8869,7 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
         ml_cache_pin(&S, 0, 0);
         uint32_t cseed = 0xC0FFEE;
         bool seq_ok = true;
-        for (uint32_t i = 0; i < 4096 && seq_ok; i++) {
+        for (uint32_t i = 0; selftest && i < 4096 && seq_ok; i++) {
             cseed = cseed * 1664525u + 1013904223u;
             uint32_t il, e;
             if ((cseed & 3) == 0) {          // exercises the class-2 path
@@ -8729,7 +8898,7 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
                    S.miss_cls[c] ? (double)S.h2d_cls[c] / S.miss_cls[c] / 1048576.0 : 0.0,
                    (double)slot_bytes[c] / 1048576.0, (double)S.d2h_cls[c] / 1073741824.0);
         }
-        const uint32_t bad_cache = ml_store_check(&S, q, m, back, arena_b);
+        const uint32_t bad_cache = selftest ? ml_store_check(&S, q, m, back, arena_b) : 0;
         if (!seq_ok || !pin_ok || bad_cache != 0) n_bad++;
         vm_stat_lines("vm_stat after load");
         printf("currentAllocatedSize: %.2f GiB\n",
