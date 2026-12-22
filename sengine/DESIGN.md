@@ -313,12 +313,15 @@ sequential. The record's MoE cache review is the prior art.
   filter uses it only for matrices with at least 512 input columns and 512
   output rows; `SG_MM_HP_MIN_IN=0` and `SG_MM_HP_MIN_OUT=0` disable the
   respective filter for experiments.
-- The onecb decode KV mirror is q4 by default (`SG_KV_Q4=0` keeps f32): 32
-  values per block as a half scale and 16 nibble bytes. The host KV remains
-  f32 for the tile and host paths. `SG_KV_GIB` overrides the computed KV/SSM
-  VRAM reserve.
+- KV rows live in VRAM only. `SG_KV_TYPE=f32|q4|q8` picks the row format:
+  q8 by default (36 bytes per 32 values, mean logit cos 0.9997 against f32),
+  q4 past 64k positions (0.9967). `SG_KV_HOST=1` keeps the older f32 copy in
+  host memory, which the grouped path needs. `SG_KV_GIB` overrides the
+  computed KV/SSM VRAM reserve.
 - `SG_CTX` sets the context (default: prompt + output rounded up to 512, at
-  most 32768). Every reserved position takes VRAM from the expert arena.
+  most 262144). Every reserved position takes VRAM from the expert arena.
+- `SG_SESSION=file` saves the conversation state and resumes from the longest
+  checkpoint that is a prefix of the new prompt.
 - The arena is capped at 4 GiB when any path binds it by offset (no tile
   prefill, no onecb decode, or a run long enough for the indexer to select
   keys), and at 4.5 GiB otherwise, the largest private buffer the driver
@@ -326,6 +329,26 @@ sequential. The record's MoE cache review is the prior art.
   layer 26.
 - Tile attention uses `t_attn_flash` (`SG_FLASH_ATTN=0` for the old core);
   `make bench-attn` compares the two without a model.
+
+### genx: the general graph backend (`sengine run`)
+
+`src/genx.{m,metal}` runs other GGUF models with shared kernels; an
+architecture only fills a layer table. Families: qwen3, qwen35, qwen35moe,
+gemma4 (dense), olmoe, lfm2/lfm2moe, nemotron_h_moe.
+
+- Rows are repacked at load (`gx_format.c`) into aligned arrays: main bits,
+  extra bits, small scales, fp16 scales. Prompt tiles run fp16 matrix kernels
+  with one spare half4 per threadgroup row, which avoids bank conflicts.
+- Experts are placed last, into what the VRAM limit leaves (`GX_VRAM_GIB`,
+  default 7.4). `--hot FILE` records expert uses and places the most used
+  ones in VRAM next time. The split never changes logits (byte-identical).
+  Decode reads host experts in place; a prompt tile first copies the ones it
+  needs into a VRAM stage. Keep the host part under 5.75 GiB (section 3).
+- Encoders are serial. Concurrent encoders give wrong output on this GPU even
+  with a barrier after every dispatch.
+- Correctness is measured against llama.cpp fed one token at a time. Its
+  batched Vulkan prompt path deviates from its own one-token path.
+- `GX_PROF=1` prints GPU time per operation, `GX_DEBUG=1` buffer digests.
 
 ## 9. iGPU
 
