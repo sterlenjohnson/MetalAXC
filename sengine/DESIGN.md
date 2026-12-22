@@ -368,6 +368,20 @@ gemma4 (dense), olmoe, lfm2/lfm2moe, nemotron_h_moe.
 - A sliding-window layer keeps a ring of its window plus one tile of K/V rows,
   not the whole context.
 - Rows of tile activations are 32 floats apart from a power of two (`GX_PAD`).
+- Rotated weights (`prism.hadamard`, Ternary Bonsai 2 and 2.5): a product's
+  input goes through signs and a blockwise Walsh-Hadamard transform
+  (`gx_hadamard`, blocks of 128 to 4096), the embedding row through the
+  inverse. q/k/v and gate/up share one transform. It takes about 1 % of a step.
+- Steps of 2 to 12 tokens use `gx_mv2`/`gx_mv4`, which unpack a weight once for
+  2 or 4 tokens (`GX_MVC` = longest such step). 13 to 16 tokens use `gx_mm_t`.
+  The older 64-row tile has too few threads to fill the GPU at these sizes.
+  Loops over register arrays there must be fully unrolled: an array indexed at
+  run time made the 4-token kernel several times slower.
+- Two tokens in one step cost 1.7x one token (Ornith 9B), so drafting with an
+  MTP head would about break even. Draft blocks (`nextn_predict_layers`) are
+  skipped at load.
+- Storing same-input matrices back to back and running them as one product
+  gained nothing (Qwen3-4B, Ornith; identical output), so it is not done.
 - Encoders are serial. Concurrent encoders give wrong output on this GPU even
   with a barrier after every dispatch.
 - Correctness is measured against llama.cpp fed one token at a time. Its
