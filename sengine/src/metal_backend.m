@@ -1973,7 +1973,7 @@ typedef struct ml_store {
     // only if its count beats the coldest resident's; otherwise it runs cold
     // from the stage buffer. Victims are the lowest count, LRU on ties.
     bool cold_on;
-    uint16_t *freq;               // n_layer * 256
+    uint16_t *freq;               // n_layer * 256 (all blocks, MTP included)
     uint32_t n_layer;
     uint64_t visits, decay_every;
     uint64_t cold_runs, bytes_cold;
@@ -7963,8 +7963,8 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
                                  options:MTLResourceStorageModeShared];
         S.fence = [dev newFence];
         ml_hold(S.fence);
-        S.n_layer = h->n_layer;
-        S.freq = calloc((size_t)h->n_layer * 256, sizeof(uint16_t));
+        S.n_layer = h->n_layer_all;   // the store also holds the MTP block's experts
+        S.freq = calloc((size_t)S.n_layer * 256, sizeof(uint16_t));
         S.decay_every = (uint64_t)h->n_layer * h->n_expert_used * 32;   // ~32 tokens
         S.cold_on = getenv("SG_COLD") != NULL && atoi(getenv("SG_COLD")) != 0;
         printf("cache: decode misses %s\n", S.cold_on

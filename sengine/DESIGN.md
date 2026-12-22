@@ -316,7 +316,16 @@ sequential. The record's MoE cache review is the prior art.
 - The onecb decode KV mirror is q4 by default (`SG_KV_Q4=0` keeps f32): 32
   values per block as a half scale and 16 nibble bytes. The host KV remains
   f32 for the tile and host paths. `SG_KV_GIB` overrides the computed KV/SSM
-  VRAM reserve; the harness context is 32768 positions.
+  VRAM reserve.
+- `SG_CTX` sets the context (default: prompt + output rounded up to 512, at
+  most 32768). Every reserved position takes VRAM from the expert arena.
+- The arena is capped at 4 GiB when any path binds it by offset (no tile
+  prefill, no onecb decode, or a run long enough for the indexer to select
+  keys), and at 4.5 GiB otherwise, the largest private buffer the driver
+  allocates. Uncapped at 4.13 GiB, decode after a 2100-token prompt failed at
+  layer 26.
+- Tile attention uses `t_attn_flash` (`SG_FLASH_ATTN=0` for the old core);
+  `make bench-attn` compares the two without a model.
 
 ## 9. iGPU
 
@@ -339,6 +348,13 @@ SMC temperatures, fan RPM and power at 1 Hz (IOKit AppleSMC, user space) and
 controls only what the engine owns: CPU worker count, ubatch size, and a
 token-rate brake. Target: keep the package under the clamp, accept a smooth
 20 % slowdown over a 3x cliff.
+
+PowerGovernor (`~/Projects/ChargeGuard`) runs on this machine and turns on low
+power mode when the hottest sensor passes its threshold (70 C as configured),
+releasing it 8 C lower. A 2100-token prefill crosses that within seconds. Run
+timings through `tools/govbench.py -- <command>`: it waits for the release and
+reports whether low power mode was on while the GPU was busy. It does not
+change the governor's settings.
 
 ## 10a. One-command-buffer decode (SG_ONECB=1), measured 2026-12-18
 
