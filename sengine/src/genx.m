@@ -620,6 +620,14 @@ static void tp_report(const char *what) {
     TP.nl = 0;
 }
 
+// Rows read many at a time by the matrix kernels are 32 floats longer than
+// their contents: a power-of-two stride makes them compete for cache sets.
+static uint32_t pad(void) {
+    static int v = -1;
+    if (v < 0) v = getenv("GX_PAD") ? atoi(getenv("GX_PAD")) & 0x1e0 : 32;
+    return (uint32_t)v;
+}
+static uint32_t nst(void) { return M.n_embd + pad(); }   // row stride of S.nrm
 static void scratch(bool all_logits) {
     const NSUInteger T = M.tile, n = M.n_embd;
     NSUInteger wide = n * 3, ff = 0;   // widest row of a..d
@@ -634,7 +642,8 @@ static void scratch(bool all_logits) {
         moe |= L->moe;
     }
     if (ff > wide) wide = ff;
-    S.x = vram(T * n * 4); S.nrm = vram(T * n * 4);
+    wide += pad();
+    S.x = vram(T * n * 4); S.nrm = vram(T * nst() * 4);
     S.a = vram(T * wide * 4); S.b = vram(T * wide * 4);
     S.c = vram(T * (moe && n * M.n_used > wide ? n * M.n_used : wide) * 4); S.d = vram(T * wide * 4);
     S.e = vram(T * 4096); S.f = vram(T * n * 4);
@@ -671,15 +680,15 @@ static void mm(const gx_w *w, id<MTLBuffer> x, NSUInteger xo, uint32_t xs, id<MT
         tp(l, T == 1 ? (double)w->stride : 2.0 * w->n_in * w->n_out * T);
     }
 }
-static void rmsw(id<MTLBuffer> x, gx_ref w, uint32_t wrows, id<MTLBuffer> y, uint32_t n, uint32_t rows) {
-    const gx_rms_args a = { n, n, n, w.buf != nil ? wrows : 0, M.eps };
+static void rmsw(id<MTLBuffer> x, gx_ref w, uint32_t wrows, id<MTLBuffer> y, uint32_t n, uint32_t ys, uint32_t rows) {
+    const gx_rms_args a = { n, n, ys, w.buf != nil ? wrows : 0, M.eps };
     [E setComputePipelineState:P(P_RMS, 0)];
     [E setBuffer:x offset:0 atIndex:0]; [E setBuffer:w.buf ? w.buf : x offset:w.off atIndex:1];
     [E setBuffer:y offset:0 atIndex:2]; [E setBytes:&a length:sizeof(a) atIndex:3];
     [E dispatchThreadgroups:sz(rows, 1, 1) threadsPerThreadgroup:sz(32, 1, 1)];
     tp("rms", 0);
 }
-static void rms(id<MTLBuffer> x, gx_ref w, id<MTLBuffer> y, uint32_t n, uint32_t rows) { rmsw(x, w, 1, y, n, rows); }
+static void rms(id<MTLBuffer> x, gx_ref w, id<MTLBuffer> y, uint32_t n, uint32_t rows) { rmsw(x, w, 1, y, n, n, rows); }
 static void ew(int op, id<MTLBuffer> a, NSUInteger ao, uint32_t as, id<MTLBuffer> b, NSUInteger bo, uint32_t bs,
                id<MTLBuffer> y, uint32_t ys, uint32_t n, uint32_t T, float s) {
     const gx_ew_args p = { n, as, bs, ys, (uint32_t)op, s };
@@ -720,7 +729,7 @@ static void probe(const char *what, id<MTLBuffer> b, NSUInteger n) {
 
 static void addrms(gx_ref w, float scale, uint32_t T) {   // S.x += S.f; S.nrm = norm(S.x)
     const uint32_t n = M.n_embd;
-    const gx_rms_args a = { n, n, n, 1, M.eps };
+    const gx_rms_args a = { n, n, nst(), 1, M.eps };
     [E setComputePipelineState:P(P_ADDRMS, 0)];
     [E setBuffer:S.x offset:0 atIndex:0]; [E setBuffer:w.buf offset:w.off atIndex:1]; [E setBuffer:S.nrm offset:0 atIndex:2];
     [E setBytes:&a length:sizeof(a) atIndex:3]; [E setBuffer:S.f offset:0 atIndex:4]; [E setBytes:&scale length:4 atIndex:5];
@@ -732,9 +741,9 @@ static void addrms(gx_ref w, float scale, uint32_t T) {   // S.x += S.f; S.nrm =
 static void mix_attn(const gx_layer *L, uint32_t pos0, uint32_t T) {
     const uint32_t n = M.n_embd, hd = L->hd, qd = L->nh * hd, kd = L->nkv * hd, qs = L->q.n_out;
     const gx_ref none = { nil, 0 };
-    mm(&L->q, S.nrm, 0, n, S.a, 0, qs, T);
-    mm(&L->k, S.nrm, 0, n, S.b, 0, kd, T);
-    if (L->v.on) mm(&L->v, S.nrm, 0, n, S.c, 0, kd, T);
+    mm(&L->q, S.nrm, 0, nst(), S.a, 0, qs, T);
+    mm(&L->k, S.nrm, 0, nst(), S.b, 0, kd, T);
+    if (L->v.on) mm(&L->v, S.nrm, 0, nst(), S.c, 0, kd, T);
     if (M.qk_full) { rms(S.a, L->qn, S.a, qd, T); rms(S.b, L->kn, S.b, kd, T); }
     const int norm = L->has_qkn && !M.qk_full;
     const gx_ref qo = { S.d, 0 }, ko = { L->kc.buf, (NSUInteger)pos0 * kd * 2 }, vo = { L->vc.buf, (NSUInteger)pos0 * kd * 2 };
@@ -764,7 +773,7 @@ static void conv(id<MTLBuffer> x, NSUInteger xo, uint32_t xs, const gx_layer *L,
 }
 static void mix_conv(const gx_layer *L, uint32_t T) {   // in_proj -> b, c, x; out_proj(c * conv(b * x))
     const uint32_t n = M.n_embd;
-    mm(&L->in_proj, S.nrm, 0, n, S.a, 0, 3 * n, T);
+    mm(&L->in_proj, S.nrm, 0, nst(), S.a, 0, 3 * n, T);
     ew(EW_MUL, S.a, 0, 3 * n, S.a, 2 * n, 3 * n, S.b, n, n, T, 0);
     conv(S.b, 0, n, L, S.c, n, 3, T);
     ew(EW_MUL, S.a, n, 3 * n, S.c, 0, n, S.b, n, n, T, 0);
@@ -773,10 +782,10 @@ static void mix_conv(const gx_layer *L, uint32_t T) {   // in_proj -> b, c, x; o
 static void mix_gdn(const gx_layer *L, uint32_t T) {
     const uint32_t n = M.n_embd, cd = L->qkv.n_out, head = M.s_head, nv = M.s_nv, nk = M.s_nk, kd = nk * head, vd = nv * head;
     const NSUInteger beta = 0, decay = (NSUInteger)M.tile * nv * 4;
-    mm(&L->qkv, S.nrm, 0, n, S.a, 0, cd, T);
-    mm(&L->z, S.nrm, 0, n, S.b, 0, vd, T);
-    mm(&L->beta, S.nrm, 0, n, S.d, 0, 2 * nv, T);
-    mm(&L->alpha, S.nrm, 0, n, S.d, nv, 2 * nv, T);
+    mm(&L->qkv, S.nrm, 0, nst(), S.a, 0, cd, T);
+    mm(&L->z, S.nrm, 0, nst(), S.b, 0, vd, T);
+    mm(&L->beta, S.nrm, 0, nst(), S.d, 0, 2 * nv, T);
+    mm(&L->alpha, S.nrm, 0, nst(), S.d, nv, 2 * nv, T);
     [E setComputePipelineState:P(P_GATES, 0)];
     [E setBuffer:S.d offset:0 atIndex:0]; [E setBuffer:L->dt.buf offset:L->dt.off atIndex:1];
     [E setBuffer:L->a.buf offset:L->a.off atIndex:2]; [E setBuffer:S.e offset:decay atIndex:3];
@@ -805,7 +814,7 @@ static void mix_gdn(const gx_layer *L, uint32_t T) {
 
 static void mix_mamba2(const gx_layer *L, uint32_t T) {   // in: [z | x B C | dt]
     const uint32_t n = M.n_embd, di = M.m_inner, nh = M.m_heads, ng = M.m_groups, cx = di + 2 * ng * 128, w = L->q.n_out;
-    mm(&L->q, S.nrm, 0, n, S.a, 0, w, T);
+    mm(&L->q, S.nrm, 0, nst(), S.a, 0, w, T);
     conv(S.a, di, w, L, S.b, cx, 4, T);
     ew(EW_BIAS_SILU, S.b, 0, cx, L->conv_b.buf, L->conv_b.off / 4, 0, S.b, cx, cx, T, 0);
     const gx_mamba_args a = { di / nh, nh / ng, T, cx, w, di, di, di + ng * 128 };
@@ -817,19 +826,19 @@ static void mix_mamba2(const gx_layer *L, uint32_t T) {   // in: [z | x B C | dt
     [E dispatchThreadgroups:sz(di / 8, 1, 1) threadsPerThreadgroup:sz(32, 1, 1)];
     tp("mamba2 scan", 0);
     ew(EW_SILU_MUL, S.a, 0, w, S.c, 0, di, S.c, di, di, T, 0);
-    rmsw(S.c, L->ssm_norm, ng, S.c, di / ng, T * ng);
+    rmsw(S.c, L->ssm_norm, ng, S.c, di / ng, di / ng, T * ng);
     mm(&L->o, S.c, 0, di, S.f, 0, n, T);
 }
 
 static void ffn_dense(const gx_layer *L, uint32_t T) {
-    const uint32_t n = M.n_embd, ff = L->up.n_out;
-    if (L->gate.on) mm(&L->gate, S.nrm, 0, n, S.a, 0, ff, T);
-    mm(&L->up, S.nrm, 0, n, S.b, 0, ff, T);
-    ew(M.act, L->gate.on ? S.a : S.b, 0, ff, S.b, 0, ff, S.a, ff, ff, T, 0);
-    mm(&L->down, S.a, 0, ff, S.f, 0, n, T);
+    const uint32_t n = M.n_embd, ff = L->up.n_out, fs = ff + pad();
+    if (L->gate.on) mm(&L->gate, S.nrm, 0, nst(), S.a, 0, fs, T);
+    mm(&L->up, S.nrm, 0, nst(), S.b, 0, fs, T);
+    ew(M.act, L->gate.on ? S.a : S.b, 0, fs, S.b, 0, fs, S.a, fs, ff, T, 0);
+    mm(&L->down, S.a, 0, fs, S.f, 0, n, T);
 }
 static void xmul(const gx_w *w, id<MTLBuffer> x, id<MTLBuffer> y, uint32_t T, bool gather, NSUInteger ind) {
-    const gx_mat_args a = margs(w, T, w->n_in, w->n_out, gather);
+    const gx_mat_args a = margs(w, T, gather ? nst() : w->n_in, w->n_out, gather);   // gathered rows are S.nrm's
     [E setComputePipelineState:P(T == 1 ? P_MVX : P_MMX, w->l.type)];
     [E setBuffer:w->r.buf offset:w->r.off atIndex:0]; [E setBuffer:x offset:0 atIndex:1]; [E setBuffer:y offset:0 atIndex:2];
     [E setBytes:&a length:sizeof(a) atIndex:3]; [E setBytes:&w->stride length:8 atIndex:6];
@@ -851,7 +860,7 @@ static void xmul(const gx_w *w, id<MTLBuffer> x, id<MTLBuffer> y, uint32_t T, bo
 static void ffn_moe(const gx_layer *L, uint32_t T) {
     const uint32_t n = M.n_embd, ff = L->up.n_out;
     const gx_moe_args a = { M.n_exp, M.n_used, T, M.moe_sigmoid, L->has_ebias, M.softmax_norm_w, M.exp_scale, 32, 64, ff, n };
-    mm(&L->route, S.nrm, 0, n, S.a, 0, M.n_exp, T);
+    mm(&L->route, S.nrm, 0, nst(), S.a, 0, M.n_exp, T);
     [E setComputePipelineState:P(P_ROUTE, 0)];
     [E setBuffer:S.a offset:0 atIndex:0]; [E setBuffer:L->has_ebias ? L->ebias.buf : S.a offset:L->has_ebias ? L->ebias.off : 0 atIndex:1];
     [E setBuffer:S.moe_ids offset:0 atIndex:2]; [E setBuffer:S.moe_w offset:0 atIndex:3]; [E setBytes:&a length:sizeof(a) atIndex:4];
@@ -890,14 +899,16 @@ static void ffn_moe(const gx_layer *L, uint32_t T) {
     tp("combine", 0);
     if (L->sh_up.on) {
         const uint32_t sf = L->sh_up.n_out;
-        if (L->sh_gate.on) mm(&L->sh_gate, S.nrm, 0, n, S.a, 0, sf, T);
-        mm(&L->sh_up, S.nrm, 0, n, S.b, 0, sf, T);
+        if (L->sh_gate.on) mm(&L->sh_gate, S.nrm, 0, nst(), S.a, 0, sf, T);
+        mm(&L->sh_up, S.nrm, 0, nst(), S.b, 0, sf, T);
         ew(M.act, L->sh_gate.on ? S.a : S.b, 0, sf, S.b, 0, sf, S.b, sf, sf, T, 0);
         mm(&L->sh_down, S.b, 0, sf, S.c, 0, n, T);
         if (!L->has_sh_scale) { ew(EW_ADD, S.f, 0, n, S.c, 0, n, S.f, n, n, T, 0); return; }
         [E setComputePipelineState:P(P_SHGATE, 0)];
         [E setBuffer:S.nrm offset:0 atIndex:0]; [E setBuffer:L->sh_scale.buf offset:L->sh_scale.off atIndex:1];
         [E setBuffer:S.c offset:0 atIndex:2]; [E setBuffer:S.f offset:0 atIndex:3]; [E setBytes:&n length:4 atIndex:4];
+        const uint32_t xs = nst();
+        [E setBytes:&xs length:4 atIndex:5];
         [E dispatchThreadgroups:sz(T, 1, 1) threadsPerThreadgroup:sz(32, 1, 1)];
         tp("shared gate", 0);
     }
@@ -924,7 +935,7 @@ static id<MTLCommandBuffer> gx_encode(id<MTLBuffer> ids, uint32_t idx0, uint32_t
     grid(n / 16, T);
     tp("embed", 0);
     probe("embed", S.x, (NSUInteger)T * n);
-    rms(S.x, M.L[0].attn_norm, S.nrm, n, T);
+    rmsw(S.x, M.L[0].attn_norm, 1, S.nrm, n, nst(), T);
     uint64_t hostb = 0;
     for (uint32_t il = 0; il < M.n_layer; il++) {
         const gx_layer *L = &M.L[il];
@@ -951,8 +962,8 @@ static id<MTLCommandBuffer> gx_encode(id<MTLBuffer> ids, uint32_t idx0, uint32_t
         addrms(il + 1 < M.n_layer ? M.L[il + 1].attn_norm : M.out_norm, L->out_scale, T);
     }
     // S.nrm now holds the output-normed rows
-    if (all) mm(&M.head, S.nrm, 0, n, S.logits, 0, M.n_vocab, T);
-    else if (want) mm(&M.head, S.nrm, (NSUInteger)(T - 1) * n, n, S.logits, 0, M.n_vocab, 1);
+    if (all) mm(&M.head, S.nrm, 0, nst(), S.logits, 0, M.n_vocab, T);
+    else if (want) mm(&M.head, S.nrm, (NSUInteger)(T - 1) * nst(), nst(), S.logits, 0, M.n_vocab, 1);
     if (all || want) {
         [E setComputePipelineState:P(P_ARGMAX, 0)];
         [E setBuffer:S.logits offset:all ? (NSUInteger)(T - 1) * M.n_vocab * 4 : 0 atIndex:0];

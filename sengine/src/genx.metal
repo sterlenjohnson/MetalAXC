@@ -636,10 +636,10 @@ kernel void gx_mamba2(device float4 *state [[buffer(0)]], device const float *x 
 // y += sigmoid(<w, x>) * e: a shared expert's output with its own gate
 struct gx_shgate_args { uint n; };
 kernel void gx_shgate(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]], device const float *e [[buffer(2)]],
-                      device float *y [[buffer(3)]], constant gx_shgate_args &a [[buffer(4)]],
+                      device float *y [[buffer(3)]], constant gx_shgate_args &a [[buffer(4)]], constant uint &xs [[buffer(5)]],
                       uint t [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     const ulong o = (ulong)t * a.n;
-    device const float4 *xr = (device const float4 *)(x + o), *wr = (device const float4 *)w, *er = (device const float4 *)(e + o);
+    device const float4 *xr = (device const float4 *)(x + (ulong)t * xs), *wr = (device const float4 *)w, *er = (device const float4 *)(e + o);
     device float4 *yr = (device float4 *)(y + o);
     float s = 0.0f;
     for (uint i = lane; i < a.n / 4; i += 32) s += dot(xr[i], wr[i]);
