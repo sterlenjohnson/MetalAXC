@@ -1145,14 +1145,14 @@ static void ml_mm(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> 
                   id<MTLBuffer> x, NSUInteger xoff, uint32_t x_stride,
                   id<MTLBuffer> y, NSUInteger yoff, uint32_t y_stride,
                   uint32_t T, id<MTLBuffer> tok_idx, NSUInteger toff) {
-    // SG_MM_HP=1 selects the packed-fp16 tile. Use it only where the mm test
+    // The packed-fp16 tile (mm_qp; SG_MM_HP=0 keeps f32) is used only where the mm test
     // shows a win without the worst accuracy cost: at least 512 output rows
     // and 512 input columns. The small 2048x64/2048x256 cases are slower in
     // fp16, and hc_attn_up (256x8192) has a relatively large fp16 error; both
     // stay on the f32 tile. The thresholds are overridable for experiments;
     // SG_MM_HP_MIN_OUT=0 or SG_MM_HP_MIN_IN=0 disables that filter.
     static int hp_on = -1, hp_min_out = -1, hp_min_in = -1;
-    if (hp_on < 0) hp_on = getenv("SG_MM_HP") != NULL && atoi(getenv("SG_MM_HP")) != 0;
+    if (hp_on < 0) hp_on = getenv("SG_MM_HP") == NULL || atoi(getenv("SG_MM_HP")) != 0;
     if (hp_min_out < 0) hp_min_out = getenv("SG_MM_HP_MIN_OUT") ? atoi(getenv("SG_MM_HP_MIN_OUT")) : 512;
     if (hp_min_in < 0) hp_min_in = getenv("SG_MM_HP_MIN_IN") ? atoi(getenv("SG_MM_HP_MIN_IN")) : 512;
     if (hp_on && ps == g_mmq && g_mmqh != nil &&
@@ -1197,7 +1197,7 @@ static void ml_mm(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> 
     // tile shape from the pipeline: mm_q 64x64, mm_q84 128x64, mm_q88 128x128
     const NSUInteger tr = ps == g_mmq84 || ps == g_mmq88 ? 128 : 64, tt = ps == g_mmq88 ? 128 : 64;
     [enc dispatchThreadgroups:MTLSizeMake((w->n_out + tr - 1) / tr, (T + tt - 1) / tt, 1)
-        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        threadsPerThreadgroup:MTLSizeMake(ps == g_mmqh ? 128 : 256, 1, 1)];
 }
 
 // Splits a matvec across G warps per output row when the matrix has too few
@@ -1567,7 +1567,7 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
     C->t_grms4 = ml_pipe(dev, lib, @"t_grms4", &err);
     C->mmq88 = ml_pipe(dev, lib, @"mm_q88", &err);
     C->mmqdb = ml_pipe(dev, lib, @"mm_qdb", &err);
-    C->mmqh  = ml_pipe(dev, lib, @"mm_qh", &err);
+    C->mmqh  = ml_pipe(dev, lib, @"mm_qp", &err);
     C->kvq   = ml_pipe(dev, lib, @"kvq_store", &err);
     C->kvqd  = ml_pipe(dev, lib, @"kvq_load", &err);
     g_mmq84 = C->mmq84;
@@ -7080,7 +7080,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
     static ml_tile TB;
     if (getenv("SG_PREFILL_TILE") != NULL && atoi(getenv("SG_PREFILL_TILE")) != 0 &&
         (getenv("SG_TILE_WARM") == NULL || atoi(getenv("SG_TILE_WARM")) != 0)) {
-        const uint32_t cap = getenv("SG_TILE") ? (uint32_t)atoi(getenv("SG_TILE")) : 512;
+        const uint32_t cap = getenv("SG_TILE") ? (uint32_t)atoi(getenv("SG_TILE")) : 1024;
         if (cap >= 1 && cap <= ML_TILE_MAX && (TB.cap == cap || ml_tile_init(C, &TB, cap))) {
             const double tw = now_s();
             const bool wok = ml_tile_warm(C, S, LS, ST, &A, &TB);
@@ -7407,7 +7407,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
     }
     // ---- prompt through the grouped prefill path ----
     const double t_pre = now_s();
-    const uint32_t tile_cap = getenv("SG_TILE") ? (uint32_t)atoi(getenv("SG_TILE")) : 512;
+    const uint32_t tile_cap = getenv("SG_TILE") ? (uint32_t)atoi(getenv("SG_TILE")) : 1024;
     const bool use_tile = getenv("SG_PREFILL_TILE") != NULL && atoi(getenv("SG_PREFILL_TILE")) != 0 &&
                           tile_cap >= 1 && tile_cap <= ML_TILE_MAX && (TB.cap == tile_cap || ml_tile_init(C, &TB, tile_cap));
     if (getenv("SG_PREFILL_TILE") != NULL && !use_tile) printf("tile: init failed, using the grouped path\n");

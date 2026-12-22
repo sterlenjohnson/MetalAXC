@@ -2477,6 +2477,60 @@ kernel void mm_qh(device const uchar *w       [[buffer(0)]],
     mm_tile_h<MM_TR, MM_TT, 4, 4>(w, x, y, a, tok_idx, tg.x * MM_TR, tg.y * MM_TT, a.T, tid, ws, xs);
 }
 
+// The dense tile (default for large matrices, SG_MM_HP): 64 rows x 64 tokens,
+// 128 threads with a 4 x 8 output block each, fp16 staging, fp32 sums after
+// every 32 columns. Rows are staged 9 half4 apart: with a stride of 8 the
+// threads of a row group hit the same threadgroup memory bank.
+kernel void mm_qp(device const uchar *w       [[buffer(0)]],
+                  device const float *x       [[buffer(1)]],
+                  device float       *y       [[buffer(2)]],
+                  constant mm_args   &a       [[buffer(3)]],
+                  device const uint  *tok_idx [[buffer(4)]],
+                  uint2 tg  [[threadgroup_position_in_grid]],
+                  uint  tid [[thread_index_in_threadgroup]]) {
+    threadgroup half4 ws[64][9];
+    threadgroup half4 xs[64][9];
+    const uint r0 = tg.x * 64, t0 = tg.y * 64, tr = (tid % 16) * 4, tt = (tid / 16) * 8;
+    const uint row = tid / 2, hf = tid & 1, r = r0 + row, t = t0 + row;
+    const bool rok = r < a.n_out, tok = t < a.T;
+    device const uchar *wr = w + (ulong)(rok ? r : 0) * a.row_bytes;
+    device const float *xr = x + (ulong)(tok ? (a.gather ? tok_idx[t] : t) : 0) * a.x_stride;
+    float2 acc[8][2];
+    for (uint j = 0; j < 8; j++) { acc[j][0] = 0.0f; acc[j][1] = 0.0f; }
+    for (uint k0 = 0; k0 < a.n_in; k0 += 32) {
+        const uint k = k0 + hf * 16;
+        float v[16];
+        if (rok) { deq8(a.type, wr, k, v); deq8(a.type, wr, k + 8, v + 8); }
+        else for (uint i = 0; i < 16; i++) v[i] = 0.0f;
+        for (uint i = 0; i < 4; i++)
+            ws[row][hf * 4 + i] = half4(half(v[4 * i]), half(v[4 * i + 1]), half(v[4 * i + 2]), half(v[4 * i + 3]));
+        device const float4 *xp = (device const float4 *)(xr + k);
+        for (uint i = 0; i < 4; i++) xs[row][hf * 4 + i] = tok ? half4(xp[i]) : half4(0.0h);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        half2 h[8][2];
+        for (uint j = 0; j < 8; j++) { h[j][0] = 0.0h; h[j][1] = 0.0h; }
+        for (uint kk = 0; kk < 8; kk++) {
+            const half4 w0 = ws[tr][kk], w1 = ws[tr + 1][kk], w2 = ws[tr + 2][kk], w3 = ws[tr + 3][kk];
+            for (uint j = 0; j < 8; j++) {
+                const half4 xv = xs[tt + j][kk];
+                half2 p = h[j][0], q = h[j][1];
+                p = fma(half2(w0.x, w1.x), xv.xx, p); q = fma(half2(w2.x, w3.x), xv.xx, q);
+                p = fma(half2(w0.y, w1.y), xv.yy, p); q = fma(half2(w2.y, w3.y), xv.yy, q);
+                p = fma(half2(w0.z, w1.z), xv.zz, p); q = fma(half2(w2.z, w3.z), xv.zz, q);
+                p = fma(half2(w0.w, w1.w), xv.ww, p); q = fma(half2(w2.w, w3.w), xv.ww, q);
+                h[j][0] = p; h[j][1] = q;
+            }
+        }
+        for (uint j = 0; j < 8; j++) { acc[j][0] += float2(h[j][0]); acc[j][1] += float2(h[j][1]); }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint j = 0; j < 8 && t0 + tt + j < a.T; j++)
+        for (uint i = 0; i < 4; i++) {
+            const uint ro = r0 + tr + i;
+            if (ro < a.n_out) y[(ulong)(t0 + tt + j) * a.y_stride + ro] = acc[j][i / 2][i & 1];
+        }
+}
+
 // Grouped expert GEMM: z = group. Group g multiplies the weight matrix at
 // grp[g].addr (+ a.row_bytes per row) with rows [t0, t0+cnt) of its token
 // list: x rows come from tok_idx[t0 + t] (a.gather) or t0 + t, output rows
