@@ -339,6 +339,11 @@ sequential. The record's MoE cache review is the prior art.
   pair, so scores need no sum across lanes. `SG_PAIR_ATTN=0` goes back to the
   fp32 `t_attn_flash` (2.4x slower), `SG_FLASH_ATTN=0` to the first core;
   `make bench-attn` compares the three without a model.
+- Host experts are always copied to VRAM before a tile uses them. Tiles of 64
+  tokens or more (`SG_TILE_STAGE_MIN`) copy a layer's whole host part ahead,
+  about 0.9 s per tile over all layers. Shorter ones copy only the experts
+  they use, once routed (`SG_TILE_DEMAND=0` reads them in place, as before:
+  a 32-token prompt then takes 6.7 s instead of 0.7).
 - Recurrent layers update their state in `gdn_seq_row`, one thread per state
   row (`SG_GDN_ROW=0` for the older kernel; twice as slow).
 - While one prompt tile runs, the next tile's PLE rows are gathered from host

@@ -4997,11 +4997,17 @@ static void ml_t_stage_init(ml_ctx *C, ml_store *S, ml_tile *B) {
            B->stg_cap * B->stg_rec / 1048576.0);
 }
 
+// Tiles of at least this many tokens stage a layer's whole host part ahead.
+static uint32_t ml_t_stage_min(void) {
+    static int v = -1;
+    if (v < 0) v = getenv("SG_TILE_STAGE_MIN") ? atoi(getenv("SG_TILE_STAGE_MIN")) : 64;
+    return (uint32_t)v;
+}
+
 // Starts copying layer il's host records into stg[il & 1] on the staging queue.
 static void ml_t_stage(ml_ctx *C, ml_store *S, ml_tile *B, uint32_t il, uint32_t T) {
-    // a short tile touches few experts (T*k/256 assignments); read those in place
-    const uint32_t tmin = getenv("SG_TILE_STAGE_MIN") ? (uint32_t)atoi(getenv("SG_TILE_STAGE_MIN")) : 64;
-    if (B->stq == nil || B->stg[0] == nil || il >= C->h->n_layer || T < tmin) return;
+    // a short tile uses few experts: ml_t_ffn copies those once the routing is known
+    if (B->stq == nil || B->stg[0] == nil || il >= C->h->n_layer || T < ml_t_stage_min()) return;
     const int b = il & 1;
     for (uint32_t i = 0; i < B->stg_ncb[b]; i++) [B->stg_cb[b][i] waitUntilCompleted];   // previous user
     B->stg_ncb[b] = 0;
@@ -5151,6 +5157,15 @@ static bool ml_t_ffn(ml_ctx *C, ml_layer *L, ml_store *S, ml_tile *B, uint32_t T
         }
         C->prof_tile_stage_wait += now_s() - tw;
     }
+    // Not staged ahead: copy the host records this tile uses into VRAM first.
+    // Reading a grid-coded record in place is 40x slower than its copy.
+    static int demand = -1;
+    if (demand < 0) demand = getenv("SG_TILE_DEMAND") == NULL || atoi(getenv("SG_TILE_DEMAND")) != 0;
+    const bool dem = demand && !staged_l && B->stq != nil && B->stg[sb] != nil;
+    if (dem) B->stg_layer[sb] = -1;
+    id<MTLCommandBuffer> cb = [C->queue commandBuffer];
+    id<MTLBlitCommandEncoder> be = nil;
+    uint32_t n_dem = 0;
     for (uint32_t e = 0; e < ne; e++) {
         if (counts[e] == 0) continue;
         const ml_loc *l = &S->loc[(size_t)L->il * 256 + e];
@@ -5160,6 +5175,12 @@ static bool ml_t_ffn(ml_ctx *C, ml_layer *L, ml_store *S, ml_tile *B, uint32_t T
             n_hit++;
         } else if (staged_l && B->stg_idx[sb][e] >= 0) {
             base = B->stg[sb].gpuAddress + (uint64_t)B->stg_idx[sb][e] * B->stg_rec;
+        } else if (dem && n_dem < B->stg_cap) {
+            if (be == nil) be = [cb blitCommandEncoder];
+            [be copyFromBuffer:S->host_chunks[l->host_off / ML_HOST_CHUNK]
+                  sourceOffset:(NSUInteger)(l->host_off % ML_HOST_CHUNK)
+                      toBuffer:B->stg[sb] destinationOffset:(NSUInteger)n_dem * B->stg_rec size:(NSUInteger)rec];
+            base = B->stg[sb].gpuAddress + (uint64_t)n_dem++ * B->stg_rec;
         } else if (getenv("SG_TILE_FAKE_HOT") != NULL) {
             // timing experiment only (wrong output): a resident record stands in for every host record
             base = S->arena.gpuAddress + S->cls[c].base + (uint64_t)(e % 64) * rec;
@@ -5185,10 +5206,10 @@ static bool ml_t_ffn(ml_ctx *C, ml_layer *L, ml_store *S, ml_tile *B, uint32_t T
         S->pre_h2d += (uint64_t)(ng - n_hit) * rec;
     }
 
-    id<MTLCommandBuffer> cb = [C->queue commandBuffer];
+    if (be != nil) [be endEncoding];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     [enc useResource:S->arena usage:MTLResourceUsageRead];
-    if (staged_l) [enc useResource:B->stg[sb] usage:MTLResourceUsageRead];
+    if (staged_l || n_dem > 0) [enc useResource:B->stg[sb] usage:MTLResourceUsageRead];
     for (uint32_t ci = 0; ci < S->n_host_chunks; ci++) {
         if (chunks & (1u << ci)) [enc useResource:S->host_chunks[ci] usage:MTLResourceUsageRead];
     }
