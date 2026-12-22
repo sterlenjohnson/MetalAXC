@@ -16,6 +16,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define MAX_IDS 262144   // ML_CTX_MAX in metal_backend.m
+
 static int usage(void);
 
 static const char *meta_type_name(uint32_t t) {
@@ -89,10 +91,10 @@ static int cmp_kv(const void *a, const void *b) {
 
 // Space separated token ids, as used by --prompt-ids and --oracle.
 static uint32_t *parse_ids(const char *s, size_t *n_out) {
-    uint32_t *ids = malloc(32768 * sizeof(uint32_t));
+    uint32_t *ids = malloc(MAX_IDS * sizeof(uint32_t));
     size_t n = 0;
     const char *p = s;
-    while (ids != NULL && *p != '\0' && n < 32768) {
+    while (ids != NULL && *p != '\0' && n < MAX_IDS) {
         while (*p == ' ') p++;
         if (*p == '\0') break;
         char *end = NULL;
@@ -425,19 +427,19 @@ static int cmd_metal_slabs(const char *path, int argc, char **argv) {
         sg_gguf_close(g);
         return 1;
     }
-    uint32_t oracle[32768];
+    static uint32_t oracle[MAX_IDS];
     size_t n_oracle = 0;
     if (oracle_str != NULL) {
         uint32_t *ids = parse_ids(oracle_str, &n_oracle);
-        if (ids == NULL || n_oracle > 32768) { free(ids); return usage(); }
+        if (ids == NULL || n_oracle > MAX_IDS) { free(ids); return usage(); }
         memcpy(oracle, ids, n_oracle * sizeof(uint32_t));
         free(ids);
     }
-    uint32_t prompt[32768];
+    static uint32_t prompt[MAX_IDS];
     size_t n_prompt = 0;
     if (prompt_str != NULL) {
         uint32_t *ids = parse_ids(prompt_str, &n_prompt);
-        if (ids == NULL || n_prompt == 0 || n_prompt > 32768) { free(ids); return usage(); }
+        if (ids == NULL || n_prompt == 0 || n_prompt > MAX_IDS) { free(ids); return usage(); }
         memcpy(prompt, ids, n_prompt * sizeof(uint32_t));
         free(ids);
     }

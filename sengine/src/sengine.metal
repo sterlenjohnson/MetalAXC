@@ -3061,7 +3061,7 @@ template <bool SEL>
 static inline void flash_attn(device const float *q, device const float *k, device const float *v,
                               device const uint *blk, constant sel_args &a, constant uint &pos0,
                               device float *out, constant uint &kv_dim, constant uint &nh,
-                              constant float &scale, uint2 tg, uint tid, uint lane, uint warp,
+                              constant float &scale, uint fmt, uint2 tg, uint tid, uint lane, uint warp,
                               threadgroup float4 (*ks)[64], threadgroup float4 (*vs)[64]) {
     const uint kvh = tg.x, t = tg.y, pos = pos0 + t;
     uint n_sel = pos + 1;
@@ -3080,9 +3080,8 @@ static inline void flash_attn(device const float *q, device const float *k, devi
         for (uint i = tid; i < valid * 64; i += 256) {
             const uint row = i / 64, col = i % 64;
             const uint key = SEL ? sel_key(bt, k0 + row, pos, a.ratio, a.n_top) : k0 + row;
-            const ulong src = (ulong)key * kv_dim + kvh * 256 + col * 4;
-            ks[row][col] = *(device const float4 *)(k + src);
-            vs[row][col] = *(device const float4 *)(v + src);
+            ks[row][col] = kv_elem4(k, fmt, kv_dim, key, kvh * 64 + col);
+            vs[row][col] = kv_elem4(v, fmt, kv_dim, key, kvh * 64 + col);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float sc[FLASH_CHUNK];
@@ -3113,14 +3112,14 @@ kernel void NAME(device const float *q [[buffer(0)]], device const float *k [[bu
                  device const float *v [[buffer(2)]], constant uint &pos0 [[buffer(3)]], \
                  device float *out [[buffer(5)]], constant uint &kv_dim [[buffer(7)]], \
                  constant uint &nh [[buffer(9)]], constant float &scale [[buffer(10)]], \
-                 device const uint *blk [[buffer(11)]], constant sel_args &a [[buffer(12)]], \
+                 device const uint *blk [[buffer(11)]], constant sel_args &a [[buffer(12)]], constant uint &fmt [[buffer(13)]], \
                  uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
                  uint lane [[thread_index_in_simdgroup]], uint warp [[simdgroup_index_in_threadgroup]], \
                  uint nw [[simdgroups_per_threadgroup]]) { \
     threadgroup float4 ks[FLASH_CHUNK][64]; \
     threadgroup float4 vs[FLASH_CHUNK][64]; \
     if (nw != 8) return; \
-    flash_attn<SEL>(q, k, v, blk, a, pos0, out, kv_dim, nh, scale, tg, tid, lane, warp, ks, vs); \
+    flash_attn<SEL>(q, k, v, blk, a, pos0, out, kv_dim, nh, scale, fmt, tg, tid, lane, warp, ks, vs); \
 }
 FLASH_KERNEL(t_attn_flash, false)
 FLASH_KERNEL(t_attn_flash_sel, true)   // keys from the block lists of t_idx_select
