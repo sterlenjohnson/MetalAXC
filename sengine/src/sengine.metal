@@ -4047,3 +4047,142 @@ kernel void mm_sum(device const float *part [[buffer(0)]], device float *y [[buf
     for (uint z = 0; z < ns; z++) acc += part[z * plane + i];
     y[(ulong)g.y * y_stride + g.x] = acc;
 }
+
+// ---- several tokens in one decode step (SG_DFLASH_SPEC) --------------------
+// Up to 32 routed slots (token t's k experts are slots t*k ..). few_plan lists
+// the distinct experts with the slots that chose them; few_x then decodes an
+// expert's rows once and applies them to every slot's input.
+constant uint few_type [[function_constant(41)]];
+typedef struct { uint e, n, slot[4]; ulong cap; } few_ent;   // cap: 0 in VRAM, 1 host memory, else host memory and captured there
+typedef struct {
+    ulong arena_lo, arena_hi, temp, tlo, thi;
+    uint rec, temp_bytes, slots, reset, groups01, groups2;
+} few_args;
+kernel void few_plan(device const ulong *xtab [[buffer(0)]], device const uint *topk [[buffer(1)]],
+                     device few_ent *ent [[buffer(2)]], device uint *ctr [[buffer(3)]],
+                     constant few_args &c [[buffer(4)]], device uint *ind [[buffer(5)]],
+                     uint g [[thread_index_in_simdgroup]]) {
+    const uint base = c.reset ? 0u : ctr[0];
+    const uint e = g < c.slots ? topk[g] : 0xffff0000u + g;
+    uint sl[4] = { 0, 0, 0, 0 }, n = 0;
+    bool lead = g < c.slots;
+    for (uint i = 0; i < 32; i++) {
+        if (simd_shuffle(e, i) != e) continue;
+        if (i < g) lead = false;
+        if (n == 0) sl[0] = i; else if (n == 1) sl[1] = i; else if (n == 2) sl[2] = i; else sl[3] = i;
+        n++;
+    }
+    const uint at = simd_prefix_exclusive_sum(lead ? 1u : 0u), ng = simd_sum(lead ? 1u : 0u);
+    ulong a = 0;
+    if (lead) a = xtab[e];
+    const bool cold = lead && (a < c.arena_lo || a >= c.arena_hi) && (a < c.tlo || a >= c.thi);
+    const uint o = base + simd_prefix_exclusive_sum(cold ? 1u : 0u) * c.rec, nc = simd_sum(cold ? 1u : 0u);
+    if (lead) {
+        ent[at].e = e; ent[at].n = n;
+        ent[at].slot[0] = sl[0]; ent[at].slot[1] = sl[1]; ent[at].slot[2] = sl[2]; ent[at].slot[3] = sl[3];
+        ent[at].cap = !cold ? 0ul : o + c.rec <= c.temp_bytes ? c.temp + o : 1ul;
+    }
+    if (g == 0) {
+        ctr[0] = min(base + nc * c.rec, c.temp_bytes);
+        ind[0] = ng * c.groups01; ind[1] = 1; ind[2] = 1;
+        ind[3] = ng * c.groups2; ind[4] = 1; ind[5] = 1;
+        ind[6] = ng;
+    }
+}
+
+static inline uint few_u16(device const uchar *p) { return *(device const ushort *)p; }
+static inline uint few_u16(threadgroup const uchar *p) { return *(threadgroup const ushort *)p; }
+static inline float few_half(device const uchar *p) { return float(*(device const half *)p); }
+static inline float few_half(threadgroup const uchar *p) { return float(*(threadgroup const half *)p); }
+template <typename P>
+static inline void few_w8(P p, uint i, thread float4 &w0, thread float4 &w1) {
+    const uint ib32 = i >> 5, l = (i & 31) >> 3;
+    uint g0, g1, s; float db = few_half(p);
+    if (few_type == 18) {
+        P ss = p + 2 + QK_K / 4 + 4 * ib32;
+        const uint aux = few_u16(ss) | (few_u16(ss + 2) << 16);
+        db *= (0.5f + float(aux >> 28)) * 0.5f;
+        const uint s7 = (aux >> (7 * l)) & 127u;
+        s = s7 | ((popcount(s7) & 1u) << 7);
+        g0 = iq3xxs_grid[p[2 + ib32 * 8 + 2 * l]]; g1 = iq3xxs_grid[p[3 + ib32 * 8 + 2 * l]];
+    } else {
+        P sc = p + (few_type == 17 ? 66 : 74);
+        const uint sb = sc[ib32];
+        db *= (0.5f + float(l < 2 ? (sb & 0xf) : (sb >> 4))) * 0.25f;
+        ulong grid;
+        if (few_type == 17) {
+            const uint q = few_u16(p + 2 + 2 * (4 * ib32 + l)), s7 = q >> 9;
+            grid = iq2xs_grid[q & 511];
+            s = s7 | ((popcount(s7) & 1u) << 7);
+        } else {
+            grid = iq2s_grid[uint(p[2 + ib32 * 4 + l]) | ((uint(p[66 + ib32]) << (8 - 2 * l)) & 0x300)];
+            s = p[34 + ib32 * 4 + l];
+        }
+        g0 = uint(grid); g1 = uint(grid >> 32);
+    }
+    w0 = db * u8x4(g0) * sgn4(s, uint4(1, 2, 4, 8));
+    w1 = db * u8x4(g1) * sgn4(s, uint4(16, 32, 64, 128));
+}
+typedef struct { uint n_in, n_out, rb, x_stride, x_div, pad; ulong proj_off; } few_xargs;
+template <uint C, typename P>
+static inline void few_rows(P rows, device const float *x, device float *y, constant few_xargs &a, thread const uint *slot, uint r0, uint lane) {
+    const uint bb = few_type == 17 ? 74 : few_type == 22 ? 82 : 98;
+    device const float4 *xp[C];
+#pragma clang loop unroll(full)
+    for (uint c = 0; c < C; c++) xp[c] = (device const float4 *)(x + (ulong)(slot[c] / a.x_div) * a.x_stride) + lane * 2;
+    float acc[4][C];
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < 4; r++)
+#pragma clang loop unroll(full)
+        for (uint c = 0; c < C; c++) acc[r][c] = 0.0f;
+    for (uint b = 0; b < a.n_in / QK_K; b++) {
+        float4 x0[C], x1[C];
+#pragma clang loop unroll(full)
+        for (uint c = 0; c < C; c++) { x0[c] = xp[c][b * 64]; x1[c] = xp[c][b * 64 + 1]; }
+#pragma clang loop unroll(full)
+        for (uint r = 0; r < 4; r++) {
+            float4 w0, w1;
+            few_w8(rows + r * a.rb + b * bb, lane * 8, w0, w1);
+#pragma clang loop unroll(full)
+            for (uint c = 0; c < C; c++) acc[r][c] += dot(w0, x0[c]) + dot(w1, x1[c]);
+        }
+    }
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < 4; r++)
+#pragma clang loop unroll(full)
+        for (uint c = 0; c < C; c++) {
+            const float v = simd_sum(acc[r][c]);
+            if (lane == 0) y[(ulong)slot[c] * a.n_out + r0 + r] = v;
+        }
+}
+kernel void few_x(device const ulong *xtab [[buffer(0)]], device const float *x [[buffer(1)]], device float *y [[buffer(2)]],
+                  constant few_xargs &a [[buffer(3)]], device const few_ent *ent [[buffer(4)]], device uchar *tmp [[buffer(5)]],
+                  uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint rg = a.n_out / 4, g = tg / rg, r0 = (tg % rg) * 4;
+    const uint e = ent[g].e, n = ent[g].n;
+    const uint slot[4] = { ent[g].slot[0], ent[g].slot[1], ent[g].slot[2], ent[g].slot[3] };
+    const ulong cap = ent[g].cap, off = a.proj_off + (ulong)r0 * a.rb;
+    device const uchar *base = (device const uchar *)(xtab[e] + off);
+    if (cap == 0) {
+        if (n == 1)      few_rows<1>(base, x, y, a, slot, r0, lane);
+        else if (n == 2) few_rows<2>(base, x, y, a, slot, r0, lane);
+        else if (n == 3) few_rows<3>(base, x, y, a, slot, r0, lane);
+        else             few_rows<4>(base, x, y, a, slot, r0, lane);
+        return;
+    }
+    // from host memory: one burst into threadgroup memory (and the capture), as matvec_group_xr
+    threadgroup uint4 wst[XR_STAGE / 16];
+    device const uint4 *s4 = (device const uint4 *)base;
+    device uint4 *d4 = (device uint4 *)(tmp + (cap > 1 ? cap - (ulong)tmp : 0) + off);
+    for (uint i = lane; i < a.rb / 4; i += 32) {
+        const uint4 v = s4[i];
+        wst[i] = v;
+        if (cap > 1) d4[i] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup const uchar *tb = (threadgroup const uchar *)wst;
+    if (n == 1)      few_rows<1>(tb, x, y, a, slot, r0, lane);
+    else if (n == 2) few_rows<2>(tb, x, y, a, slot, r0, lane);
+    else if (n == 3) few_rows<3>(tb, x, y, a, slot, r0, lane);
+    else             few_rows<4>(tb, x, y, a, slot, r0, lane);
+}
