@@ -831,6 +831,7 @@ typedef struct {
 } ml_mat;
 
 typedef struct {
+    id<MTLLibrary> lib;
     id<MTLDevice> dev;
     id<MTLCommandQueue> queue;
     sg_model *m;
@@ -1205,17 +1206,15 @@ static id<MTLComputePipelineState> g_mmq84, g_mmq88;   // ml_mm reads the tile s
 static id<MTLComputePipelineState> g_mmqh;   // SG_MM_HP: the packed-fp16 tile for every dense mm_q
 static id<MTLComputePipelineState> g_mmq, g_mmqsk, g_mmqskp, g_mmqpt, g_mmsum;   // split-K for short products
 static id<MTLBuffer> g_mm_part;   // split-K partial sums
-// the prompt kernels above compiled for one repacked format each
-#define ML_RP_MM 5
-static id<MTLComputePipelineState> g_rp_from[ML_RP_MM], g_rp_to[ML_RP_MM][3];
-static id<MTLComputePipelineState> ml_rp_ps(id<MTLComputePipelineState> ps, uint32_t type) {
-    const uint32_t rt = type & 0xff;
-    if (rt < 200) return ps;
-    for (int i = 0; i < ML_RP_MM; i++)
-        if (g_rp_from[i] == ps && ps != nil) {
-            id<MTLComputePipelineState> q = g_rp_to[i][rt == 208 ? 0 : rt == 213 ? 1 : 2];
-            return q != nil ? q : ps;
-        }
+// The expert prompt kernels compiled for one matrix type each: without the
+// decoder's type tests they run 16-20% faster (the dense ones gained nothing).
+// SG_MM_SPEC=0 uses the general ones.
+#define ML_SPEC_MAX 16
+static struct { void *from; uint32_t type; id<MTLComputePipelineState> to; } g_spec[ML_SPEC_MAX];
+static uint32_t g_n_spec;
+static id<MTLComputePipelineState> ml_spec_ps(id<MTLComputePipelineState> ps, uint32_t type) {
+    for (uint32_t i = 0; i < g_n_spec; i++)
+        if (g_spec[i].from == (__bridge void *)ps && g_spec[i].type == type && g_spec[i].to != nil) return g_spec[i].to;
     return ps;
 }
 #define ML_MM_PART_FLOATS (8u * 512u * 1024u)
@@ -1258,7 +1257,7 @@ static void ml_mm(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> 
         if ((w->n_out >= (uint32_t)hp_min_out && w->n_in >= (uint32_t)hp_min_in) || (w->n_in >= 2048 && ngrid >= 160)) ps = g_mmqh;
     }
     const ml_mm_args a = { w->type, w->n_in, w->n_out, T, x_stride, y_stride, tok_idx != nil, 0, w->row_bytes };
-    [enc setComputePipelineState:ml_rp_ps(ps, w->type)];
+    [enc setComputePipelineState:ps];
     [enc setBuffer:w->buf offset:w->off atIndex:0];
     [enc setBuffer:x offset:xoff atIndex:1];
     [enc setBuffer:y offset:yoff atIndex:2];
@@ -1281,7 +1280,7 @@ static void ml_mm(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> 
             static int skp_on = -1;   // SG_MM_SKP=0: fp32 slices
             if (skp_on < 0) skp_on = getenv("SG_MM_SKP") == NULL || atoi(getenv("SG_MM_SKP")) != 0;
             const bool skp = skp_on && g_mmqskp != nil && w->off % 8 == 0;
-            [enc setComputePipelineState:ml_rp_ps(tail ? g_mmqpt : skp ? g_mmqskp : g_mmqsk, w->type)];
+            [enc setComputePipelineState:tail ? g_mmqpt : skp ? g_mmqskp : g_mmqsk];
             [enc setBuffer:g_mm_part offset:0 atIndex:2];
             [enc setBytes:&b length:sizeof(b) atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake((w->n_out + 63) / 64, (T + 63) / 64, ns)
@@ -1725,6 +1724,7 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
     C->t_grms4 = ml_pipe(dev, lib, @"t_grms4", &err);
     C->mmq88 = ml_pipe(dev, lib, @"mm_q88", &err);
     C->mmqdb = ml_pipe(dev, lib, @"mm_qdb", &err);
+    C->lib = lib;
     C->mmqh  = ml_pipe(dev, lib, @"mm_qp", &err);
     C->kvq   = ml_pipe(dev, lib, @"kvq_store", &err);
     C->kvqd  = ml_pipe(dev, lib, @"kvq_load", &err);
@@ -1765,21 +1765,6 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
             }
             sg_prof_name(C->mvrp[t][g], "matvec_rp");
         }
-    if (ml_repack_on()) {
-        NSString *const fn[ML_RP_MM] = { @"mm_qp", @"mm_qskp", @"mm_qpt", @"mm_q", @"mm_qsk" };
-        id<MTLComputePipelineState> const from[ML_RP_MM] = { C->mmqh, g_mmqskp, g_mmqpt, C->mmq, g_mmqsk };
-        for (int i = 0; i < ML_RP_MM; i++) {
-            g_rp_from[i] = from[i];
-            for (int t = 0; t < 3 && from[i] != nil; t++) {
-                static const uint32_t RT[3] = { 208, 213, 214 };
-                MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
-                [cv setConstantValue:&RT[t] type:MTLDataTypeUInt atIndex:23];
-                id<MTLFunction> f = [lib newFunctionWithName:fn[i] constantValues:cv error:&err];
-                g_rp_to[i][t] = f ? [dev newComputePipelineStateWithFunction:f error:&err] : nil;
-                if (g_rp_to[i][t] == nil) fprintf(stderr, "%s: %s\n", fn[i].UTF8String, err.description.UTF8String);
-            }
-        }
-    }
     C->mv2    = ml_pipe(dev, lib, @"matvec2", &err);
     C->sw2    = ml_pipe(dev, lib, @"matvec_sw2", &err);
     C->mvr42  = pipeline_r(dev, lib, @"matvec_r2", 4, &err);
@@ -1799,6 +1784,37 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
         return false;
     }
     return true;
+}
+
+// after the layers are loaded: the expert prompt kernels for the types in use
+static void ml_spec_init(ml_ctx *C, const ml_layer *LS) {
+    if (C->lib == nil || (getenv("SG_MM_SPEC") != NULL && atoi(getenv("SG_MM_SPEC")) == 0)) return;
+    const double t0 = now_s();
+    for (uint32_t il = 0; il < C->h->n_layer; il++)
+        for (int p = 0; p < 3; p++)
+            for (int k = 0; k < 2; k++) {
+                void *from = (__bridge void *)(k ? C->mmqgp16 : C->mmqgp32);
+                const uint32_t type = LS[il].geom[p].type;
+                uint32_t i = 0;
+                while (i < g_n_spec && (g_spec[i].from != from || g_spec[i].type != type)) i++;
+                if (from == NULL || i < g_n_spec || i == ML_SPEC_MAX) continue;
+                g_spec[i].from = from;
+                g_spec[i].type = type;
+                g_n_spec++;
+            }
+    dispatch_apply(g_n_spec, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        NSError *err = nil;
+        NSString *fn = g_spec[i].from == (__bridge void *)C->mmqgp16 ? @"mm_qgp16" : @"mm_qgp32";
+        MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+        [cv setConstantValue:&g_spec[i].type type:MTLDataTypeUInt atIndex:23];
+        id<MTLFunction> f = [C->lib newFunctionWithName:fn constantValues:cv error:&err];
+        g_spec[i].to = f ? [C->dev newComputePipelineStateWithFunction:f error:&err] : nil;
+        if (g_spec[i].to == nil)
+            fprintf(stderr, "%s type %u: %s\n", fn.UTF8String, g_spec[i].type, err.localizedDescription.UTF8String);
+    });
+    for (uint32_t i = 0; i < g_n_spec; i++)
+        if (g_spec[i].to != nil) sg_prof_name(g_spec[i].to, g_spec[i].from == (__bridge void *)C->mmqgp16 ? "mm_qgp16" : "mm_qgp32");
+    printf("gen: %u expert prompt kernels compiled in %.2f s\n", g_n_spec, now_s() - t0);
 }
 
 static bool ml_layer_load(ml_ctx *C, ml_layer *L, uint32_t il, ml_store *store) {
@@ -5269,7 +5285,7 @@ static void ml_mmg(id<MTLComputeCommandEncoder> enc, ml_ctx *C, const ml_mat *ge
         return;
     }
     const bool hp = C->mmqgp16 != nil;
-    [enc setComputePipelineState:hp ? C->mmqgp16 : C->mmqg];
+    [enc setComputePipelineState:ml_spec_ps(hp ? C->mmqgp16 : C->mmqg, geom->type)];
     [enc setBuffer:grp offset:goff atIndex:0];
     [enc setBuffer:x offset:0 atIndex:1];
     [enc setBuffer:y offset:0 atIndex:2];
@@ -5398,7 +5414,7 @@ static void ml_mmg_big(id<MTLComputeCommandEncoder> enc, ml_ctx *C, const ml_mat
                        NSUInteger goff, uint32_t ng, uint32_t maxcnt, id<MTLBuffer> x, uint32_t x_stride,
                        id<MTLBuffer> y, uint32_t y_stride, bool gather, id<MTLBuffer> tok_idx) {
     const ml_mm_args a = { geom->type, geom->n_in, geom->n_out, 0, x_stride, y_stride, gather, 0, geom->row_bytes };
-    [enc setComputePipelineState:C->mmqgp32 != nil ? C->mmqgp32 : C->mmqgb];
+    [enc setComputePipelineState:ml_spec_ps(C->mmqgp32 != nil ? C->mmqgp32 : C->mmqgb, geom->type)];
     [enc setBuffer:grp offset:goff atIndex:0];
     [enc setBuffer:x offset:0 atIndex:1];
     [enc setBuffer:y offset:0 atIndex:2];
@@ -7649,6 +7665,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
         }
         printf("gen: MTP draft block loaded (blk.%u)\n", h->n_layer);
     }
+    if (getenv("SG_PREFILL_TILE") != NULL && atoi(getenv("SG_PREFILL_TILE")) != 0) ml_spec_init(C, LS);
     static ml_tile TB;
     if (getenv("SG_PREFILL_TILE") != NULL && atoi(getenv("SG_PREFILL_TILE")) != 0 &&
         (getenv("SG_TILE_WARM") == NULL || atoi(getenv("SG_TILE_WARM")) != 0)) {

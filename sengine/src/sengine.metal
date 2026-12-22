@@ -1074,11 +1074,11 @@ static inline float iq2_s_dot8(device const uchar *p, uint i, float4 x0, float4 
 // scales. The type is 200 + the ggml type, with n_in / 256 in the bits above
 // the low byte (it gives the array offsets). Same bits, same values.
 static inline bool rp_is(uint type) { return (type & 0xffu) >= 200u; }
-// Prompt kernels compiled for one repacked format (function constant 23): the
-// decoder's type tests fold away.
+// Prompt kernels compiled for one format (function constant 23): the decoder's
+// type tests fold away.
 constant uint mm_ty_c [[function_constant(23)]];
 constant bool mm_ty_on = is_function_constant_defined(mm_ty_c);
-static inline uint mm_ty(uint type) { return mm_ty_on ? (type & ~0xffu) | mm_ty_c : type; }
+static inline uint mm_ty(uint type) { return mm_ty_on ? mm_ty_c : type; }
 struct rp_chunk { uint4 a, b; uint2 h; float2 s, m; };
 static inline rp_chunk rp_load(uint t, device const uchar *row, uint nc, uint c) {
     rp_chunk r;
@@ -2434,8 +2434,8 @@ constant uint mm_exp = is_function_constant_defined(mm_exp_c) ? mm_exp_c : 0;
 
 // 8 consecutive weights of one row starting at column k0 (k0 % 8 == 0)
 static inline void deq8(uint type, device const uchar *row, uint k0, thread float *v) {
-    if (mm_ty_on || rp_is(type)) {
-        const uint t = mm_ty_on ? mm_ty_c : type & 0xffu;
+    if (rp_is(type)) {
+        const uint t = type & 0xffu;
         const rp_chunk c = rp_load(t, row, (type >> 8) * 8, k0 / 32);
         const uint hf = (k0 >> 4) & 1, i = (k0 >> 2) & 3;
         const float4 a = rp_w4(t, c, hf, i), b = rp_w4(t, c, hf, i + 1);
@@ -2741,8 +2741,8 @@ kernel void mm_qh(device const uchar *w       [[buffer(0)]],
 
 // 16 weights from column k (k % 16 == 0), for mm_qp
 static inline void deq16h(uint type, device const uchar *row, uint k, thread half4 *v) {
-    if (mm_ty_on || rp_is(type)) {
-        const uint t = mm_ty_on ? mm_ty_c : type & 0xffu;
+    if (rp_is(type)) {
+        const uint t = type & 0xffu;
         const rp_chunk c = rp_load(t, row, (type >> 8) * 8, k / 32);
         for (uint i = 0; i < 4; i++) v[i] = half4(rp_w4(t, c, (k >> 4) & 1, i));
     } else if (type == 13) {   // Q5_K: 176-byte blocks, all fields word aligned
