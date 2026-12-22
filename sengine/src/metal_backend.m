@@ -758,14 +758,15 @@ static void ref_router(const float *logits, uint32_t ne, uint32_t k, uint32_t *i
 #define ML_CTX_MAX 32768
 // Row formats of the decode KV mirror (kv_elem in sengine.metal).
 enum { ML_KV_F32 = 0, ML_KV_Q4 = 1, ML_KV_Q8 = 2 };
-// SG_KV_TYPE=f32|q4|q8; SG_KV_Q4=0 is the older spelling of f32.
+// SG_KV_TYPE=f32|q4|q8 (default q8); SG_KV_Q4=0/1 are the older f32/q4.
 static uint32_t ml_kv_type(void) {
     const char *t = getenv("SG_KV_TYPE"), *o = getenv("SG_KV_Q4");
-    if (t != NULL) return strcmp(t, "f32") == 0 ? ML_KV_F32 : strcmp(t, "q8") == 0 ? ML_KV_Q8 : ML_KV_Q4;
-    return o != NULL && atoi(o) == 0 ? ML_KV_F32 : ML_KV_Q4;
+    if (t != NULL) return strcmp(t, "f32") == 0 ? ML_KV_F32 : strcmp(t, "q8") == 0 ? ML_KV_Q8 : ML_KV_Q8;
+    if (o != NULL) return atoi(o) == 0 ? ML_KV_F32 : ML_KV_Q4;
+    return ML_KV_Q8;
 }
 static size_t ml_kv_row_bytes(uint32_t fmt, uint32_t kv_dim) {
-    return fmt == ML_KV_F32 ? (size_t)kv_dim * 4 : (size_t)kv_dim / 32 * (fmt == ML_KV_Q4 ? 18 : 34);
+    return fmt == ML_KV_F32 ? (size_t)kv_dim * 4 : (size_t)kv_dim / 32 * (fmt == ML_KV_Q4 ? 18 : 36);
 }
 static uint32_t g_ctx = ML_CTX_MAX;
 
@@ -8058,22 +8059,27 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
                            (unsigned long long)proj_off);
                     n_bad++;
                 }
-                for (uint32_t e = 0; e < n_exp; e++) {
-                    const uint8_t *src = data + (size_t)e * proj_bytes;
-                    const ml_loc *l = &S.loc[(size_t)il * n_exp + e];
+                // the copy waits on page faults into the file: run it on all
+                // cores so the SSD sees more than one request at a time
+                ml_store *Sp = &S;
+                const uint32_t *rank_p = rank_of;
+                uint8_t *stage_p = [stage contents];
+                const uint64_t stage_len = stage.length, off0 = proj_off;
+                dispatch_apply(n_exp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t e) {
+                    const uint8_t *src = data + e * proj_bytes;
+                    const ml_loc *l = &Sp->loc[(size_t)il * n_exp + e];
                     if (l->tier == 1) {
-                        if ((uint64_t)(rank_of[e] + 1) * rec > (uint64_t)stage.length) {
+                        if ((uint64_t)(rank_p[e] + 1) * rec > stage_len) {
                             fprintf(stderr, "stage overflow: rank %u rec %llu len %llu\n",
-                                    rank_of[e], (unsigned long long)rec,
-                                    (unsigned long long)stage.length);
+                                    rank_p[e], (unsigned long long)rec,
+                                    (unsigned long long)stage_len);
                             abort();
                         }
-                        memcpy((uint8_t *)[stage contents] + (size_t)rank_of[e] * rec + proj_off,
-                               src, proj_bytes);
+                        memcpy(stage_p + (size_t)rank_p[e] * rec + off0, src, proj_bytes);
                     } else {
-                        memcpy(ml_host_ptr(&S, l->host_off) + proj_off, src, proj_bytes);
+                        memcpy(ml_host_ptr(Sp, l->host_off) + off0, src, proj_bytes);
                     }
-                }
+                });
                 proj_off += proj_bytes;
             }
             // one batched blit per layer: contiguous records to their slots
@@ -8107,11 +8113,18 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
                 const uint32_t n_rows = t == 2 ? h->n_embd : h->n_ff_exp;
                 const uint64_t row_bytes = sg_gguf_tensor_nbytes(ti) / ((uint64_t)n_rows * n_exp);
                 const uint64_t proj_bytes = (uint64_t)n_rows * row_bytes;
+                ml_store *Sp = &S;
+                const uint64_t off0 = proj_off;
+                bool differs[256] = { false };
+                bool *dp = differs;
+                dispatch_apply(n_exp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t e) {
+                    const ml_loc *l = &Sp->loc[(size_t)il * n_exp + e];
+                    dp[e] = l->tier == 0 && memcmp(ml_host_ptr(Sp, l->host_off) + off0,
+                                                   data + e * proj_bytes, proj_bytes) != 0;
+                });
                 for (uint32_t e = 0; e < n_exp; e++) {
                     const ml_loc *l = &S.loc[(size_t)il * n_exp + e];
-                    if (l->tier == 0 &&
-                        memcmp(ml_host_ptr(&S, l->host_off) + proj_off,
-                               data + (size_t)e * proj_bytes, proj_bytes) != 0) {
+                    if (differs[e]) {
                         if (n_bad < 6) {
                             const uint8_t *hh = ml_host_ptr(&S, l->host_off) + proj_off;
                             const uint8_t *ss = data + (size_t)e * proj_bytes;

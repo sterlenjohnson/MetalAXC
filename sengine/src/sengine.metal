@@ -608,14 +608,16 @@ kernel void q_gate_norm(device const float *qfull [[buffer(0)]],
 
 // ---- quantized KV rows (SG_KV_TYPE) ----
 // fmt 0: f32. fmt 1 (q4): 32 values as a half scale and 16 nibble bytes, value
-// = (nibble - 8) * scale, 18 bytes. fmt 2 (q8): a half scale and 32 signed
-// bytes, 34 bytes. Rows of kv_dim values are kv_dim/32 blocks.
-static inline uint kv_block(uint fmt) { return fmt == 1 ? 18 : 34; }
+// = (nibble - 8) * scale, 18 bytes. fmt 2 (q8): a half scale, 2 bytes of
+// padding and 32 signed bytes, 36 bytes. The padding is needed: in 34-byte
+// blocks four adjacent byte loads at 2 mod 4 read wrong values on the 5600M
+// (tests/test_kvq.m). Rows of kv_dim values are kv_dim/32 blocks.
+static inline uint kv_block(uint fmt) { return fmt == 1 ? 18 : 36; }
 static inline float kv_elem(device const float *pf, uint fmt, uint kv_dim, ulong row, uint col) {
     if (fmt == 0) return pf[row * kv_dim + col];
     device const uchar *bp = (device const uchar *)pf + (row * (kv_dim / 32) + col / 32) * kv_block(fmt);
     const float d = float(*(device const half *)bp);
-    if (fmt == 2) return float(as_type<char>(bp[2 + col % 32])) * d;
+    if (fmt == 2) return float(as_type<char>(bp[4 + col % 32])) * d;
     const uchar byte = bp[2 + (col % 32) / 2];
     return (float((col & 1) ? (byte >> 4) : (byte & 0xF)) - 8.0f) * d;
 }
@@ -626,8 +628,7 @@ static inline float4 kv_elem4(device const float *pf, uint fmt, uint kv_dim, ulo
     const float d = float(*(device const half *)bp);
     const uint j = c4 % 8;
     if (fmt == 2) {
-        device const uchar *b = bp + 2 + j * 4;
-        return float4(as_type<char>(b[0]), as_type<char>(b[1]), as_type<char>(b[2]), as_type<char>(b[3])) * d;
+        return float4(as_type<char4>(*(device const uint *)(bp + 4 + j * 4))) * d;
     }
     const uint w = *(device const ushort *)(bp + 2 + j * 2);
     return (float4(w & 0xF, (w >> 4) & 0xF, (w >> 8) & 0xF, w >> 12) - 8.0f) * d;
@@ -655,7 +656,7 @@ kernel void kvq_store(device const float *src [[buffer(0)]],
     device uchar *o = dst + ((ulong)row * nb + tg.x) * kv_block(fmt);
     if (lane == 0) *(device half *)o = d;
     if (fmt == 2) {
-        o[2 + lane] = as_type<uchar>((char)clamp((int)round(st[lane] * inv), -127, 127));
+        o[4 + lane] = as_type<uchar>((char)clamp((int)round(st[lane] * inv), -127, 127));
     } else if (lane < 16) {
         const int q0 = clamp((int)round(st[2 * lane] * inv), -8, 7);
         const int q1 = clamp((int)round(st[2 * lane + 1] * inv), -8, 7);

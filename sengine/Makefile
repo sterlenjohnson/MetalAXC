@@ -78,6 +78,13 @@ build/sengine_inlined.metal: src/sengine.metal src/quant_tables.h | build
 bench-attn: build/bench_attn build/sengine_inlined.metal
 	./build/bench_attn build/sengine_inlined.metal 1 0 17 0 350 0 512 0 509 1003 512 3000
 
+# Quantized KV rows and the decode attention against the CPU: GPU, no model file.
+build/test_kvq: tests/test_kvq.m | build
+	$(CC) -O2 -Wall -Wextra -Wno-deprecated-declarations -mf16c -fobjc-arc -o $@ $< $(FRAMEWORKS)
+
+test-kvq: build/test_kvq build/sengine_inlined.metal
+	./build/test_kvq build/sengine_inlined.metal
+
 # Host-only tests: no model file, no GPU.
 test: test-ple-cache
 
@@ -86,4 +93,4 @@ clean:
 
 -include $(wildcard build/*.d)
 
-.PHONY: all clean test test-dequant test-ple-cache bench-attn
+.PHONY: all clean test test-dequant test-ple-cache test-kvq bench-attn
