@@ -2315,7 +2315,7 @@ typedef struct ml_store {
     uint16_t *freq;               // n_layer * 256 (all blocks, MTP included)
     uint32_t n_layer;
     uint64_t visits, decay_every;
-    float *pfreq;                 // n_layer * 256: uses in the prompt, halved every tile
+    float *pfreq;                 // n_layer * 256: uses in the prompt, the late ones weighing more (SG_SEED_HALF)
     uint32_t *usage;              // n_layer * 256: uses over this run plus the saved profile (SG_USAGE)
     uint64_t cold_runs, bytes_cold;
     uint64_t gen;
@@ -5564,9 +5564,18 @@ static bool ml_t_ffn(ml_ctx *C, ml_layer *L, ml_store *S, ml_tile *B, uint32_t T
     }
     uint32_t counts[256] = {0}, off[257], cur[256];
     for (uint32_t i = 0; i < m; i++) counts[tk[i]]++;
+    // The end of a prompt (the question) says more about what decode will use
+    // than its bulk: a use counts 0.01 plus a share that halves every
+    // SG_SEED_HALF tokens before the end (default 100; 0: every use counts 1).
+    static float half = -1.0f;
+    if (half < 0.0f) half = getenv("SG_SEED_HALF") != NULL ? (float)fabs(atof(getenv("SG_SEED_HALF"))) : 100.0f;
+    float *pf = S->pfreq + (size_t)L->il * 256;
+    for (uint32_t e = 0; e < ne && !ml_tile_warming; e++) pf[e] *= half > 0.0f ? exp2f(-(float)T / half) : 0.5f;
+    for (uint32_t t = 0; t < T && !ml_tile_warming; t++) {
+        const float w = half > 0.0f ? 0.01f + exp2f(-(float)(T - 1 - t) / half) : 1.0f;
+        for (uint32_t r = 0; r < k; r++) pf[tk[t * k + r]] += w;
+    }
     for (uint32_t e = 0; e < ne && !ml_tile_warming; e++) {
-        float *f = &S->pfreq[(size_t)L->il * 256 + e];
-        *f = *f * 0.5f + (float)counts[e];
         S->usage[(size_t)L->il * 256 + e] += counts[e];
     }
     off[0] = 0;
@@ -7770,6 +7779,14 @@ static bool ml_few_plan(ml_ctx *C, ml_store *S, ml_few *F, uint32_t keep) {
         for (uint32_t t = 0; t < T; t++) if (!ml_topk_ok(hr + (size_t)il * 32 + t * k, k, h->n_expert, il)) return false;
         if (ng < k || ng > T * k) { fprintf(stderr, "few: layer %u lists %u experts\n", il, ng); return false; }
         for (uint32_t j = 0; j < T * k; j++) pin[(size_t)il * T * k + j] = hr[(size_t)il * 32 + j];
+        // every resident used is recent, not only the k handed to the planner
+        // (SG_FEW_TOUCH=0: those only)
+        static int touch = -1;
+        if (touch < 0) touch = getenv("SG_FEW_TOUCH") == NULL || atoi(getenv("SG_FEW_TOUCH")) != 0;
+        for (uint32_t j = 0; j < ng && touch; j++) {
+            const ml_loc *l = &S->loc[(size_t)il * 256 + e[j].e];
+            if (l->tier == 1 && cnt[j] > 0) S->slots[c][l->slot].use_gen = ++S->gen;
+        }
         uint32_t m = 0;
         for (int pass = 0; pass < 2; pass++)   // captured misses, the most used first, then residents
             for (uint32_t want = pass == 0 ? keep : 1; want >= 1; want--)
