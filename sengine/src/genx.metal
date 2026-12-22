@@ -312,13 +312,13 @@ kernel void gx_addrms(device float *x [[buffer(0)]], device const float *w [[buf
 
 // Per-head rms norm (optional weight) and rotary embedding, for Q (fp32 out)
 // or K/V (fp16 rows of the cache). hd <= 512.
-struct gx_qk_args { uint hd, xh, xs, yh, ys, pos0, norm, rope, half_out; float eps, mscale; };
+struct gx_qk_args { uint hd, xh, xs, yh, ys, pos0, norm, rope, half_out; float eps, mscale; uint rows; };   // rows: y is a cache of that many rows, written at pos % rows
 kernel void gx_qk(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
                   device const float *inv [[buffer(2)]], device float *y [[buffer(3)]],
                   constant gx_qk_args &a [[buffer(4)]],
                   uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     device const float *xr = x + (ulong)tg.y * a.xs + tg.x * a.xh;
-    const ulong oy = (ulong)tg.y * a.ys + tg.x * a.yh;
+    const ulong oy = (ulong)(a.rows ? (a.pos0 + tg.y) % a.rows : tg.y) * a.ys + tg.x * a.yh;
     device half *yhf = (device half *)y;
     float s = 1.0f;
     if (a.norm) {
@@ -346,7 +346,7 @@ kernel void gx_qk(device const float *x [[buffer(0)]], device const float *w [[b
 // Causal attention with an online softmax. One threadgroup per (KV head,
 // token); its simdgroups are the query heads that share the KV head. Keys are
 // staged GX_CH at a time. win > 0: only the last win positions are visible.
-struct gx_attn_args { uint hd, nh, nkv, pos0, win; float scale; };
+struct gx_attn_args { uint hd, nh, nkv, pos0, win; float scale; uint segs, rows, batch, T; };   // rows: length of the K/V ring; a window plus a tile fits
 template <uint NV, uint CH>
 static inline void gx_attn_body(device const float *q, device const half *k, device const half *v,
                                 device float *y, constant gx_attn_args &a, uint2 tg, uint tid,
@@ -360,9 +360,10 @@ static inline void gx_attn_body(device const float *q, device const half *k, dev
     for (uint i = 0; i < NV; i++) { qv[i] = on ? qh[i] * a.scale : float4(0.0f); acc[i] = 0.0f; }
     float m = -INFINITY, l = 0.0f;
     for (uint k0 = lo; k0 <= pos; k0 += CH) {
-        const uint valid = min(CH, pos + 1 - k0);
+        const uint valid = min(CH, pos + 1 - k0), r0 = k0 % a.rows;
         for (uint i = tid; i < valid * d4; i += nt) {
-            const ulong o = (ulong)(k0 + i / d4) * kvd + tg.x * a.hd;
+            const uint r = r0 + i / d4;
+            const ulong o = (ulong)(r < a.rows ? r : r - a.rows) * kvd + tg.x * a.hd;
             ks[i] = ((device const half4 *)(k + o))[i % d4];
             vs[i] = ((device const half4 *)(v + o))[i % d4];
         }
@@ -406,6 +407,123 @@ GX_ATTN(gx_attn_64, 1, 16, 16)
 GX_ATTN(gx_attn_128, 1, 16, 32)
 GX_ATTN(gx_attn_256, 2, 16, 64)
 GX_ATTN(gx_attn_512, 4, 8, 128)
+
+// The same attention with one thread per (query head, key) pair: simdgroup =
+// query head, lane = one of 32 keys, so a score needs no sum across lanes. The
+// keys of a step are staged, scored, then replaced by their values; each lane
+// then owns NV half4 of the output. fp16 products, fp32 sums every 32 dims and
+// every 32 keys. The scale goes into q first, which keeps the sums in range.
+// a.segs == 0: tg = (KV head, a.batch tokens), whose rows share the staged keys
+// and differ in which they may see. Else one token whose keys are cut into
+// segs ranges, tg = (KV head, range); each leaves its max, sum and
+// unnormalized output in y for gx_attn_merge.
+template <uint H4, uint NV, uint G>
+static inline void gx_pair_body(device const float *q, device const half *k, device const half *v,
+                                device float *y, constant gx_attn_args &a, uint2 tg, uint tid,
+                                uint lane, uint sg, uint nt,
+                                threadgroup half4 (*st)[H4 + 1], threadgroup half4 (*qs)[H4 + 1], threadgroup half (*pw)[34]) {
+    const uint kvd = a.nkv * a.hd, g = a.nh / a.nkv, t0 = a.segs ? 0 : tg.y * a.batch, t = t0 + sg / g, h = tg.x * g + sg % g;
+    const uint pos = a.pos0 + t, last = a.pos0 + min(t0 + a.batch, a.T);
+    // this row sees keys [from, pos]; the group stages [lo, hi), all its rows need
+    const uint from = a.win && pos + 1 > a.win ? pos + 1 - a.win : 0;
+    uint lo = a.win && a.pos0 + t0 + 1 > a.win ? a.pos0 + t0 + 1 - a.win : 0, hi = last;
+    if (a.segs) {
+        const uint per = ((hi - lo + a.segs - 1) / a.segs + 31) / 32 * 32;
+        lo = min(lo + tg.y * per, hi);
+        hi = min(lo + per, hi);
+    }
+    const bool live = t < a.T;   // the last group of a tile can have spare rows
+    device const float4 *qd = (device const float4 *)(q + ((ulong)t * a.nh + h) * a.hd);
+    if (live) for (uint i = lane; i < H4; i += 32) qs[sg][i] = half4(qd[i] * a.scale);
+    const bool on = live && lane * NV < H4;
+    float4 acc[NV];
+    for (uint i = 0; i < NV; i++) acc[i] = 0.0f;
+    float m = -1e30f, l = 0.0f;
+    for (uint k0 = lo; k0 < hi; k0 += 32) {
+        const uint valid = min(32u, hi - k0), r0 = k0 % a.rows;
+        for (uint i = tid; i < valid * H4; i += nt) {
+            const uint r = r0 + i / H4;
+            st[i / H4][i % H4] = ((device const half4 *)(k + (ulong)(r < a.rows ? r : r - a.rows) * kvd + tg.x * a.hd))[i % H4];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float d = 0.0f;
+        for (uint c = 0; c < H4; c += 8) {
+            half2 s = 0.0h;
+            for (uint i = 0; i < 8; i++) {
+                const half4 x = qs[sg][c + i], z = st[lane][c + i];
+                s = fma(x.xy, z.xy, s);
+                s = fma(x.zw, z.zw, s);
+            }
+            d += float(s.x) + float(s.y);
+        }
+        const bool sees = live && lane < valid && k0 + lane >= from && k0 + lane <= pos;
+        const float sc = sees ? d : -1e30f;   // finite: a row can see no key of a step
+        const float mn = max(m, simd_max(sc));
+        const float p = sees ? exp(sc - mn) : 0.0f;
+        pw[sg][lane] = half(p);
+        const float al = exp(m - mn);
+        l = l * al + simd_sum(p);
+        m = mn;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < valid * H4; i += nt) {
+            const uint r = r0 + i / H4;
+            st[i / H4][i % H4] = ((device const half4 *)(v + (ulong)(r < a.rows ? r : r - a.rows) * kvd + tg.x * a.hd))[i % H4];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (on) {
+            half4 r[NV];
+            for (uint i = 0; i < NV; i++) r[i] = 0.0h;
+            for (uint c = 0; c < valid; c++) {
+                const half4 w = half4(pw[sg][c]);
+                for (uint i = 0; i < NV; i++) r[i] = fma(w, st[c][lane * NV + i], r[i]);
+            }
+            for (uint i = 0; i < NV; i++) acc[i] = acc[i] * al + float4(r[i]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (a.segs) {
+        device float *o = y + ((ulong)tg.y * a.nh + h) * (a.hd + 4);
+        if (lane == 0) { o[0] = m; o[1] = l; }
+        if (on) for (uint i = 0; i < NV; i++) ((device float4 *)(o + 4))[lane * NV + i] = acc[i];
+    } else if (on) {
+        device float4 *o = (device float4 *)(y + ((ulong)t * a.nh + h) * a.hd) + lane * NV;
+        for (uint i = 0; i < NV; i++) o[i] = acc[i] / l;
+    }
+}
+#define GX_PAIR(NAME, H4, NV, G) \
+kernel void NAME(device const float *q [[buffer(0)]], device const half *k [[buffer(1)]], \
+                 device const half *v [[buffer(2)]], device float *y [[buffer(3)]], \
+                 constant gx_attn_args &a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]], \
+                 uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], \
+                 uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]]) { \
+    threadgroup half4 st[32][H4 + 1]; \
+    threadgroup half4 qs[G][H4 + 1]; \
+    threadgroup half pw[G][34]; \
+    gx_pair_body<H4, NV, G>(q, k, v, y, a, tg, tid, lane, sg, nsg * 32, st, qs, pw); \
+}
+GX_PAIR(gx_pair_64, 16, 1, 16)
+GX_PAIR(gx_pair_128, 32, 1, 16)
+GX_PAIR(gx_pair_256, 64, 2, 8)
+
+// Combines the ranges of gx_pair_*: one simdgroup per query head.
+kernel void gx_attn_merge(device const float *part [[buffer(0)]], device float *y [[buffer(1)]],
+                          constant gx_attn_args &a [[buffer(2)]],
+                          uint h [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint st = a.hd + 4;
+    float m = -1e30f, l = 0.0f;
+    for (uint s = 0; s < a.segs; s++) m = max(m, part[(s * a.nh + h) * st]);
+    float w[32];
+    for (uint s = 0; s < a.segs; s++) {
+        device const float *o = part + (s * a.nh + h) * st;
+        w[s] = o[1] > 0.0f ? exp(o[0] - m) : 0.0f;   // an empty range has sum 0
+        l += w[s] * o[1];
+    }
+    for (uint i = lane; i < a.hd / 4; i += 32) {
+        float4 r = 0.0f;
+        for (uint s = 0; s < a.segs; s++) r += w[s] * ((device const float4 *)(part + (s * a.nh + h) * st + 4))[i];
+        ((device float4 *)(y + (ulong)h * a.hd))[i] = r / l;
+    }
+}
 
 // elementwise over T rows of n
 struct gx_ew_args { uint n, as, bs, ys, op; float s; };

@@ -339,6 +339,10 @@ sequential. The record's MoE cache review is the prior art.
   pair, so scores need no sum across lanes. `SG_PAIR_ATTN=0` goes back to the
   fp32 `t_attn_flash` (2.4x slower), `SG_FLASH_ATTN=0` to the first core;
   `make bench-attn` compares the three without a model.
+- Recurrent layers update their state in `gdn_seq_row`, one thread per state
+  row (`SG_GDN_ROW=0` for the older kernel; twice as slow).
+- While one prompt tile runs, the next tile's PLE rows are gathered from host
+  memory. `SG_PLE_SYNC=1` turns that off; the logits are identical.
 
 ### genx: the general graph backend (`sengine run`)
 
@@ -354,6 +358,16 @@ gemma4 (dense), olmoe, lfm2/lfm2moe, nemotron_h_moe.
   ones in VRAM next time. The split never changes logits (byte-identical).
   Decode reads host experts in place; a prompt tile first copies the ones it
   needs into a VRAM stage. Keep the host part under 5.75 GiB, the most the driver keeps resident per submission.
+- Attention for heads of 64, 128 and 256 runs one thread per (query head, key)
+  pair in fp16. A decode step with more than 64 keys is cut into up to 16 key
+  ranges that `gx_attn_merge` combines, so one token fills the GPU too.
+  In a prompt tile, consecutive tokens share one threadgroup and the keys it
+  stages, up to 16 query rows (`GX_BATCH` caps the tokens; 1 = one per group).
+  With one query head per key head (OLMoE) this is 4x faster than without.
+  `GX_PAIR=0` goes back to the older kernel.
+- A sliding-window layer keeps a ring of its window plus one tile of K/V rows,
+  not the whole context.
+- Rows of tile activations are 32 floats apart from a power of two (`GX_PAD`).
 - Encoders are serial. Concurrent encoders give wrong output on this GPU even
   with a barrier after every dispatch.
 - Correctness is measured against llama.cpp fed one token at a time. Its
