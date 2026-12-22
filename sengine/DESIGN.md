@@ -370,6 +370,18 @@ gemma4 (dense), olmoe, lfm2/lfm2moe, nemotron_h_moe.
   stages, up to 16 query rows (`GX_BATCH` caps the tokens; 1 = one per group).
   With one query head per key head (OLMoE) this is 4x faster than without.
   `GX_PAIR=0` goes back to the older kernel.
+- Prompt tiles with heads of 128 use `gx_block_128`: scores and values as two
+  block matrix products per 64 keys, a group being one query head and 32
+  tokens. At 104k positions it takes 3.2 s per 512-token tile where the pair
+  kernel takes 5.7 (Cascade). `GX_BLOCK=0` goes back. Tried without gain:
+  8-token blocks, packed value weights, scoring without operand reordering.
+- K/V rows are fp16 or 8-bit (`GX_KV=f16|q8`): blocks of 32 values with one
+  fp16 scale, 36 bytes instead of 64. 8-bit is the default for nemotron_h_moe
+  only (439 words of real text: nll 2.320 against 2.321 in fp16); Qwen3-4B
+  loses a little (90 against 93 of 99 top tokens) and stays on fp16.
+- A command buffer holds at most 64M token-key pairs of attention, so long
+  prompts stay far from the GPU watchdog. `GX_PROGRESS=N` prints the time
+  every N prompt tokens, `--dump-from POS` limits logits to the tail.
 - A sliding-window layer keeps a ring of its window plus one tile of K/V rows,
   not the whole context.
 - Rows of tile activations are 32 floats apart from a power of two (`GX_PAD`).

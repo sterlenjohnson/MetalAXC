@@ -310,8 +310,27 @@ kernel void gx_addrms(device float *x [[buffer(0)]], device const float *w [[buf
     for (uint i = lane; i < a.n / 4; i += 32) yr[i] = xr[i] * s * wr[i];
 }
 
+// K/V rows are fp16, or 8-bit: blocks of 32 values, an fp16 scale (the block's
+// largest magnitude over 127), 2 bytes of padding, 32 signed codes. gx_qk and
+// gx_pair_* are compiled for one of the two (GXT is not a weight type there).
+constant bool GX_KQ8 = GXT == 1;
+#define GX_KQ8_BLOCK 36
+static inline half4 gx_kv4(device const half *c, ulong row, uint kvd, uint i) {   // i: index of a half4 in the row
+    if (!GX_KQ8) return ((device const half4 *)(c + row * kvd))[i];
+    device const uchar *b = (device const uchar *)c + (row * (kvd / 32) + i / 8) * GX_KQ8_BLOCK;
+    return half4(as_type<char4>(((device const uint *)(b + 4))[i % 8])) * *(device const half *)b;
+}
+// v: one value per lane, i: its index in the cache, lane = i % 32
+static inline void gx_kv_put(device half *c, ulong i, uint lane, float v) {
+    if (!GX_KQ8) { c[i] = half(v); return; }
+    const half d = half(simd_max(fabs(v)) / 127.0f);
+    device uchar *b = (device uchar *)c + i / 32 * GX_KQ8_BLOCK;
+    if (lane == 0) *(device half *)b = d;
+    b[4 + lane] = as_type<uchar>((char)clamp((int)round(float(d) > 0.0f ? v / float(d) : 0.0f), -127, 127));
+}
+
 // Per-head rms norm (optional weight) and rotary embedding, for Q (fp32 out)
-// or K/V (fp16 rows of the cache). hd <= 512.
+// or K/V (rows of the cache). hd <= 512.
 struct gx_qk_args { uint hd, xh, xs, yh, ys, pos0, norm, rope, half_out; float eps, mscale; uint rows; };   // rows: y is a cache of that many rows, written at pos % rows
 kernel void gx_qk(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
                   device const float *inv [[buffer(2)]], device float *y [[buffer(3)]],
@@ -334,12 +353,12 @@ kernel void gx_qk(device const float *x [[buffer(0)]], device const float *w [[b
         const float th = float(a.pos0 + tg.y) * inv[i], c = cos(th) * a.mscale, sn = sin(th) * a.mscale;
         const float p1 = p * c - q * sn;
         q = p * sn + q * c; p = p1;
-        if (a.half_out) { yhf[oy + i] = half(p); yhf[oy + i + h2] = half(q); }
+        if (a.half_out) { gx_kv_put(yhf, oy + i, lane, p); gx_kv_put(yhf, oy + i + h2, lane, q); }
         else { y[oy + i] = p; y[oy + i + h2] = q; }
     }
     for (uint i = a.rope + lane; i < a.hd; i += 32) {
         const float p = a.norm == 1 ? xr[i] * s * w[i] : xr[i] * s;
-        if (a.half_out) yhf[oy + i] = half(p); else y[oy + i] = p;
+        if (a.half_out) gx_kv_put(yhf, oy + i, lane, p); else y[oy + i] = p;
     }
 }
 
@@ -447,7 +466,7 @@ static inline void gx_pair_body(device const float *q, device const half *k, dev
             if (o > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint i = tid; i < valid * SH; i += nt) {
                 const uint r = r0 + i / SH;
-                st[i / SH][i % SH] = ((device const half4 *)(k + (ulong)(r < a.rows ? r : r - a.rows) * kvd + kh * a.hd))[o + i % SH];
+                st[i / SH][i % SH] = gx_kv4(k, r < a.rows ? r : r - a.rows, kvd, kh * H4 + o + i % SH);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint c = 0; c < SH; c += 8) {
@@ -473,7 +492,7 @@ static inline void gx_pair_body(device const float *q, device const half *k, dev
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint i = tid; i < valid * SH; i += nt) {
                 const uint r = r0 + i / SH;
-                st[i / SH][i % SH] = ((device const half4 *)(v + (ulong)(r < a.rows ? r : r - a.rows) * kvd + kh * a.hd))[o + i % SH];
+                st[i / SH][i % SH] = gx_kv4(v, r < a.rows ? r : r - a.rows, kvd, kh * H4 + o + i % SH);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (on) for (uint n = 0; n * 32 < SH; n++) {
@@ -508,6 +527,111 @@ GX_PAIR(gx_pair_64, 16, 1, 16, 16)
 GX_PAIR(gx_pair_128, 32, 1, 16, 32)
 GX_PAIR(gx_pair_256, 64, 2, 8, 64)
 GX_PAIR(gx_pair_512, 128, 4, 8, 64)   // a whole row would not fit in threadgroup memory
+
+// Attention of a prompt tile as two block matrix products per 64 keys: a group
+// is one query head and 32 consecutive tokens, its 128 threads each own 4
+// tokens x 4 keys of the scores, then 4 tokens x 8 dims of the output. Staged
+// rows are thus read once per 4 rows of the other side (gx_pair_* reads both
+// sides for every product). Heads of 128; fp16 products, fp32 sums.
+#define GX_BT 32
+#define GX_BK 64
+kernel void gx_block_128(device const float *q [[buffer(0)]], device const half *k [[buffer(1)]],
+                         device const half *v [[buffer(2)]], device float *y [[buffer(3)]],
+                         constant gx_attn_args &a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half4 st[GX_BK][33];      // keys, then values (33: see GX_KS)
+    threadgroup half4 qs[GX_BT][33];
+    threadgroup half pw[GX_BT][GX_BK + 2];
+    threadgroup float rd[GX_BT][16];      // per token and key block: maxima, at the end sums
+    const uint kvd = a.nkv * 128, h = tg.x, kh = h / (a.nh / a.nkv), t0 = tg.y * GX_BT;
+    const uint tb = (tid % 8) * 4, kb = tid / 8, db = kb;   // first token; key block; dim block (8 dims)
+    const uint p0 = a.pos0 + t0, hi = a.pos0 + min(t0 + GX_BT, a.T);
+    const uint lo = a.win && p0 + 1 > a.win ? p0 + 1 - a.win : 0;
+    for (uint i = tid; i < GX_BT * 32; i += 128) {
+        const uint t = t0 + i / 32;
+        qs[i / 32][i % 32] = t < a.T ? half4(((device const float4 *)(q + ((ulong)t * a.nh + h) * 128))[i % 32] * a.scale) : half4(0.0h);
+    }
+    float4 acc[4][2];
+    float m[4], l[4];
+    for (uint j = 0; j < 4; j++) { acc[j][0] = acc[j][1] = 0.0f; m[j] = -1e30f; l[j] = 0.0f; }
+    for (uint k0 = lo; k0 < hi; k0 += GX_BK) {
+        const uint valid = min(uint(GX_BK), hi - k0), r0 = k0 % a.rows;
+        for (uint i = tid; i < valid * 32; i += 128) {
+            const uint r = r0 + i / 32;
+            st[i / 32][i % 32] = gx_kv4(k, r < a.rows ? r : r - a.rows, kvd, kh * 32 + i % 32);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float4 sc[4];
+        for (uint j = 0; j < 4; j++) sc[j] = 0.0f;
+        for (uint o = 0; o < 32; o += 8) {   // fp16 sums of 32 dims
+            half4 s[4];
+            for (uint j = 0; j < 4; j++) s[j] = 0.0h;
+            for (uint i = o; i < o + 8; i++) {
+                const half4 c0 = st[kb * 4][i], c1 = st[kb * 4 + 1][i], c2 = st[kb * 4 + 2][i], c3 = st[kb * 4 + 3][i];
+                for (uint j = 0; j < 4; j++) {
+                    const half4 x = qs[tb + j][i];
+                    half4 z = s[j];
+                    z = fma(half4(c0.x, c1.x, c2.x, c3.x), x.xxxx, z);
+                    z = fma(half4(c0.y, c1.y, c2.y, c3.y), x.yyyy, z);
+                    z = fma(half4(c0.z, c1.z, c2.z, c3.z), x.zzzz, z);
+                    z = fma(half4(c0.w, c1.w, c2.w, c3.w), x.wwww, z);
+                    s[j] = z;
+                }
+            }
+            for (uint j = 0; j < 4; j++) sc[j] += float4(s[j]);
+        }
+        // which of the block's keys each token sees
+        const uint4 at = k0 + kb * 4 + uint4(0, 1, 2, 3);
+        bool4 sees[4];
+        for (uint j = 0; j < 4; j++) {
+            const uint pos = p0 + tb + j, from = a.win && pos + 1 > a.win ? pos + 1 - a.win : 0;
+            sees[j] = at < hi && at <= pos && at >= from;
+            sc[j] = select(float4(-1e30f), sc[j], sees[j]);
+            rd[tb + j][kb] = max(max(sc[j].x, sc[j].y), max(sc[j].z, sc[j].w));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < 4; j++) {
+            float mn = m[j];
+            for (uint b = 0; b < 16; b++) mn = max(mn, rd[tb + j][b]);
+            const float al = exp(m[j] - mn);
+            const float4 p = select(float4(0.0f), exp(sc[j] - mn), sees[j]);
+            for (uint i = 0; i < 4; i++) pw[tb + j][kb * 4 + i] = half(p[i]);
+            l[j] = l[j] * al + (p.x + p.y + p.z + p.w);
+            acc[j][0] *= al; acc[j][1] *= al;
+            m[j] = mn;
+        }
+        for (uint i = tid; i < valid * 32; i += 128) {
+            const uint r = r0 + i / 32;
+            st[i / 32][i % 32] = gx_kv4(v, r < a.rows ? r : r - a.rows, kvd, kh * 32 + i % 32);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint c0 = 0; c0 < valid; c0 += 32) {   // fp16 sums of 32 keys
+            const uint c1 = min(c0 + 32, valid);
+            half4 s[4][2];
+            for (uint j = 0; j < 4; j++) s[j][0] = s[j][1] = 0.0h;
+            for (uint c = c0; c < c1; c++) {
+                const half4 v0 = st[c][db * 2], v1 = st[c][db * 2 + 1];
+                for (uint j = 0; j < 4; j++) {
+                    const half4 p = half4(pw[tb + j][c]);
+                    s[j][0] = fma(p, v0, s[j][0]);
+                    s[j][1] = fma(p, v1, s[j][1]);
+                }
+            }
+            for (uint j = 0; j < 4; j++) { acc[j][0] += float4(s[j][0]); acc[j][1] += float4(s[j][1]); }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint j = 0; j < 4; j++) rd[tb + j][kb] = l[j];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = 0; j < 4; j++) {
+        const uint t = t0 + tb + j;
+        if (t >= a.T) break;
+        float n = 0.0f;
+        for (uint b = 0; b < 16; b++) n += rd[tb + j][b];
+        device float4 *o = (device float4 *)(y + ((ulong)t * a.nh + h) * 128) + db * 2;
+        o[0] = acc[j][0] / n; o[1] = acc[j][1] / n;
+    }
+}
 
 // Combines the ranges of gx_pair_*: one simdgroup per query head.
 kernel void gx_attn_merge(device const float *part [[buffer(0)]], device float *y [[buffer(1)]],

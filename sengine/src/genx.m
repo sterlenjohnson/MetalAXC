@@ -52,7 +52,7 @@ typedef struct {
     uint32_t hd, nh, nkv, win, rows, freq, rot;   // rot: rotated dims per head; freq: index of the inverse-frequency table
     gx_w q, k, v, o;
     gx_ref qn, kn; bool has_qkn;
-    gx_ref kc, vc;                     // fp16 KV rows
+    gx_ref kc, vc; bool q8;            // KV rows: fp16, or 8-bit blocks (gx_kv4)
     // gated linear attention / short convolution
     gx_w qkv, z, alpha, beta, in_proj;
     gx_ref conv_b, d;                  // Mamba-2: q = input projection
@@ -71,6 +71,7 @@ typedef struct {
     sg_gguf *g;
     char arch[64];
     uint32_t n_layer, n_embd, n_vocab, n_ctx, tile;
+    uint64_t kv_bytes;
     float eps, embd_scale, softcap, mscale;
     bool single;                       // one op per layer: mixer or feed-forward, one residual add
     uint32_t m_inner, m_heads, m_groups;   // Mamba-2
@@ -98,10 +99,10 @@ static double now_s(void) { struct timeval t; gettimeofday(&t, NULL); return (do
 static void die(const char *what, const char *why) { fprintf(stderr, "genx: %s: %s\n", what, why ? why : "failed"); exit(1); }
 
 // ---- pipelines --------------------------------------------------------------
-enum { P_MV, P_MM_L, P_MM_M, P_MM_S, P_MMX, P_MVX, P_EMBED, P_RMS, P_ADDRMS, P_QK, P_AT64, P_AT128, P_AT256, P_AT512, P_PA64, P_PA128, P_PA256, P_PA512, P_MERGE, P_EW, P_ARGMAX,
+enum { P_MV, P_MM_L, P_MM_M, P_MM_S, P_MMX, P_MVX, P_EMBED, P_RMS, P_ADDRMS, P_QK, P_AT64, P_AT128, P_AT256, P_AT512, P_PA64, P_PA128, P_PA256, P_PA512, P_BLK, P_MERGE, P_EW, P_ARGMAX,
        P_ROUTE, P_COUNT, P_TILES, P_SLOTS, P_COMB, P_MAMBA, P_SHGATE, P_FETCH, P_GDN, P_GDNR, P_CONV, P_GATES, P_L2N, P_N };
 static const char *P_NAME[P_N] = { "gx_mv", "gx_mm_l", "gx_mm_m", "gx_mm_s", "gx_mmx", "gx_mvx", "gx_embed", "gx_rms", "gx_addrms", "gx_qk",
-    "gx_attn_64", "gx_attn_128", "gx_attn_256", "gx_attn_512", "gx_pair_64", "gx_pair_128", "gx_pair_256", "gx_pair_512", "gx_attn_merge", "gx_ew", "gx_argmax", "gx_route", "gx_moe_count", "gx_moe_tiles",
+    "gx_attn_64", "gx_attn_128", "gx_attn_256", "gx_attn_512", "gx_pair_64", "gx_pair_128", "gx_pair_256", "gx_pair_512", "gx_block_128", "gx_attn_merge", "gx_ew", "gx_argmax", "gx_route", "gx_moe_count", "gx_moe_tiles",
     "gx_moe_slots", "gx_moe_comb", "gx_mamba2", "gx_shgate", "gx_fetch", "gdn_seq", "gdn_seq_row", "conv1d_seq", "t_ssm_gates", "t_l2norm" };
 
 static id<MTLLibrary> compile(const char *src) {
@@ -428,6 +429,24 @@ static void inv_table(int slot, uint32_t hd, double base, const float *factors) 
     }
 }
 
+// GX_KV=f16 or q8. Without it only the models checked with 8-bit rows use them.
+static bool kv_q8(void) {
+    const char *v = getenv("GX_KV");
+    if (v == NULL) return !strcmp(M.arch, "nemotron_h_moe");
+    if (!strcmp(v, "f16")) return false;
+    if (strcmp(v, "q8") != 0) die("GX_KV", "use f16 or q8");
+    return true;
+}
+// query heads per threadgroup of the pair kernels; whether they can run this layer
+static uint32_t pair_heads(const gx_layer *L) {
+    const uint32_t g = L->nh / L->nkv, most = L->hd >= 256 ? 8 : 16;
+    return g < most ? g : most;
+}
+static bool pair_ok(const gx_layer *L) {
+    static int pair = -1;
+    if (pair < 0) pair = getenv("GX_PAIR") == NULL || atoi(getenv("GX_PAIR")) != 0;
+    return pair && L->nh / L->nkv % pair_heads(L) == 0;
+}
 static void gx_open(const char *path, uint32_t ctx, uint32_t tile) {
     char err[256];
     M.g = sg_gguf_open(path, err, sizeof(err));
@@ -512,7 +531,11 @@ static void gx_open(const char *path, uint32_t ctx, uint32_t tile) {
             L->has_qkn = vec(N("attn_q_norm.weight"), &L->qn, false) && vec(N("attn_k_norm.weight"), &L->kn, true);
             // a windowed layer keeps its window and the tile being written
             L->rows = L->win && (L->win + tile + 31) / 32 * 32 < ctx ? (L->win + tile + 31) / 32 * 32 : ctx;
-            const NSUInteger kvb = (NSUInteger)L->rows * L->nkv * L->hd * 2;
+            // 8-bit rows need whole blocks of 32 on both sides of a rotated pair
+            // and the pair kernels, the only readers of that format
+            L->q8 = kv_q8() && L->rot % 64 == 0 && pair_ok(L);
+            const NSUInteger vals = (NSUInteger)L->rows * L->nkv * L->hd, kvb = L->q8 ? vals / 32 * 36 : vals * 2;
+            M.kv_bytes += 2 * kvb;
             L->kc.buf = vram(kvb); L->vc.buf = vram(kvb);
         } else if (L->mix == MIX_MAMBA2) {
             const uint32_t di = M.m_inner, cx = di + 2 * M.m_groups * 128;
@@ -707,7 +730,7 @@ static void ew(int op, id<MTLBuffer> a, NSUInteger ao, uint32_t as, id<MTLBuffer
 static void qk(id<MTLBuffer> x, uint32_t xh, uint32_t xs, gx_ref w, gx_ref y, uint32_t yh, uint32_t ys, uint32_t heads,
                const gx_layer *L, uint32_t pos0, uint32_t T, int norm, bool rope, bool half_out, uint32_t rows) {
     const gx_qk_args a = { L->hd, xh, xs, yh, ys, pos0, (uint32_t)norm, rope ? L->rot : 0, half_out, M.eps, M.mscale, rows };
-    [E setComputePipelineState:P(P_QK, 0)];
+    [E setComputePipelineState:P(P_QK, half_out && L->q8)];
     [E setBuffer:x offset:0 atIndex:0]; [E setBuffer:w.buf ? w.buf : x offset:w.buf ? w.off : 0 atIndex:1];
     [E setBuffer:G_inv[L->freq] offset:0 atIndex:2]; [E setBuffer:y.buf offset:y.off atIndex:3];
     [E setBytes:&a length:sizeof(a) atIndex:4];
@@ -757,11 +780,9 @@ static void mix_attn(const gx_layer *L, uint32_t pos0, uint32_t T) {
     qk(S.b, hd, kd, L->kn, ko, hd, kd, L->nkv, L, pos0, T, norm, true, true, L->rows);
     qk(L->v.on ? S.c : S.b, hd, kd, none, vo, hd, kd, L->nkv, L, pos0, T, M.v_norm ? 2 : 0, false, true, L->rows);
     // one thread per (head, key) pair (GX_PAIR=0: the first core); a single token's keys are cut into ranges to fill the GPU
-    static int pair = -1;
-    if (pair < 0) pair = getenv("GX_PAIR") == NULL || atoi(getenv("GX_PAIR")) != 0;
     const uint32_t g = L->nh / L->nkv, keys = L->win && pos0 + 1 > L->win ? L->win : pos0 + 1;
-    const uint32_t most_q = hd >= 256 ? 8 : 16, gq = g < most_q ? g : most_q;   // query heads per group
-    const bool up = pair && g % gq == 0;
+    const uint32_t most_q = hd >= 256 ? 8 : 16, gq = pair_heads(L);   // query heads per group
+    const bool up = pair_ok(L);
     uint32_t segs = up && T == 1 && keys > 64 ? (keys + 63) / 64 : 0;
     if (segs > GX_SEGS) segs = GX_SEGS;
     // consecutive tokens share a group and the keys it stages
@@ -771,11 +792,15 @@ static void mix_attn(const gx_layer *L, uint32_t pos0, uint32_t T) {
     if (batch > (uint32_t)most) batch = (uint32_t)most;
     if (batch < 1) batch = 1;
     const gx_attn_args a = { hd, L->nh, L->nkv, pos0, L->win, M.attn_scale ? M.attn_scale : 1.0f / sqrtf((float)hd), segs, L->rows, batch, T, gq };
-    [E setComputePipelineState:P(up ? (hd == 64 ? P_PA64 : hd == 128 ? P_PA128 : hd == 256 ? P_PA256 : P_PA512)
-                                    : hd == 64 ? P_AT64 : hd == 128 ? P_AT128 : hd == 256 ? P_AT256 : P_AT512, 0)];
+    static int blk = -1;   // GX_BLOCK=0: tiles use the pair kernels too
+    if (blk < 0) blk = getenv("GX_BLOCK") == NULL || atoi(getenv("GX_BLOCK")) != 0;
+    const bool block = blk && up && hd == 128 && T >= 32;
+    [E setComputePipelineState:P(block ? P_BLK : up ? (hd == 64 ? P_PA64 : hd == 128 ? P_PA128 : hd == 256 ? P_PA256 : P_PA512)
+                                    : hd == 64 ? P_AT64 : hd == 128 ? P_AT128 : hd == 256 ? P_AT256 : P_AT512, L->q8)];
     [E setBuffer:S.d offset:0 atIndex:0]; [E setBuffer:L->kc.buf offset:0 atIndex:1]; [E setBuffer:L->vc.buf offset:0 atIndex:2];
     [E setBuffer:(segs ? S.part : S.c) offset:0 atIndex:3]; [E setBytes:&a length:sizeof(a) atIndex:4];
-    [E dispatchThreadgroups:sz(up ? L->nh / gq : L->nkv, segs ? segs : (T + batch - 1) / batch, 1) threadsPerThreadgroup:sz(32 * (up ? gq * batch : g), 1, 1)];
+    if (block) [E dispatchThreadgroups:sz(L->nh, (T + 31) / 32, 1) threadsPerThreadgroup:sz(128, 1, 1)];
+    else [E dispatchThreadgroups:sz(up ? L->nh / gq : L->nkv, segs ? segs : (T + batch - 1) / batch, 1) threadsPerThreadgroup:sz(32 * (up ? gq * batch : g), 1, 1)];
     if (segs) {
         [E setComputePipelineState:P(P_MERGE, 0)];
         [E setBuffer:S.part offset:0 atIndex:0]; [E setBuffer:S.c offset:0 atIndex:1]; [E setBytes:&a length:sizeof(a) atIndex:2];
@@ -963,12 +988,14 @@ static id<MTLCommandBuffer> gx_encode(id<MTLBuffer> ids, uint32_t idx0, uint32_t
     tp("embed", 0);
     probe("embed", S.x, (NSUInteger)T * n);
     rmsw(S.x, M.L[0].attn_norm, 1, S.nrm, n, nst(), T);
-    uint64_t hostb = 0;
+    uint64_t hostb = 0, pairs = 0;   // pairs: token-key pairs of the attention layers in this buffer
     for (uint32_t il = 0; il < M.n_layer; il++) {
         const gx_layer *L = &M.L[il];
         // one submission can hold about 5.75 GiB of host memory resident
-        if (hostb + L->host_bytes > GX_HOST_CB) { [E endEncoding]; submit(G_cb); G_cb = [G_q commandBuffer]; E = [G_cb computeCommandEncoder]; hostb = 0; }
-        hostb += L->host_bytes;
+        // and one with seconds of attention risks the GPU watchdog
+        const uint64_t pr = L->mix == MIX_ATTN ? (uint64_t)T * pos0 : 0;
+        if (hostb + L->host_bytes > GX_HOST_CB || (pairs > 0 && pairs + pr > 64ull << 20)) { [E endEncoding]; submit(G_cb); G_cb = [G_q commandBuffer]; E = [G_cb computeCommandEncoder]; hostb = pairs = 0; }
+        hostb += L->host_bytes; pairs += pr;
         if (M.single) {
             if (L->mix == MIX_ATTN) mix_attn(L, pos0, T);
             else if (L->mix == MIX_MAMBA2) mix_mamba2(L, T);
@@ -1022,13 +1049,16 @@ static void dump_rows(FILE *f, uint32_t T) {
 }
 
 // prefill ids[0..np), then ng greedy tokens; returns seconds in *tp, *tg
+static uint32_t G_from;   // --dump-from: tiles that end before this position leave no logits
 static void gx_run(uint32_t np, uint32_t ng, FILE *dump, double *tp, double *tg) {
+    const uint32_t every = getenv("GX_PROGRESS") ? (uint32_t)atoi(getenv("GX_PROGRESS")) : 0;   // tokens between progress lines
     double t0 = now_s();
     for (uint32_t p = 0; p < np; p += M.tile) @autoreleasepool {
         const uint32_t T = np - p < M.tile ? np - p : M.tile;
-        id<MTLCommandBuffer> cb = gx_encode(S.ids, p, p, T, 0, dump != NULL, p + T == np);
+        id<MTLCommandBuffer> cb = gx_encode(S.ids, p, p, T, 0, dump != NULL && p + T > G_from, p + T == np);
         done(cb);
-        if (dump != NULL) dump_rows(dump, T);
+        if (dump != NULL && p + T > G_from) dump_rows(dump, T);
+        if (every && (p + T) / every > p / every) { printf("genx: at %u tokens, %.2f s\n", p + T, now_s() - t0); fflush(stdout); }
     }
     *tp = now_s() - t0;
     if (np > 1 && ng > 0) tp_report("prompt");
@@ -1072,7 +1102,7 @@ static void save_use(const char *path) {
 }
 int gx_main(int argc, char **argv) { @autoreleasepool {
     if (argc < 1) {
-        fprintf(stderr, "usage: sengine run MODEL (--prompt-ids \"...\" | --ids-file F) [--gen N] [--dump F] [--tile N] [--hot F] [--warm]\n"
+        fprintf(stderr, "usage: sengine run MODEL (--prompt-ids \"...\" | --ids-file F) [--gen N] [--dump F [--dump-from POS]] [--tile N] [--hot F] [--warm]\n"
                         "       sengine run MODEL --bench PP TG [REPS]\n");
         return 2;
     }
@@ -1085,6 +1115,7 @@ int gx_main(int argc, char **argv) { @autoreleasepool {
         else if (!strcmp(argv[i], "--ids-file") && more) idf = argv[++i];
         else if (!strcmp(argv[i], "--gen") && more) gen = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--dump") && more) dumpf = argv[++i];
+        else if (!strcmp(argv[i], "--dump-from") && more) G_from = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--warm")) warm = true;
         else if (!strcmp(argv[i], "--hot") && more) hot = argv[++i];
         else if (!strcmp(argv[i], "--tile") && more) tile = (uint32_t)atoi(argv[++i]);
@@ -1120,6 +1151,7 @@ int gx_main(int argc, char **argv) { @autoreleasepool {
     loaded();
     tp_init();
     printf("genx: %s, %u layers, %.2f GiB VRAM, %.2f GiB host, loaded in %.1f s\n", M.arch, M.n_layer, (double)M.vram / 1073741824.0, (double)M.host / 1073741824.0, now_s() - t0);
+    if (M.kv_bytes) printf("genx: KV cache %.3f GiB for %u tokens\n", (double)M.kv_bytes / 1073741824.0, M.n_ctx);
     if (M.host) printf("genx: %u of %u experts in VRAM%s\n", M.n_hot, M.n_all, M.hot_share > 0 ? "" : ", no usage file");
     if (M.hot_share > 0 && M.host) printf("genx: they took %.1f%% of the recorded uses\n", 100 * M.hot_share);
     double a, b;
