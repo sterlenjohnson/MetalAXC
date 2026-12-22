@@ -833,7 +833,7 @@ typedef struct {
     id<MTLComputePipelineState> mv, silu, sigmoid, softmax, router, grms, rms, conv, gdn, gdnp,
         pgate, hcmix, hccomb, l2n, ssmg, mulsig, silumul, rope, attn, pGather, sscal, axpy, axpyg, dot,
         qgnorm, mvm, gather, accum, vcopy, sw, mvg, axpys, acc8, dotsig, axpgc, ka,
-        grms_tg, dotsig_tg, mvgx, acc8x, cpl, mvgxr, mvr4, capa, capm, mvgxr2, mvgxf, mvgxfl, mmq, gdnseq, convseq, mmqg, t_grms, t_ssil, t_hcmix, t_ssmg, t_l2n, t_mulsig, t_hccomb, t_topk, t_ffncomb, t_qgn, t_rope, t_attn, t_attn_flash, attn_part, attn_merge, t_attn_fsel, t_ipool, t_iscore, t_isel, t_iexp, t_pgate, mmqg32, mmq84, mmq88, mmqgb, mmqgp32, mmqgp16, mmqg44, mmqg82, mmqg84, mmqdb, mmqh, kvq, kvqd, t_grms4,
+        grms_tg, dotsig_tg, mvgx, acc8x, cpl, mvgxr, mvr4, capa, capm, mvgxr2, mvgxf, mvgxfl, mmq, gdnseq, convseq, mmqg, t_grms, t_ssil, t_hcmix, t_ssmg, t_l2n, t_mulsig, t_hccomb, t_topk, t_ffncomb, t_qgn, t_rope, t_attn, t_attn_flash, attn_part, attn_merge, t_attn_fsel, t_ipool, t_iscore, t_iscoremm, t_isel, t_iexp, t_pgate, mmqg32, mmq84, mmq88, mmqgb, mmqgp32, mmqgp16, mmqg44, mmqg82, mmqg84, mmqdb, mmqh, kvq, kvqd, t_grms4,
         mv2, sw2, mvr42;
     // decode-time QSA selection (one token at a time), Private
     id<MTLBuffer> attn_parts;   // attn_part -> attn_merge, Private
@@ -1130,7 +1130,7 @@ static void ml_mv(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> 
 
 static id<MTLComputePipelineState> g_mmq84, g_mmq88;   // ml_mm reads the tile shape from these
 static id<MTLComputePipelineState> g_mmqh;   // SG_MM_HP: the packed-fp16 tile for every dense mm_q
-static id<MTLComputePipelineState> g_mmq, g_mmqsk, g_mmqskp, g_mmsum;   // split-K for short products
+static id<MTLComputePipelineState> g_mmq, g_mmqsk, g_mmqskp, g_mmqpt, g_mmsum;   // split-K for short products
 static id<MTLBuffer> g_mm_part;   // split-K partial sums
 #define ML_MM_PART_FLOATS (8u * 512u * 1024u)
 
@@ -1154,8 +1154,23 @@ static void ml_mm(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> 
     if (hp_on < 0) hp_on = getenv("SG_MM_HP") == NULL || atoi(getenv("SG_MM_HP")) != 0;
     if (hp_min_out < 0) hp_min_out = getenv("SG_MM_HP_MIN_OUT") ? atoi(getenv("SG_MM_HP_MIN_OUT")) : 512;
     if (hp_min_in < 0) hp_min_in = getenv("SG_MM_HP_MIN_IN") ? atoi(getenv("SG_MM_HP_MIN_IN")) : 256;
-    if (hp_on && ps == g_mmq && g_mmqh != nil && w->type != 1 && w->type != 30 &&   // F16/BF16 rows load slower there
-        w->n_out >= (uint32_t)hp_min_out && w->n_in >= (uint32_t)hp_min_in) ps = g_mmqh;
+    const uint32_t ngrid = ((w->n_out + 63) / 64) * ((T + 63) / 64);
+    if (hp_on && ps == g_mmq && g_mmqh != nil && w->off % 8 == 0) {   // F16/BF16 rows are read as 8-byte vectors
+        // a few rows past a multiple of 64 (hc down: 260) would cost a whole
+        // column of tiles: they get narrow ones
+        const uint32_t rem = w->n_out % 64;
+        if (g_mmqpt != nil && g_mm_part != nil && w->n_in >= 2048 && w->n_out > 64 && rem > 0 && rem <= 16) {
+            ml_mat m = *w, t = *w;
+            m.n_out = w->n_out - rem;
+            t.n_out = rem;
+            t.off += (NSUInteger)m.n_out * w->row_bytes;
+            ml_mm(enc, ps, &m, x, xoff, x_stride, y, yoff, y_stride, T, tok_idx, toff);
+            ml_mm(enc, g_mmqpt, &t, x, xoff, x_stride, y, yoff + (NSUInteger)m.n_out * 4, y_stride, T, tok_idx, toff);
+            return;
+        }
+        // tall and narrow products (n_in >= 2048) take it unless they are split over k below
+        if ((w->n_out >= (uint32_t)hp_min_out && w->n_in >= (uint32_t)hp_min_in) || (w->n_in >= 2048 && ngrid >= 160)) ps = g_mmqh;
+    }
     const ml_mm_args a = { w->type, w->n_in, w->n_out, T, x_stride, y_stride, tok_idx != nil, 0, w->row_bytes };
     [enc setComputePipelineState:ps];
     [enc setBuffer:w->buf offset:w->off atIndex:0];
@@ -1167,8 +1182,8 @@ static void ml_mm(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> 
     // 30 threadgroups, 477 GFLOP/s). SG_MM_SPLITK=0 turns it off.
     static int sk_on = -1;
     if (sk_on < 0) sk_on = getenv("SG_MM_SPLITK") == NULL || atoi(getenv("SG_MM_SPLITK")) != 0;
-    const uint32_t ngrid = ((w->n_out + 63) / 64) * ((T + 63) / 64);
-    if (sk_on && ps == g_mmq && g_mmqsk != nil && g_mm_part != nil && ngrid < 160 && w->n_in >= 2048) {
+    const bool tail = ps == g_mmqpt;   // ml_mm above checked its shape
+    if (tail || (sk_on && ps == g_mmq && g_mmqsk != nil && g_mm_part != nil && ngrid < 160 && w->n_in >= 2048)) {
         uint32_t ns = (240 + ngrid - 1) / ngrid;
         if (ns > w->n_in / 512) ns = w->n_in / 512;
         if (ns > 8) ns = 8;
@@ -1179,12 +1194,12 @@ static void ml_mm(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> 
             b.pad = slice;
             static int skp_on = -1;   // SG_MM_SKP=0: fp32 slices
             if (skp_on < 0) skp_on = getenv("SG_MM_SKP") == NULL || atoi(getenv("SG_MM_SKP")) != 0;
-            const bool skp = skp_on && g_mmqskp != nil && w->type != 1 && w->type != 30;
-            [enc setComputePipelineState:skp ? g_mmqskp : g_mmqsk];
+            const bool skp = skp_on && g_mmqskp != nil && w->off % 8 == 0;
+            [enc setComputePipelineState:tail ? g_mmqpt : skp ? g_mmqskp : g_mmqsk];
             [enc setBuffer:g_mm_part offset:0 atIndex:2];
             [enc setBytes:&b length:sizeof(b) atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake((w->n_out + 63) / 64, (T + 63) / 64, ns)
-                threadsPerThreadgroup:MTLSizeMake(skp ? 128 : 256, 1, 1)];
+                threadsPerThreadgroup:MTLSizeMake(tail ? 32 : skp ? 128 : 256, 1, 1)];
             [enc setComputePipelineState:g_mmsum];
             [enc setBuffer:g_mm_part offset:0 atIndex:0];
             [enc setBuffer:y offset:yoff atIndex:1];
@@ -1557,6 +1572,7 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
     C->t_attn_fsel = ml_pipe(dev, lib, @"t_attn_flash_sel", &err);
     C->t_ipool = ml_pipe(dev, lib, @"t_idx_pool", &err);
     C->t_iscore = ml_pipe(dev, lib, @"t_idx_score", &err);
+    C->t_iscoremm = ml_pipe(dev, lib, @"t_idx_score_mm", &err);
     C->t_isel = ml_pipe(dev, lib, @"t_idx_select", &err);
     C->t_iexp = ml_pipe(dev, lib, @"t_sel_expand", &err);
     C->t_pgate = ml_pipe(dev, lib, @"t_ple_gate", &err);
@@ -1581,6 +1597,7 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
     g_mmq = C->mmq;
     g_mmqsk = ml_pipe(dev, lib, @"mm_qsk", &err);
     g_mmqskp = ml_pipe(dev, lib, @"mm_qskp", &err);
+    g_mmqpt = ml_pipe(dev, lib, @"mm_qpt", &err);
     g_mmsum = ml_pipe(dev, lib, @"mm_sum", &err);
     if (g_mm_part == nil)
         g_mm_part = [dev newBufferWithLength:(NSUInteger)ML_MM_PART_FLOATS * sizeof(float)
@@ -2626,13 +2643,18 @@ static uint32_t ml_max_pools(const sg_hparams *h) {
     return m;
 }
 // Scores and block lists for T tokens starting at a->pos0.
+static void ml_tp(id<MTLComputeCommandEncoder> enc, const char *label, double flop);
 static void ml_sel_encode(id<MTLComputeCommandEncoder> enc, ml_ctx *C, id<MTLBuffer> iq, id<MTLBuffer> pool,
                           id<MTLBuffer> score, id<MTLBuffer> blk, const ml_sel_args *a, uint32_t T) {
     const uint32_t np = (a->pos0 + T - 1) / a->ratio;
-    [enc setComputePipelineState:C->t_iscore];
+    const bool mm = T >= 8 && C->t_iscoremm != nil && getenv("SG_ISCORE_OLD") == NULL;
+    [enc setComputePipelineState:mm ? C->t_iscoremm : C->t_iscore];
     [enc setBuffer:iq offset:0 atIndex:0]; [enc setBuffer:pool offset:0 atIndex:1];
     [enc setBuffer:score offset:0 atIndex:2]; [enc setBytes:a length:sizeof(*a) atIndex:3];
-    [enc dispatchThreadgroups:MTLSizeMake((np + 63) / 64, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc setBytes:&T length:4 atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake((np + 63) / 64, mm ? (T + 15) / 16 : T, 1)
+        threadsPerThreadgroup:MTLSizeMake(mm ? 128 : 256, 1, 1)];
+    if (mm) ml_tp(enc, "qsa score", 0);
     [enc setComputePipelineState:C->t_isel];
     [enc setBuffer:score offset:0 atIndex:0]; [enc setBuffer:blk offset:0 atIndex:1];
     [enc setBytes:a length:sizeof(*a) atIndex:2];
@@ -4487,6 +4509,7 @@ typedef struct { uint64_t addr; uint32_t t0, cnt; } ml_mm_group;   // mm_group i
 // slot, the next into the second, ... Whole buffer objects are shared, which
 // keeps Metal's hazard tracking between stages and command buffers.
 #define ML_STAGES 5
+#define ML_XN_PAD_MAX 512u   // see ml_xn_pad
 typedef struct { __strong id<MTLBuffer> *dst; size_t n; } ml_want;
 typedef struct { ml_want w[ML_STAGES][8]; uint32_t n[ML_STAGES]; } ml_shares;
 static void ml_share(ml_shares *Q, int stage, __strong id<MTLBuffer> *dst, size_t n_floats) {
@@ -4513,7 +4536,7 @@ static bool ml_tile_init(ml_ctx *C, ml_tile *B, uint32_t cap) {
     memset(B, 0, sizeof(*B));
     ml_shares Q; memset(&Q, 0, sizeof(Q));   // stages: recurrent, attention, FFN, PLE, HC mix
     B->cap = cap;
-    B->res = ml_alloc_act(C, T * hcd);   ml_share(&Q, 4, &B->xn, T * hcd);   ml_share(&Q, 4, &B->gate, T * hcd);
+    B->res = ml_alloc_act(C, T * hcd);   ml_share(&Q, 4, &B->xn, T * (hcd + ML_XN_PAD_MAX));   ml_share(&Q, 4, &B->gate, T * hcd);
     B->di_a = ml_alloc_act(C, T * lrh);  B->di_f = ml_alloc_act(C, T * lrh); B->mixed = ml_alloc_act(C, T * n);
     ml_share(&Q, 0, &B->qkvz, T * (cd + vd)); ml_share(&Q, 0, &B->ba, T * 2 * nv);
     ml_share(&Q, 0, &B->decay, T * nv);  ml_share(&Q, 0, &B->beta, T * nv);  ml_share(&Q, 0, &B->conv, T * cd);
@@ -4575,8 +4598,16 @@ static void ml_t_grid(id<MTLComputeCommandEncoder> enc, uint32_t nx, uint32_t T)
     [enc dispatchThreadgroups:MTLSizeMake((nx + 255) / 256, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
+// Spare floats after each row of B->xn. hc down reads 64 of its 8192-float
+// rows at once; exactly 32 KB apart they compete for the same cache sets
+// (3000 tokens: 549 ms without padding, 361 with 32 floats, 361 with 160).
+static uint32_t ml_xn_pad(void) {
+    static int pad = -1;
+    if (pad < 0) pad = getenv("SG_XN_PAD") ? atoi(getenv("SG_XN_PAD")) & ~31 : 32;
+    return pad < 0 ? 0 : (uint32_t)pad > ML_XN_PAD_MAX ? ML_XN_PAD_MAX : (uint32_t)pad;
+}
 static void ml_t_grms(id<MTLComputeCommandEncoder> enc, ml_ctx *C, id<MTLBuffer> x, id<MTLBuffer> w,
-                      id<MTLBuffer> y, uint32_t T) {
+                      id<MTLBuffer> y, uint32_t T, uint32_t pad) {
     const sg_hparams *h = C->h;
     const uint32_t n = h->n_embd, hc = h->n_hc;
     const float eps = h->eps;
@@ -4586,6 +4617,7 @@ static void ml_t_grms(id<MTLComputeCommandEncoder> enc, ml_ctx *C, id<MTLBuffer>
     [enc setComputePipelineState:v4 ? C->t_grms4 : C->t_grms];
     [enc setBuffer:x offset:0 atIndex:0]; [enc setBuffer:w offset:0 atIndex:1]; [enc setBuffer:y offset:0 atIndex:2];
     [enc setBytes:&n length:4 atIndex:3]; [enc setBytes:&eps length:4 atIndex:4]; [enc setBytes:&hc length:4 atIndex:5];
+    [enc setBytes:&pad length:4 atIndex:6];
     [enc dispatchThreadgroups:MTLSizeMake(hc, T, 1) threadsPerThreadgroup:MTLSizeMake(v4 ? 256 : 32, 1, 1)];
 }
 
@@ -4596,13 +4628,13 @@ static void ml_t_hc_mix(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_tile *B,
     const sg_hparams *h = C->h;
     const uint32_t n = h->n_embd, hc = h->n_hc, lr = h->n_hc_lr, hcd = h->n_embd_out, lrh = lr + hc;
     if (getenv("SG_GRMS2") != NULL) {   // diagnostic: separates command buffer start from the norm
-        ml_t_grms(enc, C, B->res, norm_w, B->xn, T);
+        ml_t_grms(enc, C, B->res, norm_w, B->xn, T, ml_xn_pad());
         ml_tp(enc, "s: hc grms (1st run)", 0);
     }
     if (getenv("SG_SKIP_HCGRMS") == NULL)   // timing experiment only: wrong output
-        ml_t_grms(enc, C, B->res, norm_w, B->xn, T);
+        ml_t_grms(enc, C, B->res, norm_w, B->xn, T, ml_xn_pad());
     ml_tp(enc, "s: hc grms", 0);
-    ml_mm(enc, C->mmq, di, B->xn, 0, hcd, dib, 0, lrh, T, nil, 0);
+    ml_mm(enc, C->mmq, di, B->xn, 0, hcd + ml_xn_pad(), dib, 0, lrh, T, nil, 0);
     ml_tp(enc, "mm hc down", ml_mmf(di, T));
     {
         const float s = 1.0f / (float)hc;
@@ -4619,7 +4651,8 @@ static void ml_t_hc_mix(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_tile *B,
     [enc setComputePipelineState:C->t_hcmix];
     [enc setBuffer:B->xn offset:0 atIndex:0]; [enc setBuffer:B->gate offset:0 atIndex:1];
     [enc setBuffer:B->mixed offset:0 atIndex:2];
-    [enc setBytes:&n length:4 atIndex:3]; [enc setBytes:&hc length:4 atIndex:4];
+    const uint32_t pad = ml_xn_pad();
+    [enc setBytes:&n length:4 atIndex:3]; [enc setBytes:&hc length:4 atIndex:4]; [enc setBytes:&pad length:4 atIndex:5];
     ml_t_grid(enc, n, T);
     ml_tp(enc, "s: hcmix", 0);
 }
@@ -4887,8 +4920,8 @@ static void ml_t_ple(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, m
     ml_mm(enc, C->mmq, &L->ple_k, B->ple_emb, 0, pe, B->pkey, 0, hcd, T, nil, 0);
     ml_mm(enc, C->mmq, &L->ple_v, B->ple_emb, 0, pe, B->pval, 0, n, T, nil, 0);
     ml_tp(enc, "mm ple", ml_mmf(&L->ple_k, T) + ml_mmf(&L->ple_v, T));
-    ml_t_grms(enc, C, B->pkey, L->ple_norm_k, B->pkey, T);
-    ml_t_grms(enc, C, B->res, L->ple_norm_q, B->pq, T);
+    ml_t_grms(enc, C, B->pkey, L->ple_norm_k, B->pkey, T, 0);
+    ml_t_grms(enc, C, B->res, L->ple_norm_q, B->pq, T, 0);
     {
         const float inv = 1.0f / sqrtf((float)n);
         [enc setComputePipelineState:C->t_pgate];
@@ -4897,7 +4930,7 @@ static void ml_t_ple(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, m
         [enc setBytes:&n length:4 atIndex:4]; [enc setBytes:&inv length:4 atIndex:5]; [enc setBytes:&hc length:4 atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(hc, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     }
-    ml_t_grms(enc, C, B->pgated, L->ple_norm_c, B->pkey, T);
+    ml_t_grms(enc, C, B->pgated, L->ple_norm_c, B->pkey, T, 0);
     {
         const uint32_t kc = h->ple_conv_kernel, dil = h->ple_ngram;
         [enc setComputePipelineState:C->convseq];
@@ -7253,7 +7286,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
             for (int rep = 0; rep < 3; rep++) {
                 id<MTLCommandBuffer> c1 = [C->queue commandBuffer];
                 id<MTLComputeCommandEncoder> e1 = [c1 computeCommandEncoder];
-                for (int i = 0; i < 20; i++) ml_t_grms(e1, C, xv, LS[0].hc_attn_norm, yv, T);
+                for (int i = 0; i < 20; i++) ml_t_grms(e1, C, xv, LS[0].hc_attn_norm, yv, T, 0);
                 [e1 endEncoding]; [c1 commit]; [c1 waitUntilCompleted];
                 const double g = (c1.GPUEndTime - c1.GPUStartTime) / 20.0;
                 if (g < best) best = g;

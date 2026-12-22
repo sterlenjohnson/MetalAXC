@@ -2504,6 +2504,12 @@ static inline void deq16h(uint type, device const uchar *row, uint k, thread hal
             const uint q = ((a >> (grp < 2 ? 0 : 4)) & 0x0f0f0f0fu) | (((b >> (2 * grp)) & 0x03030303u) << 4);
             v[t] = half4(d * (float4(as_type<uchar4>(q)) - 32.0f));
         }
+    } else if (type == 30) {   // BF16: the high halves of floats
+        device const ushort4 *p = (device const ushort4 *)(row + (ulong)k * 2);
+        for (uint t = 0; t < 4; t++) v[t] = half4(as_type<float4>(uint4(p[t]) << 16));
+    } else if (type == 1) {
+        device const half4 *p = (device const half4 *)(row + (ulong)k * 2);
+        for (uint t = 0; t < 4; t++) v[t] = p[t];
     } else if (type == 8) {   // Q8_0: 34-byte blocks, 2-byte aligned (byte loads there return wrong values)
         device const uchar *p = row + (ulong)(k / 32) * 34;
         device const ushort *q = (device const ushort *)(p + 2 + (k & 16));
@@ -2782,11 +2788,12 @@ kernel void conv1d_seq(device const float *x    [[buffer(0)]],
 kernel void t_grms(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
                    device float *y [[buffer(2)]], constant uint &n [[buffer(3)]],
                    constant float &eps [[buffer(4)]], constant uint &hc [[buffer(5)]],
+                   constant uint &pad [[buffer(6)]],   // spare floats after each output row
                    uint2 tg [[threadgroup_position_in_grid]],
                    uint lane [[thread_index_in_simdgroup]]) {
     const uint s = tg.x, t = tg.y;
     device const float *xs = x + ((ulong)t * hc + s) * n;
-    device float *ys = y + ((ulong)t * hc + s) * n;
+    device float *ys = y + ((ulong)t * hc + s) * n + (ulong)t * pad;
     device const float *ws = w + (ulong)s * n;
     float sum = 0.0f;
     for (uint i = lane; i < n; i += 32) sum += xs[i] * xs[i];
@@ -2806,14 +2813,15 @@ kernel void t_scale_silu(device float *x [[buffer(0)]], constant float &s [[buff
 
 kernel void t_hcmix(device const float *xn [[buffer(0)]], device const float *gate [[buffer(1)]],
                     device float *mixed [[buffer(2)]], constant uint &n [[buffer(3)]],
-                    constant uint &hc [[buffer(4)]], uint2 g [[thread_position_in_grid]]) {
+                    constant uint &hc [[buffer(4)]], constant uint &pad [[buffer(5)]],   // after each xn row
+                    uint2 g [[thread_position_in_grid]]) {
     const uint j = g.x, t = g.y;
     if (j >= n) return;
     const ulong base = (ulong)t * hc * n;
     float acc = 0.0f;
     for (uint s = 0; s < hc; s++) {
         const ulong i = base + j + s * n;
-        acc += xn[i] / (1.0f + exp(-gate[i]));
+        acc += xn[i + (ulong)t * pad] / (1.0f + exp(-gate[i]));
     }
     mixed[(ulong)t * n + j] = acc / float(hc);
 }
@@ -3096,6 +3104,47 @@ kernel void t_idx_score(device const float *q [[buffer(0)]], device const float4
         const float4 d = max(simd_sum(float4(dot(q0, x), dot(q1, x), dot(q2, x), dot(q3, x))), 0.0f);
         // + 0 turns a -0 into +0: the selection compares bit patterns
         if (lane == 0) score[(ulong)t * a.stride + p] = (d.x + d.y + d.z + d.w) * (1.0f / sqrt(128.0f)) + 0.0f;
+    }
+}
+
+// t_idx_score as a matrix product: 64 blocks x 16 tokens (64 query heads) per
+// threadgroup of 128, so a block's key is read once per 16 tokens. fp32: the
+// scores decide which keys are kept.
+kernel void t_idx_score_mm(device const float4 *q [[buffer(0)]], device const float4 *pool [[buffer(1)]],
+                           device float *score [[buffer(2)]], constant sel_args &a [[buffer(3)]],
+                           constant uint &T [[buffer(4)]],
+                           uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float4 ps[64][9], qs[64][9];
+    const uint p0 = tg.x * 64, t0 = tg.y * 16;
+    const uint np = (a.pos0 + min(T, t0 + 16) - 1) / a.ratio;   // blocks of the last token here
+    if (p0 >= np) return;
+    const uint pr = (tid % 16) * 4, qr = (tid / 16) * 8;        // 4 blocks x 2 tokens per thread
+    const uint row = tid / 2, hf = (tid & 1) * 4;
+    const bool pon = p0 + row < np, qon = t0 + row / 4 < T;
+    float4 acc[8];
+    for (uint j = 0; j < 8; j++) acc[j] = 0.0f;
+    for (uint k = 0; k < 32; k += 8) {   // 32 of the 128 dims per step
+        for (uint i = 0; i < 4; i++) {
+            ps[row][hf + i] = pon ? pool[(ulong)(p0 + row) * 32 + k + hf + i] : float4(0.0f);
+            qs[row][hf + i] = qon ? q[(ulong)(t0 * 4 + row) * 32 + k + hf + i] : float4(0.0f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0; kk < 8; kk++) {
+            const float4 w0 = ps[pr][kk], w1 = ps[pr + 1][kk], w2 = ps[pr + 2][kk], w3 = ps[pr + 3][kk];
+            for (uint j = 0; j < 8; j++) {
+                const float4 x = qs[qr + j][kk];
+                acc[j] += float4(dot(w0, x), dot(w1, x), dot(w2, x), dot(w3, x));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint j = 0; j < 2; j++) {
+        const uint t = t0 + qr / 4 + j;
+        if (t >= T) break;
+        const uint n_pool = (a.pos0 + t) / a.ratio;
+        const float4 d = max(acc[4 * j], 0.0f) + max(acc[4 * j + 1], 0.0f) + max(acc[4 * j + 2], 0.0f) + max(acc[4 * j + 3], 0.0f);
+        for (uint i = 0; i < 4; i++)
+            if (p0 + pr + i < n_pool) score[(ulong)t * a.stride + p0 + pr + i] = d[i] * (1.0f / sqrt(128.0f)) + 0.0f;
     }
 }
 
@@ -3411,6 +3460,7 @@ MM_QGP(mm_qgp16, 16)
 kernel void t_grms4(device const float4 *x [[buffer(0)]], device const float4 *w [[buffer(1)]],
                     device float4 *y [[buffer(2)]], constant uint &n [[buffer(3)]],
                     constant float &eps [[buffer(4)]], constant uint &hc [[buffer(5)]],
+                    constant uint &pad [[buffer(6)]],
                     uint2 tg [[threadgroup_position_in_grid]],
                     uint tid [[thread_index_in_threadgroup]],
                     uint lane [[thread_index_in_simdgroup]],
@@ -3418,7 +3468,7 @@ kernel void t_grms4(device const float4 *x [[buffer(0)]], device const float4 *w
     threadgroup float part[8];
     const uint s = tg.x, t = tg.y, n4 = n / 4;
     device const float4 *xs = x + ((ulong)t * hc + s) * n4;
-    device float4 *ys = y + ((ulong)t * hc + s) * n4;
+    device float4 *ys = y + ((ulong)t * hc + s) * n4 + (ulong)t * (pad / 4);
     device const float4 *ws = w + (ulong)s * n4;
     float4 v[4];
     float sum = 0.0f;
@@ -3456,6 +3506,19 @@ kernel void mm_qsk(device const uchar *w       [[buffer(0)]],
                                   tg.z * a.pad, (tg.z + 1) * a.pad, a.n_out);
 }
 
+// the last few rows of a matrix, split over k like mm_qsk: 16 x 64 tiles, 32 threads
+kernel void mm_qpt(device const uchar *w       [[buffer(0)]],
+                   device const float *x       [[buffer(1)]],
+                   device float       *part    [[buffer(2)]],
+                   constant mm_args   &a       [[buffer(3)]],
+                   device const uint  *tok_idx [[buffer(4)]],
+                   uint3 tg  [[threadgroup_position_in_grid]],
+                   uint  tid [[thread_index_in_threadgroup]]) {
+    threadgroup half4 ws[16][9];
+    threadgroup half4 xs[64][9];
+    mm_tile_p<16, 64>(w, x, part + (ulong)tg.z * a.T * a.n_out, a, tok_idx, tg.x * 16, tg.y * 64, a.T, tid, ws, xs,
+                      tg.z * a.pad, (tg.z + 1) * a.pad, a.n_out);
+}
 // mm_qsk on the fp16 tile, 128 threads
 kernel void mm_qskp(device const uchar *w       [[buffer(0)]],
                     device const float *x       [[buffer(1)]],

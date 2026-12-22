@@ -312,11 +312,13 @@ sequential. The record's MoE cache review is the prior art.
   Larger tiles unpack each weight for more tokens and give every expert more
   of them. The layer stages share their tile buffers. Staging attention keys
   and values as fp16 was tried and gave no speedup.
-- Large dense products (at least 256 input columns and 512 output rows, not
-  F16/BF16) and the experts run on packed-fp16 tiles (`mm_qp`, `mm_qgp32`,
+- Large dense products (at least 256 input columns and 512 output rows) and the experts run on packed-fp16 tiles (`mm_qp`, `mm_qgp32`,
   `mm_qgp16`): fp16 staging and products, sums moved to fp32 every 32 columns.
   Threadgroup rows carry one spare half4 to avoid bank conflicts.
-  Short products split over k use `mm_qskp`. `SG_MM_HP=0`, `SG_MMQG_HP=0` and
+  Short products split over k use `mm_qskp`, and the last few rows of one
+  (hc down: 260) go to `mm_qpt`. Rows of the hc down input are 8192 + 32
+  floats apart: a stride of exactly 32 KB made it a third slower.
+  The indexer's block scores are an fp32 matrix product (`t_idx_score_mm`). `SG_MM_HP=0`, `SG_MMQG_HP=0` and
   `SG_MM_SKP=0` go back to fp32. Against llama.cpp one-token logits
   (2400-token prompt, 1121 forced positions) fp32 agrees on 1073 top tokens
   and fp16 on 1079; mean KL is 0.0078 for both.
