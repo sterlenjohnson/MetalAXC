@@ -513,6 +513,18 @@ a working Strata reference for this model on CUDA hardware.
 
 ## 10c. MTP speculative decoding (SG_MTP=1, SG_SPEC=1), measured 2026-12-19
 
+**Rechecked 2026-12-22, still a loss.** 300-token prompt, 128 tokens written:
+plain 3.94 and 3.79 s, SG_SPEC=1 5.85 s, with SG_MTP_VOCAB=65536 5.61 s. A pass
+costs 70 ms against 31 ms for one token (2.26x), so two tokens a pass cannot
+win at any acceptance (52% on this prompt). MTP runs keep K/V in f32 and plain
+ones in q8, so a near tie can change the text.
+**DFlash 2** (gufo-org/Qwen4-35B-A3B-DFlash2-GGUF, blocks of 8): not built. Its
+model card says llama.cpp does not run it with this target, so acceptance is
+unmeasured here. The cost side is measured on Qwen3.6-35B-A3B in genx only:
+steps of 2, 4 and 8 tokens cost 3.3x, 5.1x and 8.3x one token (prompt tiles,
+half of the experts in host memory). It could pay only if 8 tokens cost less
+than the 4 to 5 a block may yield, and tokens share few experts.
+
 The nextn block (blk.40) drafts the token after next, as llama.cpp's qwen4exp
 graph_mtp does:
 1. `eh_proj` takes `[rmsnorm(emb(t))*enorm ; rmsnorm(h_s)*hnorm_s]` for each of
