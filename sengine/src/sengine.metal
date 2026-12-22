@@ -2504,6 +2504,14 @@ static inline void deq16h(uint type, device const uchar *row, uint k, thread hal
             const uint q = ((a >> (grp < 2 ? 0 : 4)) & 0x0f0f0f0fu) | (((b >> (2 * grp)) & 0x03030303u) << 4);
             v[t] = half4(d * (float4(as_type<uchar4>(q)) - 32.0f));
         }
+    } else if (type == 8) {   // Q8_0: 34-byte blocks, 2-byte aligned (byte loads there return wrong values)
+        device const uchar *p = row + (ulong)(k / 32) * 34;
+        device const ushort *q = (device const ushort *)(p + 2 + (k & 16));
+        const float d = half_at(p);
+        for (uint t = 0; t < 4; t++) {
+            const uint2 w = uint2(q[2 * t], q[2 * t + 1]);
+            v[t] = half4(d * float4(as_type<char4>(w.x | (w.y << 16))));
+        }
     } else {
         float f[16];
         deq8(type, row, k, f); deq8(type, row, k + 8, f + 8);
