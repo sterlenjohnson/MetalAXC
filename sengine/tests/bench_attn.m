@@ -23,7 +23,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     NSString *src = [NSString stringWithContentsOfFile:@(argv[1]) encoding:NSUTF8StringEncoding error:&err];
     id<MTLLibrary> lib = [dev newLibraryWithSource:src options:o error:&err];
     if (lib == nil) { fprintf(stderr, "%s\n", err.localizedDescription.UTF8String); return 1; }
-    NSArray *names = @[ @"t_attn_causal", @"t_attn_flash" ];
+    NSArray *names = @[ @"t_attn_causal", @"t_attn_flash", @"t_attn_pair" ];
     id<MTLCommandQueue> qu = [dev newCommandQueue];
     int bad = 0;
     for (int ai = 2; ai + 1 < argc; ai += 2) {
@@ -77,7 +77,7 @@ int main(int argc, char **argv) { @autoreleasepool {
                 md = fmax(md, fabs((double)x[j] - y[j])); mx = fmax(mx, fabs(x[j]));
             }
             const double fl = 4.0 * nh * hd * ((double)T * pos0 + (double)T * (T + 1) / 2);
-            const int ok = !nan && md <= 1e-4 * mx;
+            const int ok = !nan && md <= (v == 2 ? 4e-3 : 1e-4) * mx;   // t_attn_pair is fp16
             bad |= !ok;
             printf("T=%u pos0=%u %-14s maxthr %3lu  %8.3f ms %6.0f GFLOP/s  max|d| %.2e of %.2e %s\n", T, pos0,
                    [names[v] UTF8String], (unsigned long)ps.maxTotalThreadsPerThreadgroup, best * 1e3,

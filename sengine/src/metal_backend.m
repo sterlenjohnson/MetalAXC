@@ -833,7 +833,7 @@ typedef struct {
     id<MTLComputePipelineState> mv, silu, sigmoid, softmax, router, grms, rms, conv, gdn, gdnp,
         pgate, hcmix, hccomb, l2n, ssmg, mulsig, silumul, rope, attn, pGather, sscal, axpy, axpyg, dot,
         qgnorm, mvm, gather, accum, vcopy, sw, mvg, axpys, acc8, dotsig, axpgc, ka,
-        grms_tg, dotsig_tg, mvgx, acc8x, cpl, mvgxr, mvr4, capa, capm, mvgxr2, mvgxf, mvgxfl, mmq, gdnseq, convseq, mmqg, t_grms, t_ssil, t_hcmix, t_ssmg, t_l2n, t_mulsig, t_hccomb, t_topk, t_ffncomb, t_qgn, t_rope, t_attn, t_attn_flash, attn_part, attn_merge, t_attn_fsel, t_ipool, t_iscore, t_iscoremm, t_isel, t_iexp, t_pgate, mmqg32, mmq84, mmq88, mmqgb, mmqgp32, mmqgp16, mmqg44, mmqg82, mmqg84, mmqdb, mmqh, kvq, kvqd, t_grms4,
+        grms_tg, dotsig_tg, mvgx, acc8x, cpl, mvgxr, mvr4, capa, capm, mvgxr2, mvgxf, mvgxfl, mmq, gdnseq, convseq, mmqg, t_grms, t_ssil, t_hcmix, t_ssmg, t_l2n, t_mulsig, t_hccomb, t_topk, t_ffncomb, t_qgn, t_rope, t_attn, t_attn_flash, t_attn_pair, t_attn_psel, attn_part, attn_merge, t_attn_fsel, t_ipool, t_iscore, t_iscoremm, t_isel, t_iexp, t_pgate, mmqg32, mmq84, mmq88, mmqgb, mmqgp32, mmqgp16, mmqg44, mmqg82, mmqg84, mmqdb, mmqh, kvq, kvqd, t_grms4,
         mv2, sw2, mvr42;
     // decode-time QSA selection (one token at a time), Private
     id<MTLBuffer> attn_parts;   // attn_part -> attn_merge, Private
@@ -1567,6 +1567,8 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
     C->t_rope = ml_pipe(dev, lib, @"t_rope_neox", &err);
     C->t_attn = ml_pipe(dev, lib, @"t_attn_causal", &err);
     C->t_attn_flash = ml_pipe(dev, lib, @"t_attn_flash", &err);
+    C->t_attn_pair = ml_pipe(dev, lib, @"t_attn_pair", &err);
+    C->t_attn_psel = ml_pipe(dev, lib, @"t_attn_pair_sel", &err);
     C->attn_part = ml_pipe(dev, lib, @"attn_part", &err);
     C->attn_merge = ml_pipe(dev, lib, @"attn_merge", &err);
     C->t_attn_fsel = ml_pipe(dev, lib, @"t_attn_flash_sel", &err);
@@ -4847,7 +4849,13 @@ static void ml_t_attn(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, 
     static int flash = -1;
     if (flash < 0) flash = getenv("SG_FLASH_ATTN") == NULL || atoi(getenv("SG_FLASH_ATTN")) != 0;
     const bool use_flash = sel || (flash && hd == 256 && nh == nkv * 8);
-    [enc setComputePipelineState:sel ? C->t_attn_fsel : use_flash ? C->t_attn_flash : C->t_attn];
+    // the fp16 per-pair core, 2.4x t_attn_flash (make bench-attn); SG_PAIR_ATTN=0 keeps fp32
+    static int pair = -1;
+    if (pair < 0) pair = (getenv("SG_PAIR_ATTN") == NULL || atoi(getenv("SG_PAIR_ATTN")) != 0) &&
+                         C->t_attn_pair != nil && C->t_attn_psel != nil;
+    const bool use_pair = pair && use_flash && hd == 256 && nh == nkv * 8;
+    [enc setComputePipelineState:use_pair ? (sel ? C->t_attn_psel : C->t_attn_pair)
+                                          : sel ? C->t_attn_fsel : use_flash ? C->t_attn_flash : C->t_attn];
     [enc setBuffer:(sel ? B->iblk : B->qn) offset:0 atIndex:11]; [enc setBytes:&sa length:sizeof(sa) atIndex:12];
     [enc setBuffer:B->qn offset:0 atIndex:0]; [enc setBuffer:(g_kv_dev ? A->kv : B->kbuf) offset:0 atIndex:1];
     [enc setBytes:&fmt length:4 atIndex:13];

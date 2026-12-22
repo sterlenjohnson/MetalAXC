@@ -310,8 +310,7 @@ sequential. The record's MoE cache review is the prior art.
 - `SG_TILE` sets the most prompt tokens per tile, 1 to 2048. By default the
   prompt is cut into the fewest equal tiles of at most 2048.
   Larger tiles unpack each weight for more tokens and give every expert more
-  of them. The layer stages share their tile buffers. Staging attention keys
-  and values as fp16 was tried and gave no speedup.
+  of them. The layer stages share their tile buffers.
 - Large dense products (at least 256 input columns and 512 output rows) and the experts run on packed-fp16 tiles (`mm_qp`, `mm_qgp32`,
   `mm_qgp16`): fp16 staging and products, sums moved to fp32 every 32 columns.
   Threadgroup rows carry one spare half4 to avoid bank conflicts.
@@ -336,8 +335,10 @@ sequential. The record's MoE cache review is the prior art.
   keys), and at 4.5 GiB otherwise, the largest private buffer the driver
   allocates. Uncapped at 4.13 GiB, decode after a 2100-token prompt failed at
   layer 26.
-- Tile attention uses `t_attn_flash` (`SG_FLASH_ATTN=0` for the old core);
-  `make bench-attn` compares the two without a model.
+- Tile attention uses `t_attn_pair`: fp16, one thread per (query head, key)
+  pair, so scores need no sum across lanes. `SG_PAIR_ATTN=0` goes back to the
+  fp32 `t_attn_flash` (2.4x slower), `SG_FLASH_ATTN=0` to the first core;
+  `make bench-attn` compares the three without a model.
 
 ### genx: the general graph backend (`sengine run`)
 

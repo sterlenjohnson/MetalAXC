@@ -3288,6 +3288,96 @@ kernel void NAME(device const float *q [[buffer(0)]], device const float *k [[bu
 FLASH_KERNEL(t_attn_flash, false)
 FLASH_KERNEL(t_attn_flash_sel, true)   // keys from the block lists of t_idx_select
 
+// The prompt tile's attention with one thread per (query head, key) pair: warp =
+// query head, lane = one of 32 keys, so a score needs no sum across lanes. The
+// chunk's keys are staged as fp16, scored, then replaced by its values; lanes
+// then own 8 output dims each. Products are packed fp16 with fp32 sums every
+// 32 dims (scores) and every 32 keys (values).
+#define PAIR_KEYS 32
+template <bool SEL>
+static inline void pair_attn(device const float *q, device const float *k, device const float *v,
+                             device const uint *blk, constant sel_args &a, constant uint &pos0,
+                             device float *out, constant uint &kv_dim, constant uint &nh,
+                             constant float &scale, uint fmt, uint2 tg, uint tid, uint lane, uint warp,
+                             threadgroup half4 (*st)[65], threadgroup half4 (*qs)[65], threadgroup half (*pw)[34]) {
+    const uint kvh = tg.x, t = tg.y, pos = pos0 + t;
+    uint n_sel = pos + 1;
+    if (SEL) {
+        const uint n_pool = pos / a.ratio;
+        n_sel = min(a.n_top, n_pool) * a.ratio + pos - n_pool * a.ratio + 1;
+    }
+    device const uint *bt = blk + (SEL ? (ulong)t * a.n_top : 0);
+    const ulong oh = ((ulong)t * nh + kvh * 8 + warp) * 256;
+    device const float4 *qd = (device const float4 *)(q + oh);
+    qs[warp][lane] = half4(qd[lane]);
+    qs[warp][32 + lane] = half4(qd[32 + lane]);
+    float4 acc0 = 0.0f, acc1 = 0.0f;
+    float m = -INFINITY, l = 0.0f;
+    for (uint k0 = 0; k0 < n_sel; k0 += PAIR_KEYS) {
+        const uint valid = min((uint)PAIR_KEYS, n_sel - k0);
+        // 8 half4 per thread: a quarter of one row's 32-value blocks
+        for (uint i = tid; i < valid * 64; i += 256) {
+            const uint row = i / 64, col = i % 64;
+            const uint key = SEL ? sel_key(bt, k0 + row, pos, a.ratio, a.n_top) : k0 + row;
+            st[row][col] = half4(kv_elem4(k, fmt, kv_dim, key, kvh * 64 + col));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float d = 0.0f;
+        for (uint c = 0; c < 64; c += 8) {
+            half2 h = 0.0h;
+            for (uint i = 0; i < 8; i++) {
+                const half4 x = qs[warp][c + i], y = st[lane][c + i];
+                h = fma(x.xy, y.xy, h);
+                h = fma(x.zw, y.zw, h);
+            }
+            d += float(h.x) + float(h.y);
+        }
+        const float sc = lane < valid ? d * scale : -INFINITY;   // rows past valid are stale
+        const float mn = max(m, simd_max(sc));
+        const float p = lane < valid ? exp(sc - mn) : 0.0f;
+        pw[warp][lane] = half(p);
+        const float alpha = exp(m - mn);
+        l = l * alpha + simd_sum(p);
+        acc0 *= alpha; acc1 *= alpha;
+        m = mn;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < valid * 64; i += 256) {
+            const uint row = i / 64, col = i % 64;
+            const uint key = SEL ? sel_key(bt, k0 + row, pos, a.ratio, a.n_top) : k0 + row;
+            st[row][col] = half4(kv_elem4(v, fmt, kv_dim, key, kvh * 64 + col));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        half4 h0 = 0.0h, h1 = 0.0h;
+        for (uint c = 0; c < valid; c++) {
+            const half4 w = half4(pw[warp][c]);
+            h0 = fma(w, st[c][lane * 2], h0);
+            h1 = fma(w, st[c][lane * 2 + 1], h1);
+        }
+        acc0 += float4(h0); acc1 += float4(h1);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    device float4 *o = (device float4 *)(out + oh + lane * 8);
+    o[0] = acc0 / l;
+    o[1] = acc1 / l;
+}
+#define PAIR_KERNEL(NAME, SEL) \
+kernel void NAME(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], \
+                 device const float *v [[buffer(2)]], constant uint &pos0 [[buffer(3)]], \
+                 device float *out [[buffer(5)]], constant uint &kv_dim [[buffer(7)]], \
+                 constant uint &nh [[buffer(9)]], constant float &scale [[buffer(10)]], \
+                 device const uint *blk [[buffer(11)]], constant sel_args &a [[buffer(12)]], constant uint &fmt [[buffer(13)]], \
+                 uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
+                 uint lane [[thread_index_in_simdgroup]], uint warp [[simdgroup_index_in_threadgroup]], \
+                 uint nw [[simdgroups_per_threadgroup]]) { \
+    threadgroup half4 st[PAIR_KEYS][65]; \
+    threadgroup half4 qs[8][65]; \
+    threadgroup half pw[8][34]; \
+    if (nw != 8) return; \
+    pair_attn<SEL>(q, k, v, blk, a, pos0, out, kv_dim, nh, scale, fmt, tg, tid, lane, warp, st, qs, pw); \
+}
+PAIR_KERNEL(t_attn_pair, false)
+PAIR_KERNEL(t_attn_pair_sel, true)
+
 // One decode token's attention over a key list, any KV format. The key list is
 // cut into ATTN_SEGS segments; one threadgroup per (KV head, segment) runs the
 // flash loop over its keys and leaves its running max, sum and unnormalized
