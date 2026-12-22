@@ -833,7 +833,7 @@ typedef struct {
     id<MTLComputePipelineState> mv, silu, sigmoid, softmax, router, grms, rms, conv, gdn, gdnp,
         pgate, hcmix, hccomb, l2n, ssmg, mulsig, silumul, rope, attn, pGather, sscal, axpy, axpyg, dot,
         qgnorm, mvm, gather, accum, vcopy, sw, mvg, axpys, acc8, dotsig, axpgc, ka,
-        grms_tg, dotsig_tg, mvgx, acc8x, cpl, mvgxr, mvr4, capa, capm, mvgxr2, mvgxf, mvgxfl, mmq, gdnseq, convseq, mmqg, t_grms, t_ssil, t_hcmix, t_ssmg, t_l2n, t_mulsig, t_hccomb, t_topk, t_ffncomb, t_qgn, t_rope, t_attn, t_attn_flash, t_attn_pair, t_attn_psel, attn_part, attn_merge, t_attn_fsel, t_ipool, t_iscore, t_iscoremm, t_isel, t_iexp, t_pgate, mmqg32, mmq84, mmq88, mmqgb, mmqgp32, mmqgp16, mmqg44, mmqg82, mmqg84, mmqdb, mmqh, kvq, kvqd, t_grms4,
+        grms_tg, dotsig_tg, mvgx, acc8x, cpl, mvgxr, mvr4, capa, capm, mvgxr2, mvgxf, mvgxfl, mmq, gdnseq, gdnrow, convseq, mmqg, t_grms, t_ssil, t_hcmix, t_ssmg, t_l2n, t_mulsig, t_hccomb, t_topk, t_ffncomb, t_qgn, t_rope, t_attn, t_attn_flash, t_attn_pair, t_attn_psel, attn_part, attn_merge, t_attn_fsel, t_ipool, t_iscore, t_iscoremm, t_isel, t_iexp, t_pgate, mmqg32, mmq84, mmq88, mmqgb, mmqgp32, mmqgp16, mmqg44, mmqg82, mmqg84, mmqdb, mmqh, kvq, kvqd, t_grms4,
         mv2, sw2, mvr42;
     // decode-time QSA selection (one token at a time), Private
     id<MTLBuffer> attn_parts;   // attn_part -> attn_merge, Private
@@ -1552,6 +1552,8 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
     C->mvgxfl = ml_pipe(dev, lib, @"matvec_group_xf_lut", &err);
     C->mmq    = ml_pipe(dev, lib, @"mm_q", &err);
     C->gdnseq = ml_pipe(dev, lib, @"gdn_seq", &err);
+    if (getenv("SG_GDN_ROW") == NULL || atoi(getenv("SG_GDN_ROW")) != 0)   // SG_GDN_ROW=0: one simdgroup per row
+        C->gdnrow = ml_pipe(dev, lib, @"gdn_seq_row", &err);
     C->convseq = ml_pipe(dev, lib, @"conv1d_seq", &err);
     C->mmqg   = ml_pipe(dev, lib, @"mm_qg", &err);
     C->t_grms = ml_pipe(dev, lib, @"t_grms", &err);
@@ -4718,7 +4720,8 @@ static void ml_t_ssm(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, m
     {
         const struct { uint32_t head, n_k, n_v, T, k_stride, q_stride, v_stride, d_stride, o_stride; float scale; }
             ga = { head, nk, nv, T, cd, cd, cd, nv, vd, 1.0f / sqrtf((float)head) };
-        [enc setComputePipelineState:C->gdnseq];
+        const bool rowk = C->gdnrow != nil && head == 128;
+        [enc setComputePipelineState:rowk ? C->gdnrow : C->gdnseq];
         [enc setBuffer:A->ssm_state offset:0 atIndex:0];
         [enc setBuffer:B->conv offset:(NSUInteger)kd * 4 atIndex:1];
         [enc setBuffer:B->conv offset:0 atIndex:2];
@@ -4726,7 +4729,7 @@ static void ml_t_ssm(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, m
         [enc setBuffer:B->decay offset:0 atIndex:4]; [enc setBuffer:B->beta offset:0 atIndex:5];
         [enc setBuffer:B->attn offset:0 atIndex:6]; [enc setBytes:&ga length:sizeof(ga) atIndex:7];
         ml_tp(enc, "s: silu+l2norm", 0);
-        [enc dispatchThreadgroups:MTLSizeMake((nv * head + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(rowk ? nv : (nv * head + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(rowk ? 128 : 256, 1, 1)];
         ml_tp(enc, "gdn seq", 4.0 * nv * head * head * T);
     }
     ml_rmsrows(enc, C->rms, B->attn, L->ssm_norm, B->tmp, head, T * nv, eps);
@@ -7353,11 +7356,12 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
             ga = { head, n_k, n_v, T, ks, ks, vs, n_v, vs, scale };
         id<MTLCommandBuffer> c2 = [C->queue commandBuffer];
         id<MTLComputeCommandEncoder> e2 = [c2 computeCommandEncoder];
-        [e2 setComputePipelineState:C->gdnseq];
+        const bool rowk = C->gdnrow != nil && head == 128;
+        [e2 setComputePipelineState:rowk ? C->gdnrow : C->gdnseq];
         [e2 setBuffer:S1 offset:0 atIndex:0]; [e2 setBuffer:kb offset:0 atIndex:1]; [e2 setBuffer:qb offset:0 atIndex:2];
         [e2 setBuffer:vb offset:0 atIndex:3]; [e2 setBuffer:db offset:0 atIndex:4]; [e2 setBuffer:bb offset:0 atIndex:5];
         [e2 setBuffer:o1 offset:0 atIndex:6]; [e2 setBytes:&ga length:sizeof(ga) atIndex:7];
-        [e2 dispatchThreadgroups:MTLSizeMake((n_v * head + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [e2 dispatchThreadgroups:MTLSizeMake(rowk ? n_v : (n_v * head + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(rowk ? 128 : 256, 1, 1)];
         [e2 endEncoding]; [c2 commit]; [c2 waitUntilCompleted];
         double md = 0, mx = 0, sdm = 0;
         const float *a0 = [o0 contents], *a1 = [o1 contents];

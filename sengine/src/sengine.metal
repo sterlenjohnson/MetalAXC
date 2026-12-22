@@ -2687,6 +2687,9 @@ typedef struct {
     float scale;
 } gdn_seq_args;
 
+#ifndef GDN_BATCH
+#define GDN_BATCH 8
+#endif
 template <uint NT>
 static inline void gdn_seq_body(device float *S, device const float *k, device const float *q,
                                 device const float *v, device const float *decay, device const float *beta,
@@ -2700,33 +2703,40 @@ static inline void gdn_seq_body(device float *S, device const float *k, device c
     float m[NT];
     for (uint t = 0; t < NT; t++) m[t] = live ? Mr[lane + 32 * t] : 0.0f;
     // all rows of a threadgroup share one head when head % n_sg == 0: stage
-    // that head's k and q once per token
+    // that head's k and q for GDN_BATCH tokens at a time
     const uint tid = sg * 32 + lane;
-    for (uint t = 0; t < a.T; t++) {
-        device const float *kd = k + (ulong)t * a.k_stride + (ulong)g * a.head;
-        device const float *qd = q + (ulong)t * a.q_stride + (ulong)g * a.head;
+    for (uint t0 = 0; t0 < a.T; t0 += GDN_BATCH) {
+        const uint nt = min((uint)GDN_BATCH, a.T - t0);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint i = tid; i < a.head; i += n_sg * 32) { kq[i] = kd[i]; kq[a.head + i] = qd[i]; }
+        for (uint i = tid; i < nt * a.head; i += n_sg * 32) {
+            const uint b = i / a.head, e = i % a.head;
+            kq[b * 2 * a.head + e] = k[(ulong)(t0 + b) * a.k_stride + (ulong)g * a.head + e];
+            kq[(b * 2 + 1) * a.head + e] = q[(ulong)(t0 + b) * a.q_stride + (ulong)g * a.head + e];
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float dcy = decay[(ulong)t * a.d_stride + hh];
-        const float bt  = beta[(ulong)t * a.d_stride + hh];
-        const float vj  = v[(ulong)t * a.v_stride + (ulong)hh * a.head + j];
-        float kr[NT];
-        float s = 0.0f;
-        for (uint i = 0; i < NT; i++) {
-            kr[i] = kq[lane + 32 * i];
-            m[i] *= dcy;
-            s += m[i] * kr[i];
+        for (uint b = 0; b < nt; b++) {
+            const uint t = t0 + b;
+            threadgroup const float *kt = kq + b * 2 * a.head + lane, *qt = kt + a.head;
+            const float dcy = decay[(ulong)t * a.d_stride + hh];
+            const float bt  = beta[(ulong)t * a.d_stride + hh];
+            const float vj  = v[(ulong)t * a.v_stride + (ulong)hh * a.head + j];
+            float kr[NT];
+            float s = 0.0f;
+            for (uint i = 0; i < NT; i++) {
+                kr[i] = kt[32 * i];
+                m[i] *= dcy;
+                s += m[i] * kr[i];
+            }
+            s = simd_sum(s);
+            const float dj = (vj - s) * bt;
+            float o = 0.0f;
+            for (uint i = 0; i < NT; i++) {
+                m[i] += dj * kr[i];
+                o += m[i] * qt[32 * i];
+            }
+            o = simd_sum(o);
+            if (live && lane == 0) out[(ulong)t * a.o_stride + (ulong)hh * a.head + j] = o * a.scale;
         }
-        s = simd_sum(s);
-        const float dj = (vj - s) * bt;
-        float o = 0.0f;
-        for (uint i = 0; i < NT; i++) {
-            m[i] += dj * kr[i];
-            o += m[i] * kq[a.head + lane + 32 * i];
-        }
-        o = simd_sum(o);
-        if (live && lane == 0) out[(ulong)t * a.o_stride + (ulong)hh * a.head + j] = o * a.scale;
     }
     if (live) for (uint t = 0; t < NT; t++) Mr[lane + 32 * t] = m[t];
 }
@@ -2743,11 +2753,57 @@ kernel void gdn_seq(device float        *S     [[buffer(0)]],
                     uint lane [[thread_index_in_simdgroup]],
                     uint sg   [[simdgroup_index_in_threadgroup]],
                     uint n_sg [[simdgroups_per_threadgroup]]) {
-    threadgroup float kq[2 * 32 * GDN_SG_MAX_T];
+    threadgroup float kq[2 * 32 * GDN_SG_MAX_T * GDN_BATCH];
     if (a.head == 128)     gdn_seq_body<4>(S, k, q, v, decay, beta, out, a, tg, lane, sg, n_sg, kq);
     else if (a.head == 64) gdn_seq_body<2>(S, k, q, v, decay, beta, out, a, tg, lane, sg, n_sg, kq);
     else if (a.head == 256) gdn_seq_body<8>(S, k, q, v, decay, beta, out, a, tg, lane, sg, n_sg, kq);
     else                   gdn_seq_body<1>(S, k, q, v, decay, beta, out, a, tg, lane, sg, n_sg, kq);
+}
+
+// gdn_seq for head 128 with one thread per state row: the row stays in 32
+// float4 registers for the whole tile and its dot products need no sum across
+// lanes. One threadgroup (128 threads) per head.
+#define GDN_ROW_BATCH 16
+kernel void gdn_seq_row(device float        *S     [[buffer(0)]],
+                        device const float  *k     [[buffer(1)]],
+                        device const float  *q     [[buffer(2)]],
+                        device const float  *v     [[buffer(3)]],
+                        device const float  *decay [[buffer(4)]],
+                        device const float  *beta  [[buffer(5)]],
+                        device float        *out   [[buffer(6)]],
+                        constant gdn_seq_args &a   [[buffer(7)]],
+                        uint hh [[threadgroup_position_in_grid]],
+                        uint j  [[thread_index_in_threadgroup]]) {
+    threadgroup float4 ks[GDN_ROW_BATCH][33], qs[GDN_ROW_BATCH][33];
+    const uint g = hh % a.n_k;
+    device float4 *Mr = (device float4 *)(S + ((ulong)hh * 128 + j) * 128);
+    float4 m[32];
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 32; i++) m[i] = Mr[i];
+    for (uint t0 = 0; t0 < a.T; t0 += GDN_ROW_BATCH) {
+        const uint nt = min((uint)GDN_ROW_BATCH, a.T - t0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = j; i < nt * 32; i += 128) {
+            const uint b = i / 32, e = i % 32;
+            ks[b][e] = ((device const float4 *)(k + (ulong)(t0 + b) * a.k_stride + (ulong)g * 128))[e];
+            qs[b][e] = ((device const float4 *)(q + (ulong)(t0 + b) * a.q_stride + (ulong)g * 128))[e];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint b = 0; b < nt; b++) {
+            const ulong t = t0 + b;
+            const float dcy = decay[t * a.d_stride + hh], bt = beta[t * a.d_stride + hh];
+            const float vj = v[t * a.v_stride + (ulong)hh * 128 + j];
+            float4 s = 0.0f, o = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 32; i++) { m[i] *= dcy; s = fma(m[i], ks[b][i], s); }
+            const float dj = (vj - (s.x + s.y + s.z + s.w)) * bt;
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 32; i++) { m[i] = fma(float4(dj), ks[b][i], m[i]); o = fma(m[i], qs[b][i], o); }
+            out[t * a.o_stride + (ulong)hh * 128 + j] = (o.x + o.y + o.z + o.w) * a.scale;
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 32; i++) Mr[i] = m[i];
 }
 
 // conv1d_step over T tokens: one thread per channel walks the tokens with its
