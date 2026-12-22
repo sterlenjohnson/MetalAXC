@@ -60,7 +60,7 @@ The engine expects the llama.cpp binary at
 
 ```bash
 cd app
-./scripts/fetch-models.sh      # downloads Ornith 1.0 9B Q4_K_M, requantizes its output tensor to Q5_K, + nomic-embed-text v1.5
+./scripts/fetch-models.sh      # downloads Ornith 1.5 9B Q4_K_M, requantizes its output tensor to Q5_K, + nomic-embed-text v1.5
 cd swift
 ./scripts/create-dev-cert.sh   # one-time, run by the user: stable local codesign
                                 # identity so Accessibility grants survive rebuilds
