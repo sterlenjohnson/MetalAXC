@@ -282,13 +282,13 @@ kernel void gx_embed(device const uchar *wt [[buffer(0)]], device const uint *id
 }
 
 // rows of `n` floats: y = x / rms(x) * w
-struct gx_rms_args { uint n, xs, ys, has_w; float eps; };
+struct gx_rms_args { uint n, xs, ys, has_w; float eps; };   // has_w: number of weight rows, used in turn
 kernel void gx_rms(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
                    device float *y [[buffer(2)]], constant gx_rms_args &a [[buffer(3)]],
                    uint t [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     device const float4 *xr = (device const float4 *)(x + (ulong)t * a.xs);
     device float4 *yr = (device float4 *)(y + (ulong)t * a.ys);
-    device const float4 *wr = (device const float4 *)w;
+    device const float4 *wr = (device const float4 *)(w + (a.has_w > 1 ? (ulong)(t % a.has_w) * a.n : 0));
     float s = 0.0f;
     for (uint i = lane; i < a.n / 4; i += 32) { const float4 v = xr[i]; s += dot(v, v); }
     s = 1.0f / sqrt(simd_sum(s) / float(a.n) + a.eps);
@@ -422,6 +422,7 @@ kernel void gx_ew(device const float *a [[buffer(0)]], device const float *b [[b
     if (p.op == 6) { *o = u * p.s; return; }
     if (p.op == 7) { *o = u / (1.0f + exp(-u)); return; }
     const float4 v = ((device const float4 *)(b + (ulong)g.y * p.bs))[g.x];
+    if (p.op == 8) { const float4 t = u + v; *o = t / (1.0f + exp(-t)); return; }
     if (p.op == 0)      *o = u + v;
     else if (p.op == 1) *o = u / (1.0f + exp(-u)) * v;
     else if (p.op == 2) *o = gx_gelu(u) * v;
@@ -448,6 +449,7 @@ kernel void gx_argmax(device const float *x [[buffer(0)]], device uint *id [[buf
 struct gx_moe_args { uint n_exp, k, T, sigmoid, bias, norm; float scale; uint tt, tr, n_ff, n_embd; };
 kernel void gx_route(device const float *logit [[buffer(0)]], device const float *bias [[buffer(1)]],
                      device uint *ids [[buffer(2)]], device float *wts [[buffer(3)]], constant gx_moe_args &a [[buffer(4)]],
+                     device atomic_uint *use [[buffer(5)]],
                      uint t [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     float p[8], s[8];
     device const float *l = logit + (ulong)t * a.n_exp;
@@ -471,7 +473,7 @@ kernel void gx_route(device const float *logit [[buffer(0)]], device const float
         w[j] = simd_sum(win % 32 == lane ? p[win / 32] : 0.0f);
         if (win % 32 == lane) s[win / 32] = -INFINITY;
         ws += w[j];
-        if (lane == 0) ids[t * a.k + j] = win;
+        if (lane == 0) { ids[t * a.k + j] = win; atomic_fetch_add_explicit(&use[win], 1u, memory_order_relaxed); }
     }
     if (lane == 0) for (uint j = 0; j < a.k; j++) wts[t * a.k + j] = (a.norm ? w[j] / ws : w[j]) * a.scale;
 }
@@ -503,16 +505,22 @@ kernel void gx_moe_slots(device const uint *ids [[buffer(0)]], device const uint
     const uint s = off[ids[i]] + slot[i];
     slot[i] = s; tok[s] = i / a.k;
 }
+// Experts live in a VRAM pool or a host pool; at[e] is the slot, bit 31 = host.
+static inline device const uchar *gx_expert(device const uchar *vp, device const uchar *hp, device const uint *at, uint e, ulong stride) {
+    const uint s = at[e];
+    return (s >> 31 ? hp : vp) + (ulong)(s & 0x7fffffffu) * stride;
+}
 // tile product for one expert's tokens; flags bit 0: x rows gathered by tok[]
 kernel void gx_mmx(device const uchar *wt [[buffer(0)]], device const float *x [[buffer(1)]],
                    device float *y [[buffer(2)]], constant gx_mat &w [[buffer(3)]], device const gx_xtile *tiles [[buffer(4)]],
                    device const uint *tok [[buffer(5)]], constant ulong &stride [[buffer(6)]],
+                   device const uchar *hp [[buffer(7)]], device const uint *at [[buffer(8)]],
                    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     constexpr uint TR = 64, TT = 32, RB = 4, TB = 8, NT = 64;
     threadgroup half4 ws[TR][GX_KS];
     threadgroup half4 xs[TT][GX_KS];
     const gx_xtile e = tiles[tg.y];
-    device const uchar *we = wt + e.e * stride;
+    device const uchar *we = gx_expert(wt, hp, at, e.e, stride);
     const uint r0 = tg.x * TR, tr = (tid % (TR / RB)) * RB, tt = (tid / (TR / RB)) * TB;
     float2 acc[TB][RB / 2];
     for (uint j = 0; j < TB; j++) for (uint i = 0; i < RB / 2; i++) acc[j][i] = 0.0f;
@@ -562,9 +570,9 @@ kernel void gx_mmx(device const uchar *wt [[buffer(0)]], device const float *x [
 // the same row for every slot
 kernel void gx_mvx(device const uchar *wt [[buffer(0)]], device const float *x [[buffer(1)]],
                    device float *y [[buffer(2)]], constant gx_mat &w [[buffer(3)]], device const uint *ids [[buffer(4)]],
-                   constant ulong &stride [[buffer(6)]],
+                   constant ulong &stride [[buffer(6)]], device const uchar *hp [[buffer(7)]], device const uint *at [[buffer(8)]],
                    uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    gx_mv_rows<4>(wt + ids[tg.y] * stride, w.flags & 1 ? x : x + tg.y * w.xs, y + tg.y * w.ys, w, tg.x * 4, lane);
+    gx_mv_rows<4>(gx_expert(wt, hp, at, ids[tg.y], stride), w.flags & 1 ? x : x + tg.y * w.xs, y + tg.y * w.ys, w, tg.x * 4, lane);
 }
 kernel void gx_moe_comb(device const float *e [[buffer(0)]], device const uint *slot [[buffer(1)]],
                         device const float *wts [[buffer(2)]], device float *y [[buffer(3)]], constant gx_moe_args &a [[buffer(4)]],
@@ -576,4 +584,37 @@ kernel void gx_moe_comb(device const float *e [[buffer(0)]], device const uint *
         s += wts[g.y * a.k + j] * ((device const float4 *)(e + (ulong)sl * a.n_embd))[g.x];
     }
     ((device float4 *)(y + (ulong)g.y * a.n_embd))[g.x] = s;
+}
+
+// Mamba-2 scan over T tokens. Per head h: sp = softplus(dt), decay = exp(sp * A);
+// per dim d: S = S * decay + B * x * sp, y = <S, C> + x * D. One simdgroup
+// carries 8 dims of a head through the tile, 4 of the 128 states per lane.
+struct gx_mamba_args { uint hd, heads_per_group, T, xs, dts, ys, b_off, c_off; };
+kernel void gx_mamba2(device float4 *state [[buffer(0)]], device const float *x [[buffer(1)]], device const float *dt [[buffer(2)]],
+                      device const float *dtb [[buffer(3)]], device const float *A [[buffer(4)]], device const float *D [[buffer(5)]],
+                      device float *y [[buffer(6)]], constant gx_mamba_args &a [[buffer(7)]],
+                      uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint d0 = tg * 8, h = d0 / a.hd, g = h / a.heads_per_group;
+    const float Ah = A[h], Dh = D[h], db = dtb[h];
+    float4 S[8];
+    for (uint j = 0; j < 8; j++) S[j] = state[(d0 + j) * 32 + lane];
+    for (uint t = 0; t < a.T; t++) {
+        device const float *xr = x + (ulong)t * a.xs;
+        const float q = dt[(ulong)t * a.dts + h] + db;
+        const float sp = q > 20.0f ? q : log(1.0f + exp(q)), da = exp(sp * Ah);
+        const float4 b = ((device const float4 *)(xr + a.b_off + g * 128))[lane] * sp;
+        const float4 c = ((device const float4 *)(xr + a.c_off + g * 128))[lane];
+        const float4 x0 = ((device const float4 *)(xr + d0))[0], x1 = ((device const float4 *)(xr + d0))[1];
+        float4 r0, r1;
+        for (uint j = 0; j < 4; j++) {
+            S[j] = S[j] * da + b * x0[j]; r0[j] = dot(S[j], c);
+            S[4 + j] = S[4 + j] * da + b * x1[j]; r1[j] = dot(S[4 + j], c);
+        }
+        r0 = simd_sum(r0); r1 = simd_sum(r1);
+        if (lane == 0) {
+            device float4 *yr = (device float4 *)(y + (ulong)t * a.ys + d0);
+            yr[0] = r0 + x0 * Dh; yr[1] = r1 + x1 * Dh;
+        }
+    }
+    for (uint j = 0; j < 8; j++) state[(d0 + j) * 32 + lane] = S[j];
 }
