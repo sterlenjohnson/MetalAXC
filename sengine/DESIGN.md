@@ -363,7 +363,7 @@ gemma4 (dense), olmoe, lfm2/lfm2moe, nemotron_h_moe.
   ones in VRAM next time. The split never changes logits (byte-identical).
   Decode reads host experts in place; a prompt tile first copies the ones it
   needs into a VRAM stage. Keep the host part under 5.75 GiB, the most the driver keeps resident per submission.
-- Attention for heads of 64, 128 and 256 runs one thread per (query head, key)
+- Attention for heads of 64 to 512 runs one thread per (query head, key)
   pair in fp16. A decode step with more than 64 keys is cut into up to 16 key
   ranges that `gx_attn_merge` combines, so one token fills the GPU too.
   In a prompt tile, consecutive tokens share one threadgroup and the keys it

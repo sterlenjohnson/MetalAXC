@@ -33,7 +33,7 @@
 typedef struct { uint32_t n_in, n_out, T, xs, ys, row_bytes, off_b, off_s, off_d, flags; } gx_mat_args;
 typedef struct { uint32_t n, xs, ys, has_w; float eps; } gx_rms_args;
 typedef struct { uint32_t hd, xh, xs, yh, ys, pos0, norm, rope, half_out; float eps, mscale; uint32_t rows; } gx_qk_args;
-typedef struct { uint32_t hd, nh, nkv, pos0, win; float scale; uint32_t segs, rows, batch, T; } gx_attn_args;
+typedef struct { uint32_t hd, nh, nkv, pos0, win; float scale; uint32_t segs, rows, batch, T, gq; } gx_attn_args;
 #define GX_SEGS 16u   // most key ranges of a one-token attention (gx_attn_merge holds 32)
 typedef struct { uint32_t n, as, bs, ys, op; float s; } gx_ew_args;
 typedef struct { uint32_t n_exp, k, T, sigmoid, bias, norm; float scale; uint32_t tt, tr, n_ff, n_embd; } gx_moe_args;
@@ -98,10 +98,10 @@ static double now_s(void) { struct timeval t; gettimeofday(&t, NULL); return (do
 static void die(const char *what, const char *why) { fprintf(stderr, "genx: %s: %s\n", what, why ? why : "failed"); exit(1); }
 
 // ---- pipelines --------------------------------------------------------------
-enum { P_MV, P_MM_L, P_MM_M, P_MM_S, P_MMX, P_MVX, P_EMBED, P_RMS, P_ADDRMS, P_QK, P_AT64, P_AT128, P_AT256, P_AT512, P_PA64, P_PA128, P_PA256, P_MERGE, P_EW, P_ARGMAX,
+enum { P_MV, P_MM_L, P_MM_M, P_MM_S, P_MMX, P_MVX, P_EMBED, P_RMS, P_ADDRMS, P_QK, P_AT64, P_AT128, P_AT256, P_AT512, P_PA64, P_PA128, P_PA256, P_PA512, P_MERGE, P_EW, P_ARGMAX,
        P_ROUTE, P_COUNT, P_TILES, P_SLOTS, P_COMB, P_MAMBA, P_SHGATE, P_FETCH, P_GDN, P_GDNR, P_CONV, P_GATES, P_L2N, P_N };
 static const char *P_NAME[P_N] = { "gx_mv", "gx_mm_l", "gx_mm_m", "gx_mm_s", "gx_mmx", "gx_mvx", "gx_embed", "gx_rms", "gx_addrms", "gx_qk",
-    "gx_attn_64", "gx_attn_128", "gx_attn_256", "gx_attn_512", "gx_pair_64", "gx_pair_128", "gx_pair_256", "gx_attn_merge", "gx_ew", "gx_argmax", "gx_route", "gx_moe_count", "gx_moe_tiles",
+    "gx_attn_64", "gx_attn_128", "gx_attn_256", "gx_attn_512", "gx_pair_64", "gx_pair_128", "gx_pair_256", "gx_pair_512", "gx_attn_merge", "gx_ew", "gx_argmax", "gx_route", "gx_moe_count", "gx_moe_tiles",
     "gx_moe_slots", "gx_moe_comb", "gx_mamba2", "gx_shgate", "gx_fetch", "gdn_seq", "gdn_seq_row", "conv1d_seq", "t_ssm_gates", "t_l2norm" };
 
 static id<MTLLibrary> compile(const char *src) {
@@ -756,26 +756,26 @@ static void mix_attn(const gx_layer *L, uint32_t pos0, uint32_t T) {
     qk(S.a, M.q_gate ? 2 * hd : hd, qs, L->qn, qo, hd, qd, L->nh, L, pos0, T, norm, true, false, 0);
     qk(S.b, hd, kd, L->kn, ko, hd, kd, L->nkv, L, pos0, T, norm, true, true, L->rows);
     qk(L->v.on ? S.c : S.b, hd, kd, none, vo, hd, kd, L->nkv, L, pos0, T, M.v_norm ? 2 : 0, false, true, L->rows);
-    // one thread per (head, key) pair (GX_PAIR=0: the first core, which also does
-    // head size 512); a single token's keys are cut into ranges to fill the GPU
+    // one thread per (head, key) pair (GX_PAIR=0: the first core); a single token's keys are cut into ranges to fill the GPU
     static int pair = -1;
     if (pair < 0) pair = getenv("GX_PAIR") == NULL || atoi(getenv("GX_PAIR")) != 0;
     const uint32_t g = L->nh / L->nkv, keys = L->win && pos0 + 1 > L->win ? L->win : pos0 + 1;
-    const bool up = pair && (hd == 256 ? g <= 8 : (hd == 64 || hd == 128) && g <= 16);
+    const uint32_t most_q = hd >= 256 ? 8 : 16, gq = g < most_q ? g : most_q;   // query heads per group
+    const bool up = pair && g % gq == 0;
     uint32_t segs = up && T == 1 && keys > 64 ? (keys + 63) / 64 : 0;
     if (segs > GX_SEGS) segs = GX_SEGS;
     // consecutive tokens share a group and the keys it stages
     static int most = -1;
     if (most < 0) most = getenv("GX_BATCH") ? atoi(getenv("GX_BATCH")) : 16;
-    uint32_t batch = up && T > 1 ? (hd == 256 ? 8 : 16) / g : 1;
+    uint32_t batch = up && T > 1 ? most_q / gq : 1;
     if (batch > (uint32_t)most) batch = (uint32_t)most;
     if (batch < 1) batch = 1;
-    const gx_attn_args a = { hd, L->nh, L->nkv, pos0, L->win, M.attn_scale ? M.attn_scale : 1.0f / sqrtf((float)hd), segs, L->rows, batch, T };
-    [E setComputePipelineState:P(up ? (hd == 64 ? P_PA64 : hd == 128 ? P_PA128 : P_PA256)
+    const gx_attn_args a = { hd, L->nh, L->nkv, pos0, L->win, M.attn_scale ? M.attn_scale : 1.0f / sqrtf((float)hd), segs, L->rows, batch, T, gq };
+    [E setComputePipelineState:P(up ? (hd == 64 ? P_PA64 : hd == 128 ? P_PA128 : hd == 256 ? P_PA256 : P_PA512)
                                     : hd == 64 ? P_AT64 : hd == 128 ? P_AT128 : hd == 256 ? P_AT256 : P_AT512, 0)];
     [E setBuffer:S.d offset:0 atIndex:0]; [E setBuffer:L->kc.buf offset:0 atIndex:1]; [E setBuffer:L->vc.buf offset:0 atIndex:2];
     [E setBuffer:(segs ? S.part : S.c) offset:0 atIndex:3]; [E setBytes:&a length:sizeof(a) atIndex:4];
-    [E dispatchThreadgroups:sz(L->nkv, segs ? segs : (T + batch - 1) / batch, 1) threadsPerThreadgroup:sz(32 * g * batch, 1, 1)];
+    [E dispatchThreadgroups:sz(up ? L->nh / gq : L->nkv, segs ? segs : (T + batch - 1) / batch, 1) threadsPerThreadgroup:sz(32 * (up ? gq * batch : g), 1, 1)];
     if (segs) {
         [E setComputePipelineState:P(P_MERGE, 0)];
         [E setBuffer:S.part offset:0 atIndex:0]; [E setBuffer:S.c offset:0 atIndex:1]; [E setBytes:&a length:sizeof(a) atIndex:2];
@@ -1031,6 +1031,7 @@ static void gx_run(uint32_t np, uint32_t ng, FILE *dump, double *tp, double *tg)
         if (dump != NULL) dump_rows(dump, T);
     }
     *tp = now_s() - t0;
+    if (np > 1 && ng > 0) tp_report("prompt");
     t0 = now_s();
     id<MTLCommandBuffer> fly[GX_AHEAD] = { nil };
     for (uint32_t i = 0; i < ng; i++) @autoreleasepool {
@@ -1141,6 +1142,7 @@ int gx_main(int argc, char **argv) { @autoreleasepool {
     if (dumpf && df == NULL) die(dumpf, "cannot write");
     if (warm) { gx_run(n < 32 ? n : 32, 3, NULL, &a, &b); reset_state(); }   // pipelines and first touch, outside the timing
     gx_run(n, gen, df, &a, &b);
+    tp_report("decode");
     if (df) fclose(df);
     if (hot && M.n_exp) save_use(hot);
     printf("genx: prompt %u tokens %.3f s (%.1f tok/s), %u tokens %.3f s (%.2f tok/s)\n", n, a, n / a, gen, b, gen / fmax(b, 1e-9));
