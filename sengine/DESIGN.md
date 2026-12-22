@@ -406,6 +406,20 @@ migrates pages. The engine reports the setting when it can read it.
 
 ## 10. Thermal governor
 
+Built (`src/pace.c`, both backends): macOS cuts the clocks of both chips by its
+own thermal levels, not by die temperature. Under a long prompt
+`machdep.xcpm.cpu_thermal_level` passes 100 after about a minute, then the GPU
+falls from 50 W to 25-29 W at 80 C. Idling a quarter of the time from there
+keeps it at 38 W while busy: Qwen4, 75k tokens, 400 s against 486-487 s
+(two unpaced runs), pauses included. `SG_PACE=auto` is the default, `SG_PACE=0`
+turns it off. Low power mode does not replace it: switched on after 90 s, with
+pacing off from then on, the level stayed at 143, the GPU at 28-32 W, and the
+prompt took 412 s; with pacing kept on it took 392 s (38 W while busy). Low
+power mode for 80% of an earlier run gave 373 s.
+Decode is not paced.
+The rest of this section is the original plan.
+
+
 CPU and GPU share one heat pipe and one power budget; the SMC arbitrates and
 has already demonstrated it will clamp the CPU to 800 MHz. The governor reads
 SMC temperatures, fan RPM and power at 1 Hz (IOKit AppleSMC, user space) and

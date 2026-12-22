@@ -13,6 +13,7 @@
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
 
+#include "pace.h"
 #include "metal_backend.h"
 #include "gx_format.h"
 #include "cpu.h"
@@ -8049,6 +8050,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
         printf("tile: %u tokens at pos %u in %.3f s (%.1f tok/s; cumulative: ssm mixers %.3f, tiled attn+ple %.3f (ple rows %.3f), per-token layers %.3f, ffn gpu %.3f, staging wait %.3f)\n",
                tn, t0, now_s() - tt, tn / (now_s() - tt), C->prof_tile_ssm, C->prof_tile_attn_t, C->prof_tile_ple_gather,
                C->prof_tile_attn, C->prof_gpu_ffn, C->prof_tile_stage_wait);
+        if (left > 1) sg_pace(now_s() - tt);
     }
     if (Z.path != NULL && failures == 0 && tail_n == 0 && !ml_sess_ckpt(C, &Z, ST, 2, n_pre, prev_tok)) failures++;
     if (use_tile) {

@@ -18,6 +18,7 @@
 #include <string.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include "pace.h"
 #include "dequant.h"
 #include "genx.h"
 #include "gguf.h"
@@ -1055,10 +1056,12 @@ static void gx_run(uint32_t np, uint32_t ng, FILE *dump, double *tp, double *tg)
     double t0 = now_s();
     for (uint32_t p = 0; p < np; p += M.tile) @autoreleasepool {
         const uint32_t T = np - p < M.tile ? np - p : M.tile;
+        const double tt = now_s();
         id<MTLCommandBuffer> cb = gx_encode(S.ids, p, p, T, 0, dump != NULL && p + T > G_from, p + T == np);
         done(cb);
         if (dump != NULL && p + T > G_from) dump_rows(dump, T);
         if (every && (p + T) / every > p / every) { printf("genx: at %u tokens, %.2f s\n", p + T, now_s() - t0); fflush(stdout); }
+        if (p + T < np) sg_pace(now_s() - tt);
     }
     *tp = now_s() - t0;
     if (np > 1 && ng > 0) tp_report("prompt");
