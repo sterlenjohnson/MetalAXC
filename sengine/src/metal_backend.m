@@ -14,6 +14,7 @@
 #import <Foundation/Foundation.h>
 
 #include "metal_backend.h"
+#include "gx_format.h"
 #include "cpu.h"
 #include "cpu_expert.h"
 #include "dequant.h"
@@ -843,6 +844,9 @@ typedef struct {
     // SG_ONECB: one command buffer per decode token. route_i/route_p hold every
     // layer's top-k (n_layer x k, Shared so the host reads them after the
     // token); xtab is the per-(layer, expert) GPU address of each record's home.
+    id<MTLComputePipelineState> topkr, l2qk;  // router_topk_rank, l2norm_qk
+    id<MTLComputePipelineState> mvq5;         // matvec_q5
+    id<MTLComputePipelineState> mvrp[3][4];   // matvec_rp: Q8_0, Q5_K, Q6_K x 1, 2, 4, 8 simdgroups
     bool onecb;
     bool ple_defer;           // ml_ple encodes only; the host rows are filled in before the commit
     bool pre_next;            // another plain decode token follows: build its command buffers early
@@ -1030,6 +1034,25 @@ static bool ml_upload_private(id<MTLDevice> dev, id<MTLCommandQueue> q,
     return true;
 }
 
+// Dense matrices with long rows are repacked at load (SG_REPACK=0 keeps the
+// ggml rows): Q8_0 decodes 2x faster in the one-token kernels, and the prompt
+// kernels read the rows as well (types 200 + ggml type, see rp_load in
+// sengine.metal). Of the Q6_K matrices only the head gains; Q5_K blocks are
+// aligned as they are (matvec_q5). Off without tile prefill and for speculative
+// decoding, whose kernels were written for the ggml rows.
+// SG_SMALL_FAST=0: the older top-k, l2norm and GDN step kernels and unpadded F32 rows
+static bool ml_small_fast(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("SG_SMALL_FAST") == NULL || atoi(getenv("SG_SMALL_FAST")) != 0;
+    return on;
+}
+static bool ml_repack_on(void) {
+    static int on = -1;
+    if (on < 0) on = (getenv("SG_REPACK") == NULL || atoi(getenv("SG_REPACK")) != 0) &&
+                     getenv("SG_PREFILL_TILE") != NULL && getenv("SG_ONECB") != NULL &&
+                     getenv("SG_SPEC") == NULL && getenv("SG_MTP") == NULL;
+    return on;
+}
 static bool ml_load(id<MTLDevice> dev, id<MTLCommandQueue> q, sg_model *m, const char *name,
                     uint32_t row0, uint32_t n_rows, ml_mat *out) {
     const sg_gguf_tensor_info *t = sg_model_find(m, name);
@@ -1043,6 +1066,37 @@ static bool ml_load(id<MTLDevice> dev, id<MTLCommandQueue> q, sg_model *m, const
         return false;
     }
     id<MTLBuffer> b = nil;
+    gx_layout l;
+    if (ml_repack_on() && (v.type == 8 || (v.type == 14 && v.n_out >= 65536)) && v.n_in % 256 == 0 &&
+        v.n_in >= 1024 && v.n_out % 4 == 0 && gx_layout_of(v.type, v.n_in, &l)) {
+        uint8_t *tmp = NULL;
+        if (posix_memalign((void **)&tmp, 4096, (size_t)v.n_out * l.row_bytes) != 0) return false;
+        const uint8_t *src = v.data;
+        const gx_layout *lp = &l;
+        const uint64_t rb = v.row_bytes;
+        const uint32_t nr = v.n_out;
+        dispatch_apply((nr + 255) / 256, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t g) {
+            for (size_t r = g * 256; r < (g + 1) * 256 && r < nr; r++)
+                gx_repack_row(lp, src + r * rb, tmp + r * lp->row_bytes);
+        });
+        const bool ok = ml_upload_private(dev, q, tmp, (NSUInteger)v.n_out * l.row_bytes, &b);
+        free(tmp);
+        if (!ok) return false;
+        *out = (ml_mat){ b, 0, (200 + v.type) | (v.n_in / 256) << 8, v.n_in, v.n_out, l.row_bytes };
+        return true;
+    }
+    if (ml_small_fast() && v.type == 0 && v.row_bytes % 4096 == 0 && v.n_out > 1) {
+        // rows a power of two apart land on the same memory channels: pad them
+        const uint64_t rb = v.row_bytes + 256;
+        uint8_t *tmp = calloc(v.n_out, rb);
+        if (tmp == NULL) return false;
+        for (uint32_t r = 0; r < v.n_out; r++) memcpy(tmp + r * rb, (const uint8_t *)v.data + r * v.row_bytes, v.row_bytes);
+        const bool ok = ml_upload_private(dev, q, tmp, (NSUInteger)(v.n_out * rb), &b);
+        free(tmp);
+        if (!ok) return false;
+        *out = (ml_mat){ b, 0, v.type, v.n_in, v.n_out, rb };
+        return true;
+    }
     if (!ml_upload_private(dev, q, v.data, (NSUInteger)((size_t)v.n_out * v.row_bytes), &b)) {
         return false;
     }
@@ -1135,10 +1189,32 @@ static void ml_mv(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> 
     [enc dispatchThreadgroups:MTLSizeMake(w->n_out, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 }
 
+static void ml_topk_go(id<MTLComputeCommandEncoder> enc, ml_ctx *C) {
+    const uint32_t ne = C->h->n_expert;
+    if (C->topkr != nil) {
+        [enc setThreadgroupMemoryLength:ne * sizeof(float) atIndex:0];
+        [enc setThreadgroupMemoryLength:32 * sizeof(float) atIndex:1];
+    }
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(C->topkr != nil ? ne : 32, 1, 1)];
+}
+
 static id<MTLComputePipelineState> g_mmq84, g_mmq88;   // ml_mm reads the tile shape from these
 static id<MTLComputePipelineState> g_mmqh;   // SG_MM_HP: the packed-fp16 tile for every dense mm_q
 static id<MTLComputePipelineState> g_mmq, g_mmqsk, g_mmqskp, g_mmqpt, g_mmsum;   // split-K for short products
 static id<MTLBuffer> g_mm_part;   // split-K partial sums
+// the prompt kernels above compiled for one repacked format each
+#define ML_RP_MM 5
+static id<MTLComputePipelineState> g_rp_from[ML_RP_MM], g_rp_to[ML_RP_MM][3];
+static id<MTLComputePipelineState> ml_rp_ps(id<MTLComputePipelineState> ps, uint32_t type) {
+    const uint32_t rt = type & 0xff;
+    if (rt < 200) return ps;
+    for (int i = 0; i < ML_RP_MM; i++)
+        if (g_rp_from[i] == ps && ps != nil) {
+            id<MTLComputePipelineState> q = g_rp_to[i][rt == 208 ? 0 : rt == 213 ? 1 : 2];
+            return q != nil ? q : ps;
+        }
+    return ps;
+}
 #define ML_MM_PART_FLOATS (8u * 512u * 1024u)
 
 // Prefill tiles: y[t] = W x[t] for T tokens through mm_q (rows of x and y at
@@ -1179,7 +1255,7 @@ static void ml_mm(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> 
         if ((w->n_out >= (uint32_t)hp_min_out && w->n_in >= (uint32_t)hp_min_in) || (w->n_in >= 2048 && ngrid >= 160)) ps = g_mmqh;
     }
     const ml_mm_args a = { w->type, w->n_in, w->n_out, T, x_stride, y_stride, tok_idx != nil, 0, w->row_bytes };
-    [enc setComputePipelineState:ps];
+    [enc setComputePipelineState:ml_rp_ps(ps, w->type)];
     [enc setBuffer:w->buf offset:w->off atIndex:0];
     [enc setBuffer:x offset:xoff atIndex:1];
     [enc setBuffer:y offset:yoff atIndex:2];
@@ -1202,7 +1278,7 @@ static void ml_mm(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> 
             static int skp_on = -1;   // SG_MM_SKP=0: fp32 slices
             if (skp_on < 0) skp_on = getenv("SG_MM_SKP") == NULL || atoi(getenv("SG_MM_SKP")) != 0;
             const bool skp = skp_on && g_mmqskp != nil && w->off % 8 == 0;
-            [enc setComputePipelineState:tail ? g_mmqpt : skp ? g_mmqskp : g_mmqsk];
+            [enc setComputePipelineState:ml_rp_ps(tail ? g_mmqpt : skp ? g_mmqskp : g_mmqsk, w->type)];
             [enc setBuffer:g_mm_part offset:0 atIndex:2];
             [enc setBytes:&b length:sizeof(b) atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake((w->n_out + 63) / 64, (T + 63) / 64, ns)
@@ -1250,6 +1326,42 @@ static void ml_mv_fast(ml_ctx *C, id<MTLComputeCommandEncoder> enc,
     if (xoff % 16 != 0) {
         fprintf(stderr, "ml_mv_fast: x offset %lu not 16-byte aligned\n", (unsigned long)xoff);
         abort();
+    }
+    const uint32_t rt = w->type & 0xff;
+    if (w->type == 13 && C->mvq5 != nil && w->n_in % 256 == 0 && w->n_in >= 1024 && w->n_out % 4 == 0 && w->n_out >= 4096) {
+        if (sg_prof_on()) {
+            char tag[64];
+            snprintf(tag, sizeof(tag), "q5 Q5_K %ux%u", w->n_in, w->n_out);
+            sg_prof_tag(tag);
+        }
+        [enc setComputePipelineState:C->mvq5];
+        [enc setBuffer:w->buf offset:w->off atIndex:0];
+        [enc setBuffer:x offset:xoff atIndex:1];
+        [enc setBuffer:y offset:yoff atIndex:2];
+        [enc setBytes:&w->n_in length:sizeof(w->n_in) atIndex:3];
+        [enc setBytes:&w->row_bytes length:sizeof(w->row_bytes) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(w->n_out / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        return;
+    }
+    if (rt >= 200 && w->n_out % 4 == 0) {
+        // enough simdgroups to fill 40 CUs, at least two chunks per lane
+        uint32_t G = 1;
+        while (G < 8 && w->n_out / 4 * G < 1024 && w->n_in / 32 / (32 * G) >= 2) G *= 2;
+        const uint32_t ti = rt == 208 ? 0 : rt == 213 ? 1 : 2, gi = G == 1 ? 0 : G == 2 ? 1 : G == 4 ? 2 : 3;
+        if (sg_prof_on()) {
+            char tag[64];
+            snprintf(tag, sizeof(tag), "rp%u %s %ux%u", G, sg_ggml_type_name(rt - 200), w->n_in, w->n_out);
+            sg_prof_tag(tag);
+        }
+        [enc setComputePipelineState:C->mvrp[ti][gi]];
+        [enc setBuffer:w->buf offset:w->off atIndex:0];
+        [enc setBuffer:x offset:xoff atIndex:1];
+        [enc setBuffer:y offset:yoff atIndex:2];
+        [enc setBytes:&w->n_in length:sizeof(w->n_in) atIndex:3];
+        [enc setBytes:&w->row_bytes length:sizeof(w->row_bytes) atIndex:4];
+        [enc setThreadgroupMemoryLength:128 atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake(w->n_out / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * G, 1, 1)];
+        return;
     }
     // 4 rows per simdgroup for the vectorized formats on tall matrices and on
     // the 256-wide HC up-projections (SG_MVR_DENSE=0 disables): x is loaded
@@ -1519,12 +1631,22 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
                           head <= 256 && head <= sg.maxTotalThreadsPerThreadgroup;
         if (fits && getenv("SG_GDN_ROW") == NULL) C->gdn = sg;
         fprintf(stderr, "gdn: %s kernel\n", C->gdn == sg ? "simdgroup-row" : "per-thread-row");
+        id<MTLComputePipelineState> s4 = ml_pipe(dev, lib, @"gdn_delta_step_sg4", &err);
+        if (C->gdn == sg && s4 != nil && s4.threadExecutionWidth == 32 && head % 128 == 0 &&
+            head <= s4.maxTotalThreadsPerThreadgroup && ml_small_fast()) C->gdn = s4;
     }
     C->gdnp   = ml_pipe(dev, lib, @"gdn_params", &err);
     C->pgate  = ml_pipe(dev, lib, @"ple_gate", &err);
     C->hcmix  = ml_pipe(dev, lib, @"hc_mix_combine", &err);
     C->hccomb = ml_pipe(dev, lib, @"hc_combine", &err);
     C->l2n    = ml_pipe(dev, lib, @"l2norm", &err);
+    if (ml_small_fast()) {
+        const uint32_t ne = C->h->n_expert, nu = C->h->n_expert_used;
+        if (ne <= 256 && ne % 32 == 0 && nu <= 32) C->topkr = ml_pipe(dev, lib, @"router_topk_rank", &err);
+        if (C->topkr != nil && C->topkr.maxTotalThreadsPerThreadgroup < ne) C->topkr = nil;
+        if (C->h->ssm_d_state % 128 == 0 && C->h->ssm_d_key == C->h->ssm_n_group * C->h->ssm_d_state)
+            C->l2qk = ml_pipe(dev, lib, @"l2norm_qk", &err);
+    }
     C->ssmg   = ml_pipe(dev, lib, @"ssm_gates", &err);
     C->mulsig = ml_pipe(dev, lib, @"mul_sigmoid", &err);
     C->silumul = ml_pipe(dev, lib, @"silu_mul", &err);
@@ -1615,6 +1737,46 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
                                      options:MTLResourceStorageModePrivate];
     g_mmq88 = C->mmq88;
     C->mvr4   = pipeline_r(dev, lib, @"matvec_r", 4, &err);
+    if (ml_repack_on()) {
+        const uint32_t four = 4;
+        MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+        [cv setConstantValue:&four type:MTLDataTypeUInt atIndex:21];
+        id<MTLFunction> f = [lib newFunctionWithName:@"matvec_q5" constantValues:cv error:&err];
+        C->mvq5 = f ? [dev newComputePipelineStateWithFunction:f error:&err] : nil;
+        if (C->mvq5 == nil) fprintf(stderr, "matvec_q5: %s\n", err.description.UTF8String);
+        else sg_prof_name(C->mvq5, "matvec_q5");
+    }
+    for (int t = 0; t < 3 && ml_repack_on(); t++)
+        for (int g = 0; g < 4; g++) {
+            static const uint32_t RT[3] = { 208, 213, 214 };
+            const uint32_t four = 4, G = 1u << g;
+            MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+            [cv setConstantValue:&RT[t] type:MTLDataTypeUInt atIndex:20];
+            [cv setConstantValue:&four type:MTLDataTypeUInt atIndex:21];
+            [cv setConstantValue:&G type:MTLDataTypeUInt atIndex:22];
+            id<MTLFunction> f = [lib newFunctionWithName:@"matvec_rp" constantValues:cv error:&err];
+            C->mvrp[t][g] = f ? [dev newComputePipelineStateWithFunction:f error:&err] : nil;
+            if (C->mvrp[t][g] == nil) {
+                fprintf(stderr, "matvec_rp: %s\n", err.description.UTF8String);
+                return false;
+            }
+            sg_prof_name(C->mvrp[t][g], "matvec_rp");
+        }
+    if (ml_repack_on()) {
+        NSString *const fn[ML_RP_MM] = { @"mm_qp", @"mm_qskp", @"mm_qpt", @"mm_q", @"mm_qsk" };
+        id<MTLComputePipelineState> const from[ML_RP_MM] = { C->mmqh, g_mmqskp, g_mmqpt, C->mmq, g_mmqsk };
+        for (int i = 0; i < ML_RP_MM; i++) {
+            g_rp_from[i] = from[i];
+            for (int t = 0; t < 3 && from[i] != nil; t++) {
+                static const uint32_t RT[3] = { 208, 213, 214 };
+                MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+                [cv setConstantValue:&RT[t] type:MTLDataTypeUInt atIndex:23];
+                id<MTLFunction> f = [lib newFunctionWithName:fn[i] constantValues:cv error:&err];
+                g_rp_to[i][t] = f ? [dev newComputePipelineStateWithFunction:f error:&err] : nil;
+                if (g_rp_to[i][t] == nil) fprintf(stderr, "%s: %s\n", fn[i].UTF8String, err.description.UTF8String);
+            }
+        }
+    }
     C->mv2    = ml_pipe(dev, lib, @"matvec2", &err);
     C->sw2    = ml_pipe(dev, lib, @"matvec_sw2", &err);
     C->mvr42  = pipeline_r(dev, lib, @"matvec_r2", 4, &err);
@@ -1999,13 +2161,13 @@ static void ml_ffn_pre(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L,
     ml_hc_mix(enc, C, A->res, L->hc_ffn_norm, &L->hc_ffn_up, &L->hc_ffn_di, A);
     ml_mv_fast(C, enc, &L->router, A->mixed, 0, A->logits, 0);
     {
-        [enc setComputePipelineState:C->router];
+        [enc setComputePipelineState:C->topkr != nil ? C->topkr : C->router];
         [enc setBuffer:A->logits offset:0 atIndex:0];
         [enc setBuffer:A->topk_i offset:A->topk_off atIndex:1];
         [enc setBuffer:A->topk_p offset:A->topk_off atIndex:2];
         [enc setBytes:&h->n_expert length:sizeof(h->n_expert) atIndex:3];
         [enc setBytes:&h->n_expert_used length:sizeof(h->n_expert_used) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        ml_topk_go(enc, C);
     }
 }
 
@@ -2843,7 +3005,17 @@ static void ml_ssm_core(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L
     ml_un(enc, C->silu, A->conv, A->conv, conv_dim);
     {
         const float eps = h->eps;
-        for (int t = 0; t < 2; t++) {
+        if (C->l2qk != nil) {
+            [enc setComputePipelineState:C->l2qk];
+            [enc setBuffer:A->conv offset:0 atIndex:0];
+            [enc setBuffer:A->q offset:0 atIndex:1];
+            [enc setBytes:&head length:sizeof(head) atIndex:2];
+            [enc setBytes:&eps length:sizeof(eps) atIndex:3];
+            [enc setBuffer:A->k offset:0 atIndex:4];
+            [enc setBytes:&n_k length:sizeof(n_k) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(2 * n_k, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        }
+        for (int t = 0; t < 2 && C->l2qk == nil; t++) {
             [enc setComputePipelineState:C->l2n];
             [enc setBuffer:A->conv offset:t == 0 ? 0 : (NSUInteger)key_dim * sizeof(float) atIndex:0];
             [enc setBuffer:(t == 0 ? A->q : A->k) offset:0 atIndex:1];
@@ -2933,13 +3105,13 @@ static void ml_hc_mix2(id<MTLComputeCommandEncoder> enc, ml_ctx *C, id<MTLBuffer
 }
 static void ml_router_enc(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_act *X) {
     const sg_hparams *h = C->h;
-    [enc setComputePipelineState:C->router];
+    [enc setComputePipelineState:C->topkr != nil ? C->topkr : C->router];
     [enc setBuffer:X->logits offset:0 atIndex:0];
     [enc setBuffer:X->topk_i offset:X->topk_off atIndex:1];
     [enc setBuffer:X->topk_p offset:X->topk_off atIndex:2];
     [enc setBytes:&h->n_expert length:sizeof(h->n_expert) atIndex:3];
     [enc setBytes:&h->n_expert_used length:sizeof(h->n_expert_used) atIndex:4];
-    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    ml_topk_go(enc, C);
 }
 static void ml_ffn_pre2(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, ml_act *A, ml_act *A2) {
     ml_hc_mix2(enc, C, L->hc_ffn_norm, &L->hc_ffn_up, &L->hc_ffn_di, NULL, A, A2);
