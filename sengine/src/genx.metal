@@ -16,7 +16,7 @@ struct gx_mat { uint n_in, n_out, T, xs, ys, row_bytes, off_b, off_s, off_d, fla
 struct gx_raw { uint4 a, b; uint2 h; float s0, s1, m0, m1; };
 
 constant bool GX_NIB = GXT == 2 || GXT == 12 || GXT == 13 || GXT == 14 || GXT == 20 || GXT == 23;
-constant bool GX_MIN = GXT == 2 || GXT == 12 || GXT == 13 || GXT == 14 || GXT == 41 || GXT == 42;
+constant bool GX_MIN = GXT == 2 || GXT == 12 || GXT == 13 || GXT == 14 || GXT == 41 || GXT == 42 || GXT == 142;
 
 static inline gx_raw gx_load(device const uchar *row, uint c, constant gx_mat &w) {
     gx_raw r;
@@ -39,9 +39,9 @@ static inline gx_raw gx_load(device const uchar *row, uint c, constant gx_mat &w
         r.s0 = r.s1 = float(((device const half *)D)[c]);
     } else if (GXT == 23) {
         r.s0 = r.s1 = float(((device const char *)S)[c]) * float(((device const half *)D)[c / 8]);
-    } else if (GXT == 42) {
+    } else if (GXT == 42 || GXT == 142) {
         r.h = ((device const uint2 *)row)[c];
-        r.s0 = r.s1 = r.m0 = r.m1 = float(((device const half *)D)[c / 2]);
+        r.s0 = r.s1 = r.m0 = r.m1 = float(((device const half *)D)[c / (GXT == 42 ? 2 : 4)]);
     } else if (GXT == 41) {
         r.h.x = ((device const uint *)row)[c];
         r.m0 = r.m1 = float(((device const half *)D)[c / 4]);
@@ -100,7 +100,7 @@ static inline void gx_q16(thread const gx_raw &r, uint hf, thread float4 *q) {
     } else if (GXT == 8) {
         const uint4 n = hf ? r.b : r.a;
         for (uint i = 0; i < 4; i++) q[i] = float4(as_type<char4>(n[i]));
-    } else if (GXT == 42) {
+    } else if (GXT == 42 || GXT == 142) {
         const uint h = hf ? r.h.y : r.h.x;
         for (uint i = 0; i < 4; i++) q[i] = gx_u4((h >> (2 * i)) & 0x03030303u);
     } else if (GXT == 41) {

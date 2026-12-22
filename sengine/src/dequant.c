@@ -334,9 +334,9 @@ static void dequant_row_iq4_nl(const block_iq4_nl *x, float *y, uint64_t nb) {
 // Formats used only by the general graph backend (genx).
 static bool dequant_row_small(uint32_t type, const uint8_t *p, float *y, uint64_t n) {
     const uint32_t bs = type == SG_GGML_TYPE_Q4_0 ? 32 : type == SG_GGML_TYPE_Q2_0 ? 64 :
-                        type == SG_GGML_TYPE_Q1_0 || type == SG_GGML_TYPE_PTQ1_0 ? 128 : 256;
+                        type == SG_GGML_TYPE_Q1_0 || type == SG_GGML_TYPE_PTQ1_0 || type == SG_GGML_TYPE_PQ2_0 ? 128 : 256;
     const uint32_t bb = type == SG_GGML_TYPE_IQ2_XXS ? 66 : type == SG_GGML_TYPE_IQ4_XS ? 136 :
-                        type == SG_GGML_TYPE_PTQ1_0 ? 28 : 18;
+                        type == SG_GGML_TYPE_PTQ1_0 ? 28 : type == SG_GGML_TYPE_PQ2_0 ? 34 : 18;
     if (n % bs != 0) return false;
     for (uint64_t b = 0; b < n / bs; b++, p += bb, y += bs) {
         uint16_t dh;
@@ -353,8 +353,8 @@ static bool dequant_row_small(uint32_t type, const uint8_t *p, float *y, uint64_
         case SG_GGML_TYPE_Q1_0:
             for (int j = 0; j < 128; j++) y[j] = (q[j / 8] >> (j % 8)) & 1 ? d : -d;
             break;
-        case SG_GGML_TYPE_Q2_0:
-            for (int j = 0; j < 64; j++) y[j] = d * (float)(((q[j / 4] >> (2 * (j % 4))) & 3) - 1);
+        case SG_GGML_TYPE_Q2_0: case SG_GGML_TYPE_PQ2_0:
+            for (uint32_t j = 0; j < bs; j++) y[j] = d * (float)(((q[j / 4] >> (2 * (j % 4))) & 3) - 1);
             break;
         case SG_GGML_TYPE_PTQ1_0: {   // stages of 16 and 8 bytes, 5 trits each; then 2 bytes of 4
             static const uint8_t pow3[5] = { 1, 3, 9, 27, 81 };
@@ -453,6 +453,7 @@ bool sg_dequant_row(uint32_t type, const void *src, float *dst, uint64_t n) {
         return true;
     case SG_GGML_TYPE_Q4_0: case SG_GGML_TYPE_IQ2_XXS: case SG_GGML_TYPE_IQ4_XS:
     case SG_GGML_TYPE_Q1_0: case SG_GGML_TYPE_Q2_0: case SG_GGML_TYPE_PTQ1_0:
+    case SG_GGML_TYPE_PQ2_0:
         return dequant_row_small(type, src, dst, n);
     default:
         return false;

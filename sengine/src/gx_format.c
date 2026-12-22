@@ -19,6 +19,7 @@ static const gx_fmt FMT[] = {
     { 23,  16, 0, 1, 2, 256, 256, 136 },   // IQ4_XS
     { 41,   4, 0, 0, 2, 128, 128,  18 },   // Q1_0
     { 42,   8, 0, 0, 2,  64,  64,  18 },   // Q2_0
+    { 142,  8, 0, 0, 2, 128, 128,  34 },   // PQ2_0: Q2_0 with 128 weights per scale
 };
 
 static const gx_fmt *fmt_of(uint32_t type) {
@@ -74,9 +75,9 @@ void gx_repack_row(const gx_layout *l, const uint8_t *src, uint8_t *dst) {
                 memcpy(a + 4 * c, &w, 4);
             }
             break;
-        case 42:   // weight 16u+4g+t: word u, byte t, bits 2g
+        case 42: case 142:   // weight 16u+4g+t: word u, byte t, bits 2g
             memcpy(d, p, 2);
-            for (uint32_t c = 0; c < 4; c++) {
+            for (uint32_t c = 0; c < f->bs / 16; c++) {
                 uint8_t v[16];
                 for (uint32_t i = 0; i < 16; i++) v[i] = bits(p + 2, 16 * c + i, 2);
                 const uint32_t w = spread(v, 16, 2);
@@ -137,5 +138,22 @@ void gx_repack_row(const gx_layout *l, const uint8_t *src, uint8_t *dst) {
             break;
         }
         }
+    }
+}
+
+// PTQ1_0 (5 ternary digits per byte, 128 weights, 28 bytes) -> PQ2_0 (34 bytes)
+void gx_ptq1_to_pq2(const uint8_t *src, uint8_t *dst, uint32_t n) {
+    static const uint8_t pow3[5] = { 1, 3, 9, 27, 81 };
+    for (uint32_t b = 0; b < n / 128; b++, src += 28, dst += 34) {
+        uint8_t v[128];
+        uint32_t o = 0;
+        for (uint32_t j = 0, c = 16; j < 24; j += c, c = 8)
+            for (uint32_t t = 0; t < 5; t++)
+                for (uint32_t m = 0; m < c; m++) v[o++] = (uint8_t)(((uint32_t)(uint8_t)(src[j + m] * pow3[t]) * 3) >> 8);
+        for (uint32_t t = 0; t < 4; t++)
+            for (uint32_t h = 0; h < 2; h++) v[o++] = (uint8_t)(((uint32_t)(uint8_t)(src[24 + h] * pow3[t]) * 3) >> 8);
+        memcpy(dst, src + 26, 2);
+        for (uint32_t i = 0; i < 32; i++)
+            dst[2 + i] = (uint8_t)(v[4 * i] | (v[4 * i + 1] << 2) | (v[4 * i + 2] << 4) | (v[4 * i + 3] << 6));
     }
 }

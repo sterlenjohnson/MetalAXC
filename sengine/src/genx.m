@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
+#include <unistd.h>
 #include "dequant.h"
 #include "genx.h"
 #include "gguf.h"
@@ -64,7 +65,7 @@ typedef struct {
     char arch[64];
     uint32_t n_layer, n_embd, n_vocab, n_ctx, tile;
     float eps, embd_scale, softcap, mscale;
-    bool qk_full, v_norm, q_gate, softmax_norm_w, moe_sigmoid;
+    bool legacy_q2, qk_full, v_norm, q_gate, softmax_norm_w, moe_sigmoid;
     float attn_scale;                  // 0: 1/sqrt(hd)
     int act;
     uint32_t n_exp, n_used; float exp_scale;
@@ -177,6 +178,11 @@ static void upload(gx_ref r, const gx_layout *l, const uint8_t *src, uint64_t sr
                 const uint8_t *s = src + (r0 + i) * src_rb;
                 uint8_t *d = dst + i * l->row_bytes;
                 if (src_type == l->type) gx_repack_row(l, s, d);
+                else if (src_type == SG_GGML_TYPE_PTQ1_0) {
+                    uint8_t t[34 * 256];   // rows up to 32768 weights, checked in matrix()
+                    gx_ptq1_to_pq2(s, t, l->n_in);
+                    gx_repack_row(l, t, d);
+                }
                 else sg_dequant_row(src_type, s, (float *)d, l->n_in);
             }
         });
@@ -193,18 +199,47 @@ static const sg_gguf_tensor_info *tensor(const char *name, bool must) {
     if (t == NULL && must) die(name, "tensor missing");
     return t;
 }
+// the tensor's bytes, checked against the file size
+static const uint8_t *tensor_bytes(const sg_gguf_tensor_info *t, const char *name, uint64_t n) {
+    const uint8_t *p = sg_gguf_tensor_data(M.g, t);
+    if (M.legacy_q2 && t->type == SG_GGML_TYPE_Q2_0) {   // the reader checks the longer group-64 size
+        sg_gguf_tensor_info b = *t;
+        b.type = SG_GGML_TYPE_PQ2_0;
+        p = sg_gguf_tensor_data(M.g, &b);
+        n = 0;
+    }
+    if (p == NULL || n > sg_gguf_tensor_nbytes(t)) die(name, "tensor data outside the file");
+    return p;
+}
+// Old repositories store 128-weight groups under the id of today's 64-weight
+// Q2_0: consecutive tensors are then closer than a Q2_0 tensor is long.
+static bool legacy_q2(void) {
+    for (uint64_t i = 0; i < sg_gguf_n_tensors(M.g); i++) {
+        const sg_gguf_tensor_info *a = sg_gguf_tensor_at(M.g, i);
+        if (a->type != SG_GGML_TYPE_Q2_0) continue;
+        for (uint64_t j = 0; j < sg_gguf_n_tensors(M.g); j++) {
+            const sg_gguf_tensor_info *b = sg_gguf_tensor_at(M.g, j);
+            if (b->shard == a->shard && b->offset > a->offset && b->offset - a->offset < sg_gguf_tensor_nbytes(a)) return true;
+        }
+    }
+    return false;
+}
 static gx_w matrix(const char *name, bool must) {
     gx_w w; memset(&w, 0, sizeof(w));
     const sg_gguf_tensor_info *t = tensor(name, must);
     if (t == NULL) return w;
     w.n_in = (uint32_t)t->dims[0]; w.n_out = (uint32_t)t->dims[1]; w.n_exp = t->n_dims > 2 ? (uint32_t)t->dims[2] : 1;
-    uint32_t bs, bb;
-    if (!sg_ggml_type_traits(t->type, &bs, &bb)) die(name, "unknown weight type");
-    if (!gx_layout_of(t->type, w.n_in, &w.l) && !gx_layout_of(0, w.n_in, &w.l)) die(name, "row length is not a multiple of 32");
-    if (w.l.type != t->type) { float probe[256]; uint8_t z[1024] = { 0 }; if (!sg_dequant_row(t->type, z, probe, bs > 256 ? bs : 256)) die(name, sg_ggml_type_name(t->type)); }
+    uint32_t bs, bb, type = t->type;
+    if (type == SG_GGML_TYPE_Q2_0 && M.legacy_q2) type = SG_GGML_TYPE_PQ2_0;
+    if (!sg_ggml_type_traits(type, &bs, &bb)) die(name, "unknown weight type");
+    const uint32_t to = type == SG_GGML_TYPE_PTQ1_0 ? SG_GGML_TYPE_PQ2_0 : type;   // ternary digits run as 2-bit rows
+    if (!gx_layout_of(to, w.n_in, &w.l) && !gx_layout_of(0, w.n_in, &w.l)) die(name, "row length is not a multiple of 32");
+    if (w.n_in > 32768) die(name, "rows longer than 32768");
+    if (w.l.type != to) { float probe[256]; uint8_t z[1024] = { 0 }; if (!sg_dequant_row(type, z, probe, bs > 256 ? bs : 256)) die(name, sg_ggml_type_name(t->type)); }
     w.stride = (uint64_t)w.l.row_bytes * w.n_out;
     w.r = place(w.stride * w.n_exp);
-    upload(w.r, &w.l, sg_gguf_tensor_data(M.g, t), (uint64_t)w.n_in / bs * bb, (uint64_t)w.n_out * w.n_exp, t->type);
+    const uint64_t rb = (uint64_t)w.n_in / bs * bb, rows = (uint64_t)w.n_out * w.n_exp;
+    upload(w.r, &w.l, tensor_bytes(t, name, rb * rows), rb, rows, type);
     w.on = true;
     return w;
 }
@@ -222,7 +257,7 @@ static bool vec(const char *name, gx_ref *r, bool must) {
     if (t == NULL) return false;
     const uint32_t n = (uint32_t)sg_gguf_tensor_nelements(t);
     float *f = malloc((size_t)n * 4);
-    if (!sg_dequant_row(t->type, sg_gguf_tensor_data(M.g, t), f, n)) die(name, "unsupported vector type");
+    if (!sg_dequant_row(t->type, tensor_bytes(t, name, 0), f, n)) die(name, "unsupported vector type");
     *r = vecf(f, n);
     free(f);
     return true;
@@ -297,9 +332,10 @@ static void gx_open(const char *path, uint32_t ctx, uint32_t tile) {
     G_q = [G_dev newCommandQueue]; G_hold = [NSMutableArray new]; G_ps = [NSMutableDictionary new];
     G_lib = compile(GX_MSL_SOURCE);
     for (int i = 0; i < 2; i++) U.st[i] = [G_dev newBufferWithLength:GX_STAGE options:MTLResourceStorageModeShared];
+    M.legacy_q2 = legacy_q2();
     for (uint64_t i = 0; i < sg_gguf_n_tensors(M.g); i++) {   // an upper bound of what place() will hand out
         const sg_gguf_tensor_info *t = sg_gguf_tensor_at(M.g, i);
-        U.left += sg_gguf_tensor_nbytes(t) + sg_gguf_tensor_nbytes(t) / 28 + 512;
+        U.left += sg_gguf_tensor_nbytes(t) / (t->type == SG_GGML_TYPE_PTQ1_0 ? 28 : 34) * (t->type == SG_GGML_TYPE_PTQ1_0 ? 34 : 35) + 1024;
     }
 
     M.n_layer = (uint32_t)kvn("block_count", 0); M.n_embd = (uint32_t)kvn("embedding_length", 0);
@@ -321,7 +357,7 @@ static void gx_open(const char *path, uint32_t ctx, uint32_t tile) {
         M.embd_scale = sqrtf((float)M.n_embd); M.softcap = (float)kvn("final_logit_softcapping", 0);
         M.attn_scale = 1; M.v_norm = true; M.act = EW_GELU_MUL;
         const sg_gguf_tensor_info *rf = tensor("rope_freqs.weight", false);
-        inv_table(0, rot, base, rf ? sg_gguf_tensor_data(M.g, rf) : NULL);
+        inv_table(0, rot, base, rf ? (const float *)tensor_bytes(rf, "rope_freqs.weight", (uint64_t)rot * 2) : NULL);
         inv_table(1, (uint32_t)kvn("rope.dimension_count_swa", kvn("attention.key_length_swa", hd)), kvn("rope.freq_base_swa", base), NULL);
     } else inv_table(0, rot, base, NULL);
     if (qwen35) { M.s_head = (uint32_t)kvn("ssm.state_size", 0); M.s_nv = (uint32_t)kvn("ssm.time_step_rank", 0); M.s_nk = (uint32_t)kvn("ssm.group_count", 0); }
@@ -373,7 +409,7 @@ static void gx_open(const char *path, uint32_t ctx, uint32_t tile) {
             L->has_post_attn = vec(N("post_attention_norm.weight"), &L->post_attn, true);
             L->has_post_ffn = vec(N("post_ffw_norm.weight"), &L->post_ffn, true);
             const sg_gguf_tensor_info *s = tensor(N("layer_output_scale.weight"), false);
-            if (s != NULL && s->type == 0) L->out_scale = *(const float *)sg_gguf_tensor_data(M.g, s);
+            if (s != NULL && s->type == 0) L->out_scale = *(const float *)tensor_bytes(s, nm, 4);
         }
         if (qwen35) vec(N("post_attention_norm.weight"), &L->ffn_norm, true);
         else vec(N("ffn_norm.weight"), &L->ffn_norm, true);
@@ -397,6 +433,59 @@ static struct {
     id<MTLBuffer> x, nrm, a, b, c, d, e, f, logits, out_id, ids, moe_ids, moe_w, slot, tok, cnt, off, tiles, ind, dump;
 } S;
 static id<MTLComputeCommandEncoder> E;
+
+// GX_PROF=1: GPU time per op, from timestamps with a barrier between ops
+#define TP_MAX 4096
+static struct { int on; id<MTLCounterSampleBuffer> sb; uint32_t n, nl; char tag[64]; int lab[TP_MAX]; double w[TP_MAX];
+                char name[128][64]; double t[128], f[128]; double ns; } TP;
+static void tp_init(void) {
+    if (getenv("GX_PROF") == NULL) return;
+    id<MTLCounterSet> ts = nil;
+    for (id<MTLCounterSet> c in G_dev.counterSets) if ([c.name isEqualToString:MTLCommonCounterSetTimestamp]) ts = c;
+    MTLCounterSampleBufferDescriptor *d = [MTLCounterSampleBufferDescriptor new];
+    d.counterSet = ts; d.storageMode = MTLStorageModeShared; d.sampleCount = TP_MAX;
+    TP.sb = ts ? [G_dev newCounterSampleBufferWithDescriptor:d error:NULL] : nil;
+    if (TP.sb == nil) die("GX_PROF", "no timestamp counters");
+    MTLTimestamp c0, g0, c1, g1;
+    [G_dev sampleTimestamps:&c0 gpuTimestamp:&g0]; usleep(200000); [G_dev sampleTimestamps:&c1 gpuTimestamp:&g1];
+    TP.ns = (double)(c1 - c0) / (double)(g1 - g0);
+    TP.on = 1;
+}
+static void tp(const char *label, double work) {   // closes the op that was just encoded
+    if (!TP.on || TP.n >= TP_MAX) return;
+    int l = -1;
+    if (label != NULL) {
+        for (uint32_t i = 0; i < TP.nl; i++) if (!strcmp(TP.name[i], label)) l = (int)i;
+        if (l < 0 && TP.nl < 128) { l = (int)TP.nl++; snprintf(TP.name[l], 64, "%s", label); }
+    }
+    TP.lab[TP.n] = l; TP.w[TP.n] = work;
+    [E sampleCountersInBuffer:TP.sb atSampleIndex:TP.n++ withBarrier:YES];
+}
+static void tp_flush(void) {
+    if (!TP.on || TP.n < 2) return;
+    NSData *d = [TP.sb resolveCounterRange:NSMakeRange(0, TP.n)];
+    const MTLCounterResultTimestamp *r = d.bytes;
+    for (uint32_t i = 1; i < TP.n; i++) if (TP.lab[i] >= 0) {
+        TP.t[TP.lab[i]] += (double)(r[i].timestamp - r[i - 1].timestamp) * TP.ns * 1e-9; TP.f[TP.lab[i]] += TP.w[i];
+    }
+    TP.n = 0;
+}
+static void tp_report(const char *what) {
+    if (!TP.on) return;
+    double tot = 0;
+    for (uint32_t i = 0; i < TP.nl; i++) tot += TP.t[i];
+    printf("prof %s: %.1f ms on the GPU\n", what, tot * 1e3);
+    for (uint32_t k = 0; k < TP.nl; k++) {
+        uint32_t b = 0;
+        for (uint32_t i = 1; i < TP.nl; i++) if (TP.t[i] > TP.t[b]) b = i;
+        if (TP.t[b] <= 0) break;
+        printf("  %-28s %8.2f ms %5.1f%%", TP.name[b], TP.t[b] * 1e3, 100 * TP.t[b] / tot);
+        if (TP.f[b] > 0) printf("  %7.0f G/s", TP.f[b] / TP.t[b] * 1e-9);
+        printf("\n");
+        TP.t[b] = TP.f[b] = 0;
+    }
+    TP.nl = 0;
+}
 
 static void scratch(bool all_logits) {
     const NSUInteger T = M.tile, n = M.n_embd;
@@ -440,6 +529,11 @@ static void mm(const gx_w *w, id<MTLBuffer> x, NSUInteger xo, uint32_t xs, id<MT
     else if (p == P_MM_L) [E dispatchThreadgroups:sz((w->n_out + 63) / 64, (T + 63) / 64, 1) threadsPerThreadgroup:sz(128, 1, 1)];
     else if (p == P_MM_M) [E dispatchThreadgroups:sz((w->n_out + 31) / 32, (T + 63) / 64, 1) threadsPerThreadgroup:sz(64, 1, 1)];
     else [E dispatchThreadgroups:sz((w->n_out + 63) / 64, (T + 15) / 16, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+    if (TP.on) {   // tile: flops, one token: weight bytes
+        char l[64];
+        snprintf(l, sizeof(l), "%s %s %ux%u", T == 1 ? "mv" : "mm", sg_ggml_type_name(w->l.type), w->n_in, w->n_out);
+        tp(l, T == 1 ? (double)w->stride : 2.0 * w->n_in * w->n_out * T);
+    }
 }
 static void rms(id<MTLBuffer> x, gx_ref w, id<MTLBuffer> y, uint32_t n, uint32_t rows) {
     const gx_rms_args a = { n, n, n, w.buf != nil, M.eps };
@@ -447,6 +541,7 @@ static void rms(id<MTLBuffer> x, gx_ref w, id<MTLBuffer> y, uint32_t n, uint32_t
     [E setBuffer:x offset:0 atIndex:0]; [E setBuffer:w.buf ? w.buf : x offset:w.off atIndex:1];
     [E setBuffer:y offset:0 atIndex:2]; [E setBytes:&a length:sizeof(a) atIndex:3];
     [E dispatchThreadgroups:sz(rows, 1, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+    tp("rms", 0);
 }
 static void ew(int op, id<MTLBuffer> a, NSUInteger ao, uint32_t as, id<MTLBuffer> b, NSUInteger bo, uint32_t bs,
                id<MTLBuffer> y, uint32_t ys, uint32_t n, uint32_t T, float s) {
@@ -455,6 +550,7 @@ static void ew(int op, id<MTLBuffer> a, NSUInteger ao, uint32_t as, id<MTLBuffer
     [E setBuffer:a offset:ao * 4 atIndex:0]; [E setBuffer:b offset:bo * 4 atIndex:1];
     [E setBuffer:y offset:0 atIndex:2]; [E setBytes:&p length:sizeof(p) atIndex:3];
     [E dispatchThreads:sz(n / 4, T, 1) threadsPerThreadgroup:sz(64, 1, 1)];
+    tp("ew", 0);
 }
 static void qk(id<MTLBuffer> x, uint32_t xh, uint32_t xs, gx_ref w, gx_ref y, uint32_t yh, uint32_t ys, uint32_t heads,
                const gx_layer *L, uint32_t pos0, uint32_t T, int norm, bool rope, bool half_out) {
@@ -464,6 +560,7 @@ static void qk(id<MTLBuffer> x, uint32_t xh, uint32_t xs, gx_ref w, gx_ref y, ui
     [E setBuffer:G_inv[L->freq] offset:0 atIndex:2]; [E setBuffer:y.buf offset:y.off atIndex:3];
     [E setBytes:&a length:sizeof(a) atIndex:4];
     [E dispatchThreadgroups:sz(heads, T, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+    tp("qk", 0);
 }
 
 // GX_DEBUG=1: stop the encoder, run what is queued and print a buffer's stats
@@ -504,6 +601,7 @@ static void mix_attn(const gx_layer *L, uint32_t pos0, uint32_t T) {
     [E setBuffer:S.d offset:0 atIndex:0]; [E setBuffer:L->kc.buf offset:0 atIndex:1]; [E setBuffer:L->vc.buf offset:0 atIndex:2];
     [E setBuffer:S.c offset:0 atIndex:3]; [E setBytes:&a length:sizeof(a) atIndex:4];
     [E dispatchThreadgroups:sz(L->nkv, T, 1) threadsPerThreadgroup:sz(32 * (L->nh / L->nkv), 1, 1)];
+    tp("attention", 0);
     probe("q rope", S.d, (NSUInteger)T * qd); probe("k cache", L->kc.buf, (NSUInteger)(pos0 + T) * kd / 2);
     probe("attn", S.c, (NSUInteger)T * qd);
     if (M.q_gate)   // gate values sit behind each head's query
@@ -518,6 +616,7 @@ static void conv(id<MTLBuffer> x, uint32_t xs, const gx_layer *L, id<MTLBuffer> 
     [E setBytes:&ch length:4 atIndex:4]; [E setBytes:&k length:4 atIndex:5]; [E setBytes:&T length:4 atIndex:6];
     [E setBytes:&xs length:4 atIndex:7]; [E setBytes:&ch length:4 atIndex:8]; [E setBytes:&dil length:4 atIndex:9];
     [E dispatchThreads:sz(ch, 1, 1) threadsPerThreadgroup:sz(64, 1, 1)];
+    tp("conv", 0);
 }
 static void mix_conv(const gx_layer *L, uint32_t T) {   // in_proj -> b, c, x; out_proj(c * conv(b * x))
     const uint32_t n = M.n_embd;
@@ -539,6 +638,7 @@ static void mix_gdn(const gx_layer *L, uint32_t T) {
     [E setBuffer:L->a.buf offset:L->a.off atIndex:2]; [E setBuffer:S.e offset:decay atIndex:3];
     [E setBuffer:S.e offset:beta atIndex:4]; [E setBytes:&nv length:4 atIndex:5];
     [E dispatchThreads:sz(nv, T, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+    tp("gdn gates", 0);
     conv(S.a, cd, L, S.c, cd, 4, T);
     ew(EW_SILU, S.c, 0, cd, S.c, 0, cd, S.c, cd, cd, T, 0);
     [E setComputePipelineState:P(P_L2N, 0)];
@@ -553,6 +653,7 @@ static void mix_gdn(const gx_layer *L, uint32_t T) {
     [E setBuffer:S.e offset:decay atIndex:4]; [E setBuffer:S.e offset:beta atIndex:5];
     [E setBuffer:S.a offset:0 atIndex:6]; [E setBytes:&ga length:sizeof(ga) atIndex:7];
     [E dispatchThreadgroups:sz((nv * head + 7) / 8, 1, 1) threadsPerThreadgroup:sz(256, 1, 1)];
+    tp("gdn", 0);
     rms(S.a, L->ssm_norm, S.a, head, T * nv);
     ew(EW_SILU_MUL, S.b, 0, vd, S.a, 0, vd, S.a, vd, vd, T, 0);
     mm(&L->o, S.a, 0, vd, S.f, 0, n, T);
@@ -577,6 +678,11 @@ static void xmul(const gx_w *w, id<MTLBuffer> x, id<MTLBuffer> y, uint32_t T, bo
         [E setBuffer:S.tiles offset:0 atIndex:4]; [E setBuffer:S.tok offset:0 atIndex:5];
         [E dispatchThreadgroupsWithIndirectBuffer:S.ind indirectBufferOffset:ind threadsPerThreadgroup:sz(64, 1, 1)];
     }
+    if (TP.on) {
+        char l[64];
+        snprintf(l, sizeof(l), "%s %s %ux%u", T == 1 ? "mvx" : "mmx", sg_ggml_type_name(w->l.type), w->n_in, w->n_out);
+        tp(l, T == 1 ? (double)w->stride * M.n_used : 2.0 * w->n_in * w->n_out * T * M.n_used);
+    }
 }
 static void ffn_moe(const gx_layer *L, uint32_t T) {
     const uint32_t n = M.n_embd, ff = L->up.n_out;
@@ -599,6 +705,7 @@ static void ffn_moe(const gx_layer *L, uint32_t T) {
         [E setBuffer:S.slot offset:0 atIndex:2]; [E setBuffer:S.tok offset:0 atIndex:3];
         [E dispatchThreads:sz(T * M.n_used, 1, 1) threadsPerThreadgroup:sz(64, 1, 1)];
     }
+    tp("route + lists", 0);
     xmul(&L->gate, S.nrm, S.a, T, true, 0);
     xmul(&L->up, S.nrm, S.b, T, true, 0);
     ew(M.act, S.a, 0, ff, S.b, 0, ff, S.a, ff, ff, T * M.n_used, 0);
@@ -607,6 +714,7 @@ static void ffn_moe(const gx_layer *L, uint32_t T) {
     [E setBuffer:S.c offset:0 atIndex:0]; [E setBuffer:S.slot offset:0 atIndex:1]; [E setBuffer:S.moe_w offset:0 atIndex:2];
     [E setBuffer:S.f offset:0 atIndex:3]; [E setBytes:&a length:sizeof(a) atIndex:4];
     [E dispatchThreads:sz(n / 4, T, 1) threadsPerThreadgroup:sz(64, 1, 1)];
+    tp("combine", 0);
 }
 
 // Encode T tokens at pos0. ids[idx0..] hold them; the greedy next token goes to
@@ -615,11 +723,13 @@ static id<MTLCommandBuffer> gx_encode(id<MTLBuffer> ids, uint32_t idx0, uint32_t
     const uint32_t n = M.n_embd;
     G_cb = [G_q commandBuffer];
     E = [G_cb computeCommandEncoder];
+    tp(NULL, 0);
     gx_mat_args ea = margs(&M.embd, T, 0, n, 0);
     [E setComputePipelineState:P(P_EMBED, M.embd.l.type)];
     [E setBuffer:M.embd.r.buf offset:M.embd.r.off atIndex:0]; [E setBuffer:ids offset:(NSUInteger)idx0 * 4 atIndex:1];
     [E setBuffer:S.x offset:0 atIndex:2]; [E setBytes:&ea length:sizeof(ea) atIndex:3]; [E setBytes:&M.embd_scale length:4 atIndex:4];
     [E dispatchThreads:sz(n / 16, T, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+    tp("embed", 0);
     probe("embed", S.x, (NSUInteger)T * n);
     for (uint32_t il = 0; il < M.n_layer; il++) {
         const gx_layer *L = &M.L[il];
@@ -655,6 +765,7 @@ static id<MTLCommandBuffer> gx_encode(id<MTLBuffer> ids, uint32_t idx0, uint32_t
         [E setBuffer:S.out_id offset:(NSUInteger)out_idx * 4 atIndex:1]; [E setBytes:&M.n_vocab length:4 atIndex:2];
         [E setThreadgroupMemoryLength:256 * 8 atIndex:0];
         [E dispatchThreadgroups:sz(1, 1, 1) threadsPerThreadgroup:sz(256, 1, 1)];
+        tp("argmax", 0);
     }
     [E endEncoding]; E = nil;
     id<MTLCommandBuffer> cb = G_cb;
@@ -670,6 +781,7 @@ static id<MTLCommandBuffer> gx_encode(id<MTLBuffer> ids, uint32_t idx0, uint32_t
 static void done(id<MTLCommandBuffer> cb) {
     [cb waitUntilCompleted];
     if (cb.status != MTLCommandBufferStatusCompleted) die("GPU command buffer", cb.error.localizedDescription.UTF8String);
+    tp_flush();
 }
 static void dump_rows(FILE *f, uint32_t T) {
     float *l = S.dump.contents;
@@ -692,6 +804,7 @@ static void gx_run(uint32_t np, uint32_t ng, FILE *dump, double *tp, double *tg)
     for (uint32_t i = 0; i < ng; i++) @autoreleasepool {
         if (fly[i % GX_AHEAD] != nil) done(fly[i % GX_AHEAD]);
         fly[i % GX_AHEAD] = gx_encode(S.out_id, i, np + i, 1, i + 1, dump != NULL, true);
+        if (dump != NULL || TP.on) done(fly[i % GX_AHEAD]);
         if (dump != NULL) { done(fly[i % GX_AHEAD]); dump_rows(dump, 1); }
     }
     for (int i = 0; i < GX_AHEAD; i++) if (fly[i] != nil) done(fly[i]);
@@ -738,6 +851,7 @@ int gx_main(int argc, char **argv) { @autoreleasepool {
     const double t0 = now_s();
     gx_open(path, (n + gen + tg + 31) / 32 * 32, tile);
     scratch(dumpf != NULL);
+    tp_init();
     printf("genx: %s, %u layers, %.2f GiB VRAM, loaded in %.1f s\n", M.arch, M.n_layer, (double)M.vram / 1073741824.0, now_s() - t0);
     double a, b;
     uint32_t *sid = S.ids.contents, *oid = S.out_id.contents;
@@ -746,8 +860,10 @@ int gx_main(int argc, char **argv) { @autoreleasepool {
         double bp = 1e9, bg = 1e9;
         gx_run(pp < 32 ? pp : 32, 4, NULL, &a, &b);   // pipelines and first-touch
         for (uint32_t r = 0; r < reps; r++) {
-            gx_run(pp, 0, NULL, &a, &b); bp = fmin(bp, a);
+            tp_report("warm-up"); gx_run(pp, 0, NULL, &a, &b); bp = fmin(bp, a);
+            tp_report("prompt");
             double c; gx_run(1, tg, NULL, &c, &b); bg = fmin(bg, b);
+            tp_report("decode");
         }
         printf("genx: pp%u %.1f tok/s   tg%u %.2f tok/s\n", pp, pp / bp, tg, tg / bg);
         return 0;

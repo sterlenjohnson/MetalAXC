@@ -25,6 +25,7 @@
 #define SG_GGML_TYPE_BF16   30
 #define SG_GGML_TYPE_Q1_0   41
 #define SG_GGML_TYPE_Q2_0   42
+#define SG_GGML_TYPE_PQ2_0  142
 #define SG_GGML_TYPE_PTQ1_0 143
 
 // Dequantizes n elements from one packed row into dst as floats.

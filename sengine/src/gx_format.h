@@ -21,4 +21,6 @@ typedef struct {
 bool gx_layout_of(uint32_t type, uint32_t n_in, gx_layout *l);
 // one ggml row -> one genx row; dst has l->row_bytes bytes
 void gx_repack_row(const gx_layout *l, const uint8_t *src, uint8_t *dst);
+// n weights of a PTQ1_0 row as PQ2_0 blocks (34 bytes per 128 weights)
+void gx_ptq1_to_pq2(const uint8_t *src, uint8_t *dst, uint32_t n);
 #endif

@@ -84,7 +84,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     lib = [dev newLibraryWithSource:[NSString stringWithContentsOfFile:@(argv[1]) encoding:NSUTF8StringEncoding error:&err] options:o error:&err];
     if (lib == nil) { fprintf(stderr, "%s\n", err.localizedDescription.UTF8String); return 1; }
     qu = [dev newCommandQueue];
-    static const uint32_t ALL[] = { 0, 2, 8, 12, 13, 14, 16, 17, 18, 20, 22, 23, 41, 42 };
+    static const uint32_t ALL[] = { 0, 2, 8, 12, 13, 14, 16, 17, 18, 20, 22, 23, 41, 42, 142 };
     int bad = 0;
     printf("%-8s %9s %9s | %-27s | %s\n", "type", "err mv", "err mm", "mv GB/s (Gweights/s) R4 R8 R16", "mm GFLOP/s l m s");
     for (uint32_t ti = 0; ti < sizeof(ALL) / 4; ti++) {
