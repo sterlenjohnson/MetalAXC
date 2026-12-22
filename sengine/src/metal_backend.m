@@ -833,7 +833,7 @@ typedef struct {
     id<MTLComputePipelineState> mv, silu, sigmoid, softmax, router, grms, rms, conv, gdn, gdnp,
         pgate, hcmix, hccomb, l2n, ssmg, mulsig, silumul, rope, attn, pGather, sscal, axpy, axpyg, dot,
         qgnorm, mvm, gather, accum, vcopy, sw, mvg, axpys, acc8, dotsig, axpgc, ka,
-        grms_tg, dotsig_tg, mvgx, acc8x, cpl, mvgxr, mvr4, capa, capm, mvgxr2, mvgxf, mvgxfl, mmq, gdnseq, convseq, mmqg, t_grms, t_ssil, t_hcmix, t_ssmg, t_l2n, t_mulsig, t_hccomb, t_topk, t_ffncomb, t_qgn, t_rope, t_attn, t_attn_flash, attn_part, attn_merge, t_attn_fsel, t_ipool, t_iscore, t_isel, t_iexp, t_pgate, mmqg32, mmq84, mmq88, mmqgb, mmqg44, mmqg82, mmqg84, mmqdb, mmqh, kvq, kvqd, t_grms4,
+        grms_tg, dotsig_tg, mvgx, acc8x, cpl, mvgxr, mvr4, capa, capm, mvgxr2, mvgxf, mvgxfl, mmq, gdnseq, convseq, mmqg, t_grms, t_ssil, t_hcmix, t_ssmg, t_l2n, t_mulsig, t_hccomb, t_topk, t_ffncomb, t_qgn, t_rope, t_attn, t_attn_flash, attn_part, attn_merge, t_attn_fsel, t_ipool, t_iscore, t_isel, t_iexp, t_pgate, mmqg32, mmq84, mmq88, mmqgb, mmqgp32, mmqgp16, mmqg44, mmqg82, mmqg84, mmqdb, mmqh, kvq, kvqd, t_grms4,
         mv2, sw2, mvr42;
     // decode-time QSA selection (one token at a time), Private
     id<MTLBuffer> attn_parts;   // attn_part -> attn_merge, Private
@@ -1155,7 +1155,7 @@ static void ml_mm(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> 
     if (hp_on < 0) hp_on = getenv("SG_MM_HP") == NULL || atoi(getenv("SG_MM_HP")) != 0;
     if (hp_min_out < 0) hp_min_out = getenv("SG_MM_HP_MIN_OUT") ? atoi(getenv("SG_MM_HP_MIN_OUT")) : 512;
     if (hp_min_in < 0) hp_min_in = getenv("SG_MM_HP_MIN_IN") ? atoi(getenv("SG_MM_HP_MIN_IN")) : 512;
-    if (hp_on && ps == g_mmq && g_mmqh != nil &&
+    if (hp_on && ps == g_mmq && g_mmqh != nil && w->type != 1 && w->type != 30 &&   // F16/BF16 rows load slower there
         w->n_out >= (uint32_t)hp_min_out && w->n_in >= (uint32_t)hp_min_in) ps = g_mmqh;
     const ml_mm_args a = { w->type, w->n_in, w->n_out, T, x_stride, y_stride, tok_idx != nil, 0, w->row_bytes };
     [enc setComputePipelineState:ps];
@@ -1561,6 +1561,10 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
     C->mmqg32 = ml_pipe(dev, lib, @"mm_qg32", &err);
     C->mmq84 = ml_pipe(dev, lib, @"mm_q84", &err);
     C->mmqgb = ml_pipe(dev, lib, @"mm_qgb", &err);
+    if (getenv("SG_MMQG_HP") == NULL || atoi(getenv("SG_MMQG_HP")) != 0) {   // SG_MMQG_HP=0: f32 expert tiles
+        C->mmqgp32 = ml_pipe(dev, lib, @"mm_qgp32", &err);
+        C->mmqgp16 = ml_pipe(dev, lib, @"mm_qgp16", &err);
+    }
     C->mmqg44 = ml_pipe(dev, lib, @"mm_qg44", &err);
     C->mmqg82 = ml_pipe(dev, lib, @"mm_qg82", &err);
     C->mmqg84 = ml_pipe(dev, lib, @"mm_qg84", &err);
@@ -4996,14 +5000,15 @@ static void ml_mmg(id<MTLComputeCommandEncoder> enc, ml_ctx *C, const ml_mat *ge
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         return;
     }
-    [enc setComputePipelineState:C->mmqg];
+    const bool hp = C->mmqgp16 != nil;
+    [enc setComputePipelineState:hp ? C->mmqgp16 : C->mmqg];
     [enc setBuffer:grp offset:goff atIndex:0];
     [enc setBuffer:x offset:0 atIndex:1];
     [enc setBuffer:y offset:0 atIndex:2];
     [enc setBytes:&a length:sizeof(a) atIndex:3];
     [enc setBuffer:tok_idx offset:0 atIndex:4];
     [enc dispatchThreadgroups:MTLSizeMake((geom->n_out + 127) / 128, (maxcnt + 15) / 16, ng)
-        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        threadsPerThreadgroup:MTLSizeMake(hp ? 64 : 256, 1, 1)];
 }
 
 // Completes the pending FFN command buffer (if any).
@@ -5025,14 +5030,14 @@ static void ml_mmg_big(id<MTLComputeCommandEncoder> enc, ml_ctx *C, const ml_mat
                        NSUInteger goff, uint32_t ng, uint32_t maxcnt, id<MTLBuffer> x, uint32_t x_stride,
                        id<MTLBuffer> y, uint32_t y_stride, bool gather, id<MTLBuffer> tok_idx) {
     const ml_mm_args a = { geom->type, geom->n_in, geom->n_out, 0, x_stride, y_stride, gather, 0, geom->row_bytes };
-    [enc setComputePipelineState:C->mmqgb];
+    [enc setComputePipelineState:C->mmqgp32 != nil ? C->mmqgp32 : C->mmqgb];
     [enc setBuffer:grp offset:goff atIndex:0];
     [enc setBuffer:x offset:0 atIndex:1];
     [enc setBuffer:y offset:0 atIndex:2];
     [enc setBytes:&a length:sizeof(a) atIndex:3];
     [enc setBuffer:tok_idx offset:0 atIndex:4];
     [enc dispatchThreadgroups:MTLSizeMake((geom->n_out + 127) / 128, (maxcnt + 31) / 32, ng)
-        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        threadsPerThreadgroup:MTLSizeMake(C->mmqgp32 != nil ? 128 : 256, 1, 1)];
 }
 
 // Grouped MoE + shared expert + combine for the tile; B->mixed, B->di_f

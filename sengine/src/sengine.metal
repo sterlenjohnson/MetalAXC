@@ -57,6 +57,14 @@ static inline float iq4_nl_val(device const uchar *p, uint i) {
     return half_at(p) * float(kvalues_iq4nl[nib]);
 }
 
+// 8 grid magnitudes (bytes) times d, negated where a sign bit is set
+static inline void grid_signs8(float d, ulong grid, uint signs, thread float *out) {
+    const uint2 g = as_type<uint2>(grid);
+    const float4 a = d * float4(as_type<uchar4>(g.x)), b = d * float4(as_type<uchar4>(g.y));
+    const float4 x = select(a, -a, (uint4(signs) & uint4(1, 2, 4, 8)) != 0);
+    const float4 y = select(b, -b, (uint4(signs) & uint4(16, 32, 64, 128)) != 0);
+    for (uint j = 0; j < 4; j++) { out[j] = x[j]; out[4 + j] = y[j]; }
+}
 // 8 consecutive values starting at i (i % 8 == 0) of one IQ2_XS block
 static inline void iq2_xs_sub(device const uchar *p, uint i, thread float *out) {
     device const ushort *qs = (device const ushort *)(p + 2);
@@ -68,9 +76,7 @@ static inline void iq2_xs_sub(device const uchar *p, uint i, thread float *out) 
     const ushort q = qs[4 * ib32 + l];
     const ulong  grid = iq2xs_grid[q & 511];
     const uint   signs = ksigns_iq2xs[q >> 9];
-    for (uint j = 0; j < 8; j++) {
-        out[j] = db * float((grid >> (8 * j)) & 0xFF) * ((signs & kmask_iq2xs[j]) ? -1.0f : 1.0f);
-    }
+    grid_signs8(db, grid, signs, out);
 }
 
 static inline void get_scale_min_k4(uint j, device const uchar *q, thread uchar *d, thread uchar *m) {
@@ -144,9 +150,7 @@ static inline void iq2_s_sub(device const uchar *p, uint i, thread float *out) {
     const uint grid_idx = uint(qs[ib32 * 4 + l]) | ((uint(qh[ib32]) << (8 - 2 * l)) & 0x300);
     const ulong grid = iq2s_grid[grid_idx];
     const uint sgn = signs[ib32 * 4 + l];
-    for (uint j = 0; j < 8; j++) {
-        out[j] = db * float((grid >> (8 * j)) & 0xFF) * ((sgn & kmask_iq2xs[j]) ? -1.0f : 1.0f);
-    }
+    grid_signs8(db, grid, sgn, out);
 }
 
 static inline void iq3_xxs_sub(device const uchar *p, uint i, thread float *out) {
@@ -2477,35 +2481,68 @@ kernel void mm_qh(device const uchar *w       [[buffer(0)]],
     mm_tile_h<MM_TR, MM_TT, 4, 4>(w, x, y, a, tok_idx, tg.x * MM_TR, tg.y * MM_TT, a.T, tid, ws, xs);
 }
 
-// The dense tile (default for large matrices, SG_MM_HP): 64 rows x 64 tokens,
-// 128 threads with a 4 x 8 output block each, fp16 staging, fp32 sums after
-// every 32 columns. Rows are staged 9 half4 apart: with a stride of 8 the
-// threads of a row group hit the same threadgroup memory bank.
-kernel void mm_qp(device const uchar *w       [[buffer(0)]],
-                  device const float *x       [[buffer(1)]],
-                  device float       *y       [[buffer(2)]],
-                  constant mm_args   &a       [[buffer(3)]],
-                  device const uint  *tok_idx [[buffer(4)]],
-                  uint2 tg  [[threadgroup_position_in_grid]],
-                  uint  tid [[thread_index_in_threadgroup]]) {
-    threadgroup half4 ws[64][9];
-    threadgroup half4 xs[64][9];
-    const uint r0 = tg.x * 64, t0 = tg.y * 64, tr = (tid % 16) * 4, tt = (tid / 16) * 8;
-    const uint row = tid / 2, hf = tid & 1, r = r0 + row, t = t0 + row;
-    const bool rok = r < a.n_out, tok = t < a.T;
-    device const uchar *wr = w + (ulong)(rok ? r : 0) * a.row_bytes;
-    device const float *xr = x + (ulong)(tok ? (a.gather ? tok_idx[t] : t) : 0) * a.x_stride;
+// 16 weights from column k (k % 16 == 0), for mm_qp
+static inline void deq16h(uint type, device const uchar *row, uint k, thread half4 *v) {
+    if (type == 13) {   // Q5_K: 176-byte blocks, all fields word aligned
+        device const uchar *p = row + (ulong)(k / QK_K) * 176;
+        const uint i = k % QK_K, j = i >> 6, l = i & 31, hf = (i >> 5) & 1;
+        uchar sc, mm;
+        get_scale_min_k4(2 * j + hf, p + 4, &sc, &mm);
+        const float d1 = half_at(p) * float(sc), m1 = half_at(p + 2) * float(mm);
+        const uint4 lo = (*(device const uint4 *)(p + 48 + j * 32 + l) >> (4 * hf)) & 0x0f0f0f0fu;
+        const uint4 hi = (*(device const uint4 *)(p + 16 + l) >> (2 * j + hf)) & 0x01010101u;
+        const uint4 q = lo | (hi << 4);
+        for (uint t = 0; t < 4; t++) v[t] = half4(d1 * float4(as_type<uchar4>(q[t])) - m1);
+    } else if (type == 14) {   // Q6_K: 210-byte blocks, 2-byte aligned
+        device const uchar *p = row + (ulong)(k / QK_K) * 210;
+        const uint i = k % QK_K, n128 = i >> 7, grp = (i & 127) >> 5, l = i & 31;
+        const float d = half_at(p + 208) * float(((device const sg_i8 *)(p + 192))[n128 * 8 + (l >> 4) + 2 * grp]);
+        device const ushort *ql = (device const ushort *)(p + n128 * 64 + (grp & 1) * 32 + l);
+        device const ushort *qh = (device const ushort *)(p + 128 + n128 * 32 + l);
+        for (uint t = 0; t < 4; t++) {
+            const uint a = uint(ql[2 * t]) | (uint(ql[2 * t + 1]) << 16), b = uint(qh[2 * t]) | (uint(qh[2 * t + 1]) << 16);
+            const uint q = ((a >> (grp < 2 ? 0 : 4)) & 0x0f0f0f0fu) | (((b >> (2 * grp)) & 0x03030303u) << 4);
+            v[t] = half4(d * (float4(as_type<uchar4>(q)) - 32.0f));
+        }
+    } else {
+        float f[16];
+        deq8(type, row, k, f); deq8(type, row, k + 8, f + 8);
+        for (uint t = 0; t < 4; t++) v[t] = half4(half(f[4 * t]), half(f[4 * t + 1]), half(f[4 * t + 2]), half(f[4 * t + 3]));
+    }
+}
+
+// The fp16 tile: TR rows x TT tokens, one thread per 4 x 8 output block, fp16
+// staging, fp32 sums after every 32 columns. Rows are staged 9 half4 apart:
+// with a stride of 8 the threads of a row group hit the same threadgroup
+// memory bank.
+template <uint TR, uint TT>
+static inline void mm_tile_p(device const uchar *w, device const float *x, device float *y, constant mm_args &a,
+                             device const uint *tok_idx, uint r0, uint t0, uint t_end, uint tid,
+                             threadgroup half4 (*ws)[9], threadgroup half4 (*xs)[9]) {
+    constexpr uint NT = TR / 4 * (TT / 8), NW = (TR * 2 + NT - 1) / NT, NX = (TT * 2 + NT - 1) / NT;
+    const uint tr = (tid % (TR / 4)) * 4, tt = (tid / (TR / 4)) * 8;
+    device const float *xr[NX];   // the gather is resolved once
+    for (uint q = 0; q < NX; q++) {
+        const uint c = tid + q * NT, t = t0 + c / 2;
+        xr[q] = c < TT * 2 && t < t_end ? x + (ulong)(a.gather ? tok_idx[t] : t) * a.x_stride + (c & 1) * 16 : (device const float *)0;
+    }
     float2 acc[8][2];
     for (uint j = 0; j < 8; j++) { acc[j][0] = 0.0f; acc[j][1] = 0.0f; }
     for (uint k0 = 0; k0 < a.n_in; k0 += 32) {
-        const uint k = k0 + hf * 16;
-        float v[16];
-        if (rok) { deq8(a.type, wr, k, v); deq8(a.type, wr, k + 8, v + 8); }
-        else for (uint i = 0; i < 16; i++) v[i] = 0.0f;
-        for (uint i = 0; i < 4; i++)
-            ws[row][hf * 4 + i] = half4(half(v[4 * i]), half(v[4 * i + 1]), half(v[4 * i + 2]), half(v[4 * i + 3]));
-        device const float4 *xp = (device const float4 *)(xr + k);
-        for (uint i = 0; i < 4; i++) xs[row][hf * 4 + i] = tok ? half4(xp[i]) : half4(0.0h);
+        for (uint q = 0; q < NW; q++) {
+            const uint c = tid + q * NT, r = r0 + c / 2, hf = c & 1;
+            if (c >= TR * 2) break;
+            half4 v[4];
+            if (r < a.n_out) deq16h(a.type, w + (ulong)r * a.row_bytes, k0 + hf * 16, v);
+            else for (uint i = 0; i < 4; i++) v[i] = 0.0h;
+            for (uint i = 0; i < 4; i++) ws[c / 2][hf * 4 + i] = v[i];
+        }
+        for (uint q = 0; q < NX; q++) {
+            const uint c = tid + q * NT;
+            if (c >= TT * 2) break;
+            const bool on = xr[q] != (device const float *)0;
+            for (uint i = 0; i < 4; i++) xs[c / 2][(c & 1) * 4 + i] = on ? half4(((device const float4 *)(xr[q] + k0))[i]) : half4(0.0h);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         half2 h[8][2];
         for (uint j = 0; j < 8; j++) { h[j][0] = 0.0h; h[j][1] = 0.0h; }
@@ -2524,11 +2561,23 @@ kernel void mm_qp(device const uchar *w       [[buffer(0)]],
         for (uint j = 0; j < 8; j++) { acc[j][0] += float2(h[j][0]); acc[j][1] += float2(h[j][1]); }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    for (uint j = 0; j < 8 && t0 + tt + j < a.T; j++)
+    for (uint j = 0; j < 8 && t0 + tt + j < t_end; j++)
         for (uint i = 0; i < 4; i++) {
             const uint ro = r0 + tr + i;
             if (ro < a.n_out) y[(ulong)(t0 + tt + j) * a.y_stride + ro] = acc[j][i / 2][i & 1];
         }
+}
+// dense products (default for large matrices, SG_MM_HP), 128 threads
+kernel void mm_qp(device const uchar *w       [[buffer(0)]],
+                  device const float *x       [[buffer(1)]],
+                  device float       *y       [[buffer(2)]],
+                  constant mm_args   &a       [[buffer(3)]],
+                  device const uint  *tok_idx [[buffer(4)]],
+                  uint2 tg  [[threadgroup_position_in_grid]],
+                  uint  tid [[thread_index_in_threadgroup]]) {
+    threadgroup half4 ws[64][9];
+    threadgroup half4 xs[64][9];
+    mm_tile_p<64, 64>(w, x, y, a, tok_idx, tg.x * 64, tg.y * 64, a.T, tid, ws, xs);
 }
 
 // Grouped expert GEMM: z = group. Group g multiplies the weight matrix at
@@ -3331,6 +3380,22 @@ kernel void mm_qgb(device const mm_group *grp     [[buffer(0)]],
     mm_tile_t<128, 32, 4, 4>(w, xb, y + (ulong)gr.t0 * a.y_stride, a, tok_idx + gr.t0,
                              tg.x * 128, tg.y * 32, gr.cnt, tid, ws, xs);
 }
+
+// fp16 tiles for the experts: 128 rows x 32 tokens (128 threads) and
+// 128 x 16 (64 threads); arguments as mm_qg
+#define MM_QGP(NAME, TT) \
+kernel void NAME(device const mm_group *grp [[buffer(0)]], device const float *x [[buffer(1)]], device float *y [[buffer(2)]], \
+                 constant mm_args &a [[buffer(3)]], device const uint *tok_idx [[buffer(4)]], \
+                 uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { \
+    const mm_group gr = grp[tg.z]; \
+    if (tg.y * TT >= gr.cnt) return; \
+    threadgroup half4 ws[128][9]; \
+    threadgroup half4 xs[TT][9]; \
+    mm_tile_p<128, TT>((device const uchar *)gr.addr, a.gather ? x : x + (ulong)gr.t0 * a.x_stride, \
+                       y + (ulong)gr.t0 * a.y_stride, a, tok_idx + gr.t0, tg.x * 128, tg.y * TT, gr.cnt, tid, ws, xs); \
+}
+MM_QGP(mm_qgp32, 32)
+MM_QGP(mm_qgp16, 16)
 
 // t_grms with 256 threads per row and float4 access (n % 4 == 0, n <= 4096)
 kernel void t_grms4(device const float4 *x [[buffer(0)]], device const float4 *w [[buffer(1)]],
