@@ -2912,6 +2912,127 @@ kernel void t_attn_causal(device const float *q   [[buffer(0)]],
     }
 }
 
+// ---- QSA key selection on the GPU ----
+// Past top_k keys the indexer keeps, per token, the n_top best pooled blocks of
+// `ratio` keys plus the unfinished block the token is in. Three kernels, for a
+// tile of T tokens or one decode token (T = 1): pool the raw indexer keys of
+// finished blocks, score every block against the token's indexer queries, and
+// take the exact top n_top (score descending, index ascending on ties, as the
+// reference does), written in ascending block order.
+struct sel_args { uint pos0, ratio, n_top, stride, nh; };
+
+// One finished block per threadgroup: mean of its raw keys, rmsnorm, rope at
+// its first position. Rows before pos0 come from prev (the host's copy).
+kernel void t_idx_pool(device const float *raw [[buffer(0)]], device const float *prev [[buffer(1)]],
+                       device const float *w [[buffer(2)]], device float *pool [[buffer(3)]],
+                       constant sel_args &a [[buffer(4)]], constant uint &n_rot [[buffer(5)]],
+                       constant float &freq_base [[buffer(6)]], constant float &eps [[buffer(7)]],
+                       uint bi [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint b0 = a.pos0 / a.ratio, block = b0 + bi, first = block * a.ratio;
+    float x[4];
+    for (uint j = 0; j < 4; j++) {
+        x[j] = 0.0f;
+        for (uint i = 0; i < a.ratio; i++) {
+            const uint p = first + i, d = lane + j * 32;
+            x[j] += p >= a.pos0 ? raw[(p - a.pos0) * 128 + d] : prev[(p - b0 * a.ratio) * 128 + d];
+        }
+        x[j] *= 1.0f / (float)a.ratio;
+    }
+    const float ss = simd_sum(x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3]);
+    const float g = 1.0f / sqrt(ss / 128.0f + eps);
+    for (uint j = 0; j < 4; j++) x[j] = x[j] * g * w[lane + j * 32];
+    const uint hrot = n_rot / 2;   // <= 32: the pair (p, p + hrot) needs hrot == 32
+    const float theta = (float)first * pow(freq_base, -2.0f * (float)lane / (float)n_rot);
+    if (hrot == 32) {
+        const float c = cos(theta), s = sin(theta), x0 = x[0], x1 = x[1];
+        x[0] = x0 * c - x1 * s;
+        x[1] = x0 * s + x1 * c;
+    }
+    for (uint j = 0; j < 4; j++) pool[block * 128 + lane + j * 32] = x[j];
+}
+
+// score[t][p] = sum over the 4 indexer heads of max(q . pool, 0) / sqrt(128).
+// 64 blocks per threadgroup of 256.
+kernel void t_idx_score(device const float *q [[buffer(0)]], device const float4 *pool [[buffer(1)]],
+                        device float *score [[buffer(2)]], constant sel_args &a [[buffer(3)]],
+                        uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                        uint warp [[simdgroup_index_in_threadgroup]]) {
+    const uint t = tg.y, n_pool = (a.pos0 + t) / a.ratio;
+    device const float4 *qt = (device const float4 *)(q + (ulong)t * 4 * 128);
+    const float4 q0 = qt[lane], q1 = qt[32 + lane], q2 = qt[64 + lane], q3 = qt[96 + lane];
+    for (uint i = 0; i < 8; i++) {
+        const uint p = tg.x * 64 + warp * 8 + i;
+        if (p >= n_pool) break;
+        const float4 x = pool[p * 32 + lane];
+        const float4 d = max(simd_sum(float4(dot(q0, x), dot(q1, x), dot(q2, x), dot(q3, x))), 0.0f);
+        // + 0 turns a -0 into +0: the selection compares bit patterns
+        if (lane == 0) score[(ulong)t * a.stride + p] = (d.x + d.y + d.z + d.w) * (1.0f / sqrt(128.0f)) + 0.0f;
+    }
+}
+
+// Scores are >= 0, so their bit patterns order like the values: bisect for the
+// n_top-th largest pattern, then take everything above it and the first of the
+// ties. One threadgroup per token, each thread a contiguous run of blocks.
+kernel void t_idx_select(device const uint *score [[buffer(0)]], device uint *blk [[buffer(1)]],
+                         constant sel_args &a [[buffer(2)]], uint t [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                         uint warp [[simdgroup_index_in_threadgroup]], uint nw [[simdgroups_per_threadgroup]]) {
+    threadgroup uint red[8];
+    threadgroup uint cnt[256];
+    if (nw != 8) return;
+    const uint n_pool = (a.pos0 + t) / a.ratio, n_top = min(a.n_top, n_pool);
+    const uint run = (n_pool + 255) / 256;
+    const uint p0 = min(tid * run, n_pool), p1 = min(p0 + run, n_pool);
+    device const uint *sc = score + (ulong)t * a.stride;
+    uint lo = 0, hi = 0x7f800001u;
+    for (uint it = 0; it < 31; it++) {
+        const uint mid = lo + (hi - lo) / 2;
+        uint c = 0;
+        for (uint p = p0; p < p1; p++) c += sc[p] >= mid ? 1 : 0;
+        c = simd_sum(c);
+        if (lane == 0) red[warp] = c;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint tot = 0;
+        for (uint w = 0; w < 8; w++) tot += red[w];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tot >= n_top) lo = mid; else hi = mid;
+    }
+    uint gt = 0, eq = 0;
+    for (uint p = p0; p < p1; p++) { gt += sc[p] > lo ? 1 : 0; eq += sc[p] == lo ? 1 : 0; }
+    const uint g1 = simd_sum(gt);
+    if (lane == 0) red[warp] = g1;
+    cnt[tid] = eq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint gtot = 0, before = 0;
+    for (uint w = 0; w < 8; w++) gtot += red[w];
+    for (uint i = 0; i < tid; i++) before += cnt[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint need = n_top - gtot;                          // ties to take, lowest index first
+    uint take = need > before ? min(need - before, eq) : 0;
+    cnt[tid] = gt + take;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint o = 0;
+    for (uint i = 0; i < tid; i++) o += cnt[i];
+    device uint *bt = blk + (ulong)t * a.n_top;
+    for (uint p = p0; p < p1; p++) {
+        if (sc[p] > lo) bt[o++] = p;
+        else if (sc[p] == lo && take > 0) { bt[o++] = p; take--; }
+    }
+}
+
+// The i-th selected key of the token at pos, given its block list.
+static inline uint sel_key(device const uint *bt, uint i, uint pos, uint ratio, uint n_top_max) {
+    const uint n_pool = pos / ratio, n_top = min(n_top_max, n_pool);
+    return i < n_top * ratio ? bt[i / ratio] * ratio + i % ratio : n_pool * ratio + (i - n_top * ratio);
+}
+
+// Block list -> key list, for the decode attention (attn_sel).
+kernel void t_sel_expand(device const uint *blk [[buffer(0)]], device uint *sel [[buffer(1)]],
+                         constant sel_args &a [[buffer(2)]], constant uint &n_sel [[buffer(3)]],
+                         uint i [[thread_position_in_grid]]) {
+    if (i < n_sel) sel[i] = sel_key(blk, i, a.pos0, a.ratio, a.n_top);
+}
+
 // Flash-style causal attention for the tile path. One threadgroup handles one
 // token and one KV head; its eight warps are the eight query heads sharing that
 // KV head. Each 16-key chunk of K/V is staged once in threadgroup memory and
@@ -2921,17 +3042,19 @@ kernel void t_attn_causal(device const float *q   [[buffer(0)]],
 // hd = 256, nh = 8 nkv, 256 threads. Blocks of 2/4/8 tokens per threadgroup
 // (tests/bench_attn) were slower: 0.8x, 0.8x, 0.35x.
 #define FLASH_CHUNK 16
-kernel void t_attn_flash(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
-                         device const float *v [[buffer(2)]], constant uint &pos0 [[buffer(3)]],
-                         device float *out [[buffer(5)]], constant uint &kv_dim [[buffer(7)]],
-                         constant uint &nh [[buffer(9)]], constant float &scale [[buffer(10)]],
-                         uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                         uint lane [[thread_index_in_simdgroup]], uint warp [[simdgroup_index_in_threadgroup]],
-                         uint nw [[simdgroups_per_threadgroup]]) {
-    threadgroup float4 ks[FLASH_CHUNK][64];
-    threadgroup float4 vs[FLASH_CHUNK][64];
-    if (nw != 8) return;
-    const uint kvh = tg.x, t = tg.y, n_sel = pos0 + t + 1;
+template <bool SEL>
+static inline void flash_attn(device const float *q, device const float *k, device const float *v,
+                              device const uint *blk, constant sel_args &a, constant uint &pos0,
+                              device float *out, constant uint &kv_dim, constant uint &nh,
+                              constant float &scale, uint2 tg, uint tid, uint lane, uint warp,
+                              threadgroup float4 (*ks)[64], threadgroup float4 (*vs)[64]) {
+    const uint kvh = tg.x, t = tg.y, pos = pos0 + t;
+    uint n_sel = pos + 1;
+    if (SEL) {
+        const uint n_pool = pos / a.ratio;
+        n_sel = min(a.n_top, n_pool) * a.ratio + pos - n_pool * a.ratio + 1;
+    }
+    device const uint *bt = blk + (SEL ? (ulong)t * a.n_top : 0);
     const ulong oq = ((ulong)t * nh + kvh * 8 + warp) * 256 + lane * 8;
     device const float4 *qh = (device const float4 *)(q + oq);
     const float4 q0 = qh[0], q1 = qh[1];
@@ -2941,7 +3064,8 @@ kernel void t_attn_flash(device const float *q [[buffer(0)]], device const float
         const uint valid = min((uint)FLASH_CHUNK, n_sel - k0);
         for (uint i = tid; i < valid * 64; i += 256) {
             const uint row = i / 64, col = i % 64;
-            const ulong src = (ulong)(k0 + row) * kv_dim + kvh * 256 + col * 4;
+            const uint key = SEL ? sel_key(bt, k0 + row, pos, a.ratio, a.n_top) : k0 + row;
+            const ulong src = (ulong)key * kv_dim + kvh * 256 + col * 4;
             ks[row][col] = *(device const float4 *)(k + src);
             vs[row][col] = *(device const float4 *)(v + src);
         }
@@ -2969,6 +3093,22 @@ kernel void t_attn_flash(device const float *q [[buffer(0)]], device const float
     oh[0] = acc0 / l;
     oh[1] = acc1 / l;
 }
+#define FLASH_KERNEL(NAME, SEL) \
+kernel void NAME(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], \
+                 device const float *v [[buffer(2)]], constant uint &pos0 [[buffer(3)]], \
+                 device float *out [[buffer(5)]], constant uint &kv_dim [[buffer(7)]], \
+                 constant uint &nh [[buffer(9)]], constant float &scale [[buffer(10)]], \
+                 device const uint *blk [[buffer(11)]], constant sel_args &a [[buffer(12)]], \
+                 uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
+                 uint lane [[thread_index_in_simdgroup]], uint warp [[simdgroup_index_in_threadgroup]], \
+                 uint nw [[simdgroups_per_threadgroup]]) { \
+    threadgroup float4 ks[FLASH_CHUNK][64]; \
+    threadgroup float4 vs[FLASH_CHUNK][64]; \
+    if (nw != 8) return; \
+    flash_attn<SEL>(q, k, v, blk, a, pos0, out, kv_dim, nh, scale, tg, tid, lane, warp, ks, vs); \
+}
+FLASH_KERNEL(t_attn_flash, false)
+FLASH_KERNEL(t_attn_flash_sel, true)   // keys from the block lists of t_idx_select
 
 // ple_gate over T tokens: key/qry/gated [T][hc][n], val [T][n]
 kernel void t_ple_gate(device const float *key [[buffer(0)]], device const float *qry [[buffer(1)]],

@@ -58,6 +58,8 @@ int main(int argc, char **argv) { @autoreleasepool {
                 [e setBytes:&hd length:4 atIndex:6]; [e setBytes:&kvd length:4 atIndex:7];
                 [e setBytes:&nkv length:4 atIndex:8]; [e setBytes:&nh length:4 atIndex:9];
                 [e setBytes:&scale length:4 atIndex:10];
+                const uint32_t sa[5] = { pos0, 4, 512, 0, 4 };   // unused by the unselected kernels
+                [e setBuffer:b[0] offset:0 atIndex:11]; [e setBytes:sa length:20 atIndex:12];
                 [e dispatchThreadgroups:MTLSizeMake(v == 0 ? nh : nkv, T, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
