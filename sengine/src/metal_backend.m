@@ -4262,53 +4262,53 @@ typedef struct {
 } ml_out_head;
 
 // The drafter takes in T tap rows (the trunk's positions pos ..). With H set it
-// then drafts n tokens after `token`, which sits at position pos + T.
+// then drafts n tokens after a token that sits at position pos + T. Nothing in
+// the buffer depends on that token: ml_df_embed writes its row before the commit.
 static uint32_t g_df_n = 3;
 static double g_df_gpu;   // GPU time of the last call
-static bool ml_df_run(ml_ctx *C, const ml_out_head *H, uint32_t token, uint32_t T, uint32_t pos, uint32_t *out, float *prob) {
+static id<MTLCommandBuffer> ml_df_encode(ml_ctx *C, const ml_out_head *H, uint32_t T, uint32_t pos) {
     const sg_hparams *h = C->h;
     const uint32_t n = h->n_embd, nb = g_df_n + 1;
     id<MTLCommandBuffer> cb = [C->queue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (T > 0) df_inject(g_df, enc, 0, pos, T);
-    // SG_DFLASH_PROF=1: context, layers, output matrix and top-k in command buffers of their own
-    static int prof = -1;
-    static double part[4];
-    static uint32_t np;
-    if (prof < 0) prof = getenv("SG_DFLASH_PROF") != NULL;
-#define DF_CUT(k) if (prof && H != NULL) { [enc endEncoding]; [cb commit]; [cb waitUntilCompleted]; part[k] += cb.GPUEndTime - cb.GPUStartTime; \
-        cb = [C->queue commandBuffer]; enc = [cb computeCommandEncoder]; }
-    DF_CUT(0)
     if (H != NULL) {
-        const sg_gguf_tensor_info *te = sg_gguf_find_tensor(C->m->g, "token_embd.weight");
-        const uint8_t *tab = sg_gguf_tensor_data(C->m->g, te);
-        const uint64_t rb = sg_gguf_tensor_nbytes(te) / h->n_vocab;
-        float *e = df_embd(g_df);
-        for (uint32_t t = 0; t < nb; t++)
-            if (!sg_dequant_row(te->type, tab + (t == 0 ? token : df_mask(g_df)) * rb, e + (size_t)t * n, n)) return false;
         df_draft(g_df, enc, pos + T, nb);
-        DF_CUT(1)
         const ml_mat *lm = &H->lm_head;
         if (getenv("SG_DFLASH_MM") != NULL || !df_head(g_df, enc, lm->buf, lm->off, lm->type & 0xff, lm->row_bytes, nb))
             ml_mm(enc, C->mmq, lm, df_hidden(g_df), (NSUInteger)n * 4, n, df_logits(g_df), 0, h->n_vocab, nb - 1, nil, 0);
-        DF_CUT(2)
         df_top(g_df, enc, nb);
     }
     [enc endEncoding];
-    [cb commit];
+    return cb;
+}
+// The block's embeddings: the token, then mask tokens, whose rows stay as they are.
+static bool ml_df_embed(ml_ctx *C, uint32_t token) {
+    static bool masks;
+    const uint32_t n = C->h->n_embd;
+    const sg_gguf_tensor_info *te = sg_gguf_find_tensor(C->m->g, "token_embd.weight");
+    const uint8_t *tab = sg_gguf_tensor_data(C->m->g, te);
+    const uint64_t rb = sg_gguf_tensor_nbytes(te) / C->h->n_vocab;
+    float *e = df_embd(g_df);
+    for (uint32_t t = 0; t < (masks ? 1 : g_df_n + 1); t++)
+        if (!sg_dequant_row(te->type, tab + (t == 0 ? token : df_mask(g_df)) * rb, e + (size_t)t * n, n)) return false;
+    masks = true;
+    return true;
+}
+static bool ml_df_wait(id<MTLCommandBuffer> cb) {
     [cb waitUntilCompleted];
     if (cb.status == MTLCommandBufferStatusError) {
         printf("dflash: %s\n", cb.error.localizedDescription.UTF8String);
         return false;
     }
     g_df_gpu = cb.GPUEndTime - cb.GPUStartTime;
-    if (prof && H != NULL) {
-        part[3] += g_df_gpu;
-        if (++np % 20 == 0) fprintf(stderr, "dflash: context %.2f, layers %.2f, output matrix %.2f, top-k %.2f ms\n",
-                                    1e3 * part[0] / np, 1e3 * part[1] / np, 1e3 * part[2] / np, 1e3 * part[3] / np);
-    }
-#undef DF_CUT
-    return H == NULL || df_pick(g_df, token, nb, out, prob);
+    return true;
+}
+static bool ml_df_run(ml_ctx *C, const ml_out_head *H, uint32_t token, uint32_t T, uint32_t pos, uint32_t *out, float *prob) {
+    id<MTLCommandBuffer> cb = ml_df_encode(C, H, T, pos);
+    if (H != NULL && !ml_df_embed(C, token)) return false;
+    [cb commit];
+    return ml_df_wait(cb) && (H == NULL || df_pick(g_df, token, g_df_n + 1, out, prob));
 }
 
 static id<MTLBuffer> ml_alloc0(id<MTLDevice> dev, size_t n_floats) {
@@ -7490,19 +7490,26 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
 // (ml_few_keep): K/V rows past them are overwritten later; the recurrent
 // states are restored and stepped again over the kept rows.
 #define ML_FEW 4
+#define ML_FEW_AHEAD 8   // layers of a check encoded before its tokens are known
 typedef struct { uint32_t e, n, slot[4]; uint64_t cap; } ml_few_ent;   // few_ent
 typedef struct {
     bool ready;
     uint32_t T;
     id<MTLBuffer> route_i, route_p, ents, ind, inv;         // private, 32 slots a layer
-    id<MTLBuffer> h_route, h_ents, h_ind, logits;           // host copies; [T][n_vocab]
+    id<MTLBuffer> h_route, h_ents, h_ind, logits, best;     // host copies; [T][n_vocab] in VRAM; see df_best
     id<MTLBuffer> qkvz[SG_MAX_LAYERS], conv[SG_MAX_LAYERS], decay[SG_MAX_LAYERS], beta[SG_MAX_LAYERS];   // the rows a replay needs
     id<MTLBuffer> idxraw[SG_MAX_LAYERS], pkey;
     id<MTLComputePipelineState> plan, x[32];
     int64_t prev[8];
-    double gpu, enc, replay;
+    double gpu;
     uint64_t n_exp, n_cold;   // distinct experts run, and those read from host memory
 } ml_few;
+// A check's command buffers, encoded for T tokens before the tokens are known.
+#define ML_FEW_CBS 16
+typedef struct {
+    uint32_t T, pos0, n, next;   // next: first layer not encoded yet
+    id<MTLCommandBuffer> cb[ML_FEW_CBS];
+} ml_few_cbs;
 
 static bool ml_few_init(ml_ctx *C, ml_few *F, ml_layer *LS, ml_layer_state *ST) {
     const sg_hparams *h = C->h;
@@ -7513,22 +7520,23 @@ static bool ml_few_init(ml_ctx *C, ml_few *F, ml_layer *LS, ml_layer_state *ST) 
     F->ents = ml_alloc_private(C->dev, slots * sizeof(ml_few_ent)); F->ind = ml_alloc_private(C->dev, (size_t)h->n_layer * 32);
     F->h_route = ml_alloc_bytes(C->dev, slots * 4); F->h_ents = ml_alloc_bytes(C->dev, slots * sizeof(ml_few_ent));
     F->h_ind = ml_alloc_bytes(C->dev, (size_t)h->n_layer * 32);
-    F->logits = ml_alloc(C->dev, (size_t)ML_FEW * h->n_vocab);
+    F->logits = [C->dev newBufferWithLength:(NSUInteger)ML_FEW * h->n_vocab * 4 options:MTLResourceStorageModePrivate];
+    F->best = ml_alloc_bytes(C->dev, (size_t)ML_FEW * df_best_bytes(h->n_vocab));
     id<MTLBuffer> id_ = ml_alloc_bytes(C->dev, 32 * 4);
     for (uint32_t i = 0; i < 32; i++) ((uint32_t *)[id_ contents])[i] = i;
     F->inv = ml_vec_private(C, id_);
-    bool ok = F->route_i != nil && F->route_p != nil && F->ents != nil && F->ind != nil && F->h_route != nil && F->h_ents != nil && F->h_ind != nil && F->logits != nil;
+    bool ok = F->route_i != nil && F->route_p != nil && F->ents != nil && F->ind != nil && F->h_route != nil && F->h_ents != nil && F->h_ind != nil && F->logits != nil && F->best != nil;
     for (uint32_t il = 0; il < h->n_layer && ok; il++) {
         if (!h->is_recr[il]) { F->idxraw[il] = ml_alloc(C->dev, (size_t)ML_FEW * (h->indexer_head_size ? h->indexer_head_size : 1)); ok = F->idxraw[il] != nil; }
         else {
             const size_t qd = h->ssm_conv_dim + h->ssm_d_value;
             F->qkvz[il] = ml_alloc_private(C->dev, ML_FEW * qd * 4); F->conv[il] = ml_alloc_private(C->dev, (size_t)ML_FEW * h->ssm_conv_dim * 4);
             F->decay[il] = ml_alloc_private(C->dev, (size_t)ML_FEW * h->ssm_dt_rank * 4); F->beta[il] = ml_alloc_private(C->dev, (size_t)ML_FEW * h->ssm_dt_rank * 4);
-            ST[il].conv_bak = ml_alloc_private(C->dev, (size_t)3 * h->ssm_conv_dim * 4);
-            ST[il].ssm_bak = ml_alloc_private(C->dev, (size_t)h->ssm_dt_rank * h->ssm_d_state * h->ssm_d_state * 4);
+            ST[il].conv_bak = ml_alloc_state(C, (size_t)3 * h->ssm_conv_dim);   // hazard-tracked, as the states they trade places with
+            ST[il].ssm_bak = ml_alloc_state(C, (size_t)h->ssm_dt_rank * h->ssm_d_state * h->ssm_d_state);
             ok = F->qkvz[il] != nil && F->conv[il] != nil && F->decay[il] != nil && F->beta[il] != nil && ST[il].conv_bak != nil && ST[il].ssm_bak != nil;
             if (ok && ST[il].ple_hist != nil) {
-                ST[il].ple_bak = ml_alloc_private(C->dev, (size_t)(h->ple_conv_kernel - 1) * h->ple_ngram * h->n_embd_out * 4);
+                ST[il].ple_bak = ml_alloc_state(C, (size_t)(h->ple_conv_kernel - 1) * h->ple_ngram * h->n_embd_out);
                 F->pkey = ml_alloc_private(C->dev, (size_t)ML_FEW * h->n_embd_out * 4);
                 ok = ST[il].ple_bak != nil && F->pkey != nil;
             }
@@ -7595,50 +7603,59 @@ static void ml_few_experts(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_store
     ml_t_grid(enc, n, T);
 }
 
-static bool ml_few_step(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST, ml_act *A, ml_tile *B, ml_few *F,
-                        const uint32_t *tokens, uint32_t T, uint32_t pos0, const int64_t *prev_tok, ml_out_head *H) {
+// The embeddings of rows t0 .. T-1.
+static bool ml_few_embed(ml_ctx *C, ml_tile *B, const uint32_t *tokens, uint32_t t0, uint32_t T) {
     const sg_hparams *h = C->h;
-    const uint32_t n = h->n_embd, hc = h->n_hc, hcd = h->n_embd_out, k = h->n_expert_used;
-    if (T == 0 || T > ML_FEW || T > B->cap) return false;
-    const double t0 = now_s();
-    ml_io_flush(C);
-    F->T = T;
-    memcpy(F->prev, prev_tok, sizeof(F->prev));
+    const uint32_t n = h->n_embd, hc = h->n_hc, hcd = h->n_embd_out;
     const sg_gguf_tensor_info *te = sg_model_find(C->m, "token_embd.weight");
     const uint64_t rb = sg_gguf_tensor_nbytes(te) / te->dims[1];
     const uint8_t *tab = sg_gguf_tensor_data(C->m->g, te);
     float *sres = (float *)[B->st_res contents];
-    for (uint32_t t = 0; t < T; t++) {
+    for (uint32_t t = t0; t < T; t++) {
         float *r0 = sres + (size_t)t * hcd;
         if (!sg_dequant_row(te->type, tab + (size_t)tokens[t] * rb, r0, n)) return false;
         for (uint32_t s = 1; s < hc; s++) memcpy(r0 + (size_t)s * n, r0, n * sizeof(float));
     }
-    if (h->has_ple) {
-        int64_t pv[8];
-        memcpy(pv, prev_tok, sizeof(pv));
-        if (!ml_t_ple_tiled(C, &LS[h->ple_layer], B, h->ple_layer) || !ml_t_ple_gather(C, &LS[h->ple_layer], B, tokens, T, pv)) return false;
-    }
+    return true;
+}
+
+// Encodes layers K->next .. end-1 of a check, and the output matrix behind the
+// last layer. No token is read: the embeddings (st_res), PLE rows (ple_sh) and
+// expert addresses (xtab) are host memory the caller fills before the commit.
+// With `go` the buffers are committed as they fill up.
+static bool ml_few_encode(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST, ml_act *A, ml_tile *B, ml_few *F,
+                          ml_few_cbs *K, uint32_t end, ml_out_head *H, bool go) {
+    const sg_hparams *h = C->h;
+    const uint32_t n = h->n_embd, hcd = h->n_embd_out, T = K->T, pos0 = K->pos0;
+    if (T == 0 || T > ML_FEW || T > B->cap || pos0 + T > g_ctx) return false;
+    static int skip = -1;   // SG_FEW_SKIP=1: timing only, wrong output
+    if (skip < 0) skip = getenv("SG_FEW_SKIP") != NULL ? atoi(getenv("SG_FEW_SKIP")) : 0;
     const ml_tile keep = *B;
     B->topk_i = F->route_i; B->topk_p = F->route_p;
-    id<MTLCommandBuffer> cbs[SG_MAX_LAYERS];
-    uint32_t nc = 0;
     id<MTLComputeCommandEncoder> enc = nil;
-    for (uint32_t il = 0; il < h->n_layer; il++) {
-        // committed in pieces, so the GPU starts while the rest is encoded
-        if (il % 8 == 0 || S->cls_of_layer[il] != S->cls_of_layer[il - 1]) {
-            if (enc != nil) { [enc endEncoding]; [cbs[nc - 1] commit]; }
-            cbs[nc] = [C->queue commandBuffer];
+    for (uint32_t il = K->next; il < end; il++) {
+        // a layer in front of the PLE layer runs while its rows are gathered;
+        // then pieces, so the GPU starts while the rest is encoded
+        if (enc == nil || il % 8 == 0 || (h->has_ple && il == h->ple_layer) || S->cls_of_layer[il] != S->cls_of_layer[il - 1]) {
+            if (enc != nil) { [enc endEncoding]; if (go) [K->cb[K->n - 1] commit]; }
+            if (K->n == ML_FEW_CBS) { *B = keep; return false; }
+            id<MTLCommandBuffer> cb = [C->queue commandBuffer];
             if (il == 0) {
                 const uint64_t wv = ml_promo_wait_value(C);
-                if (wv > 0) [cbs[nc] encodeWaitForEvent:C->dma_ev value:wv];
+                if (wv > 0) [cb encodeWaitForEvent:C->dma_ev value:wv];
             }
-            enc = [cbs[nc++] computeCommandEncoder];
+            enc = [cb computeCommandEncoder];
+            K->cb[K->n++] = cb;
             [enc useResource:S->arena usage:MTLResourceUsageRead];
             for (uint32_t c = 0; c < S->n_host_chunks; c++)
                 if (C->cls_chunks[S->cls_of_layer[il]] & (1u << c)) [enc useResource:S->host_chunks[c] usage:MTLResourceUsageRead];
             [enc useResource:C->promo_temp usage:MTLResourceUsageRead | MTLResourceUsageWrite];
             if (il == 0) {
-                if (C->dma_seq >= 2) ml_promo_fill_encode(C, S, enc, C->dma_seq - 2);
+                if (C->dma_seq >= 2) {
+                    const uint32_t j = (uint32_t)(C->dma_seq & 1), n3 = C->n3[j];
+                    ml_promo_fill_encode(C, S, enc, C->dma_seq - 2);
+                    C->n3[j] = n3;   // until one of the buffers with this fill is committed (ml_few_commit)
+                }
                 ml_vcopy(enc, C->vcopy, B->st_res, 0, B->res, 0, T * hcd);
             }
         }
@@ -7659,27 +7676,53 @@ static bool ml_few_step(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST
             B->idxraw = F->idxraw[il];
             ml_t_attn(enc, C, L, A, B, T, pos0);
         }
-        static int skip = -1;   // SG_FEW_SKIP=1: timing only, wrong output
-        if (skip < 0) skip = getenv("SG_FEW_SKIP") != NULL ? atoi(getenv("SG_FEW_SKIP")) : 0;
         ml_few_experts(enc, C, S, L, B, F, T, skip);
     }
-    ml_t_hc_mix(enc, C, B, H->norm, &H->up, &H->down, B->di_a, T);
-    ml_mm(enc, C->mmq, &H->lm_head, B->mixed, 0, ml_mixed_stride(n), F->logits, 0, h->n_vocab, T, nil, 0);
-    ml_vcopy(enc, C->vcopy, F->route_i, 0, F->h_route, 0, h->n_layer * 32);
-    ml_vcopy(enc, C->vcopy, F->ents, 0, F->h_ents, 0, h->n_layer * 32 * sizeof(ml_few_ent) / 4);
-    ml_vcopy(enc, C->vcopy, F->ind, 0, F->h_ind, 0, h->n_layer * 8);
+    if (end == h->n_layer) {
+        ml_t_hc_mix(enc, C, B, H->norm, &H->up, &H->down, B->di_a, T);
+        ml_mm(enc, C->mmq, &H->lm_head, B->mixed, 0, ml_mixed_stride(n), F->logits, 0, h->n_vocab, T, nil, 0);
+        df_best(g_df, enc, F->logits, F->best, T);
+        ml_vcopy(enc, C->vcopy, F->route_i, 0, F->h_route, 0, h->n_layer * 32);
+        ml_vcopy(enc, C->vcopy, F->ents, 0, F->h_ents, 0, h->n_layer * 32 * sizeof(ml_few_ent) / 4);
+        ml_vcopy(enc, C->vcopy, F->ind, 0, F->h_ind, 0, h->n_layer * 8);
+    }
     *B = keep;
     [enc endEncoding];
-    [cbs[nc - 1] commit];
-    const double t1 = now_s();
-    F->enc += t1 - t0;
-    [cbs[nc - 1] waitUntilCompleted];
-    for (uint32_t i = 0; i < nc; i++) {
-        if (cbs[i].status == MTLCommandBufferStatusError) {
-            fprintf(stderr, "few: pos %u: %s\n", pos0, cbs[i].error.localizedDescription.UTF8String);
+    if (go && K->n > 0) [K->cb[K->n - 1] commit];
+    K->next = end;
+    return true;
+}
+
+// Runs a check whose layers before K->next are encoded: the PLE rows are
+// gathered while the GPU works on the layers in front of that one.
+static bool ml_few_commit(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST, ml_act *A, ml_tile *B, ml_few *F,
+                          ml_few_cbs *K, const uint32_t *tokens, const int64_t *prev_tok, ml_out_head *H) {
+    const sg_hparams *h = C->h;
+    const uint32_t T = K->T, first = h->has_ple && h->ple_layer > 0 ? 1 : 0;
+    ml_io_flush(C);
+    F->T = T;
+    memcpy(F->prev, prev_tok, sizeof(F->prev));
+    if (!ml_few_embed(C, B, tokens, 0, T)) return false;
+    for (uint32_t i = 0; i < first && i < K->n; i++) [K->cb[i] commit];
+    if (h->has_ple) {
+        int64_t pv[8];
+        memcpy(pv, prev_tok, sizeof(pv));
+        if (!ml_t_ple_tiled(C, &LS[h->ple_layer], B, h->ple_layer) || !ml_t_ple_gather(C, &LS[h->ple_layer], B, tokens, T, pv)) return false;
+    }
+    for (uint32_t i = first; i < K->n; i++) [K->cb[i] commit];
+    if (K->next < h->n_layer && !ml_few_encode(C, S, LS, ST, A, B, F, K, h->n_layer, H, true)) return false;
+    C->n3[C->dma_seq & 1] = 0;   // its slot fills are on their way
+    return true;
+}
+
+static bool ml_few_wait(ml_few *F, ml_few_cbs *K) {
+    [K->cb[K->n - 1] waitUntilCompleted];
+    for (uint32_t i = 0; i < K->n; i++) {
+        if (K->cb[i].status == MTLCommandBufferStatusError) {
+            fprintf(stderr, "few: pos %u: %s\n", K->pos0, K->cb[i].error.localizedDescription.UTF8String);
             return false;
         }
-        F->gpu += cbs[i].GPUEndTime - cbs[i].GPUStartTime;
+        F->gpu += K->cb[i].GPUEndTime - K->cb[i].GPUStartTime;
     }
     return true;
 }
@@ -7734,11 +7777,12 @@ static bool ml_few_plan(ml_ctx *C, ml_store *S, ml_few *F, uint32_t keep) {
     return ok;
 }
 
-// Keeps the first `keep` rows of the last step.
-static bool ml_few_keep(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST, ml_act *A, ml_tile *B, ml_few *F,
+// Keeps the first `keep` rows of the last step: the token history, the indexer
+// keys and, when rows are dropped, the recurrent states, which go back to where
+// the step began and step again over the kept rows.
+static void ml_few_keep(ml_ctx *C, ml_layer *LS, ml_layer_state *ST, ml_act *A, ml_tile *B, ml_few *F,
                         const uint32_t *tokens, uint32_t keep, uint32_t pos0, int64_t *prev_tok) {
     const sg_hparams *h = C->h;
-    const double t0 = now_s();
     memcpy(prev_tok, F->prev, sizeof(F->prev));
     for (uint32_t t = 0; t < keep; t++) {
         for (uint32_t s = 7; s > 0; s--) prev_tok[s] = prev_tok[s - 1];
@@ -7750,10 +7794,7 @@ static bool ml_few_keep(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST
         const float *raw = (const float *)[F->idxraw[il] contents];
         for (uint32_t t = 0; t < keep; t++) ml_attn_pool_host(C, &LS[il], A, pos0 + t, raw + (size_t)t * h->indexer_head_size);
     }
-    // every token's experts count, a rejected draft's too: counting only the kept
-    // ones raised cold reads from 144 to 182 a step
-    if (!ml_few_plan(C, S, F, getenv("SG_FEW_KEPT") != NULL ? keep : F->T)) return false;
-    if (keep == F->T) return true;
+    if (keep == F->T) return;
     id<MTLCommandBuffer> cb = [C->queue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     const uint32_t head = h->ssm_d_state, nv = h->ssm_dt_rank, nk = h->ssm_n_group, kd = h->ssm_d_key, cd = h->ssm_conv_dim, vd = h->ssm_d_value, qd = cd + vd;
@@ -7786,8 +7827,6 @@ static bool ml_few_keep(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST
     }
     [enc endEncoding];
     [cb commit];   // the next step runs behind it on the same queue
-    F->replay += now_s() - t0;
-    return true;
 }
 
 // The draft step in one command buffer (SG_ONECB): eh_proj, the block's
@@ -8967,48 +9006,99 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
-        uint32_t tok[ML_FEW] = { ml_argmax((const float *)[H.logits contents], h->n_vocab) }, done = 1, steps = 0, inj = 0, kept = 0;
+        uint32_t tok[ML_FEW] = { ml_argmax((const float *)[H.logits contents], h->n_vocab) }, done = 1, steps = 0, inj = 0, kept = 0, last[ML_FEW];
         ml_tok_out(tok[0]);
         printf(" %u", tok[0]);
         const float p_min = getenv("SG_DFLASH_P") != NULL ? (float)atof(getenv("SG_DFLASH_P")) : 0.35f;
+        const bool trace = getenv("SG_DFLASH_TRACE") != NULL, gaps = getenv("SG_DFLASH_GAP") != NULL;
+        // SG_DFLASH_AHEAD=0: nothing is encoded before its input is known
+        const bool ahead = getenv("SG_DFLASH_AHEAD") == NULL || atoi(getenv("SG_DFLASH_AHEAD")) != 0;
         uint32_t rows = 0;
-        double t_draft = 0, t_step = 0;
+        double t_draft = 0, t_gpu = 0, t_pick = 0;
+        bool ok = true;
+        // While a check runs, the next draft is encoded once for every number
+        // of tokens the check may keep; while a draft runs, the first layers of
+        // the next check for every number of drafts it may take.
+        id<MTLCommandBuffer> dcb[ML_FEW + 1] = { nil };
+        df_mark dmk[ML_FEW + 1];
         const double ts = now_s();
-        while (done < n_gen && pos + g_df_n + 1 < g_ctx) {
-            const double a0 = now_s();
+        while (ok && done < n_gen && pos < g_ctx) @autoreleasepool {
+            // rows past the last token wanted, or past the context, are never run
+            uint32_t most = g_df_n + 1;
+            if (most > n_gen - done) most = n_gen - done;
+            if (most > g_ctx - pos) most = g_ctx - pos;
+            const double a0 = now_s(), gpu0 = FW.gpu;
+            const uint64_t exp0 = FW.n_exp, cold0 = FW.n_cold;   // the plan counts, so these are the step before's
             float pr[8] = { 0 }, pc = 1.0f;
-            if (!ml_df_run(C, &H, tok[0], inj, pos - inj, tok + 1, pr)) { failures++; break; }
+            id<MTLCommandBuffer> draft = nil;
+            if (most > 1) {
+                ok = ml_df_embed(C, tok[0]);
+                if (dcb[inj] != nil) { draft = dcb[inj]; df_set(g_df, dmk[inj]); }
+                else draft = ml_df_encode(C, &H, inj, pos - inj);
+                [draft commit];
+            }
+            for (uint32_t r = 0; r <= ML_FEW; r++) dcb[r] = nil;
+            if (steps > 0) {   // the rest of the last step, beside the draft
+                ml_few_keep(C, LS, ST, &A, &TB, &FW, last, inj, pos - inj, prev_tok);
+                // every token's experts count, a rejected draft's too: counting only the kept
+                // ones raised cold reads from 144 to 182 a step
+                ok = ok && ml_few_plan(C, S, &FW, getenv("SG_FEW_KEPT") != NULL ? inj : FW.T);
+            }
+            ml_few_cbs K[ML_FEW + 1];
+            memset((void *)K, 0, sizeof(K));
+            for (uint32_t T = 1; T <= most && ok; T++) {
+                K[T].T = T; K[T].pos0 = pos;
+                if (ahead) ok = ml_few_encode(C, S, LS, ST, &A, &TB, &FW, &K[T], ML_FEW_AHEAD, &H, false);
+            }
+            if (draft != nil) {
+                ok = ml_df_wait(draft) && ok;
+                const double a1 = now_s();
+                ok = ok && df_pick(g_df, tok[0], g_df_n + 1, tok + 1, pr);
+                t_pick += now_s() - a1;
+                t_gpu += g_df_gpu;
+            }
+            if (!ok) break;
             // a draft is checked while the chance that it and all before it hold is worth its row
             uint32_t T = 1;
-            while (T <= g_df_n && (pc *= pr[T - 1]) >= p_min) T++;
+            while (T < most && (pc *= pr[T - 1]) >= p_min) T++;
             rows += T - 1;
-            const double a1 = now_s();
-            if (!ml_few_step(C, S, LS, ST, &A, &TB, &FW, tok, T, pos, prev_tok, &H)) { failures++; break; }
+            t_draft += now_s() - a0;
+            ok = ml_few_commit(C, S, LS, ST, &A, &TB, &FW, &K[T], tok, prev_tok, &H);
+            for (uint32_t r = 1; ahead && ok && r <= T && r < n_gen - done; r++) {
+                const df_mark m = df_get(g_df);
+                dcb[r] = ml_df_encode(C, &H, r, pos);
+                dmk[r] = df_get(g_df);
+                df_set(g_df, m);
+            }
+            ok = ok && ml_few_wait(&FW, &K[T]);
+            if (!ok) break;
             uint32_t y = 0, r = 0;
             for (; r < T; r++) {
-                const float *lg = (const float *)[FW.logits contents] + (size_t)r * h->n_vocab;
-                y = ml_argmax(lg, h->n_vocab);
-                if (getenv("SG_DFLASH_GAP") != NULL) {
-                    float g2 = -1e30f;
-                    for (uint32_t v = 0; v < h->n_vocab; v++) if (v != y && lg[v] > g2) g2 = lg[v];
-                    fprintf(stderr, "gap %u row %u token %u: %.4f\n", done, r, y, lg[y] - g2);
-                }
-                if (done < n_gen) { ml_tok_out(y); printf(" %u", y); done++; }
+                float gap;
+                y = df_best_of(g_df, FW.best, r, &gap);
+                if (gaps) fprintf(stderr, "gap %u row %u token %u: %.4f\n", done, r, y, gap);
+                ml_tok_out(y); printf(" %u", y); done++;
                 if (r + 1 == T || tok[r + 1] != y) break;
             }
+            if (trace) fprintf(stderr, "dflash: pos %u, drafts with p %.4f %.4f %.4f, %u checked, %u right; %.2f ms, check GPU %.2f, %u experts, %u cold\n", pos,
+                               pr[0], pr[1], pr[2], T - 1, r, 1e3 * (now_s() - a0), 1e3 * (FW.gpu - gpu0), (uint32_t)(FW.n_exp - exp0), (uint32_t)(FW.n_cold - cold0));
             inj = r + 1;
             kept += r;
-            if (!ml_few_keep(C, S, LS, ST, &A, &TB, &FW, tok, inj, pos, prev_tok)) { failures++; break; }
+            memcpy(last, tok, sizeof(last));
+            for (uint32_t t = 0; t < inj && Z.path != NULL; t++) Z.toks[pos + t] = tok[t];
             pos += inj;
             tok[0] = y;
             steps++;
-            t_draft += a1 - a0; t_step += now_s() - a1;
         }
-        const double dt = now_s() - ts;
-        printf("\ndflash: %u tokens in %.2f s, %.1f tok/s; %u steps, %u of %u drafts right, %.2f tokens a step; draft %.2f ms, check %.2f ms (encode %.2f, GPU %.2f), %.0f experts of which %.0f cold\n",
-               done - 1, dt, (done - 1) / dt, steps, kept, rows, (double)(kept + steps) / (steps ? steps : 1), 1e3 * t_draft / steps,
-               1e3 * t_step / steps, 1e3 * FW.enc / steps, 1e3 * FW.gpu / steps,
-               (double)FW.n_exp / steps, (double)FW.n_cold / steps);
+        if (ok && steps > 0) {   // the last step's states, for the session file
+            ml_few_keep(C, LS, ST, &A, &TB, &FW, last, inj, pos - inj, prev_tok);
+            ok = ml_few_plan(C, S, &FW, FW.T);
+        }
+        if (!ok) { printf("\ndflash: failed at pos %u\n", pos); failures++; }
+        const double dt = now_s() - ts, per = 1e3 / (steps ? steps : 1);
+        printf("\ndflash: %u tokens in %.2f s, %.1f tok/s; %u steps, %u of %u drafts right, %.2f tokens a step; %.2f ms a step: draft %.2f (GPU %.2f, choice %.2f), check GPU %.2f; %.0f experts of which %.0f cold\n",
+               done - 1, dt, (done - 1) / dt, steps, kept, rows, (double)(kept + steps) / (steps ? steps : 1), per * dt, per * t_draft, per * t_gpu, per * t_pick,
+               per * FW.gpu, (double)FW.n_exp / (steps ? steps : 1), (double)FW.n_cold / (steps ? steps : 1));
     }
     for (uint32_t i = 0; i < (spec || dspec ? 0 : n_gen) && failures == 0; i++) {
         id<MTLCommandBuffer> cb = nil;   // none when the token already computed its head
