@@ -101,9 +101,9 @@ static double now_s(void) { struct timeval t; gettimeofday(&t, NULL); return (do
 static void die(const char *what, const char *why) { fprintf(stderr, "genx: %s: %s\n", what, why ? why : "failed"); exit(1); }
 
 // ---- pipelines --------------------------------------------------------------
-enum { P_MV, P_MV2, P_MV4, P_MM_L, P_MM_M, P_MM_S, P_MM_T, P_MMX, P_MVX, P_EMBED, P_RMS, P_ADDRMS, P_QK, P_AT64, P_AT128, P_AT256, P_AT512, P_PA64, P_PA128, P_PA256, P_MERGE, P_EW, P_ARGMAX, P_HAD,
+enum { P_MV, P_MV2, P_MV4, P_PACKX, P_MVP, P_MM_L, P_MM_M, P_MM_S, P_MM_T, P_MMX, P_MVX, P_EMBED, P_RMS, P_ADDRMS, P_QK, P_AT64, P_AT128, P_AT256, P_AT512, P_PA64, P_PA128, P_PA256, P_MERGE, P_EW, P_ARGMAX, P_HAD,
        P_ROUTE, P_COUNT, P_TILES, P_SLOTS, P_COMB, P_MAMBA, P_SHGATE, P_FETCH, P_GDN, P_GDNR, P_CONV, P_GATES, P_L2N, P_N };
-static const char *P_NAME[P_N] = { "gx_mv", "gx_mv2", "gx_mv4", "gx_mm_l", "gx_mm_m", "gx_mm_s", "gx_mm_t", "gx_mmx", "gx_mvx", "gx_embed", "gx_rms", "gx_addrms", "gx_qk",
+static const char *P_NAME[P_N] = { "gx_mv", "gx_mv2", "gx_mv4", "gx_packx", "gx_mvp", "gx_mm_l", "gx_mm_m", "gx_mm_s", "gx_mm_t", "gx_mmx", "gx_mvx", "gx_embed", "gx_rms", "gx_addrms", "gx_qk",
     "gx_attn_64", "gx_attn_128", "gx_attn_256", "gx_attn_512", "gx_pair_64", "gx_pair_128", "gx_pair_256", "gx_attn_merge", "gx_ew", "gx_argmax", "gx_hadamard", "gx_route", "gx_moe_count", "gx_moe_tiles",
     "gx_moe_slots", "gx_moe_comb", "gx_mamba2", "gx_shgate", "gx_fetch", "gdn_seq", "gdn_seq_row", "conv1d_seq", "t_ssm_gates", "t_l2norm" };
 
@@ -144,7 +144,7 @@ static id<MTLComputePipelineState> P(int p, uint32_t type) {
 }
 
 static struct {
-    id<MTLBuffer> x, nrm, a, b, c, d, e, f, logits, out_id, ids, moe_ids, moe_w, slot, tok, cnt, off, tiles, ind, use, stage, dump, part, had;
+    id<MTLBuffer> x, nrm, a, b, c, d, e, f, logits, out_id, ids, moe_ids, moe_w, slot, tok, cnt, off, tiles, ind, use, stage, dump, part, had, pack;
 } S;
 
 // ---- memory and weights -------------------------------------------------------
@@ -691,6 +691,7 @@ static void scratch(bool all_logits) {
         for (uint32_t i = 0; i < M.n_layer; i++) { if (M.L[i].down.n_in > in) in = M.L[i].down.n_in; if (M.L[i].o.n_in > in) in = M.L[i].o.n_in; }
         S.had = vram(T * (in + pad()) * 4);
     }
+    S.pack = vram(16 * wide * 2);   // widest input of a matrix, 16 tokens in fp16
     S.x = vram(T * n * 4); S.nrm = vram(T * nst() * 4);
     S.a = vram(T * wide * 4); S.b = vram(T * wide * 4);
     S.c = vram(T * (moe && n * M.n_used > wide ? n * M.n_used : wide) * 4); S.d = vram(T * wide * 4);
@@ -739,7 +740,22 @@ static void mm(const gx_w *w, id<MTLBuffer> x, NSUInteger xo, uint32_t xs, id<MT
     }
     const gx_mat_args a = margs(w, T, xs, ys, 0);
     static int most = -1;   // GX_MVC: longest tile that goes through the few-token kernels
-    if (most < 0) most = getenv("GX_MVC") ? atoi(getenv("GX_MVC")) : 12;
+    if (most < 0) { most = getenv("GX_MVC") ? atoi(getenv("GX_MVC")) : 12; if (most > 16) most = 16; }
+    if (T > 2 && T <= (uint32_t)most && w->l.type != SG_GGML_TYPE_F32) {
+        const uint32_t slots = (T + 3) / 4 * 4;
+        if ((NSUInteger)slots * w->n_in * 2 > S.pack.length) die("matrix", "input wider than the packing buffer");
+        const struct { uint32_t n, T, xs, C; } pa = { w->n_in, T, xs, 4 };
+        [E setComputePipelineState:P(P_PACKX, 0)];
+        [E setBuffer:x offset:xo * 4 atIndex:0]; [E setBuffer:S.pack offset:0 atIndex:1]; [E setBytes:&pa length:sizeof(pa) atIndex:2];
+        grid(w->n_in / 4, slots);
+        tp("packx", 0);
+        [E setComputePipelineState:P(P_MVP, w->l.type)];
+        [E setBuffer:w->r.buf offset:w->r.off atIndex:0]; [E setBuffer:S.pack offset:0 atIndex:1];
+        [E setBuffer:y offset:yo * 4 atIndex:2]; [E setBytes:&a length:sizeof(a) atIndex:3];
+        [E dispatchThreadgroups:sz((w->n_out + 11) / 12, slots / 4, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+        if (TP.on) { char l[64]; snprintf(l, sizeof(l), "mvp %s %ux%u", sg_ggml_type_name(w->l.type), w->n_in, w->n_out); tp(l, 2.0 * w->n_in * w->n_out * T); }
+        return;
+    }
     if (T > 1 && T <= (uint32_t)most) {
         const uint32_t c = T == 2 ? 2 : 4;
         [E setComputePipelineState:P(c == 2 ? P_MV2 : P_MV4, w->l.type)];

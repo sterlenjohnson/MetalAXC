@@ -255,6 +255,49 @@ kernel void NAME(device const uchar *wt [[buffer(0)]], device const float *x [[b
 GX_MVC(gx_mv2, 2)
 GX_MVC(gx_mv4, 4)
 
+// Few tokens: the inputs of C tokens are first packed side by side in fp16,
+// out[group][col / 4][token], so that one read serves all of them, and R rows
+// share each read. R = 12 is the best for C = 4 (8: +5 %, 16: +33 %, registers).
+// Sums are fp32: fp16 ones save 4 % and lose LFM2.5's position with very large values.
+struct gx_pack_args { uint n, T, xs, C; };
+kernel void gx_packx(device const float *x [[buffer(0)]], device half4 *o [[buffer(1)]], constant gx_pack_args &a [[buffer(2)]],
+                     uint2 g [[thread_position_in_grid]]) {   // x: col / 4, y: token slot
+    const uint t = min(g.y, a.T - 1);
+    o[(ulong)(g.y / a.C) * (a.n / 4) * a.C + g.x * a.C + g.y % a.C] = half4(*(device const float4 *)(x + (ulong)t * a.xs + g.x * 4));
+}
+template <uint R, uint C>
+static inline void gx_mvp_rows(device const uchar *wt, device const half4 *x, device float *y,
+                               constant gx_mat &w, uint r0, uint t0, uint lane) {
+    float acc[R][C];
+    GX_UNROLL for (uint r = 0; r < R; r++) GX_UNROLL for (uint j = 0; j < C; j++) acc[r][j] = 0.0f;
+    device const half4 *xg = x + (ulong)(t0 / C) * (w.n_in / 4) * C;
+    for (uint h = lane; h < w.n_in / 16; h += 32) {   // half chunks
+        half4 v[R][4];
+        GX_UNROLL for (uint r = 0; r < R; r++) {
+            float4 f[4];
+            gx_w16(wt + (ulong)min(r0 + r, w.n_out - 1) * w.row_bytes, h, w, f);
+            GX_UNROLL for (uint i = 0; i < 4; i++) v[r][i] = half4(f[i]);
+        }
+        GX_UNROLL for (uint i = 0; i < 4; i++) {
+            device const half4 *xp = xg + (h * 4 + i) * C;
+            GX_UNROLL for (uint j = 0; j < C; j++) {
+                const half4 xv = xp[j];
+                GX_UNROLL for (uint r = 0; r < R; r++) GX_UNROLL for (uint k = 0; k < 4; k++)
+                    acc[r][j] = fma(float(v[r][i][k]), float(xv[k]), acc[r][j]);
+            }
+        }
+    }
+    GX_UNROLL for (uint r = 0; r < R; r++) GX_UNROLL for (uint j = 0; j < C; j++) {
+        const float v = simd_sum(acc[r][j]);
+        if (lane == 0 && r0 + r < w.n_out && t0 + j < w.T) y[(ulong)(t0 + j) * w.ys + r0 + r] = v;
+    }
+}
+kernel void gx_mvp(device const uchar *wt [[buffer(0)]], device const half4 *x [[buffer(1)]],
+                   device float *y [[buffer(2)]], constant gx_mat &w [[buffer(3)]],
+                   uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    gx_mvp_rows<12, 4>(wt, x, y, w, tg.x * 12, tg.y * 4, lane);
+}
+
 // ---- Y = X W^T, T tokens ---------------------------------------------------
 // TR rows x TT tokens per threadgroup, 32 columns staged as fp16 per step.
 // Every thread owns an RB x TB block of the output. Packed fp16 FMAs over row

@@ -372,15 +372,18 @@ gemma4 (dense), olmoe, lfm2/lfm2moe, nemotron_h_moe.
   input goes through signs and a blockwise Walsh-Hadamard transform
   (`gx_hadamard`, blocks of 128 to 4096), the embedding row through the
   inverse. q/k/v and gate/up share one transform. It takes about 1 % of a step.
-- Steps of 2 to 12 tokens use `gx_mv2`/`gx_mv4`, which unpack a weight once for
-  2 or 4 tokens (`GX_MVC` = longest such step). 13 to 16 tokens use `gx_mm_t`.
-  The older 64-row tile has too few threads to fill the GPU at these sizes.
-  Loops over register arrays there must be fully unrolled: an array indexed at
-  run time made the 4-token kernel several times slower.
-- Two tokens in one step cost 1.46x one token (Ornith 9B, 34.7 against 23.8 ms;
-  1.74x in a hotter run). At 80 % accepted drafts an MTP head could save
-  10-15 % at best; not built. Draft blocks (`nextn_predict_layers`) are
-  skipped at load.
+- Steps of 3 to 12 tokens use `gx_mvp` (`GX_MVC` = longest such step, 2 tokens:
+  `gx_mv2`). A weight is unpacked once for 4 tokens, whose inputs `gx_packx`
+  first puts side by side in fp16; 12 rows share each input read. Reading
+  inputs, not arithmetic, was the limit: fp16 alone gained nothing. Sums stay in
+  fp32, because with fp16 sums LFM2.5 went from KL 0.005 to 0.033. Loops over
+  register arrays there must be fully unrolled.
+- Cost of a step against one token (Ornith 1.5 9B, 26 ms, cool): 2 tokens 1.3x,
+  4 tokens 1.6x (2.1x with the older `gx_mv4`), 8 tokens about 2.9x (3.8x).
+  Measure this from a cool start: throttling slows one token more than four.
+- Its MTP head (measured in llama.cpp, 480 tokens): 1.80 tokens per step with
+  one draft, 2.53 with two, 2.98 with three. Not built yet. Draft blocks
+  (`nextn_predict_layers`) are skipped at load.
 - Storing same-input matrices back to back and running them as one product
   gained nothing (Qwen3-4B, Ornith; identical output), so it is not done.
 - Encoders are serial. Concurrent encoders give wrong output on this GPU even
