@@ -307,7 +307,7 @@ sequential. The record's MoE cache review is the prior art.
 
 ### Tile-prefill and KV knobs
 
-- `SG_TILE` sets the most prompt tokens per tile, 1 to 2048. By default the
+- `SG_TILE` sets the most prompt tokens per tile, 1 to 4096. By default the
   prompt is cut into the fewest equal tiles of at most 2048.
   Larger tiles unpack each weight for more tokens and give every expert more
   of them. The layer stages share their tile buffers.
@@ -478,7 +478,7 @@ helper runs through a local model stalled without output).
 | CPU computes misses in place while the GPU runs cached experts | Strata, Maya ("whichever side measures faster") | Built (SG_CPU_PAR). The handshake hides behind GPU work (2.88 s vs 2.96 s), but the i9 does an expert in ~150 us, the same rate the GPU reads one over PCIe, and with promote-on-miss each CPU-run miss is re-read over PCIe for its swap, so CPU shares lose (3.05-3.24 s). Only worth it for misses that are not promoted, or with async promotions (below). |
 | Copy experts ahead / off the critical path | Strata (copy-ahead in prefill), Maya | Built (SG_PROMO_ASYNC): writebacks as blits on the I/O queue during the next token, promoted experts run from their temp copy, slot fills two tokens later. 2.79 vs 3.05 s teacher-forced, logits cos 1.0, 0 bad records after decode. |
 | MTP speculative decoding | Maya (94.6 -> 124.1 tok/s), Strata (1.2-1.8x) | Not built; the best open lever. Flash-MoE's break-even is for SSD-streamed experts, ours are 92% in VRAM. |
-| Seed the expert cache from a saved usage profile | Strata, Maya | Not built; cuts warm-up misses. |
+| Seed the expert cache from a saved usage profile | Strata, Maya | Built: from the prompt's own routing (`SG_SEED`), and from a saved profile (`SG_USAGE=file`). See 10d. |
 | Pre-multiply scale and min by x in the dequant loop | Flash-MoE (+12%) | Not built; applies to Q5_K/Q6_K. |
 | Custom caches, mmap'd experts, routing predictors | Flash-MoE: all lost | Not applicable (unified-memory, SSD case); our cache is the VRAM arena. |
 
@@ -620,6 +620,46 @@ pair) are masked out of its attention (`kv_valid`).
   session hashed the line "gen: N positions" and not the tokens.
   `SG_TOKENS_OUT=file` replaces it. Teacher-forced checks (logits cos and
   argmax against lgOld.f32) were not affected.
+
+## 10d. Qwen4 decode after the 2026-12-22 work
+
+64 tokens after a 1k / 3k / 8k prompt: 2.90 / 3.06 / 3.10 -> 1.93 / 2.10 /
+2.19 s. 600 tokens of real text: 33 tok/s. Against llama.cpp over 1121
+positions: 1076 same top tokens, KL 0.0081 (before: 1077, 0.0080).
+
+- **Next token prepared early** (`SG_PREBUILD=0`: off). Its command buffers are
+  encoded while the current token runs. The larger part of the idle time was
+  hazard tracking on the host chunks, which held each token 2-10 ms: they are
+  untracked now and ordered by the shared event (`SG_HOST_TRACK=1`: tracked).
+  Idle GPU time per token 11.8 -> about 2.5 ms.
+- **Expert residency from the prompt** (`SG_SEED=0`: off). During the last tile
+  (64 tokens or more) the prompt's most used experts are swapped into VRAM.
+  Hit rate over the next 64 tokens 87-90 -> 96-97%. `SG_USAGE=file` picks the
+  residents at load from earlier runs and updates the file afterwards.
+- **Kernels.** Q8_0 matrices and the Q6_K head are repacked at load
+  (`SG_REPACK=0`: off). Q5_K has a four-row kernel on its own layout; the
+  repacked form made the prompt kernels slower. Also a parallel-rank top-k, q and
+  k normalized in one dispatch, a float4 GDN step and F32 rows padded off the
+  8 KB stride (`SG_SMALL_FAST=0`: off).
+- **Expert prompt kernels compiled per type** (`SG_MM_SPEC=0`: off): the
+  decoder's type tests cost 16-20% of the expert products. The dense prompt
+  kernels and the one-token expert kernel gained nothing from it.
+- **Short inputs** (`SG_TAIL=n`, default 8): up to n new prompt tokens run
+  through decode. A 2 / 5 / 8-token follow-up: 0.41 / 0.46 / 0.52 -> 0.24 /
+  0.37 / 0.50 s.
+- **Self-tests** at start-up run only with `SG_SELFTEST=1`.
+
+Measured and not built or left off:
+
+- **Drafts verified in pairs** (MTP, or n-grams looked up in the context). A
+  pair takes 46 ms of GPU time against 26.4 for a token (1.74x), so certain
+  drafts would gain at most 15%. MTP: 68% accepted, 100 tokens in 3.63 s
+  against 2.81 s. The pair path also stops at position 2048. Lookup drafts were
+  only simulated, on two texts: 1-13% of the tokens found by a 3-token match.
+- **Tiles of 4096**: half the expert copies, 3% less time at 8k tokens. Allowed
+  (`SG_TILE=4096`), not the default, as sessions resume at tile starts.
+- **A smaller file**: about 12 MB of experts per token still cross PCIe, some
+  2 ms of 28, and prompt copies overlap the GPU's work. Estimated, not tested.
 
 ## 11. Milestones
 
