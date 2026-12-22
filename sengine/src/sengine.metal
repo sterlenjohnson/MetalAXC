@@ -2555,6 +2555,55 @@ kernel void mm_q(device const uchar *w       [[buffer(0)]],
     mm_tile_t<MM_TR, MM_TT, 4, 4>(w, x, y, a, tok_idx, tg.x * MM_TR, tg.y * MM_TT, a.T, tid, ws, xs);
 }
 
+// A few tokens (up to 4 a group) against 4 rows: the 64-token tiles above do
+// the same work for 1 token as for 64. A lane decodes 8 weights of each row
+// once and applies them to every token. Several simdgroups share the columns
+// of matrices with few rows. n_in is a multiple of 256.
+kernel void mm_few(device const uchar *w       [[buffer(0)]],
+                   device const float *x       [[buffer(1)]],
+                   device float       *y       [[buffer(2)]],
+                   constant mm_args   &a       [[buffer(3)]],
+                   threadgroup float4 *red     [[threadgroup(0)]],
+                   uint2 tg   [[threadgroup_position_in_grid]],
+                   uint  lane [[thread_index_in_simdgroup]],
+                   uint  sg   [[simdgroup_index_in_threadgroup]],
+                   uint  nsg  [[simdgroups_per_threadgroup]]) {
+    constexpr uint R = 4, C = 4;
+    const uint r0 = tg.x * R, t0 = tg.y * C;
+    device const float4 *xp[C];
+#pragma clang loop unroll(full)
+    for (uint c = 0; c < C; c++) xp[c] = (device const float4 *)(x + (ulong)min(t0 + c, a.T - 1) * a.x_stride);
+    float4 acc[R];   // [row], a lane of the vector per token
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < R; r++) acc[r] = 0.0f;
+    for (uint b = sg; b < a.n_in / 256; b += nsg) {
+        const uint k0 = b * 256 + lane * 8;
+        float4 x0[C], x1[C];
+#pragma clang loop unroll(full)
+        for (uint c = 0; c < C; c++) { x0[c] = xp[c][k0 / 4]; x1[c] = xp[c][k0 / 4 + 1]; }
+#pragma clang loop unroll(full)
+        for (uint r = 0; r < R; r++) {
+            float v[8];
+            deq8(mm_ty(a.type), w + (ulong)min(r0 + r, a.n_out - 1) * a.row_bytes, k0, v);
+            const float4 v0 = float4(v[0], v[1], v[2], v[3]), v1 = float4(v[4], v[5], v[6], v[7]);
+            acc[r] += float4(dot(v0, x0[0]) + dot(v1, x1[0]), dot(v0, x0[1]) + dot(v1, x1[1]),
+                             dot(v0, x0[2]) + dot(v1, x1[2]), dot(v0, x0[3]) + dot(v1, x1[3]));
+        }
+    }
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < R; r++) {
+        const float4 q = simd_sum(acc[r]);
+        if (lane == 0) red[sg * R + r] = q;
+    }
+    if (nsg > 1) threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0 || lane >= R || r0 + lane >= a.n_out) return;
+    if (nsg == 1) simdgroup_barrier(mem_flags::mem_threadgroup);
+    float4 q = 0.0f;
+    for (uint g = 0; g < nsg; g++) q += red[g * R + lane];
+#pragma clang loop unroll(full)
+    for (uint c = 0; c < C; c++) if (t0 + c < a.T) y[(ulong)(t0 + c) * a.y_stride + r0 + lane] = q[c];
+}
+
 // Double-buffered mm_tile_t: the next k step's weights and x are dequantized
 // into the other buffer while the current step's FMA loop runs, and one
 // barrier per step separates them instead of two. Same tile, same math.

@@ -1228,6 +1228,24 @@ typedef struct {
     uint32_t x_stride, y_stride, gather, pad;
     uint64_t row_bytes;
 } ml_mm_args;   // mm_args in sengine.metal
+// mm_few for one weight type (type >= 200 also carries the row length: the
+// kernel then keeps the run-time test). SG_MM_FEW: most tokens it takes.
+static uint32_t g_mm_few_max = 8;
+static id<MTLLibrary> g_mm_lib;
+static id<MTLComputePipelineState> ml_mm_few(uint32_t type) {
+    static id<MTLComputePipelineState> p[256];
+    static bool tried[256];
+    if (tried[type]) return p[type];
+    tried[type] = true;
+    if (g_mm_lib == nil) return nil;
+    MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+    if (type < 200) [cv setConstantValue:&type type:MTLDataTypeUInt atIndex:23];
+    NSError *err = nil;
+    id<MTLFunction> f = [g_mm_lib newFunctionWithName:@"mm_few" constantValues:cv error:&err];
+    if (f != nil) p[type] = [g_mm_lib.device newComputePipelineStateWithFunction:f error:&err];
+    if (p[type] == nil) fprintf(stderr, "mm_few, type %u: %s\n", type, err.localizedDescription.UTF8String);
+    return p[type];
+}
 static void ml_mm(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> ps, const ml_mat *w,
                   id<MTLBuffer> x, NSUInteger xoff, uint32_t x_stride,
                   id<MTLBuffer> y, NSUInteger yoff, uint32_t y_stride,
@@ -1241,6 +1259,22 @@ static void ml_mm(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> 
     if (hp_on < 0) hp_on = getenv("SG_MM_HP") == NULL || atoi(getenv("SG_MM_HP")) != 0;
     if (hp_min_out < 0) hp_min_out = getenv("SG_MM_HP_MIN_OUT") ? atoi(getenv("SG_MM_HP_MIN_OUT")) : 512;
     if (hp_min_in < 0) hp_min_in = getenv("SG_MM_HP_MIN_IN") ? atoi(getenv("SG_MM_HP_MIN_IN")) : 256;
+    if (T <= g_mm_few_max && ps == g_mmq && tok_idx == nil && w->n_in % 256 == 0) {
+        id<MTLComputePipelineState> fp = ml_mm_few(w->type & 0xff);
+        if (fp != nil) {
+            uint32_t G = 1;   // enough simdgroups to fill 40 CUs
+            while (G < 8 && w->n_out / 4 * ((T + 3) / 4) * G < 1024 && w->n_in / 256 >= 2 * G) G *= 2;
+            const ml_mm_args a = { w->type, w->n_in, w->n_out, T, x_stride, y_stride, 0, 0, w->row_bytes };
+            [enc setComputePipelineState:fp];
+            [enc setBuffer:w->buf offset:w->off atIndex:0];
+            [enc setBuffer:x offset:xoff atIndex:1];
+            [enc setBuffer:y offset:yoff atIndex:2];
+            [enc setBytes:&a length:sizeof(a) atIndex:3];
+            [enc setThreadgroupMemoryLength:G * 64 atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake((w->n_out + 3) / 4, (T + 3) / 4, 1) threadsPerThreadgroup:MTLSizeMake(32 * G, 1, 1)];
+            return;
+        }
+    }
     const uint32_t ngrid = ((w->n_out + 63) / 64) * ((T + 63) / 64);
     if (hp_on && ps == g_mmq && g_mmqh != nil && w->off % 8 == 0) {   // F16/BF16 rows are read as 8-byte vectors
         // a few rows past a multiple of 64 (hc down: 260) would cost a whole
@@ -1733,6 +1767,8 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
     g_mmq84 = C->mmq84;
     g_mmqh = C->mmqh;
     g_mmq = C->mmq;
+    g_mm_lib = lib;
+    if (getenv("SG_MM_FEW") != NULL) g_mm_few_max = (uint32_t)atoi(getenv("SG_MM_FEW"));
     g_mmqsk = ml_pipe(dev, lib, @"mm_qsk", &err);
     g_mmqskp = ml_pipe(dev, lib, @"mm_qskp", &err);
     g_mmqpt = ml_pipe(dev, lib, @"mm_qpt", &err);
@@ -5877,6 +5913,84 @@ static bool ml_tile_warm(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *S
     ml_tile_warming = true;
     const bool ok = ml_prefill_tile(C, S, LS, ST, A, B, wt, T, 0, wp);
     ml_tile_warming = false;
+    // SG_MM_CHECK=1: the few-token kernel and the 64-token tiles against the
+    // weights dequantized on the host, over the matrices of three layers
+    if (getenv("SG_MM_CHECK") != NULL) {
+        const char *nm[] = { "attn_qkv_gate", "ssm_out", "ssm_beta_alpha", "attn_q", "attn_k", "attn_output", "indexer.q_proj",
+                             "hc_attn_down_inject", "hc_attn_up", "ffn_gate_inp", "ffn_down_shexp", "ffn_gate_shexp" };
+        const uint32_t few = g_mm_few_max;
+        for (uint32_t il = 3; il < 5; il++)
+            for (uint32_t m = 0; m < sizeof(nm) / sizeof(nm[0]); m++) {
+                char name[96];
+                snprintf(name, sizeof(name), "blk.%u.%s.weight", il, nm[m]);
+                const sg_gguf_tensor_info *t = sg_model_find(C->m, name);
+                ml_mat w;
+                if (t == NULL || t->n_dims < 2 || !ml_load(C->dev, C->queue, C->m, name, 0, (uint32_t)t->dims[1], &w)) continue;
+                for (uint32_t bt = 1; bt <= 6; bt += 5) {
+                    const uint32_t xs = w.n_in + 32, ys = w.n_out + 32;
+                    id<MTLBuffer> x = [C->dev newBufferWithLength:(NSUInteger)bt * xs * 4 options:0];
+                    id<MTLBuffer> y[2];
+                    float *xf = (float *)[x contents];
+                    for (uint32_t i = 0; i < bt * xs; i++) xf[i] = (float)(arc4random() % 20001) / 10000.0f - 1.0f;
+                    for (int v = 0; v < 2; v++) {
+                        y[v] = [C->dev newBufferWithLength:(NSUInteger)bt * ys * 4 options:0];
+                        g_mm_few_max = v == 0 ? 8 : 0;
+                        id<MTLCommandBuffer> cb = [C->queue commandBuffer];
+                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                        ml_mm(enc, C->mmq, &w, x, 0, xs, y[v], 0, ys, bt, nil, 0);
+                        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                    }
+                    const uint8_t *src = sg_gguf_tensor_data(C->m->g, t);
+                    const uint64_t rb = sg_gguf_tensor_nbytes(t) / t->dims[1];
+                    float *row = malloc((size_t)w.n_in * 4);
+                    double e[2] = { 0, 0 }, nn = 0, mx[2] = { 0, 0 };
+                    for (uint32_t r = 0; r < w.n_out; r++) {
+                        if (!sg_dequant_row(t->type, src + r * rb, row, w.n_in)) break;
+                        for (uint32_t q = 0; q < bt; q++) {
+                            double d = 0;
+                            for (uint32_t i = 0; i < w.n_in; i++) d += (double)row[i] * xf[(size_t)q * xs + i];
+                            nn += d * d;
+                            for (int v = 0; v < 2; v++) {
+                                const double z = ((float *)[y[v] contents])[(size_t)q * ys + r] - d;
+                                e[v] += z * z; mx[v] = fmax(mx[v], fabs(z));
+                            }
+                        }
+                    }
+                    free(row);
+                    printf("mm check: %-34s type %3u %5ux%-5u T %u  relative error few %.1e  tiles %.1e  (max %.1e, %.1e)\n", name, w.type & 0xff,
+                           w.n_in, w.n_out, bt, sqrt(e[0] / nn), sqrt(e[1] / nn), mx[0], mx[1]);
+                }
+            }
+        g_mm_few_max = few;
+    }
+    // SG_MIX_BENCH=1: every layer's work outside the experts for T tokens in
+    // one command buffer (the bound for checking drafts), without PLE
+    if (getenv("SG_MIX_BENCH") != NULL) ml_tp_init(C);
+    if (getenv("SG_MIX_BENCH") != NULL)
+        for (uint32_t bt = 1; bt <= 8 && bt <= B->cap; bt++) {
+            double best[3] = { 1e9, 1e9, 1e9 };
+            for (int r = 0; r < 18; r++) {
+                const int part = r % 3;   // all layers, SSM layers, attention layers
+                id<MTLCommandBuffer> cb = [C->queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                ml_tp(enc, NULL, 0);
+                for (uint32_t il = 0; il < h->n_layer; il++) {
+                    if ((part == 1 && !LS[il].is_recr) || (part == 2 && LS[il].is_recr)) continue;
+                    ml_state_use(A, &ST[il], !h->is_recr[il]);
+                    if (LS[il].is_recr) ml_t_ssm(enc, C, &LS[il], A, B, bt);
+                    else ml_t_attn(enc, C, &LS[il], A, B, bt, 300);
+                }
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                if (cb.status == MTLCommandBufferStatusError) { printf("mix bench: %s\n", cb.error.localizedDescription.UTF8String); break; }
+                best[part] = fmin(best[part], cb.GPUEndTime - cb.GPUStartTime);
+                if (r == 0) { ml_tp_flush(); memset(TP.t, 0, sizeof(TP.t)); }
+                else if (part == 0) ml_tp_flush();
+                else TP.n = 0;
+            }
+            if (TP.on && bt == 4) { printf("mix bench, 4 tokens, 5 passes:\n"); ml_tp_report(5e-3 * best[0] * 1e3); }
+            memset(TP.t, 0, sizeof(TP.t));
+            printf("mix bench: %u tokens, all layers %.2f ms (SSM %.2f, attention %.2f)\n", bt, 1e3 * best[0], 1e3 * best[1], 1e3 * best[2]);
+        }
     for (uint32_t il = 0; il < h->n_layer; il++) {
         ml_layer_state *st = &ST[il];
         ml_zero_buf(C, st->kv); ml_zero_buf(C, st->vv); ml_zero_buf(C, st->idx_pool);
