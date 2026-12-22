@@ -28,7 +28,7 @@
 #define GX_MAXL 128
 #define GX_SLAB (1ull << 30)
 #define GX_AHEAD 3
-#define GX_HOST_CB (5ull << 30)
+#define GX_HOST_CB ((uint64_t)((getenv("GX_HOST_CB") ? atof(getenv("GX_HOST_CB")) : 5.0) * 1073741824.0))
 
 typedef struct { uint32_t n_in, n_out, T, xs, ys, row_bytes, off_b, off_s, off_d, flags; } gx_mat_args;
 typedef struct { uint32_t n, xs, ys, has_w; float eps; } gx_rms_args;
@@ -39,7 +39,7 @@ typedef struct { uint32_t n_exp, k, T, sigmoid, bias, norm; float scale; uint32_
 enum { EW_ADD, EW_SILU_MUL, EW_GELU_MUL, EW_MUL, EW_RELU2, EW_GATE, EW_SCALE, EW_SILU, EW_BIAS_SILU };
 
 typedef struct { __unsafe_unretained id<MTLBuffer> buf; NSUInteger off; } gx_ref;
-typedef struct { gx_ref r; gx_layout l; uint32_t n_in, n_out, n_exp; uint64_t stride; bool on;
+typedef struct { gx_ref r; gx_layout l; uint32_t n_in, n_out, n_exp; uint64_t stride, stage; bool on;
     id<MTLBuffer> __unsafe_unretained host, at; } gx_w;   // experts: r = VRAM pool, host pool, slot table
 enum { MIX_ATTN = 1, MIX_GDN, MIX_CONV, MIX_MAMBA2, MIX_NONE };
 typedef struct { uint32_t hd, heads_per_group, T, xs, dts, ys, b_off, c_off; } gx_mamba_args;
@@ -57,7 +57,8 @@ typedef struct {
     gx_ref conv_b, d;                  // Mamba-2: q = input projection
     gx_ref conv_w, dt, a, ssm_norm, conv_state, ssm_state;
     // feed-forward
-    gx_w up, gate, down, route, sh_up, sh_down;   // sh_*: shared expert
+    gx_w up, gate, down, route, sh_up, sh_down, sh_gate;   // sh_*: shared expert
+    gx_ref sh_scale; bool has_sh_scale;           // shared expert scaled by sigmoid(<w, x>)
     uint64_t host_bytes;
     gx_ref ebias; bool has_ebias;
     gx_ref attn_norm, ffn_norm, post_attn, post_ffn;
@@ -97,10 +98,10 @@ static void die(const char *what, const char *why) { fprintf(stderr, "genx: %s: 
 
 // ---- pipelines --------------------------------------------------------------
 enum { P_MV, P_MM_L, P_MM_M, P_MM_S, P_MMX, P_MVX, P_EMBED, P_RMS, P_ADDRMS, P_QK, P_AT64, P_AT128, P_AT256, P_AT512, P_EW, P_ARGMAX,
-       P_ROUTE, P_COUNT, P_TILES, P_SLOTS, P_COMB, P_MAMBA, P_GDN, P_CONV, P_GATES, P_L2N, P_N };
+       P_ROUTE, P_COUNT, P_TILES, P_SLOTS, P_COMB, P_MAMBA, P_SHGATE, P_FETCH, P_GDN, P_CONV, P_GATES, P_L2N, P_N };
 static const char *P_NAME[P_N] = { "gx_mv", "gx_mm_l", "gx_mm_m", "gx_mm_s", "gx_mmx", "gx_mvx", "gx_embed", "gx_rms", "gx_addrms", "gx_qk",
     "gx_attn_64", "gx_attn_128", "gx_attn_256", "gx_attn_512", "gx_ew", "gx_argmax", "gx_route", "gx_moe_count", "gx_moe_tiles",
-    "gx_moe_slots", "gx_moe_comb", "gx_mamba2", "gdn_seq", "conv1d_seq", "t_ssm_gates", "t_l2norm" };
+    "gx_moe_slots", "gx_moe_comb", "gx_mamba2", "gx_shgate", "gx_fetch", "gdn_seq", "conv1d_seq", "t_ssm_gates", "t_l2norm" };
 
 static id<MTLLibrary> compile(const char *src) {
     MTLCompileOptions *o = [MTLCompileOptions new];
@@ -137,6 +138,10 @@ static id<MTLComputePipelineState> P(int p, uint32_t type) {
                                            (unsigned long)ps.threadExecutionWidth, (unsigned long)ps.maxTotalThreadsPerThreadgroup);
     return ps;
 }
+
+static struct {
+    id<MTLBuffer> x, nrm, a, b, c, d, e, f, logits, out_id, ids, moe_ids, moe_w, slot, tok, cnt, off, tiles, ind, use, stage, dump;
+} S;
 
 // ---- memory and weights -------------------------------------------------------
 // Only the weight slabs (written once, waited for) skip hazard tracking:
@@ -288,20 +293,33 @@ static void place_experts(void) {
     for (uint32_t il = 0; il < M.n_layer; il++) if (M.L[il].moe)
         for (uint32_t e = 0; e < M.n_exp; e++) r[nr++] = (gx_rank){ il, e, use[il * M.n_exp + e] };
     qsort(r, nr, sizeof(*r), by_score);
-    uint64_t left = M.vram_limit > M.vram ? M.vram_limit - M.vram : 0, hits = 0, all = 0;
-    for (uint32_t i = 0; i < nr; i++) {
-        const gx_layer *L = &M.L[r[i].il];
-        const uint64_t b = L->up.stride + L->down.stride + (L->gate.on ? L->gate.stride : 0);
-        all += r[i].score;
-        if (b > left) { left = 0; continue; }
-        left -= b; in[r[i].il * M.n_exp + r[i].e] = 1; hits += r[i].score; M.n_hot++;
+    // The stage holds one layer's host experts and comes out of the same limit,
+    // so its size and the placement are settled together.
+    uint64_t stage = 0, hits = 0, all = 0;
+    for (int pass = 0;; pass++) {
+        uint64_t left = M.vram_limit > M.vram + stage ? M.vram_limit - M.vram - stage : 0, cold[GX_MAXL] = { 0 }, big = 0;
+        memset(in, 0, N); hits = all = 0; M.n_hot = 0;
+        for (uint32_t i = 0; i < nr; i++) {
+            const gx_layer *L = &M.L[r[i].il];
+            const uint64_t b = L->up.stride + L->down.stride + (L->gate.on ? L->gate.stride : 0);
+            all += r[i].score;
+            if (b <= left) { left -= b; in[r[i].il * M.n_exp + r[i].e] = 1; hits += r[i].score; M.n_hot++; continue; }
+            left = 0; cold[r[i].il] += b;
+        }
+        for (uint32_t il = 0; il < M.n_layer; il++) if (cold[il] > big) big = cold[il];
+        if (big) big += 1024;
+        if (big <= stage) break;
+        if (pass == 20) die("experts", "no stable placement for this VRAM limit");
+        stage = big + (pass > 5 ? big / 16 : 0);
     }
+    if (stage) S.stage = vram(stage);
     M.n_all = nr; M.hot_share = all ? (double)hits / (double)all : 0;
     for (uint32_t il = 0; il < M.n_layer; il++) if (M.L[il].moe) {
         gx_layer *L = &M.L[il];
         gx_w *ws[3] = { &L->up, &L->down, &L->gate };
         static const char *const nm[3] = { "up", "down", "gate" };
         uint32_t nv = 0, nh = 0;
+        uint64_t so = 0;
         id<MTLBuffer> at = [G_dev newBufferWithLength:M.n_exp * 4 options:MTLResourceStorageModeShared];
         [G_hold addObject:at];
         uint32_t *slot = at.contents;
@@ -319,6 +337,8 @@ static void place_experts(void) {
                 [G_hold addObject:hb];
                 w->host = hb;
                 L->host_bytes += nh * w->stride;
+                w->stage = so; so += (nh * w->stride + 255) & ~255ull;
+                if (so > stage) die("experts", "stage too small");
             }
             for (uint32_t e = 0; e < M.n_exp;) {   // runs of neighbours in one pool
                 uint32_t e1 = e + 1;
@@ -414,7 +434,7 @@ static void gx_open(const char *path, uint32_t ctx, uint32_t tile) {
     const sg_gguf_value *a = sg_gguf_find(M.g, "general.architecture");
     if (a == NULL || a->type != SG_GGUF_TYPE_STRING || a->v.str.len >= sizeof(M.arch)) die(path, "no architecture");
     memcpy(M.arch, a->v.str.data, a->v.str.len);
-    const bool qwen3 = !strcmp(M.arch, "qwen3"), qwen35 = !strcmp(M.arch, "qwen35"), gemma = !strcmp(M.arch, "gemma4"),
+    const bool qwen3 = !strcmp(M.arch, "qwen3"), q35moe = !strcmp(M.arch, "qwen35moe"), qwen35 = q35moe || !strcmp(M.arch, "qwen35"), gemma = !strcmp(M.arch, "gemma4"),
                olmoe = !strcmp(M.arch, "olmoe"), nemo = !strcmp(M.arch, "nemotron_h_moe") || !strcmp(M.arch, "nemotron_h"), lfm = !strcmp(M.arch, "lfm2moe") || !strcmp(M.arch, "lfm2");
     if (!(qwen3 || qwen35 || gemma || olmoe || lfm || nemo)) die(M.arch, "architecture not supported by this backend");
 
@@ -450,7 +470,7 @@ static void gx_open(const char *path, uint32_t ctx, uint32_t tile) {
         if (kvn("ssm.state_size", 0) != 128 || kvn("ssm.conv_kernel", 0) != 4 || !M.m_heads || !M.m_groups || M.m_inner % M.m_heads || M.m_heads % M.m_groups ||
             M.m_inner / M.m_heads % 8 || kvn("moe_latent_size", 0) != 0) die(path, "Mamba-2 shape not supported");
     }
-    M.qk_full = olmoe; M.softmax_norm_w |= lfm; M.q_gate = qwen35;
+    M.qk_full = olmoe; M.softmax_norm_w |= lfm || q35moe; M.q_gate = qwen35;
     if (gemma) {
         M.embd_scale = sqrtf((float)M.n_embd); M.softcap = (float)kvn("final_logit_softcapping", 0);
         M.attn_scale = 1; M.v_norm = true; M.act = EW_GELU_MUL;
@@ -528,6 +548,10 @@ static void gx_open(const char *path, uint32_t ctx, uint32_t tile) {
         if (L->moe) {
             L->up = shape(N("ffn_up_exps.weight"), true); L->gate = shape(N("ffn_gate_exps.weight"), !nemo);
             L->down = shape(N("ffn_down_exps.weight"), true);
+            if (q35moe) {
+                L->sh_up = matrix(N("ffn_up_shexp.weight"), true); L->sh_gate = matrix(N("ffn_gate_shexp.weight"), true);
+                L->sh_down = matrix(N("ffn_down_shexp.weight"), true); L->has_sh_scale = vec(N("ffn_gate_inp_shexp.weight"), &L->sh_scale, true);
+            }
             if (nemo) { L->sh_up = matrix(N("ffn_up_shexp.weight"), true); L->sh_down = matrix(N("ffn_down_shexp.weight"), true); }
             L->has_ebias = vec(N("exp_probs_b.bias"), &L->ebias, false);
         } else {
@@ -540,9 +564,6 @@ static void gx_open(const char *path, uint32_t ctx, uint32_t tile) {
 static void loaded(void) { for (int i = 0; i < 2; i++) { [U.cb[i] waitUntilCompleted]; U.cb[i] = nil; U.st[i] = nil; } }
 
 // ---- encoding -------------------------------------------------------------------
-static struct {
-    id<MTLBuffer> x, nrm, a, b, c, d, e, f, logits, out_id, ids, moe_ids, moe_w, slot, tok, cnt, off, tiles, ind, use, dump;
-} S;
 static id<MTLComputeCommandEncoder> E;
 static id<MTLCommandBuffer> G_cb;
 
@@ -812,7 +833,8 @@ static void xmul(const gx_w *w, id<MTLBuffer> x, id<MTLBuffer> y, uint32_t T, bo
     [E setComputePipelineState:P(T == 1 ? P_MVX : P_MMX, w->l.type)];
     [E setBuffer:w->r.buf offset:w->r.off atIndex:0]; [E setBuffer:x offset:0 atIndex:1]; [E setBuffer:y offset:0 atIndex:2];
     [E setBytes:&a length:sizeof(a) atIndex:3]; [E setBytes:&w->stride length:8 atIndex:6];
-    [E setBuffer:w->host ? w->host : w->r.buf offset:0 atIndex:7]; [E setBuffer:w->at offset:0 atIndex:8];
+    if (w->host && T > 1) [E setBuffer:S.stage offset:w->stage atIndex:7];
+    else [E setBuffer:w->host ? w->host : w->r.buf offset:0 atIndex:7]; [E setBuffer:w->at offset:0 atIndex:8];
     if (T == 1) {
         [E setBuffer:S.moe_ids offset:0 atIndex:4];
         [E dispatchThreadgroups:sz((w->n_out + 3) / 4, M.n_used, 1) threadsPerThreadgroup:sz(32, 1, 1)];
@@ -839,6 +861,14 @@ static void ffn_moe(const gx_layer *L, uint32_t T) {
         [E setComputePipelineState:P(P_COUNT, 0)];
         [E setBuffer:S.moe_ids offset:0 atIndex:0]; [E setBuffer:S.cnt offset:0 atIndex:1]; [E setBuffer:S.slot offset:0 atIndex:2];
         grid(T * M.n_used, 1);
+        const gx_w *ws[3] = { &L->up, &L->down, &L->gate };
+        for (int k = 0; k < 3; k++) if (ws[k]->on && ws[k]->host) {
+            [E setComputePipelineState:P(P_FETCH, 0)];
+            [E setBuffer:ws[k]->host offset:0 atIndex:0]; [E setBuffer:S.stage offset:ws[k]->stage atIndex:1];
+            [E setBuffer:ws[k]->at offset:0 atIndex:2]; [E setBuffer:S.cnt offset:0 atIndex:3]; [E setBytes:&ws[k]->stride length:8 atIndex:5];   // 4: a, still in use
+            [E dispatchThreadgroups:sz((ws[k]->stride + 16383) / 16384, M.n_exp, 1) threadsPerThreadgroup:sz(64, 1, 1)];
+        }
+        tp("fetch cold experts", 0);
         [E setComputePipelineState:P(P_TILES, 0)];
         [E setBuffer:S.cnt offset:0 atIndex:0]; [E setBuffer:S.off offset:0 atIndex:1];
         [E setBuffer:S.tiles offset:0 atIndex:2]; [E setBuffer:S.ind offset:0 atIndex:3];
@@ -860,10 +890,16 @@ static void ffn_moe(const gx_layer *L, uint32_t T) {
     tp("combine", 0);
     if (L->sh_up.on) {
         const uint32_t sf = L->sh_up.n_out;
+        if (L->sh_gate.on) mm(&L->sh_gate, S.nrm, 0, n, S.a, 0, sf, T);
         mm(&L->sh_up, S.nrm, 0, n, S.b, 0, sf, T);
-        ew(M.act, S.b, 0, sf, S.b, 0, sf, S.b, sf, sf, T, 0);
+        ew(M.act, L->sh_gate.on ? S.a : S.b, 0, sf, S.b, 0, sf, S.b, sf, sf, T, 0);
         mm(&L->sh_down, S.b, 0, sf, S.c, 0, n, T);
-        ew(EW_ADD, S.f, 0, n, S.c, 0, n, S.f, n, n, T, 0);
+        if (!L->has_sh_scale) { ew(EW_ADD, S.f, 0, n, S.c, 0, n, S.f, n, n, T, 0); return; }
+        [E setComputePipelineState:P(P_SHGATE, 0)];
+        [E setBuffer:S.nrm offset:0 atIndex:0]; [E setBuffer:L->sh_scale.buf offset:L->sh_scale.off atIndex:1];
+        [E setBuffer:S.c offset:0 atIndex:2]; [E setBuffer:S.f offset:0 atIndex:3]; [E setBytes:&n length:4 atIndex:4];
+        [E dispatchThreadgroups:sz(T, 1, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+        tp("shared gate", 0);
     }
 }
 

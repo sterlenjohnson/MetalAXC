@@ -510,6 +510,20 @@ static inline device const uchar *gx_expert(device const uchar *vp, device const
     const uint s = at[e];
     return (s >> 31 ? hp : vp) + (ulong)(s & 0x7fffffffu) * stride;
 }
+// Copies the host experts a tile uses into the VRAM stage, 16 KiB per
+// threadgroup: wide reads run at link speed, the unpacking reads of gx_mmx
+// do not. y: expert.
+kernel void gx_fetch(device const uint4 *hp [[buffer(0)]], device uint4 *st [[buffer(1)]], device const uint *at [[buffer(2)]],
+                     device const uint *cnt [[buffer(3)]], constant ulong &stride [[buffer(5)]],
+                     uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint s = at[tg.y];
+    if (!(s >> 31) || cnt[tg.y] == 0) return;
+    const ulong base = (ulong)(s & 0x7fffffffu) * (stride / 16), n = stride / 16;
+    for (uint i = tid; i < 1024; i += 64) {
+        const ulong k = (ulong)tg.x * 1024 + i;
+        if (k < n) st[base + k] = hp[base + k];
+    }
+}
 // tile product for one expert's tokens; flags bit 0: x rows gathered by tok[]
 kernel void gx_mmx(device const uchar *wt [[buffer(0)]], device const float *x [[buffer(1)]],
                    device float *y [[buffer(2)]], constant gx_mat &w [[buffer(3)]], device const gx_xtile *tiles [[buffer(4)]],
@@ -617,4 +631,18 @@ kernel void gx_mamba2(device float4 *state [[buffer(0)]], device const float *x 
         }
     }
     for (uint j = 0; j < 8; j++) state[(d0 + j) * 32 + lane] = S[j];
+}
+
+// y += sigmoid(<w, x>) * e: a shared expert's output with its own gate
+struct gx_shgate_args { uint n; };
+kernel void gx_shgate(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]], device const float *e [[buffer(2)]],
+                      device float *y [[buffer(3)]], constant gx_shgate_args &a [[buffer(4)]],
+                      uint t [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const ulong o = (ulong)t * a.n;
+    device const float4 *xr = (device const float4 *)(x + o), *wr = (device const float4 *)w, *er = (device const float4 *)(e + o);
+    device float4 *yr = (device float4 *)(y + o);
+    float s = 0.0f;
+    for (uint i = lane; i < a.n / 4; i += 32) s += dot(xr[i], wr[i]);
+    s = 1.0f / (1.0f + exp(-simd_sum(s)));
+    for (uint i = lane; i < a.n / 4; i += 32) yr[i] += er[i] * s;
 }
