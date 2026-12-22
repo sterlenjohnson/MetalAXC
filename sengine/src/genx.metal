@@ -311,17 +311,20 @@ kernel void gx_qk(device const float *x [[buffer(0)]], device const float *w [[b
         for (uint i = lane; i < a.hd; i += 32) s += xr[i] * xr[i];
         s = 1.0f / sqrt(simd_sum(s) / float(a.hd) + a.eps);
     }
-    const uint h2 = a.hd / 2;
+    // dims [0, rope) are rotated in pairs (i, i + rope/2), the rest pass through
+    const uint h2 = a.rope / 2;
     for (uint i = lane; i < h2; i += 32) {
         float p = xr[i] * s, q = xr[i + h2] * s;
         if (a.norm == 1) { p *= w[i]; q *= w[i + h2]; }
-        if (a.rope) {
-            const float th = float(a.pos0 + tg.y) * inv[i], c = cos(th) * a.mscale, sn = sin(th) * a.mscale;
-            const float p1 = p * c - q * sn;
-            q = p * sn + q * c; p = p1;
-        }
+        const float th = float(a.pos0 + tg.y) * inv[i], c = cos(th) * a.mscale, sn = sin(th) * a.mscale;
+        const float p1 = p * c - q * sn;
+        q = p * sn + q * c; p = p1;
         if (a.half_out) { yhf[oy + i] = half(p); yhf[oy + i + h2] = half(q); }
         else { y[oy + i] = p; y[oy + i + h2] = q; }
+    }
+    for (uint i = a.rope + lane; i < a.hd; i += 32) {
+        const float p = a.norm == 1 ? xr[i] * s * w[i] : xr[i] * s;
+        if (a.half_out) yhf[oy + i] = half(p); else y[oy + i] = p;
     }
 }
 

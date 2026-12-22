@@ -44,7 +44,7 @@ typedef struct {
     int mix;
     bool moe;
     // attention
-    uint32_t hd, nh, nkv, win, freq;   // freq: index of the inverse-frequency table
+    uint32_t hd, nh, nkv, win, freq, rot;   // rot: rotated dims per head; freq: index of the inverse-frequency table
     gx_w q, k, v, o;
     gx_ref qn, kn; bool has_qkn;
     gx_ref kc, vc;                     // fp16 KV rows
@@ -315,14 +315,15 @@ static void gx_open(const char *path, uint32_t ctx, uint32_t tile) {
     const uint32_t nh = (uint32_t)kvn("attention.head_count", 0);
     const uint32_t hd = (uint32_t)kvn("attention.key_length", nh ? M.n_embd / nh : 0);
     const double base = kvn("rope.freq_base", 10000);
+    const uint32_t rot = (uint32_t)kvn("rope.dimension_count", hd);
     M.qk_full = olmoe; M.softmax_norm_w = lfm; M.q_gate = qwen35;
     if (gemma) {
         M.embd_scale = sqrtf((float)M.n_embd); M.softcap = (float)kvn("final_logit_softcapping", 0);
         M.attn_scale = 1; M.v_norm = true; M.act = EW_GELU_MUL;
         const sg_gguf_tensor_info *rf = tensor("rope_freqs.weight", false);
-        inv_table(0, hd, base, rf ? sg_gguf_tensor_data(M.g, rf) : NULL);
-        inv_table(1, (uint32_t)kvn("attention.key_length_swa", hd), kvn("rope.freq_base_swa", base), NULL);
-    } else inv_table(0, hd, base, NULL);
+        inv_table(0, rot, base, rf ? sg_gguf_tensor_data(M.g, rf) : NULL);
+        inv_table(1, (uint32_t)kvn("rope.dimension_count_swa", kvn("attention.key_length_swa", hd)), kvn("rope.freq_base_swa", base), NULL);
+    } else inv_table(0, rot, base, NULL);
     if (qwen35) { M.s_head = (uint32_t)kvn("ssm.state_size", 0); M.s_nv = (uint32_t)kvn("ssm.time_step_rank", 0); M.s_nk = (uint32_t)kvn("ssm.group_count", 0); }
 
     M.embd = matrix("token_embd.weight", true);
@@ -337,16 +338,18 @@ static void gx_open(const char *path, uint32_t ctx, uint32_t tile) {
         gx_layer *L = &M.L[il];
         L->out_scale = 1;
         vec(N("attn_norm.weight"), &L->attn_norm, true);
-        L->nh = nh; L->nkv = (uint32_t)kvi("attention.head_count_kv", il, nh); L->hd = hd;
+        L->nh = nh; L->nkv = (uint32_t)kvi("attention.head_count_kv", il, nh); L->hd = hd; L->rot = rot;
         L->mix = MIX_ATTN;
         if (lfm && L->nkv == 0) L->mix = MIX_CONV;
         if (qwen35 && tensor(N("ssm_a"), false) != NULL) L->mix = MIX_GDN;
         if (gemma && kvi("attention.sliding_window_pattern", il, 0) != 0) {
             L->win = (uint32_t)kvn("attention.sliding_window", 0); L->freq = 1;
             L->hd = (uint32_t)kvn("attention.key_length_swa", hd);
+            L->rot = (uint32_t)kvn("rope.dimension_count_swa", L->hd);
         }
         if (L->mix == MIX_ATTN) {
             if (L->hd != 64 && L->hd != 128 && L->hd != 256 && L->hd != 512) die(path, "head size not supported");
+            if (L->rot > L->hd || L->rot % 2 != 0) die(path, "rotary width not supported");
             if (L->nkv == 0 || L->nh % L->nkv != 0 || L->nh / L->nkv > 16) die(path, "head grouping not supported");
             L->q = matrix(N("attn_q.weight"), true); L->k = matrix(N("attn_k.weight"), true);
             L->v = matrix(N("attn_v.weight"), !gemma); L->o = matrix(N("attn_output.weight"), true);
@@ -455,7 +458,7 @@ static void ew(int op, id<MTLBuffer> a, NSUInteger ao, uint32_t as, id<MTLBuffer
 }
 static void qk(id<MTLBuffer> x, uint32_t xh, uint32_t xs, gx_ref w, gx_ref y, uint32_t yh, uint32_t ys, uint32_t heads,
                const gx_layer *L, uint32_t pos0, uint32_t T, int norm, bool rope, bool half_out) {
-    const gx_qk_args a = { L->hd, xh, xs, yh, ys, pos0, (uint32_t)norm, rope, half_out, M.eps, M.mscale };
+    const gx_qk_args a = { L->hd, xh, xs, yh, ys, pos0, (uint32_t)norm, rope ? L->rot : 0, half_out, M.eps, M.mscale };
     [E setComputePipelineState:P(P_QK, 0)];
     [E setBuffer:x offset:0 atIndex:0]; [E setBuffer:w.buf ? w.buf : x offset:w.buf ? w.off : 0 atIndex:1];
     [E setBuffer:G_inv[L->freq] offset:0 atIndex:2]; [E setBuffer:y.buf offset:y.off atIndex:3];

@@ -501,7 +501,8 @@ kernel void ple_row_gather(device const uchar *tab          [[buffer(0)]],
     for (uint i = 0; i < block_elems; i++) dst[i] = vals[i];
 }
 
-// l2norm per row: 1/max(sqrt(sum), eps), matching ggml's L2_NORM.
+// l2norm per row: 1/sqrt(sum + eps), the form the model was trained
+// with (llama.cpp build_gdn_l2_norm), not ggml's L2_NORM.
 kernel void l2norm(device const float *x [[buffer(0)]], device float *y [[buffer(1)]],
                    constant uint      &n   [[buffer(2)]], constant float &eps [[buffer(3)]],
                    uint row  [[threadgroup_position_in_grid]],
@@ -515,13 +516,13 @@ kernel void l2norm(device const float *x [[buffer(0)]], device float *y [[buffer
         device float4 *y4 = (device float4 *)yr;
         for (uint i = lane; i < n / 4; i += 32) { const float4 v = x4[i]; sum += dot(v, v); }
         sum = simd_sum(sum);
-        const float s = 1.0f / max(sqrt(sum), eps);
+        const float s = 1.0f / sqrt(sum + eps);
         for (uint i = lane; i < n / 4; i += 32) y4[i] = x4[i] * s;
         return;
     }
     for (uint i = lane; i < n; i += 32) sum += xr[i] * xr[i];
     sum = simd_sum(sum);
-    const float s = 1.0f / max(sqrt(sum), eps);
+    const float s = 1.0f / sqrt(sum + eps);
     for (uint i = lane; i < n; i += 32) yr[i] = xr[i] * s;
 }
 
@@ -2727,7 +2728,7 @@ kernel void t_l2norm(device float *x [[buffer(0)]], constant uint &n [[buffer(1)
     float sum = 0.0f;
     for (uint i = lane; i < n / 4; i += 32) { const float4 v = x4[i]; sum += dot(v, v); }
     sum = simd_sum(sum);
-    const float s = 1.0f / max(sqrt(sum), eps);
+    const float s = 1.0f / sqrt(sum + eps);
     for (uint i = lane; i < n / 4; i += 32) x4[i] = x4[i] * s;
 }
 

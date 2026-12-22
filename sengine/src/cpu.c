@@ -55,8 +55,9 @@ void sg_l2norm(float *out, const float *x, uint32_t n, float eps) {
     for (uint32_t i = 0; i < n; i++) {
         sum += x[i] * x[i];
     }
-    // matches ggml's L2_NORM: 1 / max(sqrt(sum), eps)
-    const float scale = 1.0f / fmaxf(sqrtf(sum), eps);
+    // 1 / sqrt(sum + eps), as llama.cpp's build_gdn_l2_norm; ggml's L2_NORM
+    // (1 / max(norm, eps)) differs when a head's norm is small
+    const float scale = 1.0f / sqrtf(sum + eps);
     for (uint32_t i = 0; i < n; i++) {
         out[i] = x[i] * scale;
     }
