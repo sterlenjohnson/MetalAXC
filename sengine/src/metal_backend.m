@@ -752,7 +752,11 @@ static void ref_router(const float *logits, uint32_t ne, uint32_t k, uint32_t *i
 // position. Weights are copied into shared buffers once per layer; conv/SSM/
 // PLE state persists across positions exactly like the C forward.
 
-#define ML_CTX 32768  // positions per layer test run
+// Positions the KV, indexer and selection buffers hold. A generation run sizes
+// it to its own prompt + output (SG_CTX overrides), because every reserved
+// position takes VRAM from the expert arena; other harnesses use the maximum.
+#define ML_CTX_MAX 32768
+static uint32_t g_ctx = ML_CTX_MAX;
 
 // The expert store lives further down (M6); the layer harness only needs the
 // forward map entry points.
@@ -1732,14 +1736,14 @@ static bool ml_act_init(ml_ctx *C, ml_act *A) {
     A->idx_q      = ml_alloc(dev, h->indexer_n_head * idx_dim);
     A->idx_raw    = ml_alloc(dev, idx_dim);
     A->aout       = ml_alloc_act(C, nh * hd);
-    A->kv         = ml_alloc(dev, (size_t)ML_CTX * kv_dim);
-    A->vv         = ml_alloc(dev, (size_t)ML_CTX * kv_dim);
-    A->idx_pool   = ml_alloc(dev, ((size_t)ML_CTX + 8) * idx_dim);
-    A->sel_idx    = ml_alloc_bytes(dev, ML_CTX * sizeof(uint32_t));
-    A->sel        = calloc(ML_CTX, 1);
-    A->idx_raw_h  = calloc((size_t)ML_CTX * idx_dim, sizeof(float));
-    A->idx_pool_h = calloc(((size_t)ML_CTX + 8) * idx_dim, sizeof(float));
-    A->pool_score_h = calloc(ML_CTX + 8, sizeof(float));
+    A->kv         = ml_alloc(dev, (size_t)g_ctx * kv_dim);
+    A->vv         = ml_alloc(dev, (size_t)g_ctx * kv_dim);
+    A->idx_pool   = ml_alloc(dev, ((size_t)g_ctx + 8) * idx_dim);
+    A->sel_idx    = ml_alloc_bytes(dev, g_ctx * sizeof(uint32_t));
+    A->sel        = calloc(g_ctx, 1);
+    A->idx_raw_h  = calloc((size_t)g_ctx * idx_dim, sizeof(float));
+    A->idx_pool_h = calloc(((size_t)g_ctx + 8) * idx_dim, sizeof(float));
+    A->pool_score_h = calloc(g_ctx + 8, sizeof(float));
 
     return A->res != nil && A->xn != nil && A->lo != nil && A->gate != nil && A->inject != nil &&
            A->mixed != nil && A->out != nil && A->h1 != nil && A->h2 != nil && A->moe != nil &&
@@ -2485,7 +2489,7 @@ static void ml_attn_pool_host(ml_ctx *C, ml_layer *L, ml_act *A, uint32_t pos, c
     memcpy(A->idx_raw_h + (size_t)pos * idx_dim, raw, (size_t)idx_dim * sizeof(float));
     const uint32_t block = pos / ratio;
     if (pos % ratio == 0 && pos > 0) {
-        float *acc = A->idx_pool_h + (size_t)(ML_CTX + 4) * idx_dim;   // scratch tail
+        float *acc = A->idx_pool_h + (size_t)(g_ctx + 4) * idx_dim;   // scratch tail
         memset(acc, 0, (size_t)idx_dim * sizeof(float));
         for (uint32_t i = 0; i < ratio; i++) {
             sg_add(acc, A->idx_raw_h + (size_t)(pos - ratio + i) * idx_dim, idx_dim);
@@ -2510,7 +2514,7 @@ static bool ml_attn_selects_all(const sg_hparams *h, uint32_t il, uint32_t pos) 
 // Ranking for the host QSA top-k: score descending, pool index ascending on
 // ties (the order the original linear scan produced, deterministically).
 typedef struct { float s; uint32_t p; } sel_rank_t;
-static sel_rank_t sel_rank[ML_CTX];   // host selection is single-threaded
+static sel_rank_t sel_rank[ML_CTX_MAX];   // host selection is single-threaded
 static int cmp_sel_rank(const void *a, const void *b) {
     const sel_rank_t *x = a, *y = b;
     if (x->s != y->s) return x->s > y->s ? -1 : 1;
@@ -2561,7 +2565,7 @@ static bool ml_attn(ml_ctx *C, ml_layer *L, ml_act *A, uint32_t pos, bool ffn_pr
             }
             A->pool_score_h[p] = s * (1.0f / sqrtf((float)idx_dim));
         }
-        uint32_t sel_pool[ML_CTX];
+        uint32_t sel_pool[ML_CTX_MAX];
         // top-n_top pools: rank (score desc, index asc), the same choice the
         // former quadratic scan made (n_top passes over n_pool, each skipping
         // the already-taken entries: O(n_top^2 * n_pool), seconds per position
@@ -2844,11 +2848,11 @@ static int ml_layer_test(id<MTLDevice> dev, id<MTLCommandQueue> queue,
                (size_t)h->ssm_dt_rank * h->ssm_d_state * h->ssm_d_state * sizeof(float));
         memset([A.ple_hist contents], 0,
                (size_t)(h->ple_conv_kernel - 1) * h->ple_ngram * hcd * sizeof(float));
-        memset(A.sel, 0, ML_CTX);
-        memset(A.idx_raw_h, 0, (size_t)ML_CTX * h->indexer_head_size * sizeof(float));
-        memset(A.idx_pool_h, 0, ((size_t)ML_CTX + 8) * h->indexer_head_size * sizeof(float));
-        memset([A.kv contents], 0, (size_t)ML_CTX * h->n_head_kv * h->n_embd_head_k * sizeof(float));
-        memset([A.vv contents], 0, (size_t)ML_CTX * h->n_head_kv * h->n_embd_head_k * sizeof(float));
+        memset(A.sel, 0, g_ctx);
+        memset(A.idx_raw_h, 0, (size_t)g_ctx * h->indexer_head_size * sizeof(float));
+        memset(A.idx_pool_h, 0, ((size_t)g_ctx + 8) * h->indexer_head_size * sizeof(float));
+        memset([A.kv contents], 0, (size_t)g_ctx * h->n_head_kv * h->n_embd_head_k * sizeof(float));
+        memset([A.vv contents], 0, (size_t)g_ctx * h->n_head_kv * h->n_embd_head_k * sizeof(float));
         int64_t prev_tok[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
 
         ml_diff da, df;
@@ -3634,13 +3638,13 @@ static void ml_state_reset(ml_act *A, const sg_hparams *h, int64_t *prev_tok) {
            (size_t)h->ssm_dt_rank * h->ssm_d_state * h->ssm_d_state * sizeof(float));
     memset([A->ple_hist contents], 0,
            (size_t)(h->ple_conv_kernel - 1) * h->ple_ngram * h->n_embd_out * sizeof(float));
-    memset(A->sel, 0, ML_CTX);
-    memset(A->idx_raw_h, 0, (size_t)ML_CTX * h->indexer_head_size * sizeof(float));
-    memset(A->idx_pool_h, 0, ((size_t)ML_CTX + 8) * h->indexer_head_size * sizeof(float));
+    memset(A->sel, 0, g_ctx);
+    memset(A->idx_raw_h, 0, (size_t)g_ctx * h->indexer_head_size * sizeof(float));
+    memset(A->idx_pool_h, 0, ((size_t)g_ctx + 8) * h->indexer_head_size * sizeof(float));
     memset([A->kv contents], 0,
-           (size_t)ML_CTX * h->n_head_kv * h->n_embd_head_k * sizeof(float));
+           (size_t)g_ctx * h->n_head_kv * h->n_embd_head_k * sizeof(float));
     memset([A->vv contents], 0,
-           (size_t)ML_CTX * h->n_head_kv * h->n_embd_head_k * sizeof(float));
+           (size_t)g_ctx * h->n_head_kv * h->n_embd_head_k * sizeof(float));
     for (int i = 0; i < 8; i++) prev_tok[i] = -1;
 }
 
@@ -3823,14 +3827,14 @@ static bool ml_state_init(ml_ctx *C, ml_layer_state *st, uint32_t il) {
     if (!h->is_recr[il]) {
         const uint32_t kv_dim = h->n_head_kv * h->n_embd_head_k;
         const uint32_t idx_dim = h->indexer_head_size;
-        st->kv = ml_alloc0(C->dev, (size_t)ML_CTX * kv_dim);
-        st->vv = ml_alloc0(C->dev, (size_t)ML_CTX * kv_dim);
-        st->idx_pool = ml_alloc0(C->dev, ((size_t)ML_CTX + 8) * idx_dim);
-        st->sel_idx = ml_alloc_bytes(C->dev, ML_CTX * sizeof(uint32_t));
-        st->sel = calloc(ML_CTX, 1);
-        st->idx_raw_h = calloc((size_t)ML_CTX * idx_dim, sizeof(float));
-        st->idx_pool_h = calloc(((size_t)ML_CTX + 8) * idx_dim, sizeof(float));
-        st->pool_score_h = calloc(ML_CTX + 8, sizeof(float));
+        st->kv = ml_alloc0(C->dev, (size_t)g_ctx * kv_dim);
+        st->vv = ml_alloc0(C->dev, (size_t)g_ctx * kv_dim);
+        st->idx_pool = ml_alloc0(C->dev, ((size_t)g_ctx + 8) * idx_dim);
+        st->sel_idx = ml_alloc_bytes(C->dev, g_ctx * sizeof(uint32_t));
+        st->sel = calloc(g_ctx, 1);
+        st->idx_raw_h = calloc((size_t)g_ctx * idx_dim, sizeof(float));
+        st->idx_pool_h = calloc(((size_t)g_ctx + 8) * idx_dim, sizeof(float));
+        st->pool_score_h = calloc(g_ctx + 8, sizeof(float));
         return st->kv != nil && st->vv != nil && st->idx_pool != nil && st->sel_idx != nil &&
                st->sel != NULL && st->idx_raw_h != NULL && st->idx_pool_h != NULL &&
                st->pool_score_h != NULL;
@@ -3948,7 +3952,7 @@ static bool ml_mtp_init(ml_ctx *C, ml_mtp *M, ml_layer *L, ml_layer_state *ST, m
     if (!ml_layer_load(C, L, il, S) || !ml_state_init(C, ST, il)) return false;
     L->ple_cache = pc;
     L->wave = h->n_expert_used;
-    M->valid = calloc(ML_CTX, 1);
+    M->valid = calloc(g_ctx, 1);
     if (M->valid == NULL) return false;
     L->kv_valid = M->valid;
     char nm[96];
@@ -4265,7 +4269,7 @@ typedef struct {
     id<MTLBuffer> h1, h2, eout, so, su, sd, preg;
     id<MTLBuffer> st_res, st_mixed, st_dif;          // Shared staging for per-token layers
     id<MTLBuffer> topk_i, topk_p, tok_idx, inv, grp; // Shared, host-written or host-read
-    id<MTLBuffer> qfull, qn, gatev, kn, vnew, aout, kbuf, vbuf;   // attention (k/vbuf: ML_CTX rows, VRAM)
+    id<MTLBuffer> qfull, qn, gatev, kn, vnew, aout, kbuf, vbuf;   // attention (k/vbuf: g_ctx rows, VRAM)
     id<MTLBuffer> idxraw;                                         // Shared: indexer keys for host pooling
     id<MTLBuffer> ple_sh, ple_emb, pkey, pq, pval, pgated, pconv; // PLE (ple_sh Shared, host-gathered rows)
     // Cold-expert staging (SG_TILE_STAGE, default on): while layer L runs, a
@@ -4309,7 +4313,7 @@ static bool ml_tile_init(ml_ctx *C, ml_tile *B, uint32_t cap) {
         const size_t hd = h->n_embd_head_k, nq = (size_t)h->n_head * hd, kvd = (size_t)h->n_head_kv * hd;
         B->qfull = ml_alloc_act(C, T * 2 * nq); B->qn = ml_alloc_act(C, T * nq); B->gatev = ml_alloc_act(C, T * nq);
         B->kn = ml_alloc_act(C, T * kvd); B->vnew = ml_alloc_act(C, T * kvd); B->aout = ml_alloc_act(C, T * nq);
-        B->kbuf = ml_alloc_act(C, (size_t)ML_CTX * kvd); B->vbuf = ml_alloc_act(C, (size_t)ML_CTX * kvd);
+        B->kbuf = ml_alloc_act(C, (size_t)g_ctx * kvd); B->vbuf = ml_alloc_act(C, (size_t)g_ctx * kvd);
         B->idxraw = ml_alloc(C->dev, T * (h->indexer_head_size ? h->indexer_head_size : 1));
         if (h->has_ple) {
             const size_t pe = (size_t)h->ple_n_heads * h->ple_head_dim;
@@ -4475,7 +4479,7 @@ static void ml_t_ssm(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, m
 // (no host selection) and the layer's KV has no holes.
 static bool ml_t_attn_ok(ml_ctx *C, ml_layer *L, uint32_t pos0, uint32_t T) {
     const sg_hparams *h = C->h;
-    return L->kv_valid == NULL && pos0 + T <= ML_CTX && pos0 + T <= 4096 &&
+    return L->kv_valid == NULL && pos0 + T <= g_ctx && pos0 + T <= 4096 &&
            ml_attn_selects_all(h, L->il, pos0 + T - 1) && getenv("SG_TILE_ATTN_TOKEN") == NULL;
 }
 
@@ -5106,10 +5110,10 @@ static bool ml_tile_warm(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *S
         ml_zero_buf(C, st->conv_state); ml_zero_buf(C, st->ssm_state); ml_zero_buf(C, st->ple_hist);
         if (!h->is_recr[il]) {
             const size_t idx_dim = h->indexer_head_size;
-            if (st->sel != NULL) memset(st->sel, 0, ML_CTX);
-            if (st->idx_raw_h != NULL) memset(st->idx_raw_h, 0, (size_t)ML_CTX * idx_dim * sizeof(float));
-            if (st->idx_pool_h != NULL) memset(st->idx_pool_h, 0, ((size_t)ML_CTX + 8) * idx_dim * sizeof(float));
-            if (st->pool_score_h != NULL) memset(st->pool_score_h, 0, (ML_CTX + 8) * sizeof(float));
+            if (st->sel != NULL) memset(st->sel, 0, g_ctx);
+            if (st->idx_raw_h != NULL) memset(st->idx_raw_h, 0, (size_t)g_ctx * idx_dim * sizeof(float));
+            if (st->idx_pool_h != NULL) memset(st->idx_pool_h, 0, ((size_t)g_ctx + 8) * idx_dim * sizeof(float));
+            if (st->pool_score_h != NULL) memset(st->pool_score_h, 0, (g_ctx + 8) * sizeof(float));
         }
     }
     C->prof_mix = C->prof_ffn = C->prof_gpu_mix = C->prof_gpu_ffn = 0.0;
@@ -6532,9 +6536,9 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
                   uint32_t n_gen, const uint32_t *oracle, uint32_t ub_in) {
     const sg_hparams *h = C->h;
     const uint32_t n = h->n_embd, hcd = h->n_embd_out;
-    if (n_prompt + n_gen - 1 > ML_CTX) {
+    if (n_prompt + n_gen - 1 > g_ctx) {
         printf("gen: %u positions exceed the %u-position harness\n",
-               n_prompt + n_gen - 1, (uint32_t)ML_CTX);
+               n_prompt + n_gen - 1, (uint32_t)g_ctx);
         return 1;
     }
     ml_act A;
@@ -6998,8 +7002,8 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
             printf("onecb: q4 KV off (MTP, spec or prefill-onecb read KV as f32)\n");
             q4 = false;
         }
-        const NSUInteger bytes = q4 ? (NSUInteger)ML_CTX * (kv_dim / 32 * 18)
-                                    : (NSUInteger)ML_CTX * kv_dim * sizeof(float);
+        const NSUInteger bytes = q4 ? (NSUInteger)g_ctx * (kv_dim / 32 * 18)
+                                    : (NSUInteger)g_ctx * kv_dim * sizeof(float);
         id<MTLCommandBuffer> mcb = [C->queue commandBuffer];
         id<MTLBlitCommandEncoder> mb = q4 ? nil : [mcb blitCommandEncoder];
         id<MTLComputeCommandEncoder> me = q4 ? [mcb computeCommandEncoder] : nil;
@@ -7080,7 +7084,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
         };
         uint32_t p = n_pre, n_pairs = 0;
         while (ok && p < n_prompt) {
-            if (!ml_onecb_ok(C, LS, pos) || pos + 2 > ML_CTX) { ok = false; break; }
+            if (!ml_onecb_ok(C, LS, pos) || pos + 2 > g_ctx) { ok = false; break; }
             if (pairs && p + 1 < n_prompt) {
                 const bool last = p + 2 == n_prompt;
                 ok = embed(prompt[p], &A) && embed(prompt[p + 1], &AP);
@@ -7191,7 +7195,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
         ok = ok && ML_MTP_STEP(t, pos, &d);
         mtp_time += now_s() - tm0;
         while (ok && emitted < n_gen) {
-            if (pos + 2 > ML_CTX) { ok = false; break; }
+            if (pos + 2 > g_ctx) { ok = false; break; }
             // trunk inputs: hc copies of each token's embedding
             if (!sg_dequant_row(te->type, emb_tab + (size_t)t * row_bytes, embd, n)) { ok = false; break; }
             for (uint32_t s = 0; s < h->n_hc; s++) memcpy(res_host + (size_t)s * n, embd, n * sizeof(float));
@@ -7320,7 +7324,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
                 // draft pos+1 from the trunk residual at pos-1 and the token at pos
                 const double tm0 = now_s();
                 memcpy(MT.hsave, [A.res contents], (size_t)hcd * sizeof(float));
-                if (pos + 1 >= ML_CTX || !ML_MTP_STEP(next, pos, &mtp_draft)) {
+                if (pos + 1 >= g_ctx || !ML_MTP_STEP(next, pos, &mtp_draft)) {
                     printf("\ngen: MTP step failed at pos %u\n", pos);
                     failures++;
                     break;
@@ -7556,11 +7560,23 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
         // resident at the same time. A caller can supply it instead (running
         // it here drags the whole model mapping through the page cache right
         // before the store wants that memory).
-        uint32_t oracle[ML_CTX];
+        uint32_t oracle[ML_CTX_MAX];
         if (gen) {
-            if (n_gen > ML_CTX) {
+            // + 2: speculative pairs and MTP write past the last position
+            const uint64_t need = (uint64_t)n_prompt + n_gen + 2;
+            if (need > ML_CTX_MAX) {
+                printf("gen: %llu positions exceed the maximum context %u\n",
+                       (unsigned long long)need, ML_CTX_MAX);
                 return 1;
             }
+            const char *ctx_env = getenv("SG_CTX");
+            const long ctx = ctx_env != NULL ? atol(ctx_env) : (long)((need + 511) / 512 * 512);
+            if (ctx < (long)need || ctx > ML_CTX_MAX) {
+                printf("gen: SG_CTX=%ld outside [%llu, %u]\n", ctx, (unsigned long long)need, ML_CTX_MAX);
+                return 1;
+            }
+            g_ctx = (uint32_t)ctx;
+            printf("context: %u positions\n", g_ctx);
             if (oracle_in != NULL) {
                 memcpy(oracle, oracle_in, n_gen * sizeof(uint32_t));
             } else if (!ml_cpu_oracle(m, prompt, n_prompt, n_gen, oracle)) {
@@ -7582,7 +7598,7 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
         // KV/SSM reserve: the harness context keeps its KV in host memory, but
         // every attention layer mirrors K/V (and the indexer pool) in Private
         // VRAM, and the tile path stages one layer's K/V. Size the reserve from
-        // that footprint at ML_CTX positions, plus SSM state; SG_KV_GIB
+        // that footprint at g_ctx positions, plus SSM state; SG_KV_GIB
         // overrides (it can hand the excess to the expert arena).
         const uint32_t kv_dim_b = h->n_head_kv * h->n_embd_head_k;
         uint32_t n_attn_b = 0;
@@ -7594,7 +7610,7 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
             + (uint64_t)2 * kv_dim_b * 4;   // the tile path stages K/V as f32
         const uint64_t KV_BYTES    = getenv("SG_KV_GIB") != NULL
                                          ? (uint64_t)(atof(getenv("SG_KV_GIB")) * (double)(1ull << 30))
-                                         : (uint64_t)ML_CTX * kv_pos + (64ull << 20);
+                                         : (uint64_t)g_ctx * kv_pos + (64ull << 20);
         const uint64_t HOST_BUDGET = (uint64_t)(7.0 * (double)(1ull << 30));
 
         uint64_t total = 0, experts = 0, ple = 0;
@@ -7618,7 +7634,25 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
             printf("dense %.2f GiB does not fit\n", (double)dense_bytes / 1073741824.0);
             return 1;
         }
-        const uint64_t arena_bytes = VRAM_BUDGET - dense_bytes - KV_BYTES - SCRATCH;
+        uint64_t arena_bytes = VRAM_BUDGET - dense_bytes - KV_BYTES - SCRATCH;
+        // Kernels cannot read past 4 GiB of a buffer through its binding, only
+        // through its GPU address. The tile prefill and the one-buffer decode
+        // use addresses; every other path binds the arena, so it stays within
+        // 4 GiB unless the whole run (up to where the indexer starts selecting
+        // keys and decode returns to the host path) avoids them.
+        bool by_address = gen && getenv("SG_ONECB") != NULL && atoi(getenv("SG_ONECB")) != 0 &&
+                          getenv("SG_PREFILL_TILE") != NULL && atoi(getenv("SG_PREFILL_TILE")) != 0;
+        for (uint32_t il = 0; il < h->n_layer && by_address; il++) {
+            if (!h->is_recr[il]) by_address = ml_attn_selects_all(h, il, n_prompt + n_gen);
+        }
+        // 4.5 GiB is the largest single private buffer the 5600M driver allocates
+        const uint64_t arena_max = by_address ? 9ull << 29 : 4ull << 30;
+        if (arena_bytes > arena_max) {
+            printf("arena capped at %.1f GiB (budget %.2f), %s\n", (double)arena_max / 1073741824.0,
+                   (double)arena_bytes / 1073741824.0,
+                   by_address ? "the largest buffer" : "bound by offset in this run");
+            arena_bytes = arena_max;
+        }
 
         printf("device: %s, maxBufferLength %.2f GiB\n", [[dev name] UTF8String],
                (double)dev.maxBufferLength / 1073741824.0);
