@@ -7760,7 +7760,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
     const bool pre_onecb = getenv("SG_PREFILL_ONECB") != NULL && atoi(getenv("SG_PREFILL_ONECB")) != 0 &&
                            getenv("SG_ONECB") != NULL && atoi(getenv("SG_ONECB")) != 0 && n_prompt > 1;
     // SG_PREFILL_ONECB=2: token 0 too (the per-layer state starts zeroed)
-    const uint32_t n_pre = pre_onecb ? (atoi(getenv("SG_PREFILL_ONECB")) >= 2 ? 0 : 1) : n_prompt;
+    uint32_t n_pre = pre_onecb ? (atoi(getenv("SG_PREFILL_ONECB")) >= 2 ? 0 : 1) : n_prompt;
     uint32_t pos = n_pre, mism = 0;
     const uint32_t ub = ub_in ? (ub_in > ML_UB ? ML_UB : ub_in) : ML_UB;
     printf("gen: prompt");
@@ -7997,6 +7997,13 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
         if (bad) return 1;
         memcpy(Z.toks, prompt, (size_t)n_prompt * sizeof(uint32_t));
     }
+    // SG_TAIL=n (default 8, 0: off): that few new tokens run through the decode
+    // path one by one. A tile costs 0.3 s before its first token, most of it
+    // moving experts, a decode step about 0.03 s.
+    const uint32_t tail_max = getenv("SG_TAIL") != NULL ? (uint32_t)atoi(getenv("SG_TAIL")) : 8;
+    const uint32_t tail_n = g_kv_dev && use_tile && !pre_onecb && n_prompt - start <= tail_max &&
+                            (getenv("SG_ONECB_HEAD") == NULL || atoi(getenv("SG_ONECB_HEAD")) != 0) ? n_prompt - start : 0;
+    if (tail_n > 0) pos = n_pre = start;
     const uint32_t n_new = n_pre - start;
     const uint32_t n_tiles = use_tile ? (n_new + tile_cap - 1) / tile_cap : 0;
     const uint32_t tile_len = n_tiles ? (n_new + n_tiles - 1) / n_tiles : 0;
@@ -8023,7 +8030,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
                tn, t0, now_s() - tt, tn / (now_s() - tt), C->prof_tile_ssm, C->prof_tile_attn_t, C->prof_tile_ple_gather,
                C->prof_tile_attn, C->prof_gpu_ffn, C->prof_tile_stage_wait);
     }
-    if (Z.path != NULL && failures == 0 && !ml_sess_ckpt(C, &Z, ST, 2, n_pre, prev_tok)) failures++;
+    if (Z.path != NULL && failures == 0 && tail_n == 0 && !ml_sess_ckpt(C, &Z, ST, 2, n_pre, prev_tok)) failures++;
     if (use_tile) {
         const double wall = now_s() - t_tiles, gpu = C->prof_gpu_mix + C->prof_gpu_ffn - gpu0;
         printf("tile: GPU busy %.3f s of %.3f s wall (%.0f%%): command buffers of the tiled layers\n",
@@ -8245,6 +8252,28 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
         const double tp = now_s() - tp0;
         printf("\nprefill-onecb: %u prompt tokens in %.3f s (%u pairs), %.1f ms/token\n",
                n_prompt - n_pre, tp, n_pairs, n_prompt > n_pre ? tp * 1e3 / (n_prompt - n_pre) : 0.0);
+        C->prof_prefill += tp;
+        t_dec += tp;
+        prev_wall = t_dec;
+    }
+    if (tail_n > 0 && failures == 0) {
+        const double tp0 = now_s();
+        bool ok = C->onecb && head_merge;
+        for (uint32_t p = start; p < n_prompt && ok; p++) {
+            const bool last = p + 1 == n_prompt;
+            C->pre_next = !last || n_gen > 1;
+            C->free_run = last && getenv("SG_FREE_RUN") != NULL;
+            ok = sg_dequant_row(te->type, emb_tab + (size_t)prompt[p] * row_bytes, embd, n);
+            for (uint32_t s = 0; s < h->n_hc; s++) memcpy((float *)[A.res contents] + (size_t)s * n, embd, n * sizeof(float));
+            ok = ok && ml_token_onecb(C, S, LS, ST, &A, prompt[p], p, prev_tok, idx_last, &H, NULL);
+            onecb_tokens++;
+        }
+        pos = n_prompt;
+        head_ready = ok;
+        if (ok && Z.path != NULL) ok = ml_sess_ckpt(C, &Z, ST, 2, pos, prev_tok);
+        if (!ok) { printf("\ngen: the short prompt's decode steps failed\n"); failures++; }
+        const double tp = now_s() - tp0;
+        printf("\ntail: %u prompt tokens through decode in %.3f s\n", tail_n, tp);
         C->prof_prefill += tp;
         t_dec += tp;
         prev_wall = t_dec;
@@ -8517,7 +8546,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
     }
     printf("\n");
     if (Z.path != NULL && failures == 0) {
-        if (pos > n_pre && !ml_sess_ckpt(C, &Z, ST, 3, pos, prev_tok)) failures++;
+        if (pos > n_prompt && !ml_sess_ckpt(C, &Z, ST, 3, pos, prev_tok)) failures++;
         else if (!ml_sess_save(C, &Z, ST, pos)) failures++;
     }
     ml_io_flush(C);   // a deferred I/O-queue buffer of the last position
