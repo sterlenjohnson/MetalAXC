@@ -756,6 +756,7 @@ static void ref_router(const float *logits, uint32_t ne, uint32_t k, uint32_t *i
 // Positions the KV, indexer and selection buffers hold. A generation run sizes
 // it to its own prompt + output (SG_CTX overrides), because every reserved
 // position takes VRAM from the expert arena; other harnesses use the maximum.
+#define ML_TILE_MAX 2048    // prompt tokens per tile (SG_TILE)
 #define ML_CTX_MAX 262144   // a bound for arrays; VRAM decides (the budget in sg_metal_slabs)
 static uint32_t g_ctx = 32768;
 // Row formats of the decode KV (kv_elem in sengine.metal).
@@ -4463,48 +4464,72 @@ typedef struct {
 
 typedef struct { uint64_t addr; uint32_t t0, cnt; } ml_mm_group;   // mm_group in sengine.metal
 
+// The stages of a layer run one after another and none reads another's
+// buffers, so they share them: per stage the largest goes into the first
+// slot, the next into the second, ... Whole buffer objects are shared, which
+// keeps Metal's hazard tracking between stages and command buffers.
+#define ML_STAGES 5
+typedef struct { __strong id<MTLBuffer> *dst; size_t n; } ml_want;
+typedef struct { ml_want w[ML_STAGES][8]; uint32_t n[ML_STAGES]; } ml_shares;
+static void ml_share(ml_shares *Q, int stage, __strong id<MTLBuffer> *dst, size_t n_floats) {
+    uint32_t k = Q->n[stage]++;
+    for (; k > 0 && Q->w[stage][k - 1].n < n_floats; k--) Q->w[stage][k] = Q->w[stage][k - 1];
+    Q->w[stage][k] = (ml_want){ dst, n_floats };
+}
+static bool ml_shares_alloc(ml_ctx *C, ml_shares *Q) {
+    for (uint32_t k = 0; k < 8; k++) {
+        size_t n = 0;
+        for (int s = 0; s < ML_STAGES; s++) if (k < Q->n[s] && Q->w[s][k].n > n) n = Q->w[s][k].n;
+        if (n == 0) continue;
+        id<MTLBuffer> b = ml_alloc_act(C, n);
+        if (b == nil) return false;
+        for (int s = 0; s < ML_STAGES; s++) if (k < Q->n[s]) *Q->w[s][k].dst = b;
+    }
+    return true;
+}
+
 static bool ml_tile_init(ml_ctx *C, ml_tile *B, uint32_t cap) {
     const sg_hparams *h = C->h;
     const size_t T = cap, n = h->n_embd, hcd = h->n_embd_out, lrh = h->n_hc_lr + h->n_hc;
     const size_t nv = h->ssm_dt_rank, vd = h->ssm_d_value, cd = h->ssm_conv_dim, k = h->n_expert_used;
     memset(B, 0, sizeof(*B));
+    ml_shares Q; memset(&Q, 0, sizeof(Q));   // stages: recurrent, attention, FFN, PLE, HC mix
     B->cap = cap;
-    B->res = ml_alloc_act(C, T * hcd);   B->xn = ml_alloc_act(C, T * hcd);   B->gate = ml_alloc_act(C, T * hcd);
+    B->res = ml_alloc_act(C, T * hcd);   ml_share(&Q, 4, &B->xn, T * hcd);   ml_share(&Q, 4, &B->gate, T * hcd);
     B->di_a = ml_alloc_act(C, T * lrh);  B->di_f = ml_alloc_act(C, T * lrh); B->mixed = ml_alloc_act(C, T * n);
-    B->qkvz = ml_alloc_act(C, T * (cd + vd)); B->ba = ml_alloc_act(C, T * 2 * nv);
-    B->decay = ml_alloc_act(C, T * nv);  B->beta = ml_alloc_act(C, T * nv);  B->conv = ml_alloc_act(C, T * cd);
-    B->attn = ml_alloc_act(C, T * vd);   B->tmp = ml_alloc_act(C, T * vd);   B->normed = ml_alloc_act(C, T * vd);
+    ml_share(&Q, 0, &B->qkvz, T * (cd + vd)); ml_share(&Q, 0, &B->ba, T * 2 * nv);
+    ml_share(&Q, 0, &B->decay, T * nv);  ml_share(&Q, 0, &B->beta, T * nv);  ml_share(&Q, 0, &B->conv, T * cd);
+    ml_share(&Q, 0, &B->attn, T * vd);   ml_share(&Q, 0, &B->tmp, T * vd);   ml_share(&Q, 0, &B->normed, T * vd);
     B->out = ml_alloc_act(C, T * n);     B->logits = ml_alloc_act(C, T * h->n_expert);
-    B->h1 = ml_alloc_act(C, T * k * h->n_ff_exp); B->h2 = ml_alloc_act(C, T * k * h->n_ff_exp);
-    B->eout = ml_alloc_act(C, T * k * n);
-    B->so = ml_alloc_act(C, T * h->n_ff_shexp); B->su = ml_alloc_act(C, T * h->n_ff_shexp);
-    B->sd = ml_alloc_act(C, T * n);      B->preg = ml_alloc_act(C, T);
+    ml_share(&Q, 2, &B->h1, T * k * h->n_ff_exp); ml_share(&Q, 2, &B->h2, T * k * h->n_ff_exp);
+    ml_share(&Q, 2, &B->eout, T * k * n);
+    ml_share(&Q, 2, &B->so, T * h->n_ff_shexp); ml_share(&Q, 2, &B->su, T * h->n_ff_shexp);
+    ml_share(&Q, 2, &B->sd, T * n);      B->preg = ml_alloc_act(C, T);
     B->st_res = ml_alloc(C->dev, T * hcd); B->st_mixed = ml_alloc(C->dev, T * n); B->st_dif = ml_alloc(C->dev, T * lrh);
     B->topk_i = ml_alloc_bytes(C->dev, T * k * 4); B->topk_p = ml_alloc(C->dev, T * k);
     B->tok_idx = ml_alloc_bytes(C->dev, T * k * 4); B->inv = ml_alloc_bytes(C->dev, T * k * 4);
     B->grp = ml_alloc_bytes(C->dev, 3 * 256 * sizeof(ml_mm_group));
     {
         const size_t hd = h->n_embd_head_k, nq = (size_t)h->n_head * hd, kvd = (size_t)h->n_head_kv * hd;
-        B->qfull = ml_alloc_act(C, T * 2 * nq); B->qn = ml_alloc_act(C, T * nq); B->gatev = ml_alloc_act(C, T * nq);
-        B->kn = ml_alloc_act(C, T * kvd); B->vnew = ml_alloc_act(C, T * kvd); B->aout = ml_alloc_act(C, T * nq);
+        ml_share(&Q, 1, &B->qfull, T * 2 * nq); ml_share(&Q, 1, &B->qn, T * nq); ml_share(&Q, 1, &B->gatev, T * nq);
+        ml_share(&Q, 1, &B->kn, T * kvd); ml_share(&Q, 1, &B->vnew, T * kvd); ml_share(&Q, 1, &B->aout, T * nq);
         // the host-KV mode stages a layer's rows here
         B->kbuf = ml_alloc_act(C, (size_t)(g_kv_dev ? 1 : g_ctx) * kvd); B->vbuf = ml_alloc_act(C, (size_t)(g_kv_dev ? 1 : g_ctx) * kvd);
         B->idxraw = ml_alloc(C->dev, T * (h->indexer_head_size ? h->indexer_head_size : 1));
         if (h->has_ple) {
             const size_t pe = (size_t)h->ple_n_heads * h->ple_head_dim;
-            B->ple_sh = ml_alloc(C->dev, T * pe); B->ple_emb = ml_alloc_act(C, T * pe);
-            B->pkey = ml_alloc_act(C, T * hcd); B->pq = ml_alloc_act(C, T * hcd); B->pval = ml_alloc_act(C, T * n);
-            B->pgated = ml_alloc_act(C, T * hcd); B->pconv = ml_alloc_act(C, T * hcd);
-            if (B->ple_sh == nil || B->ple_emb == nil || B->pkey == nil || B->pq == nil || B->pval == nil ||
-                B->pgated == nil || B->pconv == nil) return false;
+            B->ple_sh = ml_alloc(C->dev, T * pe); ml_share(&Q, 3, &B->ple_emb, T * pe);
+            ml_share(&Q, 3, &B->pkey, T * hcd); ml_share(&Q, 3, &B->pq, T * hcd); ml_share(&Q, 3, &B->pval, T * n);
+            ml_share(&Q, 3, &B->pgated, T * hcd); ml_share(&Q, 3, &B->pconv, T * hcd);
+            if (B->ple_sh == nil) return false;
         }
         B->stg_layer[0] = B->stg_layer[1] = -1;
         if (getenv("SG_TILE_STAGE") == NULL || atoi(getenv("SG_TILE_STAGE")) != 0) {
             B->stq = C->q_io != nil ? C->q_io : [C->dev newCommandQueue];
             ml_hold(B->stq);
         }
-        if (B->qfull == nil || B->qn == nil || B->gatev == nil || B->kn == nil || B->vnew == nil ||
-            B->aout == nil || B->kbuf == nil || B->vbuf == nil || B->idxraw == nil) return false;
+        if (!ml_shares_alloc(C, &Q)) return false;
+        if (B->kbuf == nil || B->vbuf == nil || B->idxraw == nil) return false;
         if (ml_gpu_sel(h) && g_ctx > h->indexer_top_k) {
             const size_t mp = ml_max_pools(h);
             const bool vf = getenv("SG_SEL_VERIFY") != NULL;   // the host reads these two back
@@ -7056,7 +7081,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
     if (getenv("SG_PREFILL_TILE") != NULL && atoi(getenv("SG_PREFILL_TILE")) != 0 &&
         (getenv("SG_TILE_WARM") == NULL || atoi(getenv("SG_TILE_WARM")) != 0)) {
         const uint32_t cap = getenv("SG_TILE") ? (uint32_t)atoi(getenv("SG_TILE")) : 512;
-        if (cap >= 1 && cap <= 512 && (TB.cap == cap || ml_tile_init(C, &TB, cap))) {
+        if (cap >= 1 && cap <= ML_TILE_MAX && (TB.cap == cap || ml_tile_init(C, &TB, cap))) {
             const double tw = now_s();
             const bool wok = ml_tile_warm(C, S, LS, ST, &A, &TB);
             printf("tile: warm-up %.2f s%s\n", now_s() - tw, wok ? "" : " (failed)");
@@ -7384,7 +7409,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
     const double t_pre = now_s();
     const uint32_t tile_cap = getenv("SG_TILE") ? (uint32_t)atoi(getenv("SG_TILE")) : 512;
     const bool use_tile = getenv("SG_PREFILL_TILE") != NULL && atoi(getenv("SG_PREFILL_TILE")) != 0 &&
-                          tile_cap >= 1 && tile_cap <= 512 && (TB.cap == tile_cap || ml_tile_init(C, &TB, tile_cap));
+                          tile_cap >= 1 && tile_cap <= ML_TILE_MAX && (TB.cap == tile_cap || ml_tile_init(C, &TB, tile_cap));
     if (getenv("SG_PREFILL_TILE") != NULL && !use_tile) printf("tile: init failed, using the grouped path\n");
     if (g_kv_dev && !use_tile) { printf("gen: KV is only in VRAM, the grouped path needs SG_KV_HOST=1\n"); return 1; }
     // equal tiles: every tile reads (nearly) all of a layer's experts once, so
@@ -7406,6 +7431,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
     const uint32_t n_tiles = use_tile ? (n_new + tile_cap - 1) / tile_cap : 0;
     const uint32_t tile_len = n_tiles ? (n_new + n_tiles - 1) / n_tiles : 0;
     if (use_tile) ml_tp_init(C);
+    if (use_tile) printf("tile: up to %u tokens, %.2f GiB allocated on the GPU device\n", tile_cap, (double)C->dev.currentAllocatedSize / 1073741824.0);
     const double t_tiles = now_s();
     const double gpu0 = C->prof_gpu_mix + C->prof_gpu_ffn;
     for (uint32_t t0 = start; use_tile && t0 < n_pre && failures == 0; t0 += tile_len) {
