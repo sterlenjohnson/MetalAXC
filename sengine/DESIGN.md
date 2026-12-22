@@ -377,8 +377,9 @@ gemma4 (dense), olmoe, lfm2/lfm2moe, nemotron_h_moe.
   The older 64-row tile has too few threads to fill the GPU at these sizes.
   Loops over register arrays there must be fully unrolled: an array indexed at
   run time made the 4-token kernel several times slower.
-- Two tokens in one step cost 1.7x one token (Ornith 9B), so drafting with an
-  MTP head would about break even. Draft blocks (`nextn_predict_layers`) are
+- Two tokens in one step cost 1.46x one token (Ornith 9B, 34.7 against 23.8 ms;
+  1.74x in a hotter run). At 80 % accepted drafts an MTP head could save
+  10-15 % at best; not built. Draft blocks (`nextn_predict_layers`) are
   skipped at load.
 - Storing same-input matrices back to back and running them as one product
   gained nothing (Qwen3-4B, Ornith; identical output), so it is not done.
