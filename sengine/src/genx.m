@@ -1005,6 +1005,17 @@ static void gx_run(uint32_t np, uint32_t ng, FILE *dump, double *tp, double *tg)
     *tg = now_s() - t0;
 }
 
+// recurrent state and usage counts back to zero; KV rows are overwritten in place
+static void reset_state(void) {
+    id<MTLCommandBuffer> cb = [G_q commandBuffer];
+    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+    for (uint32_t il = 0; il < M.n_layer; il++) {
+        const gx_ref r[2] = { M.L[il].conv_state, M.L[il].ssm_state };
+        for (int i = 0; i < 2; i++) if (r[i].buf != nil) [bl fillBuffer:r[i].buf range:NSMakeRange(0, r[i].buf.length) value:0];
+    }
+    if (S.use != nil) [bl fillBuffer:S.use range:NSMakeRange(0, S.use.length) value:0];
+    [bl endEncoding]; [cb commit]; [cb waitUntilCompleted];
+}
 // add this run's expert uses to the file; bench runs (synthetic ids) do not
 static void save_use(const char *path) {
     const uint32_t N = M.n_layer * M.n_exp;
@@ -1022,18 +1033,20 @@ static void save_use(const char *path) {
 }
 int gx_main(int argc, char **argv) { @autoreleasepool {
     if (argc < 1) {
-        fprintf(stderr, "usage: sengine run MODEL (--prompt-ids \"...\" | --ids-file F) [--gen N] [--dump F] [--tile N] [--hot F]\n"
+        fprintf(stderr, "usage: sengine run MODEL (--prompt-ids \"...\" | --ids-file F) [--gen N] [--dump F] [--tile N] [--hot F] [--warm]\n"
                         "       sengine run MODEL --bench PP TG [REPS]\n");
         return 2;
     }
     const char *path = argv[0], *ids = NULL, *dumpf = NULL, *idf = NULL, *hot = NULL;
     uint32_t gen = 0, tile = 512, pp = 0, tg = 0, reps = 2;
+    bool warm = false;
     for (int i = 1; i < argc; i++) {
         const bool more = i + 1 < argc;
         if (!strcmp(argv[i], "--prompt-ids") && more) ids = argv[++i];
         else if (!strcmp(argv[i], "--ids-file") && more) idf = argv[++i];
         else if (!strcmp(argv[i], "--gen") && more) gen = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--dump") && more) dumpf = argv[++i];
+        else if (!strcmp(argv[i], "--warm")) warm = true;
         else if (!strcmp(argv[i], "--hot") && more) hot = argv[++i];
         else if (!strcmp(argv[i], "--tile") && more) tile = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--bench") && i + 2 < argc) {
@@ -1087,6 +1100,7 @@ int gx_main(int argc, char **argv) { @autoreleasepool {
     for (uint32_t i = 0; i < n; i++) { if (tok[i] >= M.n_vocab) die("run", "token id out of range"); sid[i] = tok[i]; }
     FILE *df = dumpf ? fopen(dumpf, "wb") : NULL;
     if (dumpf && df == NULL) die(dumpf, "cannot write");
+    if (warm) { gx_run(n < 32 ? n : 32, 3, NULL, &a, &b); reset_state(); }   // pipelines and first touch, outside the timing
     gx_run(n, gen, df, &a, &b);
     if (df) fclose(df);
     if (hot && M.n_exp) save_use(hot);
