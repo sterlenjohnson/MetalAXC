@@ -332,6 +332,14 @@ sequential. The record's MoE cache review is the prior art.
   q4 past 64k positions (0.9967). `SG_KV_HOST=1` keeps the older f32 copy in
   host memory, which the grouped path needs. `SG_KV_GIB` overrides the
   computed KV/SSM VRAM reserve.
+- Decode does not need the prompt tile's buffers (0.73 GiB at 2048 tokens, plus
+  0.35 GiB of expert staging). When the prompt is done `ml_tile_lend` gives that
+  VRAM to the most used 256 MiB host chunks and frees their RAM. The records keep
+  their offsets, only the buffer behind the chunk changes. This matters past
+  ~5.8 GiB of host memory mapped by a token: the driver then remaps it on every
+  token (100 tokens: 3.1 s at 5.76 GiB, 6.1 at 5.94, 8.7 at 6.05). 120 tokens
+  after 129k: 23.8 -> 5.7 s. `SG_LEND=0` turns it off; drafts, MTP and the
+  self-test do not use it.
 - `SG_CTX` sets the context (default: prompt + output rounded up to 512, at
   most 262144). Every reserved position takes VRAM from the expert arena.
 - `SG_SESSION=file` saves the conversation state and resumes from the longest

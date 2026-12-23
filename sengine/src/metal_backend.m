@@ -3430,6 +3430,10 @@ static uint8_t *ml_host_ptr(ml_store *S, uint64_t off) {
                 S->n_host_chunks);
         abort();
     }
+    if (S->host_wired[off / ML_HOST_CHUNK] == NULL) {
+        fprintf(stderr, "host record %llu is in a chunk moved to VRAM\n", (unsigned long long)off);
+        abort();
+    }
     return (uint8_t *)S->host_wired[off / ML_HOST_CHUNK] + (off % ML_HOST_CHUNK);
 }
 
@@ -4849,6 +4853,7 @@ static bool ml_tile_warming;   // setup warm-up pass: no routing statistics
 // are read in place from their host records, once per tile.
 typedef struct {
     uint32_t cap;
+    uint64_t act_bytes;            // VRAM of the buffers below
     id<MTLBuffer> res, xn, gate, di_a, di_f, mixed, qkvz, ba, decay, beta, conv, attn, tmp, normed, out, logits;
     id<MTLBuffer> h1, h2, eout, so, su, sd, preg;
     id<MTLBuffer> st_res, st_mixed, st_dif;          // Shared staging for per-token layers
@@ -4918,6 +4923,7 @@ static bool ml_tile_init(ml_ctx *C, ml_tile *B, uint32_t cap) {
     const size_t T = cap, n = h->n_embd, hcd = h->n_embd_out, lrh = h->n_hc_lr + h->n_hc;
     const size_t nv = h->ssm_dt_rank, vd = h->ssm_d_value, cd = h->ssm_conv_dim, k = h->n_expert_used;
     memset(B, 0, sizeof(*B));
+    const uint64_t act0 = g_act_bytes;
     ml_shares Q; memset(&Q, 0, sizeof(Q));   // stages: recurrent, attention, FFN, PLE, HC mix
     B->cap = cap;
     B->res = ml_alloc_act(C, T * hcd);   ml_share(&Q, 4, &B->xn, T * (hcd + ML_XN_PAD_MAX));   ml_share(&Q, 4, &B->gate, T * hcd);
@@ -4970,6 +4976,7 @@ static bool ml_tile_init(ml_ctx *C, ml_tile *B, uint32_t cap) {
                             B->su, B->sd, B->preg, B->st_res, B->st_mixed, B->st_dif, B->topk_i, B->topk_p,
                             B->tok_idx, B->inv, B->grp };
     for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) if (all[i] == nil) return false;
+    B->act_bytes = g_act_bytes - act0;
     return h->ssm_d_state % 4 == 0 && h->ssm_d_state % 32 == 0 && h->ssm_d_state <= 256 &&
            h->n_expert <= 256 && h->n_expert_used <= 8 && (h->n_hc_lr + h->n_hc) % 4 == 0 &&
            h->n_embd % 32 == 0 && h->n_ff_exp % 32 == 0;
@@ -8110,6 +8117,60 @@ static bool ml_kv_unmirror(ml_ctx *C, ml_layer_state *ST, uint32_t pos) {
     return true;
 }
 
+// Decode after a tiled prompt needs none of the tile's buffers. Their VRAM takes
+// whole host chunks, the most used ones first: a chunk is the same records at
+// the same offsets behind another buffer, so nothing else changes. The driver
+// remaps host memory on every token once a token's buffers map more than
+// ~5.8 GiB of it (100 tokens: 3.1 s at 5.76 GiB, 6.1 s at 5.94), and the RAM
+// goes back to the system. SG_LEND=0: off.
+static bool ml_tile_lend(ml_ctx *C, ml_store *S, ml_tile *B) {
+    const double t0 = now_s();
+    id<MTLBuffer> done[] = { B->res, B->xn, B->gate, B->di_a, B->di_f, B->mixed, B->qkvz, B->ba, B->decay, B->beta,
+                             B->conv, B->attn, B->tmp, B->normed, B->out, B->logits, B->h1, B->h2, B->eout, B->so,
+                             B->su, B->sd, B->preg, B->st_res, B->st_mixed, B->st_dif, B->topk_i, B->topk_p,
+                             B->tok_idx, B->inv, B->grp, B->qfull, B->qn, B->gatev, B->kn, B->vnew, B->aout, B->kbuf,
+                             B->vbuf, B->idxq, B->ipool, B->iscore, B->iblk, B->idxraw, B->ple_sh, B->ple_emb, B->pkey,
+                             B->pq, B->pval, B->pgated, B->pconv, B->stg[0], B->stg[1] };
+    const uint64_t room = B->act_bytes + B->stg[0].length + B->stg[1].length;
+    if (room < ML_HOST_CHUNK) return true;
+    for (int b = 0; b < 2; b++) for (uint32_t i = 0; i < B->stg_ncb[b]; i++) [B->stg_cb[b][i] waitUntilCompleted];
+    for (size_t i = 0; i < sizeof(done) / sizeof(done[0]); i++) [done[i] setPurgeableState:MTLPurgeableStateEmpty];
+    B->cap = 0;   // unusable from here on
+    double use[ML_MAX_CHUNKS] = { 0 };
+    for (uint32_t i = 0; i < S->n_load * C->h->n_expert; i++)
+        if (S->loc[i].tier == 0) use[S->loc[i].host_off / ML_HOST_CHUNK] += S->pfreq[i] + 1e-6;
+    uint32_t n = 0;
+    uint64_t moved = 0;
+    for (;;) {
+        int32_t c = -1;
+        for (uint32_t i = 0; i < S->n_host_chunks; i++)
+            if (S->host_wired[i] != NULL && moved + S->host_chunks[i].length <= room && (c < 0 || use[i] > use[c])) c = (int32_t)i;
+        if (c < 0) break;
+        const NSUInteger len = S->host_chunks[c].length;
+        id<MTLBuffer> v = [C->dev newBufferWithLength:len options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
+        if (v == nil) break;
+        id<MTLCommandBuffer> cb = [C->queue commandBuffer];
+        id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+        [be copyFromBuffer:S->host_chunks[c] sourceOffset:0 toBuffer:v destinationOffset:0 size:len];
+        [be endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status == MTLCommandBufferStatusError) { printf("decode: moving a host chunk to VRAM failed\n"); return false; }
+        ml_hold(v);
+        S->host_chunks[c] = v;
+        munlock(S->host_wired[c], len);
+        free(S->host_wired[c]);
+        S->host_wired[c] = NULL;
+        moved += len;
+        n++;
+    }
+    uint64_t left = 0;
+    for (uint32_t i = 0; i < S->n_host_chunks; i++) if (S->host_wired[i] != NULL) left += S->host_chunks[i].length;
+    printf("decode: %u host chunks (%.2f GiB) moved into the prompt's VRAM in %.2f s, %.2f GiB of experts left in RAM\n",
+           n, (double)moved / 1073741824.0, now_s() - t0, (double)left / 1073741824.0);
+    return true;
+}
+
 // ---- sessions (SG_SESSION=file) --------------------------------------------
 // The sequence state after a run, so that a prompt which continues the same
 // text only processes its new tokens. K/V rows and pooled indexer keys are
@@ -8807,6 +8868,11 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
     // it does not apply fall back to the per-layer path below.
     id<MTLBuffer> idx_last = nil;
     C->onecb = getenv("SG_ONECB") != NULL && atoi(getenv("SG_ONECB")) != 0;
+    // not with drafts (they run tiles), nor where the host reads records itself
+    if (C->onecb && g_kv_dev && use_tile && failures == 0 && n_gen > 1 && g_df == NULL && !pre_onecb && ml_decode_gpu_sel(h) &&
+        (getenv("SG_LEND") == NULL || atoi(getenv("SG_LEND")) != 0) &&
+        (getenv("SG_PROMO_ASYNC") == NULL || atoi(getenv("SG_PROMO_ASYNC")) != 0) &&
+        (getenv("SG_SELFTEST") == NULL || atoi(getenv("SG_SELFTEST")) == 0) && !ml_tile_lend(C, S, &TB)) failures++;
     if (C->onecb) {
         idx_last = ml_alloc(C->dev, (size_t)h->n_layer * h->indexer_head_size);
         const bool promote = getenv("SG_ONECB_PROMOTE") == NULL || atoi(getenv("SG_ONECB_PROMOTE")) != 0;
