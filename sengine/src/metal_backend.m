@@ -9121,16 +9121,11 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
         memset(TP.t, 0, sizeof(TP.t)); memset(TP.f, 0, sizeof(TP.f));
         // SG_DFLASH_AHEAD=0: nothing is encoded before its input is known (nor while profiling: samples go in encoding order)
         const bool ahead = !TP.on && (getenv("SG_DFLASH_AHEAD") == NULL || atoi(getenv("SG_DFLASH_AHEAD")) != 0);
-        // What a step takes in ms: a plain token, and checks of 2, 3 and 4 rows.
-        // The drafter's probabilities hold true (of the drafts it gave 0.6, 0.6
-        // are right), so they say what each choice is expected to yield; tokens
-        // are worth what they take plain. SG_DFLASH_P=x goes by the threshold instead.
-        float cost[ML_FEW + 1] = { 0, 30.0f, 51.0f, 62.0f, 80.0f };
-        if (getenv("SG_DFLASH_COST") != NULL) sscanf(getenv("SG_DFLASH_COST"), "%f,%f,%f,%f", cost + 1, cost + 2, cost + 3, cost + 4);
-        const bool by_cost = getenv("SG_DFLASH_P") == NULL;
-        // A draft costs 6 ms. After one or two that were not worth a check the next
-        // still gains that much, after more it does not: from the third on, 1, 2, 4 ..
-        // SG_DFLASH_REST plain tokens run without one.
+        // SG_DFLASH_PLAIN=1: with no draft worth its row a step is a plain token from
+        // position 1024 on, and anywhere at the third such step in a row; from then on
+        // 1, 2, 4 .. SG_DFLASH_REST plain tokens also go without a draft (6-10 ms).
+        // Off: it gains on some prompts and loses on others.
+        const bool to_plain = getenv("SG_DFLASH_PLAIN") != NULL && atoi(getenv("SG_DFLASH_PLAIN")) != 0;
         const uint32_t rest = getenv("SG_DFLASH_REST") != NULL ? (uint32_t)atoi(getenv("SG_DFLASH_REST")) : 8;
         uint32_t skip = 0, idle = 0, n_plain = 0, n_draft = 0;   // plain tokens still to run without a draft
         bool few = false;                              // the last step was a check
@@ -9152,8 +9147,9 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
             const uint64_t exp0 = FW.n_exp, cold0 = FW.n_cold;   // the plan counts, so these are the step before's
             float pr[8] = { 0 }, pc = 1.0f;
             id<MTLCommandBuffer> draft = nil;
-            const bool one = by_cost && ml_onecb_ok(C, LS, pos);
-            if (one && skip > 0) {
+            const bool one = to_plain && ml_onecb_ok(C, LS, pos);
+            const bool resting = one && skip > 0;
+            if (resting) {
                 skip--;
                 if (inj > 0 && most > 1) [ml_df_encode(C, NULL, inj, pos - inj) commit];
             } else if (most > 1) {
@@ -9173,7 +9169,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
             }
             ml_few_cbs K[ML_FEW + 1];
             memset((void *)K, 0, sizeof(K));
-            for (uint32_t T = 1; T <= most && ok && (draft != nil || !one); T++) {
+            for (uint32_t T = 1; T <= most && ok && !resting; T++) {
                 K[T].T = T; K[T].pos0 = pos;
                 if (ahead) ok = ml_few_encode(C, S, LS, ST, &A, &TB, &FW, &K[T], ML_FEW_AHEAD, &H, false);
             }
@@ -9187,18 +9183,12 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
             if (!ok) break;
             // a draft is checked while the chance that it and all before it hold is worth its row
             uint32_t T = 1;
-            if (!by_cost) while (T < most && (pc *= pr[T - 1]) >= p_min) T++;
-            else {
-                float gain = 0, top = one ? 0 : -1e30f;   // over a plain token
-                for (uint32_t i = 2; draft != nil && i <= most; i++) {
-                    gain += (pc *= pr[i - 2]) * cost[1];
-                    if (gain - (cost[i] - cost[1]) > top) { top = gain - (cost[i] - cost[1]); T = i; }
-                }
-            }
+            while (T < most && (pc *= pr[T - 1]) >= p_min) T++;
             rows += T - 1;
             t_draft += now_s() - a0;
-            if (one && T == 1) {
-                if (draft != nil && ++idle >= 3) {
+            idle = T > 1 ? 0 : idle + (draft != nil);
+            if (T == 1 && (resting || (one && (pos >= 1024 || idle >= 3)))) {
+                if (draft != nil && idle >= 3) {
                     skip = idle < 8 ? 1u << (idle - 3) : 32;
                     if (skip > rest) skip = rest;
                 }
@@ -9251,7 +9241,6 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
             tok[0] = y;
             steps++;
             few = true;
-            idle = 0;
         }
         if (ok && few) {   // the last step's states, for the session file
             ml_few_keep(C, LS, ST, &A, &TB, &FW, last, inj, pos - inj, prev_tok);
