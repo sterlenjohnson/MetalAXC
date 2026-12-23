@@ -674,9 +674,11 @@ positions: 1076 same top tokens, KL 0.0081 (before: 1077, 0.0080).
   (64 tokens or more) the prompt's most used experts are swapped into VRAM.
   Hit rate over the next 64 tokens 87-90 -> 96-97%. `SG_USAGE=file` picks the
   residents at load from earlier runs and updates the file afterwards.
-- **Kernels.** Q8_0 matrices and the Q6_K head are repacked at load
-  (`SG_REPACK=0`: off). Q5_K has a four-row kernel on its own layout; the
-  repacked form made the prompt kernels slower. Also a parallel-rank top-k, q and
+- **Kernels.** Q8_0, Q5_K and Q6_K matrices are repacked at load
+  (`SG_REPACK=0`: off, `SG_REPACK_ALL=0`: Q8_0 and the head only). Q5_K and Q6_K
+  rows keep the parts of each 256 weights together: with whole-row arrays a
+  prompt tile touched more cache lines than the L0 holds and read 10% slower.
+  Also a parallel-rank top-k, q and
   k normalized in one dispatch, a float4 GDN step and F32 rows padded off the
   8 KB stride (`SG_SMALL_FAST=0`: off).
 - **Expert prompt kernels compiled per type** (`SG_MM_SPEC=0`: off): the
