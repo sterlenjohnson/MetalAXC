@@ -8947,7 +8947,8 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
         bool ok = C->onecb && head_merge;
         for (uint32_t p = start; p < n_prompt && ok; p++) {
             const bool last = p + 1 == n_prompt;
-            C->pre_next = !last || n_gen > 1;
+            // nothing prebuilt in front of a DFlash step: it would drop the buffers, and the slot fills in them
+            C->pre_next = !last || (n_gen > 1 && !(g_df != NULL && getenv("SG_DFLASH_SPEC") != NULL));
             C->free_run = last && getenv("SG_FREE_RUN") != NULL;
             ok = sg_dequant_row(te->type, emb_tab + (size_t)prompt[p] * row_bytes, embd, n);
             for (uint32_t s = 0; s < h->n_hc; s++) memcpy((float *)[A.res contents] + (size_t)s * n, embd, n * sizeof(float));
