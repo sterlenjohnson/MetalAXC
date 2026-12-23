@@ -9014,6 +9014,19 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
         const bool trace = getenv("SG_DFLASH_TRACE") != NULL, gaps = getenv("SG_DFLASH_GAP") != NULL;
         // SG_DFLASH_AHEAD=0: nothing is encoded before its input is known
         const bool ahead = getenv("SG_DFLASH_AHEAD") == NULL || atoi(getenv("SG_DFLASH_AHEAD")) != 0;
+        // What a step takes in ms: a plain token, and checks of 2, 3 and 4 rows.
+        // The drafter's probabilities hold true (of the drafts it gave 0.6, 0.6
+        // are right), so they say what each choice is expected to yield; tokens
+        // are worth what they take plain. SG_DFLASH_P=x goes by the threshold instead.
+        float cost[ML_FEW + 1] = { 0, 30.0f, 51.0f, 62.0f, 80.0f };
+        if (getenv("SG_DFLASH_COST") != NULL) sscanf(getenv("SG_DFLASH_COST"), "%f,%f,%f,%f", cost + 1, cost + 2, cost + 3, cost + 4);
+        const bool by_cost = getenv("SG_DFLASH_P") == NULL;
+        // A draft costs 6 ms. After one or two that were not worth a check the next
+        // still gains that much, after more it does not: from the third on, 1, 2, 4 ..
+        // SG_DFLASH_REST plain tokens run without one.
+        const uint32_t rest = getenv("SG_DFLASH_REST") != NULL ? (uint32_t)atoi(getenv("SG_DFLASH_REST")) : 8;
+        uint32_t skip = 0, idle = 0, n_plain = 0, n_draft = 0;   // plain tokens still to run without a draft
+        bool few = false;                              // the last step was a check
         uint32_t rows = 0;
         double t_draft = 0, t_gpu = 0, t_pick = 0;
         bool ok = true;
@@ -9032,14 +9045,19 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
             const uint64_t exp0 = FW.n_exp, cold0 = FW.n_cold;   // the plan counts, so these are the step before's
             float pr[8] = { 0 }, pc = 1.0f;
             id<MTLCommandBuffer> draft = nil;
-            if (most > 1) {
+            const bool one = by_cost && ml_onecb_ok(C, LS, pos);
+            if (one && skip > 0) {
+                skip--;
+                if (inj > 0 && most > 1) [ml_df_encode(C, NULL, inj, pos - inj) commit];
+            } else if (most > 1) {
+                n_draft++;
                 ok = ml_df_embed(C, tok[0]);
                 if (dcb[inj] != nil) { draft = dcb[inj]; df_set(g_df, dmk[inj]); }
                 else draft = ml_df_encode(C, &H, inj, pos - inj);
                 [draft commit];
             }
             for (uint32_t r = 0; r <= ML_FEW; r++) dcb[r] = nil;
-            if (steps > 0) {   // the rest of the last step, beside the draft
+            if (few) {   // the rest of the last step, beside the draft
                 ml_few_keep(C, LS, ST, &A, &TB, &FW, last, inj, pos - inj, prev_tok);
                 // every token's experts count, a rejected draft's too: counting only the kept
                 // ones raised cold reads from 144 to 182 a step
@@ -9047,7 +9065,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
             }
             ml_few_cbs K[ML_FEW + 1];
             memset((void *)K, 0, sizeof(K));
-            for (uint32_t T = 1; T <= most && ok; T++) {
+            for (uint32_t T = 1; T <= most && ok && (draft != nil || !one); T++) {
                 K[T].T = T; K[T].pos0 = pos;
                 if (ahead) ok = ml_few_encode(C, S, LS, ST, &A, &TB, &FW, &K[T], ML_FEW_AHEAD, &H, false);
             }
@@ -9061,9 +9079,43 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
             if (!ok) break;
             // a draft is checked while the chance that it and all before it hold is worth its row
             uint32_t T = 1;
-            while (T < most && (pc *= pr[T - 1]) >= p_min) T++;
+            if (!by_cost) while (T < most && (pc *= pr[T - 1]) >= p_min) T++;
+            else {
+                float gain = 0, top = one ? 0 : -1e30f;   // over a plain token
+                for (uint32_t i = 2; draft != nil && i <= most; i++) {
+                    gain += (pc *= pr[i - 2]) * cost[1];
+                    if (gain - (cost[i] - cost[1]) > top) { top = gain - (cost[i] - cost[1]); T = i; }
+                }
+            }
             rows += T - 1;
             t_draft += now_s() - a0;
+            if (one && T == 1) {
+                if (draft != nil && ++idle >= 3) {
+                    skip = idle < 8 ? 1u << (idle - 3) : 32;
+                    if (skip > rest) skip = rest;
+                }
+                if (!sg_dequant_row(te->type, emb_tab + (size_t)tok[0] * row_bytes, embd, n)) { ok = false; break; }
+                for (uint32_t q = 0; q < h->n_hc; q++) memcpy((float *)[A.res contents] + (size_t)q * n, embd, n * sizeof(float));
+                C->pre_next = skip > 0 && most > 1;
+                C->free_run = true;
+                if (Z.path != NULL) Z.toks[pos] = tok[0];
+                C->best_ok = false;
+                ok = ml_token_onecb(C, S, LS, ST, &A, tok[0], pos, prev_tok, idx_last, &H, NULL);
+                if (!ok) break;
+                const uint32_t y = C->best_ok ? C->best : ml_argmax((const float *)[H.logits contents], h->n_vocab);
+                C->best_ok = false;
+                if (gaps) {
+                    const float *lg = (const float *)[H.logits contents];
+                    float g2 = -1e30f;
+                    for (uint32_t v = 0; v < h->n_vocab; v++) if (v != y && lg[v] > g2) g2 = lg[v];
+                    fprintf(stderr, "gap %u row p token %u: %.4f\n", done, y, lg[y] - g2);
+                }
+                if (trace) fprintf(stderr, "dflash: pos %u, drafts %u %u %u with p %.4f %.4f %.4f, plain, %u; %.2f ms\n", pos,
+                                   tok[1], tok[2], tok[3], pr[0], pr[1], pr[2], y, 1e3 * (now_s() - a0));
+                ml_tok_out(y); printf(" %u", y); done++;
+                inj = 1; pos++; tok[0] = y; steps++; n_plain++; few = false;
+                continue;
+            }
             ok = ml_few_commit(C, S, LS, ST, &A, &TB, &FW, &K[T], tok, prev_tok, &H);
             for (uint32_t r = 1; ahead && ok && r <= T && r < n_gen - done; r++) {
                 const df_mark m = df_get(g_df);
@@ -9081,7 +9133,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
                 ml_tok_out(y); printf(" %u", y); done++;
                 if (r + 1 == T || tok[r + 1] != y) break;
             }
-            if (trace) fprintf(stderr, "dflash: pos %u, drafts with p %.4f %.4f %.4f, %u checked, %u right; %.2f ms, check GPU %.2f, %u experts, %u cold\n", pos,
+            if (trace) fprintf(stderr, "dflash: pos %u, drafts %u %u %u with p %.4f %.4f %.4f, %u checked, %u right; %.2f ms, check GPU %.2f, %u experts, %u cold\n", pos, tok[1], tok[2], tok[3],
                                pr[0], pr[1], pr[2], T - 1, r, 1e3 * (now_s() - a0), 1e3 * (FW.gpu - gpu0), (uint32_t)(FW.n_exp - exp0), (uint32_t)(FW.n_cold - cold0));
             inj = r + 1;
             kept += r;
@@ -9090,15 +9142,17 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
             pos += inj;
             tok[0] = y;
             steps++;
+            few = true;
+            idle = 0;
         }
-        if (ok && steps > 0) {   // the last step's states, for the session file
+        if (ok && few) {   // the last step's states, for the session file
             ml_few_keep(C, LS, ST, &A, &TB, &FW, last, inj, pos - inj, prev_tok);
             ok = ml_few_plan(C, S, &FW, FW.T);
         }
         if (!ok) { printf("\ndflash: failed at pos %u\n", pos); failures++; }
         const double dt = now_s() - ts, per = 1e3 / (steps ? steps : 1);
-        printf("\ndflash: %u tokens in %.2f s, %.1f tok/s; %u steps, %u of %u drafts right, %.2f tokens a step; %.2f ms a step: draft %.2f (GPU %.2f, choice %.2f), check GPU %.2f; %.0f experts of which %.0f cold\n",
-               done - 1, dt, (done - 1) / dt, steps, kept, rows, (double)(kept + steps) / (steps ? steps : 1), per * dt, per * t_draft, per * t_gpu, per * t_pick,
+        printf("\ndflash: %u tokens in %.2f s, %.1f tok/s; %u steps (%u plain, %u drafted), %u of %u drafts right, %.2f tokens a step; %.2f ms a step: draft %.2f (GPU %.2f, choice %.2f), check GPU %.2f; %.0f experts of which %.0f cold\n",
+               done - 1, dt, (done - 1) / dt, steps, n_plain, n_draft, kept, rows, (double)(kept + steps) / (steps ? steps : 1), per * dt, per * t_draft, per * t_gpu, per * t_pick,
                per * FW.gpu, (double)FW.n_exp / (steps ? steps : 1), (double)FW.n_cold / (steps ? steps : 1));
     }
     for (uint32_t i = 0; i < (spec || dspec ? 0 : n_gen) && failures == 0; i++) {
