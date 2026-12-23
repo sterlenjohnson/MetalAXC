@@ -3943,18 +3943,15 @@ PAIR_KERNEL(t_attn_pair_sel, true)
 #define ATTN_SEGS 16
 #define ATTN_PART 258   // m, l, 256 values
 struct attn_args { uint n_sel, kv_dim, nh, fmt; float scale; };
-kernel void attn_part(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
-                      device const float *v [[buffer(2)]], device const uint *sel [[buffer(3)]],
-                      device float *part [[buffer(4)]], constant attn_args &a [[buffer(5)]],
-                      uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                      uint lane [[thread_index_in_simdgroup]], uint warp [[simdgroup_index_in_threadgroup]],
-                      uint nw [[simdgroups_per_threadgroup]]) {
-    threadgroup float4 ks[FLASH_CHUNK][64];
-    threadgroup float4 vs[FLASH_CHUNK][64];
-    if (nw != 8) return;
+// KEYS 0: the list sel. 1: every key. 2: the blocks sel of t_idx_select, for position pos.
+template <uint KEYS>
+static inline void attn_segment(device const float *q, device const float *k, device const float *v,
+                                device const uint *sel, device float *part, constant attn_args &a, uint n_sel,
+                                uint pos, uint ratio, uint n_top, uint2 tg, uint tid, uint lane, uint warp,
+                                threadgroup float4 (*ks)[64], threadgroup float4 (*vs)[64]) {
     const uint kvh = tg.x, hh = kvh * 8 + warp;
-    const uint per = (a.n_sel + ATTN_SEGS * FLASH_CHUNK - 1) / (ATTN_SEGS * FLASH_CHUNK) * FLASH_CHUNK;
-    const uint kb = min(tg.y * per, a.n_sel), ke = min(kb + per, a.n_sel);
+    const uint per = (n_sel + ATTN_SEGS * FLASH_CHUNK - 1) / (ATTN_SEGS * FLASH_CHUNK) * FLASH_CHUNK;
+    const uint kb = min(tg.y * per, n_sel), ke = min(kb + per, n_sel);
     device const float4 *qh = (device const float4 *)(q + hh * 256 + lane * 8);
     const float4 q0 = qh[0], q1 = qh[1];
     float4 acc0 = 0.0f, acc1 = 0.0f;
@@ -3962,7 +3959,8 @@ kernel void attn_part(device const float *q [[buffer(0)]], device const float *k
     for (uint k0 = kb; k0 < ke; k0 += FLASH_CHUNK) {
         const uint valid = min((uint)FLASH_CHUNK, ke - k0);
         for (uint i = tid; i < valid * 64; i += 256) {
-            const uint row = i / 64, col = i % 64, key = sel[k0 + row];
+            const uint row = i / 64, col = i % 64;
+            const uint key = KEYS == 0 ? sel[k0 + row] : KEYS == 1 ? k0 + row : sel_key(sel, k0 + row, pos, ratio, n_top);
             ks[row][col] = kv_elem4(k, a.fmt, a.kv_dim, key, kvh * 64 + col);
             vs[row][col] = kv_elem4(v, a.fmt, a.kv_dim, key, kvh * 64 + col);
         }
@@ -3989,9 +3987,48 @@ kernel void attn_part(device const float *q [[buffer(0)]], device const float *k
     if (lane == 0) { o[0] = m; o[1] = l; }
     for (uint j = 0; j < 4; j++) { o[2 + lane * 8 + j] = acc0[j]; o[6 + lane * 8 + j] = acc1[j]; }
 }
-kernel void attn_merge(device const float *part [[buffer(0)]], device float *out [[buffer(1)]],
-                       constant attn_args &a [[buffer(2)]], uint hh [[threadgroup_position_in_grid]],
+kernel void attn_part(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
+                      device const float *v [[buffer(2)]], device const uint *sel [[buffer(3)]],
+                      device float *part [[buffer(4)]], constant attn_args &a [[buffer(5)]],
+                      uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]], uint warp [[simdgroup_index_in_threadgroup]],
+                      uint nw [[simdgroups_per_threadgroup]]) {
+    threadgroup float4 ks[FLASH_CHUNK][64];
+    threadgroup float4 vs[FLASH_CHUNK][64];
+    if (nw != 8) return;
+    attn_segment<0>(q, k, v, sel, part, a, a.n_sel, 0, 1, 0, tg, tid, lane, warp, ks, vs);
+}
+// attn_part for the few rows of a DFlash step, tg.z = row. With one threadgroup
+// per (KV head, row), as in the prompt's kernels, 4 rows are 8 threadgroups and
+// leave most of the GPU idle; these are 128.
+#define ATTN_FEW(NAME, KEYS) \
+kernel void NAME(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], \
+                 device const float *v [[buffer(2)]], device const uint *blk [[buffer(3)]], \
+                 device float *part [[buffer(4)]], constant attn_args &a [[buffer(5)]], constant sel_args &sa [[buffer(6)]], \
+                 uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
+                 uint lane [[thread_index_in_simdgroup]], uint warp [[simdgroup_index_in_threadgroup]], \
+                 uint nw [[simdgroups_per_threadgroup]]) { \
+    threadgroup float4 ks[FLASH_CHUNK][64]; \
+    threadgroup float4 vs[FLASH_CHUNK][64]; \
+    if (nw != 8) return; \
+    const uint t = tg.z, pos = sa.pos0 + t; \
+    uint n_sel = pos + 1; \
+    if (KEYS == 2) { \
+        const uint n_pool = pos / sa.ratio; \
+        n_sel = min(sa.n_top, n_pool) * sa.ratio + pos - n_pool * sa.ratio + 1; \
+    } \
+    attn_segment<KEYS>(q + t * a.nh * 256, k, v, blk + (KEYS == 2 ? t * sa.n_top : 0), part + t * ATTN_SEGS * a.nh * ATTN_PART, \
+                       a, n_sel, pos, sa.ratio, sa.n_top, tg.xy, tid, lane, warp, ks, vs); \
+}
+ATTN_FEW(attn_part_few, 1)
+ATTN_FEW(attn_part_few_sel, 2)
+// one threadgroup per query head of every row
+kernel void attn_merge(device const float *parts [[buffer(0)]], device float *outs [[buffer(1)]],
+                       constant attn_args &a [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
                        uint lane [[thread_index_in_threadgroup]]) {
+    const uint hh = row % a.nh, t = row / a.nh;
+    device const float *part = parts + t * ATTN_SEGS * a.nh * ATTN_PART;
+    device float *out = outs + t * a.nh * 256;
     float m = -INFINITY, l = 0.0f, x[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
     for (uint g = 0; g < ATTN_SEGS; g++) m = max(m, part[(g * a.nh + hh) * ATTN_PART]);
     for (uint g = 0; g < ATTN_SEGS; g++) {

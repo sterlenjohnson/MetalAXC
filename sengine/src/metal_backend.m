@@ -832,6 +832,7 @@ typedef struct {
     uint64_t      row_bytes;
 } ml_mat;
 
+#define ML_ATTN_ROWS 4   // rows whose attention is split over threadgroups at once
 typedef struct {
     id<MTLLibrary> lib;
     id<MTLDevice> dev;
@@ -841,10 +842,10 @@ typedef struct {
     id<MTLComputePipelineState> mv, silu, sigmoid, softmax, router, grms, rms, conv, gdn, gdnp,
         pgate, hcmix, hccomb, l2n, ssmg, mulsig, silumul, rope, attn, pGather, sscal, axpy, axpyg, dot,
         qgnorm, mvm, gather, accum, vcopy, sw, mvg, axpys, acc8, dotsig, axpgc, ka,
-        grms_tg, dotsig_tg, mvgx, acc8x, cpl, mvgxr, mvr4, capa, capm, mvgxr2, mvgxf, mvgxfl, mmq, gdnseq, gdnrow, gdnfew, convseq, mmqg, t_grms, t_ssil, t_hcmix, t_ssmg, t_l2n, t_mulsig, t_hccomb, t_topk, t_ffncomb, t_qgn, t_rope, t_attn, t_attn_flash, t_attn_pair, t_attn_psel, attn_part, attn_merge, t_attn_fsel, t_ipool, t_iscore, t_iscoremm, t_isel, t_iexp, t_pgate, mmqg32, mmq84, mmq88, mmqgb, mmqgp32, mmqgp16, mmqg44, mmqg82, mmqg84, mmqdb, mmqh, kvq, kvqd, t_grms4,
+        grms_tg, dotsig_tg, mvgx, acc8x, cpl, mvgxr, mvr4, capa, capm, mvgxr2, mvgxf, mvgxfl, mmq, gdnseq, gdnrow, gdnfew, convseq, mmqg, t_grms, t_ssil, t_hcmix, t_ssmg, t_l2n, t_mulsig, t_hccomb, t_topk, t_ffncomb, t_qgn, t_rope, t_attn, t_attn_flash, t_attn_pair, t_attn_psel, attn_part, attn_few, attn_fews, attn_merge, t_attn_fsel, t_ipool, t_iscore, t_iscoremm, t_isel, t_iexp, t_pgate, mmqg32, mmq84, mmq88, mmqgb, mmqgp32, mmqgp16, mmqg44, mmqg82, mmqg84, mmqdb, mmqh, kvq, kvqd, t_grms4,
         mv2, sw2, mvr42;
     // decode-time QSA selection (one token at a time), Private
-    id<MTLBuffer> attn_parts;   // attn_part -> attn_merge, Private
+    id<MTLBuffer> attn_parts;   // attn_part -> attn_merge, Private, for ML_ATTN_ROWS rows
     id<MTLBuffer> dsel_score, dsel_blk, dsel_idx;
     bool dsel_on;
     // SG_ONECB: one command buffer per decode token. route_i/route_p hold every
@@ -1776,6 +1777,8 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
     C->t_attn_pair = ml_pipe(dev, lib, @"t_attn_pair", &err);
     C->t_attn_psel = ml_pipe(dev, lib, @"t_attn_pair_sel", &err);
     C->attn_part = ml_pipe(dev, lib, @"attn_part", &err);
+    C->attn_few = ml_pipe(dev, lib, @"attn_part_few", &err);
+    C->attn_fews = ml_pipe(dev, lib, @"attn_part_few_sel", &err);
     C->attn_merge = ml_pipe(dev, lib, @"attn_merge", &err);
     C->t_attn_fsel = ml_pipe(dev, lib, @"t_attn_flash_sel", &err);
     C->t_ipool = ml_pipe(dev, lib, @"t_idx_pool", &err);
@@ -1850,7 +1853,7 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
         C->pgate == nil || C->hcmix == nil || C->hccomb == nil || C->l2n == nil || C->ssmg == nil ||
         C->mulsig == nil || C->silumul == nil || C->rope == nil || C->attn == nil ||
         C->t_attn == nil || C->t_attn_flash == nil ||
-        C->attn_part == nil || C->attn_merge == nil || C->t_attn_fsel == nil || C->t_ipool == nil || C->t_iscore == nil || C->t_isel == nil || C->t_iexp == nil || C->sscal == nil ||
+        C->attn_part == nil || C->attn_few == nil || C->attn_fews == nil || C->attn_merge == nil || C->t_attn_fsel == nil || C->t_ipool == nil || C->t_iscore == nil || C->t_isel == nil || C->t_iexp == nil || C->sscal == nil ||
         C->axpy == nil || C->axpyg == nil || C->dot == nil || C->qgnorm == nil ||
         C->mvm == nil || C->gather == nil || C->accum == nil || C->vcopy == nil ||
         C->sw == nil || C->mvg == nil || C->axpys == nil || C->acc8 == nil ||
@@ -2817,7 +2820,7 @@ static void ml_attn_core(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *
     static int seg = -1;
     if (seg < 0) seg = getenv("SG_ATTN_SEG") == NULL || atoi(getenv("SG_ATTN_SEG")) != 0;
     if (seg && C->attn_parts == nil && hd == 256 && nh == nkv * 8)
-        C->attn_parts = ml_alloc_private(C->dev, (size_t)16 * nh * 258 * 4);   // ATTN_SEGS, ATTN_PART
+        C->attn_parts = ml_alloc_private(C->dev, (size_t)ML_ATTN_ROWS * 16 * nh * 258 * 4);   // ATTN_SEGS, ATTN_PART
     if (seg && C->attn_parts != nil) {
         const struct { uint32_t n_sel, kv_dim, nh, fmt; float scale; } a = { n_sel, kv_dim, nh, A->kv_fmt, scale };
         [enc setComputePipelineState:C->attn_part];
@@ -5212,6 +5215,23 @@ static void ml_t_attn(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, 
     if (pair < 0) pair = (getenv("SG_PAIR_ATTN") == NULL || atoi(getenv("SG_PAIR_ATTN")) != 0) &&
                          C->t_attn_pair != nil && C->t_attn_psel != nil;
     const bool use_pair = pair && use_flash && hd == 256 && nh == nkv * 8;
+    // a few rows far into the text: every row's keys are split over 16 threadgroups
+    // a KV head, as for a plain token (SG_ATTN_FEW=0: one threadgroup)
+    static int split = -1;
+    if (split < 0) split = getenv("SG_ATTN_FEW") == NULL || atoi(getenv("SG_ATTN_FEW")) != 0;
+    if (split && g_kv_dev && T <= ML_ATTN_ROWS && pos0 >= 256 && hd == 256 && nh == nkv * 8 && C->attn_parts == nil)
+        C->attn_parts = ml_alloc_private(C->dev, (size_t)ML_ATTN_ROWS * 16 * nh * 258 * 4);
+    if (split && g_kv_dev && T <= ML_ATTN_ROWS && pos0 >= 256 && hd == 256 && nh == nkv * 8 && C->attn_parts != nil) {
+        const struct { uint32_t n_sel, kv_dim, nh, fmt; float scale; } a = { 0, kvd, nh, fmt, scale };
+        [enc setComputePipelineState:sel ? C->attn_fews : C->attn_few];
+        [enc setBuffer:B->qn offset:0 atIndex:0]; [enc setBuffer:A->kv offset:0 atIndex:1]; [enc setBuffer:A->vv offset:0 atIndex:2];
+        [enc setBuffer:(sel ? B->iblk : B->qn) offset:0 atIndex:3]; [enc setBuffer:C->attn_parts offset:0 atIndex:4];
+        [enc setBytes:&a length:sizeof(a) atIndex:5]; [enc setBytes:&sa length:sizeof(sa) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(nkv, 16, T) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc setComputePipelineState:C->attn_merge];
+        [enc setBuffer:C->attn_parts offset:0 atIndex:0]; [enc setBuffer:B->aout offset:0 atIndex:1]; [enc setBytes:&a length:sizeof(a) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(nh * T, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    } else {
     [enc setComputePipelineState:use_pair ? (sel ? C->t_attn_psel : C->t_attn_pair)
                                           : sel ? C->t_attn_fsel : use_flash ? C->t_attn_flash : C->t_attn];
     [enc setBuffer:(sel ? B->iblk : B->qn) offset:0 atIndex:11]; [enc setBytes:&sa length:sizeof(sa) atIndex:12];
@@ -5223,6 +5243,7 @@ static void ml_t_attn(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, 
     [enc setBytes:&nh length:4 atIndex:9]; [enc setBytes:&scale length:4 atIndex:10];
     ml_tp(enc, "small ops", 0);
     [enc dispatchThreadgroups:MTLSizeMake(use_flash ? nkv : nh, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
     ml_tp(enc, "attn core", 4.0 * nh * hd * ((double)T * pos0 + (double)T * (T + 1) / 2));
     [enc setComputePipelineState:C->mulsig];
     {
