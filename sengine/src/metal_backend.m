@@ -1091,12 +1091,11 @@ static bool ml_load(id<MTLDevice> dev, id<MTLCommandQueue> q, sg_model *m, const
     }
     id<MTLBuffer> b = nil;
     gx_layout l;
-    // SG_REPACK_ALL: 2 every Q6_K and Q5_K matrix, 1 only Q6_K, 0 only the output
-    // matrix. 4-token steps go from 42 to 26.5 ms of matrix work with 2, but a
-    // prompt reads 10% slower, so it is the default only with SG_DFLASH_SPEC.
+    // SG_REPACK_ALL: 2 (default) every Q6_K and Q5_K matrix, 1 only Q6_K, 0 only
+    // the output matrix. A 3148-token prompt reads as fast as from the ggml
+    // blocks (7.9 s both), plain decode is not slower.
     static int rp_all = -1;
-    if (rp_all < 0) rp_all = getenv("SG_REPACK_ALL") != NULL ? atoi(getenv("SG_REPACK_ALL")) :
-                             getenv("SG_DFLASH_SPEC") != NULL && atoi(getenv("SG_DFLASH_SPEC")) != 0 ? 2 : 0;
+    if (rp_all < 0) rp_all = getenv("SG_REPACK_ALL") != NULL ? atoi(getenv("SG_REPACK_ALL")) : 2;
     const bool rp_small = (v.type == 14 && rp_all >= 1) || (v.type == 13 && rp_all >= 2);
     if (ml_repack_on() && (v.type == 8 || ((v.type == 14 || v.type == 13) && (v.n_out >= 65536 || rp_small))) && v.n_in % 256 == 0 &&
         (v.n_in >= 1024 || (v.type == 14 && rp_small)) && v.n_out % 4 == 0 && gx_layout_of(v.type, v.n_in, &l)) {
