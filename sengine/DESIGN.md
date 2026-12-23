@@ -330,6 +330,14 @@ sequential. The record's MoE cache review is the prior art.
   every start, beside the model's loading (0.4 s); if the archive, the
   code or the results are not as expected the engine says so and uses fp16. The
   patch is only ever made to the engine's own temporary file.
+  Experts with more than 16 tokens in a tile take the same way (`dot_wg`,
+  `mm_dotg`; `SG_MMQG_DOT=0`: off): as many as fit the scratch are unpacked,
+  then multiplied, longest token lists first. In the fp16 kernel 27.6 of 33 ps
+  per weight were unpacking and staging. 3k prompt 5.8 -> 5.4 s. How it is written
+  matters again: the first version of `mm_dotg`, the same steps with separate
+  variables for a thread's two rows, ran at 4.3 instead of 6.0 TFLOP/s. A larger
+  scratch gained nothing. 43% of the expert groups of a 3k prompt have at most
+  16 tokens (5% of the tokens) and stay in fp16.
   3k prompt 6.6 -> 5.7 s. Loss on 1120 real tokens after a 2400-token prompt:
   fp32 1.8403, fp16 1.8449, int8 1.8441 (+-0.005); on 1023 after 11264 tokens:
   1.2241, 1.2238, 1.2190 (+-0.004). The top token matches fp32 on 97% (fp16 97%).

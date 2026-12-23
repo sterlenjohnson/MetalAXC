@@ -3160,7 +3160,7 @@ kernel void mm_fp(device const half4 *z     [[buffer(0)]],
 
 // The 8-bit path (src/dotpatch.c): weights and activations as int8 with one
 // scale per 32 values, multiplied by the GPU's own dot instruction.
-typedef struct { uint n_in, n_out, T, row, srow, y_stride; } dot_args;   // row: bytes, srow: scales a row
+typedef struct { uint n_in, n_out, T, row, srow, y_stride, gather, pad; } dot_args;   // row: bytes, srow: scales a row
 
 static inline float dot_pack(thread const float4 *v, thread uint4 *o) {
     float4 m4 = 0.0f;
@@ -3181,6 +3181,22 @@ kernel void dot_w(device const uchar *w [[buffer(0)]], device uint4 *z [[buffer(
     MM_UN for (uint i = 0; i < 8; i++) v[i] = float4(h[i]);
     zs[(ulong)g.y * d.srow + g.x] = dot_pack(v, o);
     device uint4 *q = z + (ulong)g.y * (d.row / 16) + g.x * 2;
+    q[0] = o[0]; q[1] = o[1];
+}
+
+// The same for the experts of z = group: their matrices one after another in z.
+typedef struct { ulong addr; uint t0, cnt; } dot_group;   // mm_group
+kernel void dot_wg(device const dot_group *grp [[buffer(0)]], device uint4 *z [[buffer(1)]], constant mm_args &a [[buffer(2)]],
+                   constant dot_args &d [[buffer(3)]], device float *zs [[buffer(4)]], uint3 g [[thread_position_in_grid]]) {
+    device const uchar *row = (device const uchar *)grp[g.z].addr + (ulong)g.y * a.row_bytes;
+    const ulong at = (ulong)g.z * d.n_out + g.y;
+    half4 h[8];
+    deq16h(mm_ty(a.type), row, g.x * 32, h);
+    deq16h(mm_ty(a.type), row, g.x * 32 + 16, h + 4);
+    float4 v[8]; uint4 o[2];
+    MM_UN for (uint i = 0; i < 8; i++) v[i] = float4(h[i]);
+    zs[at * d.srow + g.x] = dot_pack(v, o);
+    device uint4 *q = z + at * (d.row / 16) + g.x * 2;
     q[0] = o[0]; q[1] = o[1];
 }
 
@@ -3236,6 +3252,59 @@ kernel void mm_dot(device const uint4 *w [[buffer(0)]], device const uint4 *x [[
     }
     MM_UN for (uint j = 0; j < 8; j++) if (t0 + tt + j < a.T) {
         device float *o = y + (ulong)(t0 + tt + j) * a.y_stride + r0 + tr;
+        MM_UN for (uint i = 0; i < 8; i++) if (r0 + tr + i < a.n_out) o[i] = -acc[j][i];
+    }
+}
+
+// mm_dot for the experts of z = group (weights from dot_wg): 128 rows x 32
+// tokens, 64 threads. Patched like it, never run as compiled.
+kernel void mm_dotg(device const uint4 *w [[buffer(0)]], device const uint4 *x [[buffer(1)]], device float *y [[buffer(2)]],
+                    constant dot_args &a [[buffer(3)]], device const float *ws [[buffer(4)]], device const float *xs [[buffer(5)]],
+                    device const dot_group *grp [[buffer(6)]], device const uint *tok_idx [[buffer(7)]],
+                    uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint first = grp[tg.z].t0, cnt = grp[tg.z].cnt;
+    if (tg.y * 32 >= cnt) return;
+    threadgroup float lw[128 * 9], lx[32 * 9], sw[128], sx[32];
+    const uint r0 = tg.x * 128, t0 = tg.y * 32, tr = (tid % 16) * 8, tt = (tid / 16) * 8, nb = a.n_in / 32;
+    // a thread stages two rows and half a token. Written with these arrays it
+    // runs at 6.0 TFLOP/s, with separate variables for the two rows at 4.3.
+    device const uint4 *wp[2]; device const float *wsp[2];
+    MM_UN for (uint q = 0; q < 2; q++) {
+        const ulong r = (ulong)tg.z * a.n_out + min(r0 + tid * 2 + q, a.n_out - 1);
+        wp[q] = w + r * (a.row / 16); wsp[q] = ws + r * a.srow;
+    }
+    const uint hf = tid & 1, rt = first + min(t0 + tid / 2, cnt - 1), xt = a.gather ? tok_idx[rt] : rt;
+    device const uint4 *xp = x + (ulong)xt * (a.row / 16) + hf;
+    device const float *xsp = xs + (ulong)xt * a.srow;
+    float acc[8][8];   // minus the sum
+    MM_UN for (uint j = 0; j < 8; j++) MM_UN for (uint i = 0; i < 8; i++) acc[j][i] = 0.0f;
+    for (uint b = 0; b < nb; b++) {
+        float4 vw[2][2]; float s0[2];
+        MM_UN for (uint q = 0; q < 2; q++) { vw[q][0] = as_type<float4>(wp[q][b * 2]); vw[q][1] = as_type<float4>(wp[q][b * 2 + 1]); s0[q] = wsp[q][b]; }
+        const float4 vx = as_type<float4>(xp[b * 2]); const float s1 = xsp[b];
+        MM_UN for (uint i = 0; i < 4; i++) lx[tid / 2 * 9 + hf * 4 + i] = vx[i];
+        if (hf == 0) sx[tid / 2] = s1;
+        MM_UN for (uint q = 0; q < 2; q++) { MM_UN for (uint i = 0; i < 8; i++) lw[(tid * 2 + q) * 9 + i] = vw[q][i / 4][i & 3]; sw[tid * 2 + q] = s0[q]; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup const float *wq = lw + tr * 9, *xq = lx + tt * 9;
+        float h[8][8];
+        MM_UN for (uint j = 0; j < 8; j++) MM_UN for (uint i = 0; i < 8; i++) h[j][i] = 0.0f;
+        MM_UN for (uint k = 0; k < 8; k++) {
+            float wv[8], xv[8];
+            MM_UN for (uint i = 0; i < 8; i++) wv[i] = wq[i * 9 + k];
+            MM_UN for (uint j = 0; j < 8; j++) xv[j] = xq[j * 9 + k];
+            MM_UN for (uint j = 0; j < 8; j++) MM_UN for (uint i = 0; i < 8; i++) h[j][i] = fma(wv[i], xv[j], h[j][i]);
+        }
+        float cw[8], cx[8];
+        MM_UN for (uint i = 0; i < 8; i++) { cw[i] = sw[tr + i]; cx[i] = sx[tt + i]; }
+        MM_UN for (uint j = 0; j < 8; j++) MM_UN for (uint i = 0; i < 8; i++) {
+            const float p = float(as_type<int>(h[j][i])) * cw[i];
+            acc[j][i] = fma(-p, cx[j], acc[j][i]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    MM_UN for (uint j = 0; j < 8; j++) if (t0 + tt + j < cnt) {
+        device float *o = y + (ulong)(first + t0 + tt + j) * a.y_stride + r0 + tr;
         MM_UN for (uint i = 0; i < 8; i++) if (r0 + tr + i < a.n_out) o[i] = -acc[j][i];
     }
 }
