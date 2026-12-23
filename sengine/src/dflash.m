@@ -16,8 +16,9 @@ typedef struct { uint32_t type; NSUInteger off; df_mat m; } df_w;
 typedef struct { NSUInteger attn_norm, ffn_norm, q_norm, k_norm, attn_conv, ffn_conv; df_w q, k, v, o, gate, up, down, ap, fp; } df_layer;
 typedef struct { float v; uint32_t id; } df_cand;
 #define DF_LAYERS 16
-enum { K_RMS, K_PACK, K_CONV, K_QK, K_ATTN4, K_ATTN8, K_TOP, K_COPY, K_TAP, K_BEST, K_N };
-static const char *K_NAME[K_N] = { "df_rms", "df_pack", "df_conv", "df_qk", "df_attn4", "df_attn8", "df_top", "df_copy", "df_tap", "df_best" };
+#define DF_SEGS 32u   // most segments the keys of a head are cut into
+enum { K_RMS, K_PACK, K_CONV, K_QK, K_ATTN4, K_ATTN8, K_MERGE4, K_MERGE8, K_TOP, K_COPY, K_TAP, K_BEST, K_N };
+static const char *K_NAME[K_N] = { "df_rms", "df_pack", "df_conv", "df_qk", "df_attn4", "df_attn8", "df_merge4", "df_merge8", "df_top", "df_copy", "df_tap", "df_best" };
 
 struct df_model {
     sg_gguf *g;
@@ -31,7 +32,7 @@ struct df_model {
     __strong id<MTLLibrary> lib;
     __strong id<MTLDevice> dev;
     __strong id<MTLComputePipelineState> ps[K_N], mv[64], mv1[64], mv3[64], mm[64];
-    __strong id<MTLBuffer> wt, kr, vr, tapb, embd, h, a, p, x, y, z, q, dyn, hid, logits, cand, gsel, ctx;
+    __strong id<MTLBuffer> wt, kr, vr, tapb, embd, h, a, p, x, y, z, q, dyn, hid, logits, cand, gsel, ctx, part;
 };
 
 static bool df_fail(const char *what, const char *why) { fprintf(stderr, "dflash: %s: %s\n", what, why ? why : "failed"); return false; }
@@ -234,10 +235,11 @@ df_model *df_open(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *path, ui
     d->a = df_buf(d, B * n, false); d->p = df_buf(d, (uint64_t)B * n * d->n_tap, false); d->x = df_buf(d, B * d->n_ff, false);
     d->y = df_buf(d, B * d->n_ff, false); d->z = df_buf(d, B * d->n_ff, false); d->q = df_buf(d, B * n, false);
     d->dyn = df_buf(d, B * n, false); d->ctx = df_buf(d, 3ull * C * n, false);
+    d->part = df_buf(d, (uint64_t)d->nh * DF_SEGS * (B * 32 + B / 2) * 4, false);
     d->logits = df_buf(d, (uint64_t)(B - 1) * n_vocab, false);
     d->cand = df_buf(d, (uint64_t)(B - 1) * ((n_vocab + 2047) / 2048) * 32, true);
     d->gsel = df_buf(d, B * d->rank, true);
-    if (d->kr == nil || d->vr == nil || d->tapb == nil || d->ctx == nil || d->logits == nil || d->cand == nil || d->gsel == nil) { df_fail("buffers", "out of memory"); return NULL; }
+    if (d->kr == nil || d->vr == nil || d->tapb == nil || d->ctx == nil || d->part == nil || d->logits == nil || d->cand == nil || d->gsel == nil) { df_fail("buffers", "out of memory"); return NULL; }
     id<MTLCommandBuffer> cb = [q commandBuffer];
     id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
     [b copyFromBuffer:st sourceOffset:0 toBuffer:d->wt destinationOffset:0 size:l.used];
@@ -375,9 +377,15 @@ void df_draft(df_model *d, id<MTLComputeCommandEncoder> enc, uint32_t pos, uint3
         df_args a = args(d, T);
         a.pos0 = pos;
         a.nctx = have < d->W - 1 ? have : d->W - 1;
+        // segments of about 64 keys, 4 .. DF_SEGS a head: a short window gains nothing from more
+        a.side = (a.nctx + T) / 64;
+        a.side = a.side < 4 ? 4 : a.side > DF_SEGS ? DF_SEGS : a.side;
         [enc setComputePipelineState:d->ps[T <= 4 ? K_ATTN4 : K_ATTN8]];
-        BUF(d->q, 0, 0); BUF(d->kr, i * ring_bytes(d), 1); BUF(d->vr, i * ring_bytes(d), 2); BUF(d->p, 0, 3); ARGS(a, 4);
-        [enc dispatchThreadgroups:sz(d->nh, 1, 1) threadsPerThreadgroup:sz(128, 1, 1)];
+        BUF(d->q, 0, 0); BUF(d->kr, i * ring_bytes(d), 1); BUF(d->vr, i * ring_bytes(d), 2); BUF(d->part, 0, 3); ARGS(a, 4);
+        [enc dispatchThreadgroups:sz(d->nh, a.side, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+        [enc setComputePipelineState:d->ps[T <= 4 ? K_MERGE4 : K_MERGE8]];
+        BUF(d->part, 0, 0); BUF(d->p, 0, 1); ARGS(a, 2);
+        [enc dispatchThreadgroups:sz(d->nh, 1, 1) threadsPerThreadgroup:sz(32, 1, 1)];
         e_mv(d, enc, &L->o, d->p, d->a, n, T);
         e_conv(d, enc, d->a, L->attn_conv, 1, T);
         e_rms(d, enc, d->h, 0, L->ffn_norm, d->a, 0, d->p, 0, T);

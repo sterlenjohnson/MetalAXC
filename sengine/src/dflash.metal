@@ -114,13 +114,13 @@ kernel void df_qk(device const float *x [[buffer(0)]], device const float *w [[b
 }
 
 // Block rows against the context ring (W rows) and the block's own K/V (rows
-// W ..), causal, window W. One threadgroup a head, 4 simdgroups that share the
-// keys, one lane per 4 dims. The softmax is kept as a running maximum, so no
-// score is stored: x4 tokens a vector, G4 vectors.
+// W ..), causal, window W, one lane per 4 dims. A head's keys are dealt out to
+// a.side simdgroups (segments); each keeps its softmax as a running maximum, so
+// no score is stored, and df_merge combines them. x4 tokens a vector, G4 vectors.
+// A segment in part: T * 32 vectors of values, then G4 maxima and G4 sums.
 template <uint G4>
-static inline void df_attn_t(device const float *q, device const half4 *k, device const half4 *v, device half4 *p,
-                             constant df_args &a, uint hq, uint lane, uint sg,
-                             threadgroup float4 *part, threadgroup float4 *ms) {
+static inline void df_attn_t(device const float *q, device const half4 *k, device const half4 *v, device float4 *part,
+                             constant df_args &a, uint hq, uint seg, uint lane) {
     constexpr uint T = G4 * 4;
     const uint hk = hq / (a.nh / a.nkv);
     const float scale = 1.0f / sqrt(128.0f);
@@ -131,7 +131,7 @@ static inline void df_attn_t(device const float *q, device const half4 *k, devic
     }
     DF_UNROLL for (uint g = 0; g < G4; g++) { mx[g] = -INFINITY; sm[g] = 0.0f; }
     const uint nk = a.nctx + a.T;
-    for (uint j = sg; j < nk; j += 4) {
+    for (uint j = seg; j < nk; j += a.side) {
         const bool blk = j >= a.nctx;
         const uint row = blk ? a.W + j - a.nctx : (a.pos0 - 1 - j) % a.W;   // j: distance - 1 for the context
         const ulong at = ((ulong)row * a.nkv + hk) * 32 + lane;
@@ -151,34 +151,38 @@ static inline void df_attn_t(device const float *q, device const half4 *k, devic
             DF_UNROLL for (uint i = 0; i < 4; i++) acc[g * 4 + i] = acc[g * 4 + i] * keep[i] + e[i] * vv;
         }
     }
-    DF_UNROLL for (uint t = 0; t < T; t++) part[(sg * T + t) * 32 + lane] = acc[t];
-    if (lane == 0) DF_UNROLL for (uint g = 0; g < G4; g++) { ms[(sg * G4 + g) * 2] = mx[g]; ms[(sg * G4 + g) * 2 + 1] = sm[g]; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg != 0) return;
-    DF_UNROLL for (uint g = 0; g < G4; g++) {
-        float4 m = -INFINITY, z = 0.0f, f[4];
-        DF_UNROLL for (uint s = 0; s < 4; s++) m = max(m, ms[(s * G4 + g) * 2]);
-        DF_UNROLL for (uint s = 0; s < 4; s++) {
-            const float4 ml = ms[(s * G4 + g) * 2];
-            f[s] = select(float4(0.0f), exp(ml - m), ml > -INFINITY);
-            z += f[s] * ms[(s * G4 + g) * 2 + 1];
-        }
-        DF_UNROLL for (uint i = 0; i < 4; i++) {
-            float4 o = 0.0f;
-            DF_UNROLL for (uint s = 0; s < 4; s++) o += f[s][i] * part[(s * T + g * 4 + i) * 32 + lane];
-            if (g * 4 + i < a.T) *df_slot(p, a.n, g * 4 + i, hq * 32 + lane) = half4(o / z[i]);
-        }
+    device float4 *o = part + (hq * a.side + seg) * (T * 32 + 2 * G4);
+    DF_UNROLL for (uint t = 0; t < T; t++) o[t * 32 + lane] = acc[t];
+    if (lane == 0) DF_UNROLL for (uint g = 0; g < G4; g++) { o[T * 32 + g] = mx[g]; o[T * 32 + G4 + g] = sm[g]; }
+}
+template <uint G4>
+static inline void df_merge_t(device const float4 *part, device half4 *p, constant df_args &a, uint hq, uint lane) {
+    constexpr uint T = G4 * 4, N = T * 32 + 2 * G4;
+    device const float4 *h = part + hq * a.side * N;
+    float4 m[G4], z[G4], o[T];
+    DF_UNROLL for (uint g = 0; g < G4; g++) { m[g] = -INFINITY; z[g] = 0.0f; }
+    DF_UNROLL for (uint t = 0; t < T; t++) o[t] = 0.0f;
+    for (uint s = 0; s < a.side; s++) DF_UNROLL for (uint g = 0; g < G4; g++) m[g] = max(m[g], h[s * N + T * 32 + g]);
+    for (uint s = 0; s < a.side; s++) DF_UNROLL for (uint g = 0; g < G4; g++) {
+        const float4 ml = h[s * N + T * 32 + g];
+        const float4 f = select(float4(0.0f), exp(ml - m[g]), ml > -INFINITY);
+        z[g] += f * h[s * N + T * 32 + G4 + g];
+        DF_UNROLL for (uint i = 0; i < 4; i++) o[g * 4 + i] += f[i] * h[s * N + (g * 4 + i) * 32 + lane];
     }
+    DF_UNROLL for (uint t = 0; t < T; t++) if (t < a.T) *df_slot(p, a.n, t, hq * 32 + lane) = half4(o[t] / z[t / 4][t % 4]);
 }
-#define DF_ATTN(NAME, G4) \
+#define DF_ATTN(NAME, MERGE, G4) \
 kernel void NAME(device const float *q [[buffer(0)]], device const half4 *k [[buffer(1)]], device const half4 *v [[buffer(2)]], \
-                 device half4 *p [[buffer(3)]], constant df_args &a [[buffer(4)]], uint hq [[threadgroup_position_in_grid]], \
-                 uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { \
-    threadgroup float4 part[4 * G4 * 4 * 32]; threadgroup float4 ms[4 * G4 * 2]; \
-    df_attn_t<G4>(q, k, v, p, a, hq, lane, sg, part, ms); \
+                 device float4 *part [[buffer(3)]], constant df_args &a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]], \
+                 uint lane [[thread_index_in_simdgroup]]) { \
+    df_attn_t<G4>(q, k, v, part, a, tg.x, tg.y, lane); \
+} \
+kernel void MERGE(device const float4 *part [[buffer(0)]], device half4 *p [[buffer(1)]], constant df_args &a [[buffer(2)]], \
+                  uint hq [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) { \
+    df_merge_t<G4>(part, p, a, hq, lane); \
 }
-DF_ATTN(df_attn4, 1)
-DF_ATTN(df_attn8, 2)
+DF_ATTN(df_attn4, df_merge4, 1)
+DF_ATTN(df_attn8, df_merge8, 2)
 
 // Per row: the 16 largest of every 2048 logits, for the host to merge.
 struct df_top_args { uint n_vocab, stride; };
