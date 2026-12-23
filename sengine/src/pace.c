@@ -26,8 +26,9 @@ void sg_pace(double busy_s) {
     }
     run += busy_s;
     if (share == 1) return;
-    // the level passes 100 just before the clocks drop, with or without low power mode
-    if (automatic ? xcpm("machdep.xcpm.cpu_thermal_level") < 100 : run < after) return;
+    // Above 100 the clocks drop, with or without low power mode. macOS 26.7 stops
+    // counting at 100 and shows that from the first seconds of any load: no signal.
+    if (automatic ? xcpm("machdep.xcpm.cpu_thermal_level") <= 100 : run < after) return;
     if (!told) { told = 1; printf("pace: %.0f%% busy from %.0f s on\n", share * 100, run); fflush(stdout); }
     const double s = busy_s * (1 / share - 1);
     const struct timespec t = { (time_t)s, (long)((s - (double)(time_t)s) * 1e9) };

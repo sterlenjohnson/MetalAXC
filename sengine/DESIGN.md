@@ -461,6 +461,11 @@ pacing off from then on, the level stayed at 143, the GPU at 28-32 W, and the
 prompt took 412 s; with pacing kept on it took 392 s (38 W while busy). Low
 power mode for 80% of an earlier run gave 373 s.
 Decode is not paced.
+macOS 26.7 reports at most 100, and reports it seconds into any load, so `auto`
+now waits for more than 100 and in practice does not pause there. With the int8
+kernels, one run each, pauses against none: 30k tokens 72.3 -> 53.4 s, 75k 196.3 ->
+177.6 s (GPU at most 103 and 101 C, on average 90 and 94 C). The clocks still fall
+after about 80 s of load; pausing then only ties. `SG_PACE=0.75` brings the pauses back.
 The rest of this section is the original plan.
 
 
