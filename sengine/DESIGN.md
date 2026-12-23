@@ -518,12 +518,39 @@ plain 3.94 and 3.79 s, SG_SPEC=1 5.85 s, with SG_MTP_VOCAB=65536 5.61 s. A pass
 costs 70 ms against 31 ms for one token (2.26x), so two tokens a pass cannot
 win at any acceptance (52% on this prompt). MTP runs keep K/V in f32 and plain
 ones in q8, so a near tie can change the text.
-**DFlash 2** (gufo-org/Qwen4-35B-A3B-DFlash2-GGUF, blocks of 8): not built. Its
-model card says llama.cpp does not run it with this target, so acceptance is
-unmeasured here. The cost side is measured on Qwen3.6-35B-A3B in genx only:
-steps of 2, 4 and 8 tokens cost 3.3x, 5.1x and 8.3x one token (prompt tiles,
-half of the experts in host memory). It could pay only if 8 tokens cost less
-than the 4 to 5 a block may yield, and tokens share few experts.
+**DFlash 2** (gufo-org/Qwen4-35B-A3B-DFlash2-GGUF, blocks of 8): built, off by
+default, wins only on predictable text so far. `SG_DFLASH=<drafter.gguf>` with
+`SG_DFLASH_SPEC=1 SG_FREE_RUN=1 SG_ONECB=1 SG_PREFILL_TILE=1`.
+
+- **Draft** (`src/dflash.*`): 5 layers over the attention inputs of trunk layers
+  20, 24, 28, 32 and 36, with the trunk's embeddings and output matrix. 5.1 ms
+  GPU for 3 drafts, 178 MiB of VRAM. Without `SG_DFLASH_SPEC` it only runs
+  beside plain decode and counts hits.
+- **Check** (`ml_few_step`): up to 4 tokens through every layer in one
+  submission. `few_plan` lists a layer's distinct experts, `few_x` decodes each
+  expert row once for all the tokens that chose it, `mm_few` does the other
+  matrices. 4 consecutive tokens use 2.5x the experts of one.
+- **Undo** (`ml_few_keep`): the recurrent states are restored and stepped again
+  over the kept rows; K/V rows past them are overwritten later.
+- **How many drafts to check:** while the product of the drafter's
+  probabilities is at least `SG_DFLASH_P` (0.35).
+- **Expert cache:** rejected drafts' routes count too. Counting only the kept
+  ones raised cold reads from 144 to 182 a step.
+- `SG_REPACK_ALL=2` is on with it: a 4-token step's matrix work goes from 42 to
+  26.5 ms, but a prompt reads 10% slower.
+
+At bf4fcbb, 127 tokens, two runs each, 7.0 GiB:
+
+| Prompt | plain | drafted | speed | tokens a step |
+|---|---|---|---|---|
+| Python function | 3.79, 3.83 s | 4.30, 4.23 s | 0.89x | 2.39 |
+| why the sky is blue | 3.85, 3.89 s | 4.05, 3.98 s | 0.96x | 2.76 |
+| train problem | 3.91, 3.87 s | 3.27, 3.24 s | 1.20x | 3.43 |
+
+A step costs 8-10 ms for the draft and 70-80 ms for the check, and reads
+133-173 of 645-782 experts from host memory. Texts leave plain decode's only at
+near ties (top-two gaps 0.001 and 0.008): the few-token kernels round
+differently. `SG_DFLASH_GAP=1` prints the gaps.
 
 The nextn block (blk.40) drafts the token after next, as llama.cpp's qwen4exp
 graph_mtp does:
@@ -674,9 +701,11 @@ positions: 1076 same top tokens, KL 0.0081 (before: 1077, 0.0080).
   (64 tokens or more) the prompt's most used experts are swapped into VRAM.
   Hit rate over the next 64 tokens 87-90 -> 96-97%. `SG_USAGE=file` picks the
   residents at load from earlier runs and updates the file afterwards.
-- **Kernels.** Q8_0 matrices and the Q6_K head are repacked at load
-  (`SG_REPACK=0`: off). Q5_K has a four-row kernel on its own layout; the
-  repacked form made the prompt kernels slower. Also a parallel-rank top-k, q and
+- **Kernels.** Q8_0, Q5_K and Q6_K matrices are repacked at load
+  (`SG_REPACK=0`: off, `SG_REPACK_ALL=0`: Q8_0 and the head only). Q5_K and Q6_K
+  rows keep the parts of each 256 weights together: with whole-row arrays a
+  prompt tile touched more cache lines than the L0 holds and read 10% slower.
+  Also a parallel-rank top-k, q and
   k normalized in one dispatch, a float4 GDN step and F32 rows padded off the
   8 KB stride (`SG_SMALL_FAST=0`: off).
 - **Expert prompt kernels compiled per type** (`SG_MM_SPEC=0`: off): the
