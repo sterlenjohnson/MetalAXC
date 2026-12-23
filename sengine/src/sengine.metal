@@ -3158,6 +3158,88 @@ kernel void mm_fp(device const half4 *z     [[buffer(0)]],
     }
 }
 
+// The 8-bit path (src/dotpatch.c): weights and activations as int8 with one
+// scale per 32 values, multiplied by the GPU's own dot instruction.
+typedef struct { uint n_in, n_out, T, row, srow, y_stride; } dot_args;   // row: bytes, srow: scales a row
+
+static inline float dot_pack(thread const float4 *v, thread uint4 *o) {
+    float4 m4 = 0.0f;
+    MM_UN for (uint i = 0; i < 8; i++) m4 = max(m4, fabs(v[i]));
+    const float m = max(max(m4.x, m4.y), max(m4.z, m4.w)), inv = m > 0.0f ? 127.0f / m : 0.0f;
+    MM_UN for (uint i = 0; i < 8; i++) o[i / 4][i & 3] = as_type<uint>(char4(rint(v[i] * inv)));
+    return m / 127.0f;
+}
+
+// 32 weights a thread
+kernel void dot_w(device const uchar *w [[buffer(0)]], device uint4 *z [[buffer(1)]], constant mm_args &a [[buffer(2)]],
+                  constant dot_args &d [[buffer(3)]], device float *zs [[buffer(4)]], uint2 g [[thread_position_in_grid]]) {
+    device const uchar *row = w + (ulong)g.y * a.row_bytes;
+    half4 h[8];
+    deq16h(mm_ty(a.type), row, g.x * 32, h);
+    deq16h(mm_ty(a.type), row, g.x * 32 + 16, h + 4);
+    float4 v[8]; uint4 o[2];
+    MM_UN for (uint i = 0; i < 8; i++) v[i] = float4(h[i]);
+    zs[(ulong)g.y * d.srow + g.x] = dot_pack(v, o);
+    device uint4 *q = z + (ulong)g.y * (d.row / 16) + g.x * 2;
+    q[0] = o[0]; q[1] = o[1];
+}
+
+// 32 activations a thread
+kernel void dot_x(device const float *x [[buffer(0)]], device uint4 *z [[buffer(1)]], constant uint &x_stride [[buffer(2)]],
+                  constant dot_args &d [[buffer(3)]], device float *zs [[buffer(4)]], uint2 g [[thread_position_in_grid]]) {
+    device const float4 *p = (device const float4 *)(x + (ulong)g.y * x_stride) + g.x * 8;
+    float4 v[8]; uint4 o[2];
+    MM_UN for (uint i = 0; i < 8; i++) v[i] = p[i];
+    zs[(ulong)g.y * d.srow + g.x] = dot_pack(v, o);
+    device uint4 *q = z + (ulong)g.y * (d.row / 16) + g.x * 2;
+    q[0] = o[0]; q[1] = o[1];
+}
+
+// 64 rows x 64 tokens, 64 threads with 8 x 8 outputs each. NEVER run this as
+// compiled: the fma() calls work on packed int8 and only mean something once
+// sg_dot_patch has turned all 512 of them into dot products. The scaling step
+// subtracts, so its sign bit tells it apart.
+kernel void mm_dot(device const uint4 *w [[buffer(0)]], device const uint4 *x [[buffer(1)]], device float *y [[buffer(2)]],
+                   constant dot_args &a [[buffer(3)]], device const float *ws [[buffer(4)]], device const float *xs [[buffer(5)]],
+                   uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float lw[64 * 9], lx[64 * 9], sw[64], sx[64];
+    const uint r0 = tg.x * 64, t0 = tg.y * 64, tr = (tid & 7) * 8, tt = (tid >> 3) * 8;
+    const uint rr = min(r0 + tid, a.n_out - 1), rt = min(t0 + tid, a.T - 1), nb = a.n_in / 32;
+    device const uint4 *wp = w + (ulong)rr * (a.row / 16), *xp = x + (ulong)rt * (a.row / 16);
+    device const float *wsp = ws + (ulong)rr * a.srow, *xsp = xs + (ulong)rt * a.srow;
+    float acc[8][8];   // minus the sum
+    MM_UN for (uint j = 0; j < 8; j++) MM_UN for (uint i = 0; i < 8; i++) acc[j][i] = 0.0f;
+    for (uint b = 0; b < nb; b++) {
+        float4 vw[2], vx[2];
+        MM_UN for (uint i = 0; i < 2; i++) { vw[i] = as_type<float4>(wp[b * 2 + i]); vx[i] = as_type<float4>(xp[b * 2 + i]); }
+        const float s0 = wsp[b], s1 = xsp[b];
+        MM_UN for (uint i = 0; i < 8; i++) lw[tid * 9 + i] = vw[i / 4][i & 3];
+        MM_UN for (uint i = 0; i < 8; i++) lx[tid * 9 + i] = vx[i / 4][i & 3];
+        sw[tid] = s0; sx[tid] = s1;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup const float *wq = lw + tr * 9, *xq = lx + tt * 9;
+        float h[8][8];
+        MM_UN for (uint j = 0; j < 8; j++) MM_UN for (uint i = 0; i < 8; i++) h[j][i] = 0.0f;
+        MM_UN for (uint k = 0; k < 8; k++) {
+            float wv[8], xv[8];
+            MM_UN for (uint i = 0; i < 8; i++) wv[i] = wq[i * 9 + k];
+            MM_UN for (uint j = 0; j < 8; j++) xv[j] = xq[j * 9 + k];
+            MM_UN for (uint j = 0; j < 8; j++) MM_UN for (uint i = 0; i < 8; i++) h[j][i] = fma(wv[i], xv[j], h[j][i]);
+        }
+        float cw[8], cx[8];
+        MM_UN for (uint i = 0; i < 8; i++) { cw[i] = sw[tr + i]; cx[i] = sx[tt + i]; }
+        MM_UN for (uint j = 0; j < 8; j++) MM_UN for (uint i = 0; i < 8; i++) {
+            const float p = float(as_type<int>(h[j][i])) * cw[i];
+            acc[j][i] = fma(-p, cx[j], acc[j][i]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    MM_UN for (uint j = 0; j < 8; j++) if (t0 + tt + j < a.T) {
+        device float *o = y + (ulong)(t0 + tt + j) * a.y_stride + r0 + tr;
+        MM_UN for (uint i = 0; i < 8; i++) if (r0 + tr + i < a.n_out) o[i] = -acc[j][i];
+    }
+}
+
 // Grouped expert GEMM: z = group. Group g multiplies the weight matrix at
 // grp[g].addr (+ a.row_bytes per row) with rows [t0, t0+cnt) of its token
 // list: x rows come from tok_idx[t0 + t] (a.gather) or t0 + t, output rows

@@ -321,6 +321,18 @@ sequential. The record's MoE cache review is the prior art.
   staging arrays and loops left to the compiler the same algorithm ran at 2.8
   instead of 6.2 TFLOP/s. `mm_qp` uses the reshaped tile too (`mm_tile_d`, 3.5 ->
   4.1); the experts were 6% slower in it and keep `mm_tile_p`.
+- On top of that the same products run in int8 (`SG_MM_DOT=0`: off). gfx1011 has
+  an 8-bit dot instruction that Metal never emits, so `mm_dot` is written with
+  `fma` on the raw bits of its operands, exported as a Metal binary archive,
+  and `sg_dot_patch` turns its 512 multiply-adds into dot products (only the
+  opcode differs). Weights and activations are rounded to int8 with one scale
+  per 32 values (`dot_w`, `dot_x`). The result is checked against the CPU on
+  every start, beside the model's loading (0.4 s); if the archive, the
+  code or the results are not as expected the engine says so and uses fp16. The
+  patch is only ever made to the engine's own temporary file.
+  3k prompt 6.6 -> 5.7 s. Loss on 1120 real tokens after a 2400-token prompt:
+  fp32 1.8403, fp16 1.8449, int8 1.8441 (+-0.005); on 1023 after 11264 tokens:
+  1.2241, 1.2238, 1.2190 (+-0.004). The top token matches fp32 on 97% (fp16 97%).
 - Large dense products (at least 256 input columns and 512 output rows) and the experts run on packed-fp16 tiles (`mm_qp`, `mm_qgp32`,
   `mm_qgp16`): fp16 staging and products, sums moved to fp32 every 32 columns.
   Threadgroup rows carry one spare half4 to avoid bank conflicts.
