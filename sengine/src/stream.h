@@ -29,6 +29,9 @@ void       sg_stream_close(sg_stream *s);
 bool sg_stream_tensor(sg_stream *s, const sg_gguf_tensor_info *t,
                       void (^sink)(uint64_t off, const uint8_t *p, size_t n));
 
+// Reads n bytes from `off` bytes into the tensor. Any number of threads at once.
+bool sg_stream_read(const sg_stream *s, const sg_gguf_tensor_info *t, uint64_t off, uint8_t *dst, size_t n);
+
 // Brings the tensor into the page cache; wants a `cached` stream.
 bool sg_stream_warm(sg_stream *s, const sg_gguf_tensor_info *t);
 

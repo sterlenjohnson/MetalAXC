@@ -370,6 +370,16 @@ sequential. The record's MoE cache review is the prior art.
   token (100 tokens: 3.1 s at 5.76 GiB, 6.1 at 5.94, 8.7 at 6.05). 120 tokens
   after 129k: 23.8 -> 5.7 s. `SG_LEND=0` turns it off; drafts, MTP and the
   self-test do not use it.
+- RAM for other apps (`ml_ram_adapt`): while a prompt is read, whole host chunks
+  are given back when macOS reports less than 28% free memory, as many as it
+  takes to get to 32%. Their records then come from the model file into the
+  staging buffers, a layer ahead of the GPU. The check runs at every layer. Chunks
+  return between tiles above 36% free, and all of them before the last tile,
+  because decode reads host records in place: decode still needs the full pool.
+  30k prompt with another program taking 4 GiB midway: swap +0 instead of
+  +822 MB, 59.1 instead of 56.8 s, same text. Everything given back from the
+  start (5.75 GiB, 12k prompt): 24.6-27.0 instead of 21.8 s. `SG_RAM_KEEP=1`
+  turns it off, `SG_RAM_DROP=n` always gives back n chunks (tests).
 - `SG_CTX` sets the context (default: prompt + output rounded up to 512, at
   most 262144). Every reserved position takes VRAM from the expert arena.
 - `SG_SESSION=file` saves the conversation state and resumes from the longest

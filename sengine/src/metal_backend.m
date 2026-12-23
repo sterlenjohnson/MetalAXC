@@ -25,6 +25,7 @@
 #include "gguf.h"
 #include "slab.h"
 #include "stream.h"
+#include <sys/sysctl.h>
 #include "ple_cache.h"
 #include "metal_prof.h"
 
@@ -2521,6 +2522,7 @@ typedef struct ml_store {
     uint32_t limit[3];        // slots participating in swaps (regime control)
     id<MTLBuffer> host_chunks[ML_MAX_CHUNKS];
     void *host_wired[ML_MAX_CHUNKS];
+    bool host_track;
     uint32_t n_host_chunks;
     uint32_t n_load;         // layers whose experts are loaded: without the MTP block unless used
     uint64_t host_used;
@@ -5065,6 +5067,7 @@ typedef struct {
     id<MTLCommandQueue> stq;
     id<MTLBuffer> stg[2];
     uint32_t stg_cap;              // records per staging buffer
+    bool stg_all;                  // that is enough for every layer
     uint64_t stg_rec;              // bytes per staging slot (largest class)
     int32_t stg_idx[2][256];       // staging slot of expert e, -1 = not staged
     int32_t stg_layer[2];          // layer held by each buffer, -1 = none
@@ -5077,6 +5080,7 @@ typedef struct {
     uint32_t seed_n;
     id<MTLCommandBuffer> stg_cb[2][64];   // chunked copies of each buffer (all waited)
     uint32_t stg_ncb[2];
+    dispatch_group_t stg_late[2];  // the records of dropped host chunks, on their way from the SSD (ml_ram)
     id<MTLCommandBuffer> ffn_cb;   // committed FFN not yet waited (the next mixer queues behind it)
     uint32_t ffn_il;
     NSUInteger topk_off;   // where ml_t_ffn_pre writes its routes (ml_few_step: per layer)
@@ -5592,6 +5596,7 @@ static void ml_t_stage_init(ml_ctx *C, ml_store *S, ml_tile *B) {
     }
     const uint32_t cap = getenv("SG_TILE_STAGE_CAP") ? (uint32_t)atoi(getenv("SG_TILE_STAGE_CAP")) : maxcold;
     B->stg_cap = cap < maxcold ? cap : maxcold;
+    B->stg_all = B->stg_cap == maxcold;
     B->stg_rec = (rec + 255) & ~255ull;
     for (int i = 0; i < 2 && B->stg_cap > 0; i++) {
         B->stg[i] = [C->dev newBufferWithLength:(NSUInteger)B->stg_cap * B->stg_rec options:MTLResourceStorageModePrivate];
@@ -5600,6 +5605,199 @@ static void ml_t_stage_init(ml_ctx *C, ml_store *S, ml_tile *B) {
     }
     printf("tile: staging 2 x %u records (%.0f MiB each) for host-resident experts\n", B->stg_cap,
            B->stg_cap * B->stg_rec / 1048576.0);
+}
+
+// ---- RAM for other apps -----------------------------------------------------
+// The experts that are not in VRAM take ~5 GiB of wired RAM. While a prompt is
+// read each of them is needed once a tile, one layer after the other, and the
+// SSD holds them all: when memory runs short whole host chunks are given back
+// and their records come from the file, a layer ahead of the GPU. When there is
+// room again they return, at the latest before the last tile: that one orders
+// the experts for decode, which reads host records in place. Another app fills
+// memory faster than a tile takes, so the check runs at every layer; chunks
+// come back between tiles only.
+// SG_RAM_KEEP=1: never give any back. SG_RAM_DROP=n: always n chunks (for tests).
+#define ML_RAM_BATCH 8u    // records read together
+#define ML_RAM_SLOTS 4u    // batches between the SSD and the GPU
+static struct {
+    sg_stream *files;
+    bool gone[ML_MAX_CHUNKS];
+    uint32_t n_gone, peak;
+    dispatch_queue_t q;             // one reader job at a time
+    id<MTLBuffer> bounce;           // ML_RAM_SLOTS batches
+    id<MTLCommandBuffer> cb[ML_RAM_SLOTS];
+    _Atomic bool failed;
+    bool may_go;                    // not in warm-up, the last tile and decode: they need them all
+    double t_last;                  // time of the last change
+    uint64_t bytes;                 // read again from the SSD
+    double t_wait;                  // the GPU's wait for them
+} g_ram;
+
+static bool ml_rec_read(const ml_ctx *C, uint32_t il, uint32_t e, uint8_t *dst) {
+    static const char *const EXP[] = { "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight" };
+    for (int t = 0; t < 3; t++) {
+        const sg_gguf_tensor_info *ti = sg_model_findf(C->m, "blk.%u.%s", il, EXP[t]);
+        if (ti == NULL) return false;
+        const uint64_t n = sg_gguf_tensor_nbytes(ti) / C->h->n_expert;
+        if (!sg_stream_read(g_ram.files, ti, e * n, dst, (size_t)n)) return false;
+        dst += n;
+    }
+    return true;
+}
+
+// Copies the listed records (expert, place in the staging buffer) of layer il.
+static void ml_ram_stage(ml_ctx *C, ml_store *S, ml_tile *B, int b, uint32_t il, const uint16_t *list, uint32_t n) {
+    uint16_t *l = malloc(n * 2 * sizeof(*l));
+    if (l == NULL) { g_ram.failed = true; return; }
+    memcpy(l, list, n * 2 * sizeof(*l));
+    const uint64_t rec = S->cls[S->cls_of_layer[il]].slot_bytes, st = B->stg_rec;
+    id<MTLBuffer> to = B->stg[b];
+    id<MTLCommandQueue> q = B->stq;
+    g_ram.bytes += n * rec;
+    dispatch_group_async(B->stg_late[b], g_ram.q, ^{
+        @autoreleasepool {
+            id<MTLCommandBuffer> last = nil;
+            for (uint32_t i = 0, slot = 0; i < n && !g_ram.failed; i += ML_RAM_BATCH, slot = (slot + 1) % ML_RAM_SLOTS) {
+                const uint32_t k = n - i < ML_RAM_BATCH ? n - i : ML_RAM_BATCH;
+                const NSUInteger at = (NSUInteger)slot * ML_RAM_BATCH * st;
+                [g_ram.cb[slot] waitUntilCompleted];
+                uint8_t *const p = (uint8_t *)[g_ram.bounce contents] + at;
+                dispatch_apply(k, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t j) {
+                    if (!ml_rec_read(C, il, l[(i + j) * 2], p + j * st)) g_ram.failed = true;
+                });
+                last = [q commandBuffer];
+                id<MTLBlitCommandEncoder> be = [last blitCommandEncoder];
+                for (uint32_t j = 0; j < k; j++)
+                    [be copyFromBuffer:g_ram.bounce sourceOffset:at + j * st toBuffer:to destinationOffset:(NSUInteger)l[(i + j) * 2 + 1] * st size:(NSUInteger)rec];
+                [be endEncoding];
+                [last commit];
+                g_ram.cb[slot] = last;
+            }
+            for (uint32_t i = 0; i < ML_RAM_SLOTS; i++) {
+                [g_ram.cb[i] waitUntilCompleted];
+                if (g_ram.cb[i].status == MTLCommandBufferStatusError) g_ram.failed = true;
+                g_ram.cb[i] = nil;
+            }
+            free(l);
+        }
+    });
+}
+
+// Waits for the copies into staging buffer b.
+static bool ml_t_stage_wait(ml_tile *B, int b) {
+    bool ok = true;
+    if (B->stg_late[b] != nil) {
+        const double t0 = now_s();
+        dispatch_group_wait(B->stg_late[b], DISPATCH_TIME_FOREVER);
+        g_ram.t_wait += now_s() - t0;
+        ok = !g_ram.failed;
+    }
+    for (uint32_t i = 0; i < B->stg_ncb[b]; i++) {
+        [B->stg_cb[b][i] waitUntilCompleted];
+        if (B->stg_cb[b][i].status == MTLCommandBufferStatusError) ok = false;
+    }
+    return ok;
+}
+
+static bool ml_ram_back(ml_ctx *C, ml_store *S, uint32_t c) {
+    const uint64_t need = sg_align_up(S->host_used, 16384), at = (uint64_t)c * ML_HOST_CHUNK;
+    const size_t len = (size_t)(need - at < ML_HOST_CHUNK ? need - at : ML_HOST_CHUNK);
+    void *p = NULL;
+    if (posix_memalign(&p, 16384, len) != 0) return false;
+    // not fatal: unwired it only is slower when memory is that short
+    const bool wired = mlock(p, len) == 0;
+    const uint32_t ne = C->h->n_expert, total = S->n_load * ne;
+    uint32_t *l = malloc(total * sizeof(*l)), n = 0;
+    if (l == NULL) { free(p); return false; }
+    for (uint32_t i = 0; i < total; i++)
+        if (S->loc[i].tier == 0 && S->loc[i].host_off / ML_HOST_CHUNK == c) l[n++] = i;
+    __block _Atomic bool ok = true;
+    dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        if (!ml_rec_read(C, l[i] / ne, l[i] % ne, (uint8_t *)p + S->loc[l[i]].host_off % ML_HOST_CHUNK)) ok = false;
+    });
+    free(l);
+    id<MTLBuffer> b = ok ? [C->dev newBufferWithBytesNoCopy:p length:len options:MTLResourceStorageModeShared |
+                            (S->host_track ? MTLResourceHazardTrackingModeTracked : MTLResourceHazardTrackingModeUntracked) deallocator:nil] : nil;
+    if (b == nil) { if (wired) munlock(p, len); free(p); return false; }
+    S->host_wired[c] = p;
+    S->host_chunks[c] = b;
+    g_ram.gone[c] = false;
+    g_ram.n_gone--;
+    return true;
+}
+
+static void ml_ram_drop(ml_store *S, uint32_t c) {
+    const size_t len = S->host_chunks[c].length;
+    S->host_chunks[c] = nil;
+    munlock(S->host_wired[c], len);
+    madvise(S->host_wired[c], len, MADV_FREE);
+    free(S->host_wired[c]);
+    S->host_wired[c] = NULL;
+    g_ram.gone[c] = true;
+    if (++g_ram.n_gone > g_ram.peak) g_ram.peak = g_ram.n_gone;
+}
+
+// `left`: tiles to go, this one included, before a tile; 0 inside one, where
+// chunks only go. False: records are lost.
+static bool ml_ram_adapt(ml_ctx *C, ml_store *S, ml_tile *B, uint32_t left) {
+    static int keep = -1, fixed = -1;
+    static bool pinned[ML_MAX_CHUNKS];
+    static double chunk_pct = 1.5;   // of the machine's memory
+    if (keep < 0) {
+        keep = getenv("SG_RAM_KEEP") != NULL && atoi(getenv("SG_RAM_KEEP")) != 0;
+        fixed = getenv("SG_RAM_DROP") != NULL ? atoi(getenv("SG_RAM_DROP")) : -1;
+        uint64_t phys = 0;
+        size_t n = sizeof(phys);
+        if (sysctlbyname("hw.memsize", &phys, &n, NULL, 0) == 0 && phys > 0) chunk_pct = 100.0 * (double)ML_HOST_CHUNK / (double)phys;
+        // Only staged records may go: a short staging buffer leaves some to be
+        // read in place, and so are those of the MTP block.
+        if (!B->stg_all) keep = 1;
+        for (uint32_t i = C->h->n_layer * C->h->n_expert; i < S->n_load * C->h->n_expert; i++)
+            if (S->loc[i].tier == 0) pinned[S->loc[i].host_off / ML_HOST_CHUNK] = true;
+    }
+    if (keep || B->stq == nil || B->stg[0] == nil) return true;
+    if (left > 0) g_ram.may_go = left > 1;
+    else if (!g_ram.may_go) return true;
+    const double t0 = now_s();
+    // the free memory macOS reports follows a change with a delay
+    if (left != 1 && fixed < 0 && t0 - g_ram.t_last < 0.5) return true;
+    int level = 1, avail = 100;
+    size_t sz = sizeof(int);
+    if (sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &sz, NULL, 0) != 0) level = 1;
+    sz = sizeof(int);
+    if (sysctlbyname("kern.memorystatus_level", &avail, &sz, NULL, 0) != 0) avail = 100;
+    // Below 28% free: back to 32%. The pressure level stays up long after the
+    // memory is back, so only its last step (4) counts.
+    const uint32_t was = g_ram.n_gone;
+    uint32_t want = was;
+    if (left == 1) want = 0;
+    else if (fixed >= 0) want = (uint32_t)fixed;
+    else if (avail < 28) want = was + (uint32_t)((32 - avail) / chunk_pct + 1);
+    else if (level >= 4) want = was + 4;
+    else if (left > 1 && was > 0 && avail > 36) want = was - (uint32_t)fmin(was, (avail - 34) / chunk_pct);
+    if (want > S->n_host_chunks) want = S->n_host_chunks;
+    if (want == was || (left == 0 && want < was)) return true;
+    if (want > was && g_ram.bounce == nil) {
+        if (g_ram.files == NULL) g_ram.files = sg_stream_open(C->m->g, false);
+        g_ram.bounce = [C->dev newBufferWithLength:(NSUInteger)ML_RAM_SLOTS * ML_RAM_BATCH * B->stg_rec options:MTLResourceStorageModeShared];
+        if (g_ram.q == nil) g_ram.q = dispatch_queue_create("sengine.ram", DISPATCH_QUEUE_SERIAL);
+        for (int b = 0; b < 2; b++) if (B->stg_late[b] == nil) B->stg_late[b] = dispatch_group_create();
+        if (g_ram.files == NULL || g_ram.bounce == nil) { keep = 1; return true; }
+    }
+    // no copy may still read a chunk that goes
+    for (int b = 0; b < 2; b++) {
+        if (!ml_t_stage_wait(B, b)) { g_ram.failed = true; return false; }
+        for (uint32_t i = 0; i < 64; i++) B->stg_cb[b][i] = nil;
+        B->stg_ncb[b] = 0;
+    }
+    for (uint32_t c = S->n_host_chunks; c-- > 0 && g_ram.n_gone < want;)
+        if (!g_ram.gone[c] && !pinned[c] && S->host_wired[c] != NULL) ml_ram_drop(S, c);
+    for (uint32_t c = 0; c < S->n_host_chunks && g_ram.n_gone > want; c++) if (g_ram.gone[c] && !ml_ram_back(C, S, c)) return false;
+    if (g_ram.n_gone == was) return true;   // the rest is pinned
+    g_ram.t_last = now_s();
+    printf("ram: %d%% free, pressure %d: %u of %u host chunks given back (was %u) in %.2f s\n", avail, level, g_ram.n_gone, S->n_host_chunks, was, g_ram.t_last - t0);
+    fflush(stdout);
+    return true;
 }
 
 // Tiles of at least this many tokens stage a layer's whole host part ahead.
@@ -5614,7 +5812,8 @@ static void ml_t_stage(ml_ctx *C, ml_store *S, ml_tile *B, uint32_t il, uint32_t
     // a short tile uses few experts: ml_t_ffn copies those once the routing is known
     if (B->stq == nil || B->stg[0] == nil || il >= C->h->n_layer || T < ml_t_stage_min()) return;
     const int b = il & 1;
-    for (uint32_t i = 0; i < B->stg_ncb[b]; i++) [B->stg_cb[b][i] waitUntilCompleted];   // previous user
+    (void)ml_t_stage_wait(B, b);   // previous user
+    (void)ml_ram_adapt(C, S, B, 0);   // a failed copy also fails the next wait
     B->stg_ncb[b] = 0;
     const uint64_t rec = S->cls[S->cls_of_layer[il]].slot_bytes;
     // small command buffers (SG_TILE_STAGE_CHUNK records each) so the compute
@@ -5622,11 +5821,18 @@ static void ml_t_stage(ml_ctx *C, ml_store *S, ml_tile *B, uint32_t il, uint32_t
     const uint32_t chunk = getenv("SG_TILE_STAGE_CHUNK") ? (uint32_t)atoi(getenv("SG_TILE_STAGE_CHUNK")) : 8;
     id<MTLCommandBuffer> cb = nil;
     id<MTLBlitCommandEncoder> be = nil;
-    uint32_t j = 0;
+    uint32_t j = 0, n_late = 0;
+    uint16_t late[256 * 2];
     for (uint32_t e = 0; e < C->h->n_expert; e++) {
         const ml_loc *l = &S->loc[(size_t)il * 256 + e];
         B->stg_idx[b][e] = -1;
         if (l->tier == 1 || j >= B->stg_cap) continue;
+        if (g_ram.gone[l->host_off / ML_HOST_CHUNK]) {
+            late[n_late * 2] = (uint16_t)e;
+            late[n_late++ * 2 + 1] = (uint16_t)j;
+            B->stg_idx[b][e] = (int32_t)j++;
+            continue;
+        }
         if (be == nil) { cb = [B->stq commandBuffer]; be = [cb blitCommandEncoder]; }
         [be copyFromBuffer:S->host_chunks[l->host_off / ML_HOST_CHUNK]
               sourceOffset:(NSUInteger)(l->host_off % ML_HOST_CHUNK)
@@ -5641,6 +5847,7 @@ static void ml_t_stage(ml_ctx *C, ml_store *S, ml_tile *B, uint32_t il, uint32_t
         }
     }
     if (be != nil) { [be endEncoding]; [cb commit]; B->stg_cb[b][B->stg_ncb[b]++] = cb; }
+    if (n_late > 0) ml_ram_stage(C, S, B, b, il, late, n_late);
     B->stg_layer[b] = (int32_t)il;
 }
 
@@ -5914,10 +6121,7 @@ static bool ml_t_ffn(ml_ctx *C, ml_layer *L, ml_store *S, ml_tile *B, uint32_t T
     const bool staged_l = B->stq != nil && B->stg_layer[sb] == (int32_t)L->il;
     if (staged_l) {
         const double tw = now_s();
-        for (uint32_t i = 0; i < B->stg_ncb[sb]; i++) {
-            [B->stg_cb[sb][i] waitUntilCompleted];
-            if (B->stg_cb[sb][i].status == MTLCommandBufferStatusError) return false;
-        }
+        if (!ml_t_stage_wait(B, sb)) return false;
         C->prof_tile_stage_wait += now_s() - tw;
     }
     // Not staged ahead: copy the host records this tile uses into VRAM first.
@@ -8380,7 +8584,7 @@ static bool ml_tile_lend(ml_ctx *C, ml_store *S, ml_tile *B) {
                              B->pq, B->pval, B->pgated, B->pconv, B->stg[0], B->stg[1], g_mm_unp, g_dot_x };
     const uint64_t room = B->act_bytes + B->stg[0].length + B->stg[1].length;
     if (room < ML_HOST_CHUNK) return true;
-    for (int b = 0; b < 2; b++) for (uint32_t i = 0; i < B->stg_ncb[b]; i++) [B->stg_cb[b][i] waitUntilCompleted];
+    for (int b = 0; b < 2; b++) (void)ml_t_stage_wait(B, b);
     for (size_t i = 0; i < sizeof(done) / sizeof(done[0]); i++) [done[i] setPurgeableState:MTLPurgeableStateEmpty];
     B->cap = 0;   // unusable from here on
     g_mm_unp = nil;
@@ -9065,6 +9269,11 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
         if (TB.seed && TB.seed_ev == nil && ((TB.seed_ev = [C->dev newSharedEvent]) == nil || (TB.seed_ev2 = [C->dev newSharedEvent]) == nil)) TB.seed = false;
         g_ple_ahead.want = prompt + t0 + tn;
         g_ple_ahead.want_T = t0 + tn >= n_pre ? 0 : n_pre - t0 - tn < tile_len ? n_pre - t0 - tn : tile_len;
+        if (!ml_ram_adapt(C, S, &TB, tile_len < ml_t_stage_min() ? 1 : left)) {
+            printf("\ngen: the experts given back could not be read again\n");
+            failures++;
+            break;
+        }
         if (!ml_prefill_tile(C, S, LS, ST, &A, &TB, prompt + t0, tn, t0, prev_tok)) {
             printf("\ngen: tile prefill failed at pos %u\n", t0);
             failures++;
@@ -9074,6 +9283,11 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
                C->prof_tile_attn, C->prof_gpu_ffn, C->prof_tile_stage_wait);
         if (g_df != NULL && failures == 0 && !ml_df_run(C, NULL, 0, tn, t0, NULL, NULL)) failures++;
         if (left > 1) sg_pace(now_s() - tt);
+    }
+    if (g_ram.peak > 0) {
+        printf("ram: at most %.2f GiB given back, %.1f GiB read from the SSD, the GPU waited %.2f s\n",
+               g_ram.peak * (double)ML_HOST_CHUNK / 1073741824.0, (double)g_ram.bytes / 1073741824.0, g_ram.t_wait);
+        g_ram.bounce = nil;
     }
     if (Z.path != NULL && failures == 0 && tail_n == 0 && !ml_sess_ckpt(C, &Z, ST, 2, n_pre, prev_tok)) failures++;
     if (use_tile) {
@@ -10184,6 +10398,7 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
         // Only what the records take, so that other apps keep the rest.
         const uint64_t host_need = sg_align_up(S.host_used, 16384);
         S.n_host_chunks = 0;
+        S.host_track = host_track;
         for (uint32_t c = 0; (uint64_t)c * ML_HOST_CHUNK < host_need; c++) {
             const size_t len = (size_t)(host_need - (uint64_t)c * ML_HOST_CHUNK < ML_HOST_CHUNK ? host_need - (uint64_t)c * ML_HOST_CHUNK : ML_HOST_CHUNK);
             void *p = NULL;
