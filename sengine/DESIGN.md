@@ -160,7 +160,7 @@ total:
 | Tier | Budget | Contents |
 |---|---|---|
 | VRAM (8 GB) | **6.5 GiB measured** (6.7 aborts in the driver) | all non-expert weights (2.15 GiB), KV + SSM state, expert arena (~3.35 GiB), scratch |
-| Pinned host | **7 GiB measured wired** | expert cache overflow - the whole 9.9 GiB expert set fits across host+VRAM - plus IO staging and the PLE row cache |
+| Pinned host | **up to 7 GiB measured wired** | the experts outside the arena, and no more than that (5.8 GiB at 30k context, 6.5 at 128k); the MTP block's 0.42 GiB only when MTP, SG_SPEC or the self-test needs them |
 | SSD | 23 GB | the full model, read with `F_NOCACHE` big sequential reads |
 
 Notes:
@@ -317,7 +317,13 @@ sequential. The record's MoE cache review is the prior art.
   Short products split over k use `mm_qskp`, and the last few rows of one
   (hc down: 260) go to `mm_qpt`. Rows of the hc down input are 8192 + 32
   floats apart: a stride of exactly 32 KB made it a third slower.
-  The indexer's block scores are an fp32 matrix product (`t_idx_score_mm`). `SG_MM_HP=0`, `SG_MMQG_HP=0` and
+  The indexer's block scores are an fp32 matrix product (`t_idx_score_mm`). The best
+  512 blocks are picked by `t_idx_select_few`: a 2048-score sample gives a
+  cutoff, the ~1000 blocks above it are sorted out in threadgroup memory. It
+  reads each score about once, `t_idx_select` (`SG_SEL_OLD=1`) 32 times: 1.8
+  against 65 ms for 256 tokens at 129k (`make bench-select`, checked against a
+  CPU sort), and a 2048-token tile there 5.7 against 10.7 s, same tokens. Many
+  equal scores at the cutoff fall back to reading every score. `SG_MM_HP=0`, `SG_MMQG_HP=0` and
   `SG_MM_SKP=0` go back to fp32. Against llama.cpp one-token logits
   (2400-token prompt, 1121 forced positions) fp32 agrees on 1073 top tokens
   and fp16 on 1079; mean KL is 0.0078 for both.

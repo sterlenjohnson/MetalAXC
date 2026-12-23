@@ -90,6 +90,13 @@ build/sengine_inlined.metal: src/sengine.metal src/quant_tables.h | build
 bench-attn: build/bench_attn build/sengine_inlined.metal
 	./build/bench_attn build/sengine_inlined.metal 1 0 17 0 350 0 512 0 509 1003 512 3000
 
+# Key block selection against a CPU sort: GPU, no model file.
+build/bench_select: tests/bench_select.m | build
+	$(CC) -O2 -Wall -Wextra -fobjc-arc -o $@ $< $(FRAMEWORKS)
+
+bench-select: build/bench_select build/sengine_inlined.metal
+	lockf /private/tmp/sengine-gpu.lock ./build/bench_select build/sengine_inlined.metal 1 2100 16 3000 64 9001 256 30000 256 129000
+
 # Quantized KV rows and the decode attention against the CPU: GPU, no model file.
 build/test_kvq: tests/test_kvq.m | build
 	$(CC) -O2 -Wall -Wextra -Wno-deprecated-declarations -mf16c -fobjc-arc -o $@ $< $(FRAMEWORKS)
@@ -115,4 +122,4 @@ clean:
 
 -include $(wildcard build/*.d)
 
-.PHONY: all clean test test-dequant test-ple-cache test-kvq bench-attn bench-genx
+.PHONY: all clean test test-dequant test-ple-cache test-kvq bench-attn bench-select bench-genx

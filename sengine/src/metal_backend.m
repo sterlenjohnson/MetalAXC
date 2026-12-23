@@ -1804,7 +1804,7 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
     C->t_ipool = ml_pipe(dev, lib, @"t_idx_pool", &err);
     C->t_iscore = ml_pipe(dev, lib, @"t_idx_score", &err);
     C->t_iscoremm = ml_pipe(dev, lib, @"t_idx_score_mm", &err);
-    C->t_isel = ml_pipe(dev, lib, @"t_idx_select", &err);
+    C->t_isel = ml_pipe(dev, lib, getenv("SG_SEL_OLD") != NULL ? @"t_idx_select" : @"t_idx_select_few", &err);
     C->t_iexp = ml_pipe(dev, lib, @"t_sel_expand", &err);
     C->t_pgate = ml_pipe(dev, lib, @"t_ple_gate", &err);
     C->mmqg32 = ml_pipe(dev, lib, @"mm_qg32", &err);
@@ -2325,6 +2325,7 @@ typedef struct ml_store {
     id<MTLBuffer> host_chunks[ML_MAX_CHUNKS];
     void *host_wired[ML_MAX_CHUNKS];
     uint32_t n_host_chunks;
+    uint32_t n_load;         // layers whose experts are loaded: without the MTP block unless used
     uint64_t host_used;
     ml_loc *loc;
     uint32_t cls_of_layer[SG_MAX_LAYERS];
@@ -4095,7 +4096,7 @@ static uint32_t ml_store_check(ml_store *S, id<MTLCommandQueue> q, sg_model *m,
 
     uint64_t *host_offs = malloc((size_t)h->n_layer_all * n_exp * sizeof(uint64_t));
     uint32_t n_host = 0;
-    for (uint32_t il = 0; il < h->n_layer_all; il++) {
+    for (uint32_t il = 0; il < S->n_load; il++) {
         for (uint32_t e = 0; e < n_exp; e++) {
             const ml_loc *l = &S->loc[(size_t)il * n_exp + e];
             if (l->tier == 1) {
@@ -4110,7 +4111,7 @@ static uint32_t ml_store_check(ml_store *S, id<MTLCommandQueue> q, sg_model *m,
     for (uint32_t i = 1; i < n_host; i++) if (host_offs[i] == host_offs[i - 1]) bad_map++;
     free(host_offs);
 
-    for (uint32_t il = 0; il < h->n_layer_all; il++) {
+    for (uint32_t il = 0; il < S->n_load; il++) {
         const ml_loc *l0 = &S->loc[(size_t)il * n_exp];
         for (int t = 0; t < 3; t++) {
             ml_proj pr;
@@ -9742,51 +9743,9 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
         // synchronous path (SG_PROMO_ASYNC=0) and SG_HOST_TRACK=1 keep tracking.
         const bool host_track = (getenv("SG_HOST_TRACK") != NULL && atoi(getenv("SG_HOST_TRACK")) != 0) ||
                                 (getenv("SG_PROMO_ASYNC") != NULL && atoi(getenv("SG_PROMO_ASYNC")) == 0);
-        for (uint32_t c = 0; c < ML_MAX_CHUNKS; c++) {
-            if ((uint64_t)(c + 1) * ML_HOST_CHUNK > HOST_BUDGET) break;
-            void *p = NULL;
-            if (posix_memalign(&p, 4096, ML_HOST_CHUNK) != 0 || p == NULL) {
-                fprintf(stderr, "host chunk %u: posix_memalign failed: %s\n", c, strerror(errno));
-                break;
-            }
-            // first touch on several cores: one core faults in 2.6 GB/s
-            uint8_t *const touch = p;
-            dispatch_apply(16, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
-                memset(touch + i * (ML_HOST_CHUNK / 16), 1, ML_HOST_CHUNK / 16);
-            });
-            if (mlock(p, ML_HOST_CHUNK) != 0) {
-                fprintf(stderr, "host chunk %u: mlock failed: %s\n", c, strerror(errno));
-                free(p);
-                break;
-            }
-            id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:p length:ML_HOST_CHUNK
-                                                   options:MTLResourceStorageModeShared |
-                                                           (host_track ? MTLResourceHazardTrackingModeTracked
-                                                                       : MTLResourceHazardTrackingModeUntracked)
-                                               deallocator:nil];
-            if (b == nil) {
-                fprintf(stderr, "host chunk %u: no-copy Metal buffer failed\n", c);
-                munlock(p, ML_HOST_CHUNK);
-                free(p);
-                break;
-            }
-            S.host_wired[c] = p;
-            S.host_chunks[c] = b;
-            S.n_host_chunks++;
-        }
-        printf("host pool: %u x 256 MiB wired (%.2f GiB)%s\n",
-               S.n_host_chunks, (double)S.n_host_chunks / 4.0,
-               headroom_mb ? " [headroom requested]" : "");
-        // exclusive caching needs every expert record resident somewhere;
-        // shrinking the arena pushes experts into the host pool, so reject a
-        // budget that cannot hold the full expert set
-        if ((uint64_t)arena_bytes + (uint64_t)S.n_host_chunks * ML_HOST_CHUNK < experts) {
-            printf("budget rejected: arena %.2f + host %.2f < experts %.2f GiB\n",
-                   (double)arena_bytes / 1073741824.0,
-                   (double)S.n_host_chunks * ML_HOST_CHUNK / 1073741824.0,
-                   (double)experts / 1073741824.0);
-            return 1;
-        }
+        // Room for every record outside the arena; the chunks are allocated below,
+        // once the placement says how many it fills.
+        S.n_host_chunks = (uint32_t)(HOST_BUDGET / ML_HOST_CHUNK);
 
         // ---- size classes and the equal-slots-per-trunk-layer split ----
         static const uint32_t CLS_LAYER[3] = { 0, 24, 40 };
@@ -9862,8 +9821,12 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
             if (!ok) memset(S.usage, 0, want_n * 4);
             printf("usage: %s %s\n", usage_path, ok ? "read" : f != NULL ? "does not fit this model, ignored" : "starts empty");
         }
+        // The MTP block's experts (0.42 GiB) are loaded only for a run that uses them.
+        const bool selftest = !gen || (getenv("SG_SELFTEST") != NULL && atoi(getenv("SG_SELFTEST")) != 0);
+        const uint32_t n_load = selftest || getenv("SG_MTP") != NULL || getenv("SG_SPEC") != NULL ? h->n_layer_all : h->n_layer;
+        S.n_load = n_load;
         uint64_t host_bytes = 0;
-        for (uint32_t il = 0; il < h->n_layer_all; il++) {
+        for (uint32_t il = 0; il < n_load; il++) {
             const uint32_t c = S.cls_of_layer[il];
             const uint64_t rec = slot_bytes[c];
             uint32_t layer_slots = 0;
@@ -9897,11 +9860,53 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
             }
         }
         uint32_t n_vram = 0, n_host = 0;
-        for (uint32_t i = 0; i < n_rec; i++) {
+        for (uint32_t i = 0; i < n_load * n_exp; i++) {
             if (S.loc[i].tier) n_vram++; else n_host++;
         }
         printf("placement: %u vram, %u host (%.2f GiB host records), host pool %.2f GiB\n",
                n_vram, n_host, (double)host_bytes / 1073741824.0, (double)S.host_used / 1073741824.0);
+
+        // Only what the records take, so that other apps keep the rest.
+        const uint64_t host_need = sg_align_up(S.host_used, 16384);
+        S.n_host_chunks = 0;
+        for (uint32_t c = 0; (uint64_t)c * ML_HOST_CHUNK < host_need; c++) {
+            const size_t len = (size_t)(host_need - (uint64_t)c * ML_HOST_CHUNK < ML_HOST_CHUNK ? host_need - (uint64_t)c * ML_HOST_CHUNK : ML_HOST_CHUNK);
+            void *p = NULL;
+            if (posix_memalign(&p, 4096, len) != 0 || p == NULL) {
+                fprintf(stderr, "host chunk %u: posix_memalign failed: %s\n", c, strerror(errno));
+                break;
+            }
+            // first touch on several cores: one core faults in 2.6 GB/s
+            uint8_t *const touch = p;
+            dispatch_apply(16, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+                memset(touch + i * (len / 16), 1, len / 16);
+            });
+            if (mlock(p, len) != 0) {
+                fprintf(stderr, "host chunk %u: mlock failed: %s\n", c, strerror(errno));
+                free(p);
+                break;
+            }
+            id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:p length:len
+                                                   options:MTLResourceStorageModeShared |
+                                                           (host_track ? MTLResourceHazardTrackingModeTracked
+                                                                       : MTLResourceHazardTrackingModeUntracked)
+                                               deallocator:nil];
+            if (b == nil) {
+                fprintf(stderr, "host chunk %u: no-copy Metal buffer failed\n", c);
+                munlock(p, len);
+                free(p);
+                break;
+            }
+            S.host_wired[c] = p;
+            S.host_chunks[c] = b;
+            S.n_host_chunks++;
+        }
+        if ((uint64_t)S.n_host_chunks * ML_HOST_CHUNK < host_need) {
+            printf("host pool: %.2f GiB of RAM needed, stopped after %u chunks\n", (double)host_need / 1073741824.0, S.n_host_chunks);
+            return 1;
+        }
+        printf("host pool: %.2f GiB wired in %u chunks%s\n", (double)host_need / 1073741824.0, S.n_host_chunks,
+               headroom_mb ? " [headroom requested]" : "");
 
         // ---- load: one tensor at a time, sequentially, scattering slices ----
         const double t0 = now_s();
@@ -9920,7 +9925,7 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
             return 1;
         }
         uint32_t n_bad = 0;
-        for (uint32_t il = 0; il < h->n_layer_all; il++) {
+        for (uint32_t il = 0; il < n_load; il++) {
             const uint32_t c = S.cls_of_layer[il];
             const uint64_t rec = slot_bytes[c];
             id<MTLBuffer> stage = stages[il & 1];
@@ -10014,7 +10019,6 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
 
         // The checks below read the whole model a second and third time (~35 s):
         // a generation run skips them unless SG_SELFTEST=1.
-        const bool selftest = !gen || (getenv("SG_SELFTEST") != NULL && atoi(getenv("SG_SELFTEST")) != 0);
         // ---- verify: every host record against its source, a vram sample ----
         for (uint32_t il = 0; selftest && il < h->n_layer_all; il++) {
             uint64_t proj_off = 0;

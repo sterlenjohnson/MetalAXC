@@ -3757,6 +3757,112 @@ kernel void t_idx_select(device const uint *score [[buffer(0)]], device uint *bl
     }
 }
 
+// t_idx_select with the same output, reading each score about once instead of
+// 32 times. A sample gives a cutoff that keeps the n_top best and a margin;
+// the blocks above it go to threadgroup memory in block order, and the exact
+// selection runs there. A sample that misjudges falls back to every score.
+#define SEL_KEEP 2048
+static inline uint sel_rank(threadgroup const uint *x, uint n, uint rank, threadgroup uint *red,
+                            uint tid, uint lane, uint warp) {   // largest v with count(x >= v) >= rank
+    uint lo = 0, hi = 0x7f800001u;
+    for (uint it = 0; it < 31; it++) {
+        const uint mid = lo + (hi - lo) / 2;
+        uint c = 0;
+        for (uint i = tid; i < n; i += 256) c += x[i] >= mid ? 1 : 0;
+        c = simd_sum(c);
+        if (lane == 0) red[warp] = c;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint tot = 0;
+        for (uint w = 0; w < 8; w++) tot += red[w];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tot >= rank) lo = mid; else hi = mid;
+    }
+    return lo;
+}
+kernel void t_idx_select_few(device const uint *score [[buffer(0)]], device uint *blk [[buffer(1)]],
+                             constant sel_args &a [[buffer(2)]], uint t [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                             uint warp [[simdgroup_index_in_threadgroup]], uint nw [[simdgroups_per_threadgroup]]) {
+    threadgroup uint red[8], cnt[256], val[SEL_KEEP];
+    threadgroup ushort idx[SEL_KEEP];
+    if (nw != 8) return;
+    const uint n_pool = (a.pos0 + t) / a.ratio, n_top = min(a.n_top, n_pool);
+    device const uint *sc = score + (ulong)t * a.stride;
+    device uint *bt = blk + (ulong)t * a.n_top;
+    const uint step = (n_pool + SEL_KEEP - 1) / SEL_KEEP;
+    uint cut = 0;
+    if (step > 1) {
+        const uint ns = n_pool / step, want = n_top / step;
+        for (uint i = tid; i < ns; i += 256) val[i] = sc[i * step];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        cut = sel_rank(val, ns, min(ns, want + 4 * (uint)sqrt((float)want) + 4), red, tid, lane, warp);
+    }
+    // one run of blocks per thread, a multiple of 4
+    const uint run = (n_pool + 1023) / 1024 * 4;
+    const uint p0 = min(tid * run, n_pool), p1 = min(p0 + run, n_pool);
+    uint c = 0;
+    for (uint p = p0; p < p1; p += 4) {
+        const uint4 v = *(device const packed_uint4 *)(sc + p);
+        const uint4 on = select(uint4(0), uint4(1), v >= cut && p + uint4(0, 1, 2, 3) < p1);
+        c += on.x + on.y + on.z + on.w;
+    }
+    cnt[tid] = c;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint o = 0, n = 0;
+    for (uint i = 0; i < 256; i++) { o += i < tid ? cnt[i] : 0; n += cnt[i]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const bool few = n >= n_top && n <= SEL_KEEP;
+    uint lo = 0;
+    if (few) {
+        for (uint p = p0; p < p1 && c > 0; p++) {
+            const uint v = sc[p];
+            if (v >= cut) { val[o] = v; idx[o] = (ushort)p; o++; c--; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        lo = sel_rank(val, n, n_top, red, tid, lane, warp);
+    } else {
+        uint hi = 0x7f800001u;
+        for (uint it = 0; it < 31; it++) {
+            const uint mid = lo + (hi - lo) / 2;
+            uint k = 0;
+            for (uint p = p0; p < p1; p++) k += sc[p] >= mid ? 1 : 0;
+            k = simd_sum(k);
+            if (lane == 0) red[warp] = k;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint tot = 0;
+            for (uint w = 0; w < 8; w++) tot += red[w];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tot >= n_top) lo = mid; else hi = mid;
+        }
+    }
+    const uint r = few ? (n + 255) / 256 : run, m = few ? n : n_pool;
+    const uint q0 = min(tid * r, m), q1 = min(q0 + r, m);
+    uint gt = 0, eq = 0;
+    for (uint q = q0; q < q1; q++) {
+        const uint v = few ? val[q] : sc[q];
+        gt += v > lo ? 1 : 0; eq += v == lo ? 1 : 0;
+    }
+    const uint g1 = simd_sum(gt);
+    if (lane == 0) red[warp] = g1;
+    cnt[tid] = eq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint gtot = 0, before = 0;
+    for (uint w = 0; w < 8; w++) gtot += red[w];
+    for (uint i = 0; i < tid; i++) before += cnt[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint need = n_top - gtot;                          // ties to take, lowest index first
+    uint take = need > before ? min(need - before, eq) : 0;
+    cnt[tid] = gt + take;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    o = 0;
+    for (uint i = 0; i < tid; i++) o += cnt[i];
+    for (uint q = q0; q < q1; q++) {
+        const uint v = few ? val[q] : sc[q], p = few ? (uint)idx[q] : q;
+        if (v > lo) bt[o++] = p;
+        else if (v == lo && take > 0) { bt[o++] = p; take--; }
+    }
+}
+
 // The i-th selected key of the token at pos, given its block list.
 static inline uint sel_key(device const uint *bt, uint i, uint pos, uint ratio, uint n_top_max) {
     const uint n_pool = pos / ratio, n_top = min(n_top_max, n_pool);
