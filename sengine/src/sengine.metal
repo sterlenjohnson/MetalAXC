@@ -2970,6 +2970,9 @@ static inline void deq16h(uint type, device const uchar *row, uint k, thread hal
     }
 }
 
+// registers indexed in a loop that stays rolled are slow: unroll every such loop
+#define MM_UN _Pragma("clang loop unroll(full)")
+
 // The fp16 tile: TR rows x TT tokens, one thread per 4 x 8 output block, fp16
 // staging, fp32 sums after every 32 columns. Rows are staged 9 half4 apart:
 // with a stride of 8 the threads of a row group hit the same threadgroup
@@ -3028,6 +3031,61 @@ static inline void mm_tile_p(device const uchar *w, device const float *x, devic
             if (ro < a.n_out) y[(ulong)(t0 + tt + j) * ys_ + ro] = acc[j][i / 2][i & 1];
         }
 }
+// The same tile for dense products (3.5 -> 4.1 TFLOP/s there; the experts, with
+// their short token lists, are 6% faster in mm_tile_p). Rows past the end are clamped, not zeroed (their outputs are
+// never written), and a block is loaded completely before it is stored. A
+// thread takes neighbouring half rows, so both halves share one packed load.
+template <uint TR, uint TT>
+static inline void mm_tile_d(device const uchar *w, device const float *x, device float *y, constant mm_args &a,
+                             device const uint *tok_idx, uint r0, uint t0, uint t_end, uint tid,
+                             threadgroup half4 (*ws2)[9], threadgroup half4 (*xs2)[9],
+                             uint k_lo = 0, uint k_hi = 0xffffffffu, uint y_st = 0) {
+    const uint ys_ = y_st ? y_st : a.y_stride, k_end = min(a.n_in, k_hi);
+    constexpr uint NT = TR / 4 * (TT / 8), NW = TR * 2 / NT, NX = TT * 8 / NT;   // half rows and half4 a thread stages
+    constexpr uint XR = NX > 8 ? NX / 8 : 1, XC = NX / XR;   // token rows a thread, half4 of each
+    static_assert(NW * NT == TR * 2 && NX * NT == TT * 8 && (NX <= 8 || NX % 8 == 0), "staging does not divide");
+    threadgroup half4 *ws = &ws2[0][0], *xs = &xs2[0][0];
+    const uint tr = (tid % (TR / 4)) * 4, tt = (tid / (TR / 4)) * 8;
+    const uint xrow = tid * NX / 8, xcol = tid * NX % 8;
+    device const float4 *xp[XR];   // the gather is resolved once
+    MM_UN for (uint q = 0; q < XR; q++) {
+        const uint t = min(t0 + xrow + q, t_end - 1);
+        xp[q] = (device const float4 *)(x + (ulong)(a.gather ? tok_idx[t] : t) * a.x_stride) + xcol;
+    }
+    float2 acc[8][2];
+    MM_UN for (uint j = 0; j < 8; j++) { acc[j][0] = 0.0f; acc[j][1] = 0.0f; }
+    for (uint k0 = k_lo; k0 < k_end; k0 += 32) {
+        half4 lw[NW][4], lx[XR][XC];
+        MM_UN for (uint q = 0; q < NW; q++) {
+            const uint c = tid * NW + q;
+            deq16h(mm_ty(a.type), w + (ulong)min(r0 + c / 2, a.n_out - 1) * a.row_bytes, k0 + (c & 1) * 16, lw[q]);
+        }
+        MM_UN for (uint q = 0; q < XR; q++) MM_UN for (uint i = 0; i < XC; i++) lx[q][i] = half4(xp[q][k0 / 4 + i]);
+        MM_UN for (uint q = 0; q < NW; q++) {
+            const uint c = tid * NW + q;
+            MM_UN for (uint i = 0; i < 4; i++) ws[c / 2 * 9 + (c & 1) * 4 + i] = lw[q][i];
+        }
+        MM_UN for (uint q = 0; q < XR; q++) MM_UN for (uint i = 0; i < XC; i++) xs[(xrow + q) * 9 + xcol + i] = lx[q][i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        half2 h[8][2];
+        MM_UN for (uint j = 0; j < 8; j++) { h[j][0] = 0.0h; h[j][1] = 0.0h; }
+        threadgroup const half4 *wq = ws + tr * 9, *xq = xs + tt * 9;
+        MM_UN for (uint k = 0; k < 8; k++) {
+            half4 wv[4], xv[8];
+            MM_UN for (uint i = 0; i < 4; i++) wv[i] = wq[i * 9 + k];
+            MM_UN for (uint j = 0; j < 8; j++) xv[j] = xq[j * 9 + k];
+            MM_UN for (uint c = 0; c < 4; c++) MM_UN for (uint j = 0; j < 8; j++) MM_UN for (uint i = 0; i < 2; i++)
+                h[j][i] = fma(half2(wv[2 * i][c], wv[2 * i + 1][c]), half2(xv[j][c]), h[j][i]);
+        }
+        MM_UN for (uint j = 0; j < 8; j++) { acc[j][0] += float2(h[j][0]); acc[j][1] += float2(h[j][1]); }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    MM_UN for (uint j = 0; j < 8; j++) if (t0 + tt + j < t_end)
+        MM_UN for (uint i = 0; i < 4; i++) {
+            const uint ro = r0 + tr + i;
+            if (ro < a.n_out) y[(ulong)(t0 + tt + j) * ys_ + ro] = acc[j][i / 2][i & 1];
+        }
+}
 // dense products (default for large matrices, SG_MM_HP), 128 threads
 kernel void mm_qp(device const uchar *w       [[buffer(0)]],
                   device const float *x       [[buffer(1)]],
@@ -3038,7 +3096,66 @@ kernel void mm_qp(device const uchar *w       [[buffer(0)]],
                   uint  tid [[thread_index_in_threadgroup]]) {
     threadgroup half4 ws[64][9];
     threadgroup half4 xs[64][9];
-    mm_tile_p<64, 64>(w, x, y, a, tok_idx, tg.x * 64, tg.y * 64, a.T, tid, ws, xs);
+    mm_tile_d<64, 64>(w, x, y, a, tok_idx, tg.x * 64, tg.y * 64, a.T, tid, ws, xs);
+}
+
+// Long products unpack the matrix once instead of once per 64 tokens:
+// mm_unp writes it as fp16 rows z_st apart, mm_fp multiplies from there.
+// Same weights, same order of additions as mm_tile_p.
+kernel void mm_unp(device const uchar *w    [[buffer(0)]],
+                   device half4       *z    [[buffer(1)]],
+                   constant mm_args   &a    [[buffer(2)]],
+                   constant uint      &z_st [[buffer(3)]],
+                   uint2 g [[thread_position_in_grid]]) {
+    half4 v[4];
+    deq16h(mm_ty(a.type), w + (ulong)g.y * a.row_bytes, g.x * 16, v);
+    device half4 *o = z + (ulong)g.y * (z_st / 4) + g.x * 4;
+    MM_UN for (uint i = 0; i < 4; i++) o[i] = v[i];
+}
+
+// 64 rows x 64 tokens, 64 threads with 8 x 8 outputs each
+kernel void mm_fp(device const half4 *z     [[buffer(0)]],
+                  device const float *x     [[buffer(1)]],
+                  device float       *y     [[buffer(2)]],
+                  constant mm_args   &a     [[buffer(3)]],
+                  constant uint      &z_st  [[buffer(4)]],
+                  uint2 tg  [[threadgroup_position_in_grid]],
+                  uint  tid [[thread_index_in_threadgroup]]) {
+    // The shape of this code matters: rows past the end are clamped, not
+    // zeroed (their outputs are never written), a block is loaded completely
+    // before it is stored, and the staging is flat with rows 9 half4 apart.
+    // With conditional zeros and 2D arrays it ran at 2.8 instead of 6 TFLOP/s.
+    threadgroup half4 ws[64 * 9], xs[64 * 9];
+    const uint r0 = tg.x * 64, t0 = tg.y * 64, tr = (tid & 7) * 8, tt = (tid >> 3) * 8;
+    device const half4 *zp = z + (ulong)min(r0 + tid, a.n_out - 1) * (z_st / 4);
+    device const float4 *xp = (device const float4 *)(x + (ulong)min(t0 + tid, a.T - 1) * a.x_stride);
+    float2 acc[8][4];
+    MM_UN for (uint j = 0; j < 8; j++) MM_UN for (uint i = 0; i < 4; i++) acc[j][i] = 0.0f;
+    const uint n = a.n_in / 32;
+    for (uint b = 0; b < n; b++) {
+        half4 lw[8], lx[8];
+        MM_UN for (uint i = 0; i < 8; i++) lw[i] = zp[b * 8 + i];
+        MM_UN for (uint i = 0; i < 8; i++) lx[i] = half4(xp[b * 8 + i]);
+        MM_UN for (uint i = 0; i < 8; i++) ws[tid * 9 + i] = lw[i];
+        MM_UN for (uint i = 0; i < 8; i++) xs[tid * 9 + i] = lx[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        half2 h[8][4];
+        MM_UN for (uint j = 0; j < 8; j++) MM_UN for (uint i = 0; i < 4; i++) h[j][i] = half2(0.0h);
+        threadgroup const half4 *wq = ws + tr * 9, *xq = xs + tt * 9;
+        MM_UN for (uint k = 0; k < 8; k++) {
+            half4 wv[8], xv[8];
+            MM_UN for (uint i = 0; i < 8; i++) wv[i] = wq[i * 9 + k];
+            MM_UN for (uint j = 0; j < 8; j++) xv[j] = xq[j * 9 + k];
+            MM_UN for (uint c = 0; c < 4; c++) MM_UN for (uint j = 0; j < 8; j++) MM_UN for (uint i = 0; i < 4; i++)
+                h[j][i] = fma(half2(wv[2 * i][c], wv[2 * i + 1][c]), half2(xv[j][c]), h[j][i]);
+        }
+        MM_UN for (uint j = 0; j < 8; j++) MM_UN for (uint i = 0; i < 4; i++) acc[j][i] += float2(h[j][i]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    MM_UN for (uint j = 0; j < 8; j++) if (t0 + tt + j < a.T) {
+        device float *o = y + (ulong)(t0 + tt + j) * a.y_stride + r0 + tr;
+        MM_UN for (uint i = 0; i < 8; i++) if (r0 + tr + i < a.n_out) o[i] = acc[j][i / 2][i & 1];
+    }
 }
 
 // Grouped expert GEMM: z = group. Group g multiplies the weight matrix at

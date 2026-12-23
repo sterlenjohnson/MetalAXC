@@ -1259,6 +1259,11 @@ static id<MTLComputePipelineState> g_mmq84, g_mmq88;   // ml_mm reads the tile s
 static id<MTLComputePipelineState> g_mmqh;   // SG_MM_HP: the packed-fp16 tile for every dense mm_q
 static id<MTLComputePipelineState> g_mmq, g_mmqsk, g_mmqskp, g_mmqpt, g_mmsum;   // split-K for short products
 static id<MTLBuffer> g_mm_part;   // split-K partial sums
+// Long products unpack their weights to fp16 once (mm_unp) and multiply from
+// this scratch (mm_fp). It belongs to the prompt tile; nil: mm_qp unpacks per 64 tokens.
+static id<MTLBuffer> g_mm_unp;
+static id<MTLComputePipelineState> g_mmunp, g_mmfp;
+#define ML_MM_UNP_BYTES ((NSUInteger)32 << 20)   // larger matrices go in slices of rows
 // The expert prompt kernels compiled for one matrix type each: without the
 // decoder's type tests they run 16-20% faster (the dense ones gained nothing).
 // SG_MM_SPEC=0 uses the general ones.
@@ -1350,6 +1355,32 @@ static void ml_mm(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> 
         if ((w->n_out >= (uint32_t)hp_min_out && w->n_in >= (uint32_t)hp_min_in) || (w->n_in >= 2048 && ngrid >= 160)) ps = g_mmqh;
     }
     const ml_mm_args a = { w->type, w->n_in, w->n_out, T, x_stride, y_stride, tok_idx != nil, 0, w->row_bytes };
+    static int unp_min = -1;   // tokens from which unpacking once pays; SG_MM_UNP=0: never
+    if (unp_min < 0) unp_min = getenv("SG_MM_UNP") ? atoi(getenv("SG_MM_UNP")) : 1024;
+    const uint32_t zst = (w->n_in + 31) / 32 * 32 + 32;   // rows not a power of two apart
+    if (ps == g_mmqh && g_mm_unp != nil && g_mmunp != nil && g_mmfp != nil && unp_min > 0 && T >= (uint32_t)unp_min &&
+        tok_idx == nil && w->n_in % 32 == 0 && xoff % 16 == 0 && x_stride % 4 == 0) {
+        const uint32_t fit = (uint32_t)(g_mm_unp.length / ((NSUInteger)zst * 2)) / 64 * 64, parts = (w->n_out + fit - 1) / fit;
+        const uint32_t step = ((w->n_out + parts - 1) / parts + 63) & ~63u;
+        for (uint32_t r0 = 0; r0 < w->n_out; r0 += step) {
+            ml_mm_args b = a;
+            b.n_out = w->n_out - r0 < step ? w->n_out - r0 : step;
+            [enc setComputePipelineState:g_mmunp];
+            [enc setBuffer:w->buf offset:w->off + (NSUInteger)r0 * w->row_bytes atIndex:0];
+            [enc setBuffer:g_mm_unp offset:0 atIndex:1];
+            [enc setBytes:&b length:sizeof(b) atIndex:2];
+            [enc setBytes:&zst length:4 atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(w->n_in / 16, b.n_out, 1) threadsPerThreadgroup:MTLSizeMake(16, 4, 1)];
+            [enc setComputePipelineState:g_mmfp];
+            [enc setBuffer:g_mm_unp offset:0 atIndex:0];
+            [enc setBuffer:x offset:xoff atIndex:1];
+            [enc setBuffer:y offset:yoff + (NSUInteger)r0 * 4 atIndex:2];
+            [enc setBytes:&b length:sizeof(b) atIndex:3];
+            [enc setBytes:&zst length:4 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((b.n_out + 63) / 64, (T + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        }
+        return;
+    }
     [enc setComputePipelineState:ps];
     [enc setBuffer:w->buf offset:w->off atIndex:0];
     [enc setBuffer:x offset:xoff atIndex:1];
@@ -1833,6 +1864,8 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
     g_mmqskp = ml_pipe(dev, lib, @"mm_qskp", &err);
     g_mmqpt = ml_pipe(dev, lib, @"mm_qpt", &err);
     g_mmsum = ml_pipe(dev, lib, @"mm_sum", &err);
+    g_mmunp = ml_pipe(dev, lib, @"mm_unp", &err);
+    g_mmfp = ml_pipe(dev, lib, @"mm_fp", &err);
     if (g_mm_part == nil)
         g_mm_part = [dev newBufferWithLength:(NSUInteger)ML_MM_PART_FLOATS * sizeof(float)
                                      options:MTLResourceStorageModePrivate];
@@ -4976,6 +5009,7 @@ static bool ml_tile_init(ml_ctx *C, ml_tile *B, uint32_t cap) {
                             B->su, B->sd, B->preg, B->st_res, B->st_mixed, B->st_dif, B->topk_i, B->topk_p,
                             B->tok_idx, B->inv, B->grp };
     for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) if (all[i] == nil) return false;
+    if (cap >= 1024 && (getenv("SG_MM_UNP") == NULL || atoi(getenv("SG_MM_UNP")) != 0)) g_mm_unp = ml_alloc_act(C, ML_MM_UNP_BYTES / 4);
     B->act_bytes = g_act_bytes - act0;
     return h->ssm_d_state % 4 == 0 && h->ssm_d_state % 32 == 0 && h->ssm_d_state <= 256 &&
            h->n_expert <= 256 && h->n_expert_used <= 8 && (h->n_hc_lr + h->n_hc) % 4 == 0 &&
@@ -8130,12 +8164,13 @@ static bool ml_tile_lend(ml_ctx *C, ml_store *S, ml_tile *B) {
                              B->su, B->sd, B->preg, B->st_res, B->st_mixed, B->st_dif, B->topk_i, B->topk_p,
                              B->tok_idx, B->inv, B->grp, B->qfull, B->qn, B->gatev, B->kn, B->vnew, B->aout, B->kbuf,
                              B->vbuf, B->idxq, B->ipool, B->iscore, B->iblk, B->idxraw, B->ple_sh, B->ple_emb, B->pkey,
-                             B->pq, B->pval, B->pgated, B->pconv, B->stg[0], B->stg[1] };
+                             B->pq, B->pval, B->pgated, B->pconv, B->stg[0], B->stg[1], g_mm_unp };
     const uint64_t room = B->act_bytes + B->stg[0].length + B->stg[1].length;
     if (room < ML_HOST_CHUNK) return true;
     for (int b = 0; b < 2; b++) for (uint32_t i = 0; i < B->stg_ncb[b]; i++) [B->stg_cb[b][i] waitUntilCompleted];
     for (size_t i = 0; i < sizeof(done) / sizeof(done[0]); i++) [done[i] setPurgeableState:MTLPurgeableStateEmpty];
     B->cap = 0;   // unusable from here on
+    g_mm_unp = nil;
     double use[ML_MAX_CHUNKS] = { 0 };
     for (uint32_t i = 0; i < S->n_load * C->h->n_expert; i++)
         if (S->loc[i].tier == 0) use[S->loc[i].host_off / ML_HOST_CHUNK] += S->pfreq[i] + 1e-6;

@@ -311,6 +311,16 @@ sequential. The record's MoE cache review is the prior art.
   prompt is cut into the fewest equal tiles of at most 2048.
   Larger tiles unpack each weight for more tokens and give every expert more
   of them. The layer stages share their tile buffers.
+- From 1024 tokens on, a large dense product unpacks its matrix once per prompt
+  tile (`mm_unp`, 32 MiB of fp16 scratch, larger matrices in slices of rows)
+  and multiplies from there (`mm_fp`, 64 x 64 tiles, 8 x 8 outputs a thread)
+  instead of unpacking again for every 64 tokens. Same additions in the same
+  order: the tokens do not change. 3k prompt 7.3 -> 6.7 s; the qkv product 3.6 ->
+  4.6 TFLOP/s. `SG_MM_UNP=0` turns it off, `SG_MM_UNP=N` sets the minimum.
+  How the kernel is written decides its speed: with conditional zeros, 2D
+  staging arrays and loops left to the compiler the same algorithm ran at 2.8
+  instead of 6.2 TFLOP/s. `mm_qp` uses the reshaped tile too (`mm_tile_d`, 3.5 ->
+  4.1); the experts were 6% slower in it and keep `mm_tile_p`.
 - Large dense products (at least 256 input columns and 512 output rows) and the experts run on packed-fp16 tiles (`mm_qp`, `mm_qgp32`,
   `mm_qgp16`): fp16 staging and products, sums moved to fp32 every 32 columns.
   Threadgroup rows carry one spare half4 to avoid bank conflicts.
