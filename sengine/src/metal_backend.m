@@ -23,6 +23,7 @@
 #include "forward.h"
 #include "gguf.h"
 #include "slab.h"
+#include "stream.h"
 #include "ple_cache.h"
 #include "metal_prof.h"
 
@@ -1030,16 +1031,35 @@ static bool ml_upload_private(id<MTLDevice> dev, id<MTLCommandQueue> q,
                               const void *src, NSUInteger nbytes, id<MTLBuffer> *out) {
     id<MTLBuffer> b = ml_alloc_private(dev, nbytes);
     if (b == nil) return false;
-    id<MTLBuffer> st = [dev newBufferWithBytes:src length:nbytes
-                                       options:MTLResourceStorageModeShared];
-    if (st == nil) return false;
-    id<MTLCommandBuffer> cb = [q commandBuffer];
-    id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
-    [be copyFromBuffer:st sourceOffset:0 toBuffer:b destinationOffset:0 size:nbytes];
-    [be endEncoding];
-    [cb commit];
-    [cb waitUntilCompleted];
-    if (cb.status == MTLCommandBufferStatusError) {
+    // Through two pieces of staging that stay: a fresh Shared buffer per matrix
+    // costs a page fault for every 4 KiB of it. One is filled while the GPU
+    // copies the other. Setup runs on one thread.
+    static id<MTLBuffer> st[2];
+    const NSUInteger piece = 16u << 20;
+    id<MTLCommandBuffer> cb[2] = { nil, nil };
+    bool ok = true;
+    for (NSUInteger at = 0, i = 0; at < nbytes; at += piece, i ^= 1) {
+        const NSUInteger n = nbytes - at < piece ? nbytes - at : piece, part = 1u << 20;
+        if (st[i] == nil) st[i] = [dev newBufferWithLength:piece options:MTLResourceStorageModeShared];
+        if (st[i] == nil) return false;
+        [cb[i] waitUntilCompleted];
+        ok = ok && cb[i].status != MTLCommandBufferStatusError;
+        uint8_t *const d = st[i].contents;
+        const uint8_t *const s = (const uint8_t *)src + at;
+        dispatch_apply((n + part - 1) / part, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t k) {
+            memcpy(d + k * part, s + k * part, n - k * part < part ? n - k * part : part);
+        });
+        cb[i] = [q commandBuffer];
+        id<MTLBlitCommandEncoder> be = [cb[i] blitCommandEncoder];
+        [be copyFromBuffer:st[i] sourceOffset:0 toBuffer:b destinationOffset:at size:n];
+        [be endEncoding];
+        [cb[i] commit];
+    }
+    for (int i = 0; i < 2; i++) {
+        [cb[i] waitUntilCompleted];
+        ok = ok && cb[i].status != MTLCommandBufferStatusError;
+    }
+    if (!ok) {
         fprintf(stderr, "ml_upload_private: blit failed (%lu bytes)\n", (unsigned long)nbytes);
         return false;
     }
@@ -8309,6 +8329,11 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
     }
     int failures = 0;
     const double t_setup = now_s();
+    sg_stream *files = sg_stream_open(C->m->g, true);
+    if (files == NULL) {
+        printf("gen: opening the model for reading failed\n");
+        return 1;
+    }
     for (uint32_t il = 0; il < h->n_layer; il++) {
         for (uint64_t i = 0; i < sg_gguf_n_tensors(C->m->g); i++) {
             const sg_gguf_tensor_info *ti = sg_gguf_tensor_at(C->m->g, i);
@@ -8316,7 +8341,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
             snprintf(pre, sizeof(pre), "blk.%u.", il);
             snprintf(name, sizeof(name), "%.*s", (int)ti->name.len, ti->name.data);
             if (strncmp(name, pre, strlen(pre)) == 0 && strstr(name, "_exps.") == NULL)
-                ml_prefault(sg_gguf_tensor_data(C->m->g, ti), sg_gguf_tensor_nbytes(ti));
+                (void)sg_stream_warm(files, ti);   // only a head start: the mapping serves what it misses
         }
         if (!ml_layer_load(C, &LS[il], il, S) || !ml_state_init(C, &ST[il], il)) {
             printf("gen: layer %u setup failed\n", il);
@@ -8326,6 +8351,8 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
         LS[il].wave = h->n_expert_used;
     }
     ml_out_head H;
+    (void)sg_stream_warm(files, sg_model_find(C->m, "output.weight"));
+    sg_stream_close(files);
     if (!ml_head_load(C, &H)) {
         printf("gen: output head load failed\n");
         return 1;
@@ -9722,7 +9749,11 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
                 fprintf(stderr, "host chunk %u: posix_memalign failed: %s\n", c, strerror(errno));
                 break;
             }
-            memset(p, 1, ML_HOST_CHUNK);
+            // first touch on several cores: one core faults in 2.6 GB/s
+            uint8_t *const touch = p;
+            dispatch_apply(16, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+                memset(touch + i * (ML_HOST_CHUNK / 16), 1, ML_HOST_CHUNK / 16);
+            });
             if (mlock(p, ML_HOST_CHUNK) != 0) {
                 fprintf(stderr, "host chunk %u: mlock failed: %s\n", c, strerror(errno));
                 free(p);
@@ -9874,11 +9905,17 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
 
         // ---- load: one tensor at a time, sequentially, scattering slices ----
         const double t0 = now_s();
-        id<MTLBuffer> stage = [dev newBufferWithLength:((NSUInteger)per_layer + 2) * slot_bytes[2]
-                                              options:MTLResourceStorageModeShared];
+        // two: the GPU copies one layer out while the next is read
+        id<MTLBuffer> stages[2];
+        id<MTLCommandBuffer> blit[2] = { nil, nil };
+        for (int i = 0; i < 2; i++) {
+            stages[i] = [dev newBufferWithLength:((NSUInteger)per_layer + 2) * slot_bytes[2]
+                                         options:MTLResourceStorageModeShared];
+        }
+        sg_stream *files = sg_stream_open(m->g, false);
         id<MTLBuffer> back = [dev newBufferWithLength:(NSUInteger)slot_bytes[2]
                                               options:MTLResourceStorageModeShared];
-        if (stage == nil || back == nil) {
+        if (stages[0] == nil || stages[1] == nil || back == nil || files == NULL) {
             printf("staging allocation failed\n");
             return 1;
         }
@@ -9886,6 +9923,13 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
         for (uint32_t il = 0; il < h->n_layer_all; il++) {
             const uint32_t c = S.cls_of_layer[il];
             const uint64_t rec = slot_bytes[c];
+            id<MTLBuffer> stage = stages[il & 1];
+            [blit[il & 1] waitUntilCompleted];
+            if (blit[il & 1].status == MTLCommandBufferStatusError) {
+                printf("blk %u: vram blit failed\n", il - 2);
+                n_bad++;
+            }
+            blit[il & 1] = nil;
             // rank of each vram expert within the layer's staging block, and
             // the global slot each rank belongs to
             uint32_t rank_of[256], slot_of_rank[256];
@@ -9902,7 +9946,6 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
             for (int t = 0; t < 3; t++) {
                 const sg_gguf_tensor_info *ti = sg_model_findf(m, "blk.%u.%s", il, EXP[t]);
                 if (ti == NULL) continue;
-                const uint8_t *data = sg_gguf_tensor_data(m->g, ti);
                 const uint32_t n_rows = t == 2 ? h->n_embd : h->n_ff_exp;
                 const uint64_t row_bytes = sg_gguf_tensor_nbytes(ti) / ((uint64_t)n_rows * n_exp);
                 const uint64_t proj_bytes = (uint64_t)n_rows * row_bytes;
@@ -9911,27 +9954,35 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
                            (unsigned long long)proj_off);
                     n_bad++;
                 }
-                // the copy waits on page faults into the file: run it on all
-                // cores so the SSD sees more than one request at a time
                 ml_store *Sp = &S;
                 const uint32_t *rank_p = rank_of;
                 uint8_t *stage_p = [stage contents];
                 const uint64_t stage_len = stage.length, off0 = proj_off;
-                dispatch_apply(n_exp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t e) {
-                    const uint8_t *src = data + e * proj_bytes;
-                    const ml_loc *l = &Sp->loc[(size_t)il * n_exp + e];
-                    if (l->tier == 1) {
-                        if ((uint64_t)(rank_p[e] + 1) * rec > stage_len) {
-                            fprintf(stderr, "stage overflow: rank %u rec %llu len %llu\n",
-                                    rank_p[e], (unsigned long long)rec,
-                                    (unsigned long long)stage_len);
-                            abort();
+                const bool read = sg_stream_tensor(files, ti, ^(uint64_t off, const uint8_t *p, size_t n) {
+                    while (n > 0) {   // a chunk spans several experts and may start inside one
+                        const uint64_t e = off / proj_bytes, in = off % proj_bytes;
+                        const size_t k = n < proj_bytes - in ? n : (size_t)(proj_bytes - in);
+                        const ml_loc *l = &Sp->loc[(size_t)il * n_exp + e];
+                        uint8_t *rec_p;
+                        if (l->tier == 1) {
+                            if ((uint64_t)(rank_p[e] + 1) * rec > stage_len) {
+                                fprintf(stderr, "stage overflow: rank %u rec %llu len %llu\n",
+                                        rank_p[e], (unsigned long long)rec,
+                                        (unsigned long long)stage_len);
+                                abort();
+                            }
+                            rec_p = stage_p + (size_t)rank_p[e] * rec;
+                        } else {
+                            rec_p = ml_host_ptr(Sp, l->host_off);
                         }
-                        memcpy(stage_p + (size_t)rank_p[e] * rec + off0, src, proj_bytes);
-                    } else {
-                        memcpy(ml_host_ptr(Sp, l->host_off) + off0, src, proj_bytes);
+                        memcpy(rec_p + off0 + in, p, k);
+                        off += k; p += k; n -= k;
                     }
                 });
+                if (!read) {
+                    fprintf(stderr, "blk %u: reading %s failed\n", il, EXP[t]);
+                    return 1;
+                }
                 proj_off += proj_bytes;
             }
             // one batched blit per layer: contiguous records to their slots
@@ -9946,13 +9997,19 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
                 }
                 [be endEncoding];
                 [cb commit];
-                [cb waitUntilCompleted];
-                if (cb.status == MTLCommandBufferStatusError) {
-                    printf("blk %u: vram blit failed\n", il);
-                    n_bad++;
-                }
+                blit[il & 1] = cb;
             }
         }
+        for (int i = 0; i < 2; i++) {
+            [blit[i] waitUntilCompleted];
+            if (blit[i].status == MTLCommandBufferStatusError) {
+                printf("vram blit of the last layers failed\n");
+                n_bad++;
+            }
+            blit[i] = nil;
+            stages[i] = nil;
+        }
+        sg_stream_close(files);
         const double t_load = now_s() - t0;
 
         // The checks below read the whole model a second and third time (~35 s):

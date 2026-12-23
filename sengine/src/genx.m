@@ -23,6 +23,7 @@
 #include "genx.h"
 #include "gguf.h"
 #include "gx_format.h"
+#include "stream.h"
 #include "msl_source.h"
 #include "genx_source.h"
 
@@ -168,7 +169,7 @@ static id<MTLBuffer> zeroed(NSUInteger n) {
 
 // Weights go into 1 GiB private slabs. A tensor is repacked by all cores into
 // one of two shared staging buffers while the GPU copies the other.
-static struct { __unsafe_unretained id<MTLBuffer> slab; uint64_t used, cap; id<MTLBuffer> st[2]; id<MTLCommandBuffer> cb[2]; int cur; uint64_t left; } U;
+static struct { __unsafe_unretained id<MTLBuffer> slab; uint64_t used, cap; id<MTLBuffer> st[2]; id<MTLCommandBuffer> cb[2]; int cur; uint64_t left; sg_stream *files; uint8_t *rows; uint64_t rows_cap; } U;
 #define GX_STAGE (64ull << 20)
 static gx_ref place(uint64_t n) {
     n = (n + 255) & ~255ull;
@@ -259,14 +260,26 @@ static gx_w shape(const char *name, bool must) {   // everything but the weights
     w.on = true;
     return w;
 }
-// the tensor's data in file order; *rb bytes per row
+// the tensor's data in file order, valid until the next call; *rb bytes per row
 static const uint8_t *weight_rows(const gx_w *w, const char *name, uint64_t *rb, uint32_t *type) {
     const sg_gguf_tensor_info *t = tensor(name, true);
     uint32_t bs = 1, bb = 0;
     *type = weight_type(t);
     sg_ggml_type_traits(*type, &bs, &bb);
     *rb = (uint64_t)w->n_in / bs * bb;
-    return tensor_bytes(t, name, *rb * w->n_out * w->n_exp);
+    const uint64_t n = *rb * w->n_out * w->n_exp;
+    (void)tensor_bytes(t, name, n);   // checks the size
+    if (U.files == NULL && (U.files = sg_stream_open(M.g, false)) == NULL) die(name, "cannot open the model for reading");
+    if (n > U.rows_cap) {
+        free(U.rows);
+        if ((U.rows = malloc(n)) == NULL) die(name, "out of memory");
+        U.rows_cap = n;
+    }
+    sg_gguf_tensor_info b = *t;
+    b.type = *type;   // an old Q2_0 is shorter than its type id says
+    uint8_t *const rows = U.rows;
+    if (!sg_stream_tensor(U.files, &b, ^(uint64_t off, const uint8_t *p, size_t k) { memcpy(rows + off, p, k); })) die(name, "read failed");
+    return rows;
 }
 static gx_w matrix(const char *name, bool must) {
     gx_w w = shape(name, must);
@@ -588,7 +601,8 @@ static void gx_open(const char *path, uint32_t ctx, uint32_t tile) {
     }
 #undef N
 }
-static void loaded(void) { for (int i = 0; i < 2; i++) { [U.cb[i] waitUntilCompleted]; U.cb[i] = nil; U.st[i] = nil; } }
+static void loaded(void) { for (int i = 0; i < 2; i++) { [U.cb[i] waitUntilCompleted]; U.cb[i] = nil; U.st[i] = nil; }
+    sg_stream_close(U.files); U.files = NULL; free(U.rows); U.rows = NULL; U.rows_cap = 0; }
 
 // ---- encoding -------------------------------------------------------------------
 static id<MTLComputeCommandEncoder> E;

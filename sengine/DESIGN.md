@@ -37,7 +37,7 @@ Probed on this machine (`sengine metal-probe`):
 
 Consequences the design must encode:
 
-- **Host facts**: 16 GB DDR4-2667 dual channel (~42.7 GB/s theoretical); Apple SSD AP1024N, 1 TB NVMe x4, measured **2.26 GB/s** cold sequential read. The bandwidth ladder is SSD 2.26 < PCIe 6.9 < HBM ~385 GB/s < DDR4 ~30 (practical). A full pass over the 23 GB model from SSD costs ~10 s, so the host cache is what keeps the SSD off the per-token path.
+- **Host facts**: 16 GB DDR4-2667 dual channel (~42.7 GB/s theoretical); Apple SSD AP1024N, 1 TB NVMe x4, measured **3.3 GB/s** cold with 4 or more threads of aligned `F_NOCACHE` reads (`stream.c`), 0.6-2.2 GB/s through page faults in a mapping. The bandwidth ladder is SSD 3.3 < PCIe 6.9 < HBM ~385 GB/s < DDR4 ~30 (practical). A full pass over the 23 GB model from SSD costs ~7 s, so the host cache is what keeps the SSD off the per-token path.
 - **Metal here is "Metal on RDNA1 over PCIe"**, not "Metal on Apple Silicon".
   Every buffer that is not `StorageModeShared` costs an explicit blit. There is
   no zero-copy unified memory shortcut, and no ANE to hand work to.
