@@ -203,6 +203,25 @@ kernel void df_top(device const float *l [[buffer(0)]], device df_cand *o [[buff
     }
 }
 
+// The largest logit of a run (the first one, if several are equal) and the next largest.
+struct df_two { float v, v2; uint id, pad; };
+kernel void df_best(device const float *l [[buffer(0)]], device df_two *o [[buffer(1)]], constant df_top_args &a [[buffer(2)]],
+                    uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint nb = (a.n_vocab + 2047) / 2048, base = tg.x * 2048;
+    device const float *r = l + (ulong)tg.y * a.stride;
+    float v = -INFINITY, v2 = -INFINITY;
+    uint at = 0xffffffffu;
+    for (uint i = 0; i < 64; i++) {
+        const uint id = base + i * 32 + lane;
+        const float x = id < a.n_vocab ? r[id] : -INFINITY;
+        if (x > v) { v2 = v; v = x; at = id; } else v2 = max(v2, x);
+    }
+    const float m = simd_max(v);
+    const uint id = simd_min(v == m ? at : 0xffffffffu);
+    const float m2 = simd_max(at == id ? v2 : v);
+    if (lane == 0) { device df_two &c = o[(ulong)tg.y * nb + tg.x]; c.v = m; c.v2 = m2; c.id = id; c.pad = 0; }
+}
+
 kernel void df_copy(device const float4 *x [[buffer(0)]], device float4 *y [[buffer(1)]], uint i [[thread_position_in_grid]]) { y[i] = x[i]; }
 // rows of the trunk's activations into the tap: [row][column][n]
 kernel void df_tap(device const float4 *x [[buffer(0)]], device float4 *y [[buffer(1)]], constant uint3 &a [[buffer(2)]],

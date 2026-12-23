@@ -16,8 +16,8 @@ typedef struct { uint32_t type; NSUInteger off; df_mat m; } df_w;
 typedef struct { NSUInteger attn_norm, ffn_norm, q_norm, k_norm, attn_conv, ffn_conv; df_w q, k, v, o, gate, up, down, ap, fp; } df_layer;
 typedef struct { float v; uint32_t id; } df_cand;
 #define DF_LAYERS 16
-enum { K_RMS, K_PACK, K_CONV, K_QK, K_ATTN4, K_ATTN8, K_TOP, K_COPY, K_TAP, K_N };
-static const char *K_NAME[K_N] = { "df_rms", "df_pack", "df_conv", "df_qk", "df_attn4", "df_attn8", "df_top", "df_copy", "df_tap" };
+enum { K_RMS, K_PACK, K_CONV, K_QK, K_ATTN4, K_ATTN8, K_TOP, K_COPY, K_TAP, K_BEST, K_N };
+static const char *K_NAME[K_N] = { "df_rms", "df_pack", "df_conv", "df_qk", "df_attn4", "df_attn8", "df_top", "df_copy", "df_tap", "df_best" };
 
 struct df_model {
     sg_gguf *g;
@@ -176,6 +176,19 @@ static bool df_params(df_model *d, uint32_t n_embd, uint32_t n_vocab) {
     d->succ = sg_gguf_find_tensor(g, "selector_successor.weight");
     if (d->prev == NULL || d->succ == NULL || d->prev->dims[0] != d->rank || d->succ->dims[0] != d->rank ||
         d->prev->dims[1] != n_vocab || d->succ->dims[1] != n_vocab) return df_fail("selector tables", "missing or for another vocabulary");
+    // Read both tables in once, beside the load: a choice looks up some 50 rows
+    // all over them, each otherwise a page fault. SG_DFLASH_TOUCH=0: not.
+    if (getenv("SG_DFLASH_TOUCH") == NULL || atoi(getenv("SG_DFLASH_TOUCH")) != 0) {
+        const sg_gguf_tensor_info *tab[2] = { d->prev, d->succ };
+        for (int i = 0; i < 2; i++) {
+            const uint8_t *p = sg_gguf_tensor_data(g, tab[i]);
+            const uint64_t n = sg_gguf_tensor_nbytes(tab[i]);
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                volatile uint8_t x = 0;
+                for (uint64_t b = 0; p != NULL && b < n; b += 4096) x = (uint8_t)(x ^ p[b]);
+            });
+        }
+    }
     return true;
 }
 
@@ -241,6 +254,8 @@ id<MTLBuffer> df_hidden(const df_model *d) { return d->hid; }
 id<MTLBuffer> df_logits(const df_model *d) { return d->logits; }
 float *df_embd(df_model *d) { return (float *)d->embd.contents; }
 void df_reset(df_model *d) { d->first = d->next = 0; }
+df_mark df_get(const df_model *d) { return (df_mark){ d->first, d->next }; }
+void df_set(df_model *d, df_mark m) { d->first = m.first; d->next = m.next; }
 int df_tap(const df_model *d, uint32_t il) {
     for (uint32_t i = 0; i < d->n_tap; i++) if (d->tap[i] == il) return (int)i;
     return -1;
@@ -401,6 +416,25 @@ void df_top(df_model *d, id<MTLComputeCommandEncoder> enc, uint32_t T) {
     [enc setComputePipelineState:d->ps[K_TOP]];
     BUF(d->logits, 0, 0); BUF(d->cand, 0, 1); ARGS(a, 2);
     [enc dispatchThreadgroups:sz((d->n_vocab + 2047) / 2048, T - 1, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+}
+
+typedef struct { float v, v2; uint32_t id, pad; } df_two;
+size_t df_best_bytes(uint32_t n_vocab) { return (size_t)(n_vocab + 2047) / 2048 * sizeof(df_two); }
+void df_best(df_model *d, id<MTLComputeCommandEncoder> enc, id<MTLBuffer> logits, id<MTLBuffer> out, uint32_t T) {
+    const uint32_t a[2] = { d->n_vocab, d->n_vocab };
+    [enc setComputePipelineState:d->ps[K_BEST]];
+    BUF(logits, 0, 0); BUF(out, 0, 1); ARGS(a, 2);
+    [enc dispatchThreadgroups:sz((d->n_vocab + 2047) / 2048, T, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+}
+uint32_t df_best_of(const df_model *d, id<MTLBuffer> out, uint32_t row, float *gap) {
+    const uint32_t nb = (d->n_vocab + 2047) / 2048;
+    const df_two *c = (const df_two *)out.contents + (size_t)row * nb;
+    uint32_t b = 0;
+    for (uint32_t i = 1; i < nb; i++) if (c[i].v > c[b].v) b = i;
+    float second = c[b].v2;
+    for (uint32_t i = 0; i < nb; i++) if (i != b && c[i].v > second) second = c[i].v;
+    *gap = c[b].v - second;
+    return c[b].id;
 }
 
 // The selector scores a candidate by its logit plus <successor, predecessor of

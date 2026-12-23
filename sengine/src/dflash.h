@@ -24,6 +24,18 @@ void df_tap_rows(df_model *d, id<MTLComputeCommandEncoder> enc, int col, id<MTLB
 // Tap rows [row, row + T) are the trunk's positions [pos, pos + T). In order, once each.
 void df_inject(df_model *d, id<MTLComputeCommandEncoder> enc, uint32_t row, uint32_t pos, uint32_t T);
 void df_reset(df_model *d);
+// Which positions the K/V cache holds. df_inject moves it on when it is
+// encoded: a caller that encodes several versions and commits one of them puts
+// back the mark before each, and sets the one that goes with its choice.
+typedef struct { uint32_t first, next; } df_mark;
+df_mark df_get(const df_model *d);
+void df_set(df_model *d, df_mark m);
+// The two largest of each run of 2048 logits, for T rows [n_vocab]: into out
+// (host memory, df_best_bytes a row), then the row's first largest and its
+// distance to the runner-up.
+size_t df_best_bytes(uint32_t n_vocab);
+void df_best(df_model *d, id<MTLComputeCommandEncoder> enc, id<MTLBuffer> logits, id<MTLBuffer> out, uint32_t T);
+uint32_t df_best_of(const df_model *d, id<MTLBuffer> out, uint32_t row, float *gap);
 // Block of T rows at position pos (= tokens injected so far); their embeddings are in df_embd.
 float *df_embd(df_model *d);
 void df_draft(df_model *d, id<MTLComputeCommandEncoder> enc, uint32_t pos, uint32_t T);
