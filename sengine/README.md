@@ -89,6 +89,28 @@ SG_CTX=32768 SG_SESSION=chat.sess tools/ask.sh $M 'your question' 400
 
 Close other GPU-heavy apps first, and run one model at a time.
 
+## Use it from other programs
+
+```bash
+python3 tools/serve.py MODEL.gguf     # http://127.0.0.1:8090, 131072 tokens of context
+```
+
+| API | Address to enter |
+|---|---|
+| OpenAI chat and Responses | `http://127.0.0.1:8090/v1` |
+| Anthropic Messages | `http://127.0.0.1:8090` |
+| Ollama | `http://127.0.0.1:8090` |
+
+The model name is `qwen4-35b-a3b` and any API key works. Only this Mac can
+connect. One request runs at a time, and a chat that continues reuses what was
+already read. Tool calls work in the OpenAI and Anthropic APIs; with Ollama they
+are untested. Images are refused.
+
+The server keeps its 6.5 GiB of experts in RAM. `SG_RAM_KEEP=0` lets it give
+some back when other programs need memory: that passed one short chat after a
+fix, at roughly half the speed on a hot machine, so it is off. After an engine
+error or a GPU reset the server stops and does not restart itself.
+
 ## Where the model lives
 
 | Part | Size | Place |

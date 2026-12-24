@@ -11624,7 +11624,7 @@ int sg_metal_serve(sg_model *m) {
     setenv("SG_VRAM_GIB", "7.0", 0);
     setenv("SG_ONECB", "1", 0);
     setenv("SG_PREFILL_TILE", "1", 0);
-    setenv("SG_RAM_KEEP", "1", 0);   // giving host chunks back between turns still corrupts a later turn
+    setenv("SG_RAM_KEEP", "1", 0);   // giving host chunks back passed one short chat only (ml_sv_even); SG_RAM_KEEP=0 turns it on
     fflush(stdout);
     const int fd = dup(1);
     if (fd < 0 || dup2(2, 1) < 0 || (g_serve = fdopen(fd, "w")) == NULL) return 1;
