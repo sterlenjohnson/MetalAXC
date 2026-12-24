@@ -393,7 +393,11 @@ class Server:
     def run(self, req, api):
         """Yields ('ready',), ('wait', n, total), ('reasoning', s), ('text', s), ('call', call), ('end', info)."""
         t_in = time.time()
-        with self.engine.lock:
+        # one request at a time: clients give up when a queued one stays silent
+        # (OpenCode after 300 s without response headers)
+        while not self.engine.lock.acquire(timeout=10):
+            yield 'wait', 0, 0
+        try:
             self.engine.start()
             ids, head = self.format(self.engine, req, self.said)
             if len(ids) + 64 > self.engine.ctx:
@@ -478,6 +482,8 @@ class Server:
                     with open(self.log, 'a') as f:
                         f.write(json.dumps(row) + '\n')
             yield 'end', info
+        finally:
+            self.engine.lock.release()
 
 
 # ---- the APIs: request -> our form ----------------------------------------------
@@ -964,7 +970,7 @@ class Handler(BaseHTTPRequestHandler):
                         self.send_header('Connection', 'close')
                         self.end_headers()
                     if kind == 'wait':
-                        line = f': reading the prompt, {data[1]} of {data[2]} tokens\n\n'
+                        line = f': reading the prompt, {data[1]} of {data[2]} tokens\n\n' if data[2] else ': waiting for another request\n\n'
                     elif form == 'lines':
                         line = dumps(data) + '\n'
                     elif kind is None:
@@ -981,7 +987,10 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
         except Bad as e:
-            self.refuse(400, str(e))
+            if not started:
+                return self.refuse(400, str(e))
+            err = {'type': 'error', 'error': {'type': 'invalid_request_error', 'message': str(e)}}   # queued: the status is out
+            self.wfile.write((f'event: error\ndata: {dumps(err)}\n\n' if form == 'sse' else dumps({'error': str(e)}) + '\n').encode())
         except (KeyError, TypeError, AttributeError, ValueError) as e:
             if started:
                 raise

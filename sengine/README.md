@@ -108,6 +108,16 @@ connect. One request runs at a time, and a chat that continues reuses what was
 already read. Tool calls work in the OpenAI and Anthropic APIs; with Ollama they
 are untested. Images are refused.
 
+One request runs at a time; others wait, and a waiting stream gets a keep-alive
+line every 10 seconds. OpenCode by default writes a summary of a long
+conversation in the background, at about 54,000 tokens of a 131,072-token
+context. That is a second long request, and the conversation has to be read
+again after it. Turn it off in `opencode.json`:
+
+```json
+"compaction": { "background": false }
+```
+
 The server keeps its 6.5 GiB of experts in RAM. `SG_RAM_KEEP=0` lets it give
 some back when other programs need memory: that passed one short chat after a
 fix, at roughly half the speed on a hot machine, so it is off. After an engine
