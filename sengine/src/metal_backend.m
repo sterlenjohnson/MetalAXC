@@ -23,6 +23,7 @@
 #include "dequant.h"
 #include "dflash.h"
 #include "dotpatch.h"
+#include "dotmake.h"
 #include "forward.h"
 #include "gguf.h"
 #include "slab.h"
@@ -1404,7 +1405,7 @@ static bool ml_dot_check(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLCompute
 
 // Compiles mm_dot or mm_dotg, patches its machine code and checks the result. Any
 // surprise (another GPU, another compiler or archive format) gives nil.
-static id<MTLComputePipelineState> ml_dot_make(id<MTLDevice> dev, id<MTLLibrary> lib, bool grouped) {
+id<MTLComputePipelineState> sg_dot_make(id<MTLDevice> dev, id<MTLLibrary> lib, bool grouped) {
     const double t0 = now_s();
     id<MTLCommandQueue> q = [dev newCommandQueue];
     NSError *err = nil;
@@ -1433,8 +1434,8 @@ static id<MTLComputePipelineState> ml_dot_make(id<MTLDevice> dev, id<MTLLibrary>
         }
         unlink(url.fileSystemRepresentation);
     }
-    if (ps != nil) printf("gen: native 8-bit %s kernel checked in %.2f s\n", grouped ? "expert" : "dot", now_s() - t0);
-    else printf("gen: no 8-bit %s kernel (%s): fp16 instead\n", grouped ? "expert" : "dot", why);
+    if (ps != nil) fprintf(stderr, "gen: native 8-bit %s kernel checked in %.2f s\n", grouped ? "expert" : "dot", now_s() - t0);
+    else fprintf(stderr, "gen: no 8-bit %s kernel (%s): fp16 instead\n", grouped ? "expert" : "dot", why);
     return ps;
 }
 
@@ -1445,11 +1446,11 @@ static void ml_dot_start(id<MTLDevice> dev, id<MTLLibrary> lib) {
     if (g_dot_job != nil || (getenv("SG_MM_DOT") != NULL && atoi(getenv("SG_MM_DOT")) == 0)) return;
     g_dot_job = dispatch_group_create();
     dispatch_group_async(g_dot_job, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        @autoreleasepool { g_dot_new = ml_dot_make(dev, lib, false); }
+        @autoreleasepool { g_dot_new = sg_dot_make(dev, lib, false); }
     });
     if (g_dotwg == nil || (getenv("SG_MMQG_DOT") != NULL && atoi(getenv("SG_MMQG_DOT")) == 0)) return;
     dispatch_group_async(g_dot_job, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        @autoreleasepool { g_dotg_new = ml_dot_make(dev, lib, true); }
+        @autoreleasepool { g_dotg_new = sg_dot_make(dev, lib, true); }
     });
 }
 static void ml_dot_wait(void) {

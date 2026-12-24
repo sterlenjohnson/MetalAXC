@@ -271,6 +271,25 @@ GX_MM(gx_mm_m, 32, 64, 8, 4, 64)
 GX_MM(gx_mm_s, 64, 16, 8, 4, 32)
 
 // ---- graph ops -------------------------------------------------------------
+// The 8-bit path of sengine.metal (dot_w, mm_dot) for the weight types here:
+// 32 weights a thread become int8 with one scale.
+struct gx_dot_args { uint n_in, n_out, T, row, srow, y_stride, gather, pad; };   // dot_args; row: bytes, srow: scales a row
+kernel void gx_dot_w(device const uchar *wt [[buffer(0)]], device uint4 *z [[buffer(1)]], constant gx_mat &w [[buffer(2)]],
+                     constant gx_dot_args &d [[buffer(3)]], device float *zs [[buffer(4)]], uint2 g [[thread_position_in_grid]]) {
+    device const uchar *row = wt + (ulong)g.y * w.row_bytes;
+    float4 v[8];
+    gx_w16(row, g.x * 2, w, v);
+    gx_w16(row, g.x * 2 + 1, w, v + 4);
+    float4 m4 = 0.0f;
+    for (uint i = 0; i < 8; i++) m4 = max(m4, fabs(v[i]));
+    const float m = max(max(m4.x, m4.y), max(m4.z, m4.w)), inv = m > 0.0f ? 127.0f / m : 0.0f;
+    uint4 o[2];
+    for (uint i = 0; i < 8; i++) o[i / 4][i & 3] = as_type<uint>(char4(rint(v[i] * inv)));
+    zs[(ulong)g.y * d.srow + g.x] = m / 127.0f;
+    device uint4 *q = z + (ulong)g.y * (d.row / 16) + g.x * 2;
+    q[0] = o[0]; q[1] = o[1];
+}
+
 kernel void gx_embed(device const uchar *wt [[buffer(0)]], device const uint *ids [[buffer(1)]],
                      device float *y [[buffer(2)]], constant gx_mat &w [[buffer(3)]], constant float &scale [[buffer(4)]],
                      uint2 g [[thread_position_in_grid]]) {   // x: half chunk, y: token
@@ -967,4 +986,66 @@ kernel void gx_gdp(device float4 *state [[buffer(0)]], device const float *x [[b
         y[(ulong)t * a.ys + r] = o * 0.125f;   // 1 / sqrt(64)
     }
     for (uint i = 0; i < 16; i++) state[r * 16 + i] = S[i];
+}
+
+// gx_gdp for tiles: 8 value rows a simdgroup, 2 of their 64 columns a lane.
+// Four times the groups, and a lane loads 2 numbers of a key instead of 64.
+template <uint R> static inline float gx_rowsum(thread float *x, uint lane) {
+    float n[R];
+    #pragma clang loop unroll(full)
+    for (uint h = R / 2; h > 0; h /= 2) {   // the lanes h apart split the rows between them
+        const bool up = lane & h;
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < h; i++) {
+            const float lo = x[i], hi = x[i + h];
+            n[i] = (up ? hi : lo) + simd_shuffle_xor(up ? lo : hi, h);
+        }
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < h; i++) x[i] = n[i];
+    }
+    float r = x[0];
+    #pragma clang loop unroll(full)
+    for (uint h = R; h < 32; h *= 2) r += simd_shuffle_xor(r, h);
+    return r;
+}
+// the gates of a tile in place: alpha -> decay, beta -> sigmoid, once per token and head
+kernel void gx_gdp_gates(device float *ab [[buffer(2)]], device const float *dt [[buffer(3)]], device const float *A [[buffer(4)]],
+                         constant gx_gdp_args &a [[buffer(6)]], uint2 p [[thread_position_in_grid]]) {
+    device float *v = ab + (ulong)p.y * a.gs + p.x;
+    if (p.x >= a.hv) { *v = 1.0f / (1.0f + exp(-*v)); return; }
+    const float q = *v + dt[p.x], sp = q > 20.0f ? q : log(1.0f + exp(q));
+    *v = exp(sp * A[p.x]);
+}
+kernel void gx_gdp_rows(device float *state [[buffer(0)]], device const float *x [[buffer(1)]], device const float *ab [[buffer(2)]],
+                        device float *y [[buffer(5)]],
+                        constant gx_gdp_args &a [[buffer(6)]],
+                        uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint vd = a.hv * 32, kd = a.hk * 64, h = tg / 4, r0 = tg * 8, g = h / (a.hv / a.hk), mine = r0 + lane % 8;
+    device float2 *Sr = (device float2 *)(state + (ulong)r0 * 64) + lane;
+    float2 S[8];
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 8; i++) S[i] = Sr[i * 32];
+    for (uint t = 0; t < a.T; t++) {
+        device const float *xr = x + (ulong)t * a.xs, *gr = ab + (ulong)t * a.gs;
+        const float da = gr[h];
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 8; i++) S[i] *= da;
+        float s[8];
+        for (uint j = 0; j < a.m; j++) {
+            const float2 k = ((device const float2 *)(xr + a.m * vd + j * kd + g * 64))[lane];
+            const float v = xr[j * vd + mine], b = gr[(1 + j) * a.hv + h];
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 8; i++) s[i] = dot(S[i], k);
+            const float d = (v - gx_rowsum<8>(s, lane)) * b;
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 8; i++) S[i] = fma(float2(simd_broadcast(d, i)), k, S[i]);
+        }
+        const float2 qv = ((device const float2 *)(xr + a.m * (vd + kd) + g * 64))[lane];
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 8; i++) s[i] = dot(S[i], qv);
+        const float o = gx_rowsum<8>(s, lane) * 0.125f;
+        if (lane < 8) y[(ulong)t * a.ys + mine] = o;
+    }
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 8; i++) Sr[i * 32] = S[i];
 }
