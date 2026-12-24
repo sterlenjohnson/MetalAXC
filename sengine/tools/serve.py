@@ -357,6 +357,12 @@ FORMATS = {
 }
 
 
+def looping(ids, n=256, period=8):
+    """True when the last n tokens are one piece of at most `period` tokens over and over."""
+    t = ids[-n:]
+    return len(t) == n and any(t[k:] == t[:-k] for k in range(1, period + 1))
+
+
 def parse_call(text, tools):
     m = re.match(r'\s*<function=([^>\n]+)>\n?(.*?)(?:</function>)?\s*$', text, re.S)
     if m is None:
@@ -441,6 +447,10 @@ class Server:
                         if t in (IM_END, END_TEXT):
                             continue
                         raw.append(t)
+                        if len(raw) % 32 == 0 and looping(raw[len(head):]):
+                            print('serve: the model repeats itself, answer ended', file=sys.stderr, flush=True)
+                            stopped = True
+                            break
                         n_think += mode == 'reasoning'
                         if t in (END_THINK, CALL) and mode != 'call':
                             s = say(utf8.decode(b'', True), True)
@@ -1009,6 +1019,7 @@ def main():
     a.add_argument('--ctx', type=int, default=131072)
     a.add_argument('--name', help='what the model is called in the APIs')
     a.add_argument('--loops', type=int, default=2, help='Dory 2: passes through the middle layers, 1 (fastest) to 4 (most accurate); 2 is what NVIDIA suggests to start with')
+    a.add_argument('--temp', type=float, help='temperature for apps that send none (default: what the model recommends)')
     a.add_argument('--bin', default=os.path.join(here, 'build', 'sengine'))
     a.add_argument('--log', help='one JSON line per request: tokens, seconds, tok/s')
     a.add_argument('--engine-log', default=os.path.join(here, 'build', 'serve.log'))
@@ -1019,6 +1030,8 @@ def main():
         os.environ['GX_LOOPS'] = str(o.loops)
     engine = Engine(o.bin, o.model, o.ctx, o.engine_log)
     Handler.sv = Server(engine, arch, vocab, o.log, o.name)
+    if o.temp is not None:
+        Handler.sv.temp = o.temp
     http = ThreadingHTTPServer(('127.0.0.1', o.port), Handler)   # taken before the model is loaded
     http.daemon_threads = True
     t = time.time()
