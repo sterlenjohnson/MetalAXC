@@ -1,54 +1,162 @@
-# sengine
+# sengine: Qwen4-35B on a 2019 MacBook Pro
 
-A from-scratch C inference engine for the 2019 16-inch MacBook Pro with the
-Radeon Pro 5600M (8 GB HBM2), 16 GB RAM and the i9-9880H. First model:
-Qwen4-35B-A3B (GGUF, arch `qwen4exp`).
+sengine is an inference engine written from scratch in C and Metal for one
+machine: the 16-inch MacBook Pro with an Intel i9-9880H, 16 GB of RAM and a
+Radeon Pro 5600M (8 GB). Its main model is **Qwen4-35B-A3B**, a
+mixture-of-experts model whose 22.8 GiB file is larger than RAM.
 
-See [`DESIGN.md`](DESIGN.md) for the architecture and the measurements it is
-built on.
+It reads prompts at about 600 tokens per second and writes about 30.
 
-## Build
+Status on 2026-12-23, branch `sengine-df-all`. The reasons and measurements
+behind it are in [`DESIGN.md`](DESIGN.md).
+
+## Speed
+
+File: `UD-IQ2_XS`. One or two runs each from a cool start; long runs get slower
+as the machine heats up.
+
+| Prompt | Time to read | Tokens/s |
+|---:|---:|---:|
+| 2,048 tokens | 3.3 s | 620 |
+| 4,096 | 6.7 s | 611 |
+| 12,288 | 21.7 s | 567 |
+| 30,000 | 53 s | 562 |
+| 75,000 | 178 s | 422 |
+| 131,000 | 336 s | 390 |
+
+| Writing | Tokens/s |
+|---|---:|
+| after a short question (400 tokens) | 37 |
+| after 3,000 tokens (300 tokens) | 32 |
+| after 30,000 (300 tokens) | 28 |
+| after 129,000 (120 tokens) | 21 |
+
+The 4,096-token prompt and the short question were timed on the current build, the
+other rows shortly before the latest prompt speedup (about 2%).
+
+### Against llama.cpp
+
+Same file and machine, llama.cpp `ce04536` with Vulkan (MoltenVK) and the best
+settings of those tried. One run each. sengine read real text, llama.cpp the
+tokens of `llama-bench`.
+
+| | sengine | llama.cpp | |
+|---|---:|---:|---:|
+| 2k prompt | 620 tok/s | 166 | 3.7x |
+| 4k prompt | 611 | 176 | 3.5x |
+| 12k prompt | 567 | 121 | 4.7x |
+| 30k prompt | 562 | GPU error (tried once) | |
+| writing | about 30 | 7-8 | about 4x |
+
+llama.cpp needed a small local patch to run this model here (a missing barrier in
+its `top_k_mask` shader under MoltenVK).
+
+### Accuracy
+
+Loss on 1,023 tokens of real text after an 11,264-token prompt, lower is better:
+**1.219** with the 8-bit kernels in use, 1.224 with full 32-bit math. The
+difference is within the error of the test (0.005). Both pick the same next token
+96% of the time.
+
+## Try it
+
+You need Xcode's command line tools and both parts of the model file in one folder.
 
 ```sh
 make
+M=~/models/qwen4-raw/UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf
+tools/ask.sh $M 'Explain in three sentences why the sky is blue.' 400
 ```
 
-## Usage
+The last number is how many tokens it writes. The model thinks first, so leave it
+a few hundred. The answer appears when all of them are done.
+
+Settings go in front:
 
 ```sh
-M=~/models/qwen4-raw/UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf
-
-./build/sengine info  $M                     # metadata, type histogram, totals
-./build/sengine info  $M --tensors           # per-tensor inventory
-./build/sengine model $M                    # qwen4exp hyperparameters + tensor check
-./build/sengine tok   $M --text "hello"      # encode/decode
-./build/sengine tok   $M --file DESIGN.md --roundtrip
+SG_CTX=32768 SG_SESSION=chat.sess tools/ask.sh $M 'your question' 400
 ```
 
-The GGUF reader handles v2/v3, all metadata value types (including nested
-arrays), and split files (`-00001-of-00002.gguf`): shards are discovered from
-the first path and merged into one tensor list.
-
-## Status
-
-| milestone | state |
+| Setting | What it does |
 |---|---|
-| M0 GGUF reader + CLI | done |
-| M1 tokenizer (byte-level BPE, qwen-style splitter) | done, round-trips; ids verified identical to upstream llama.cpp on test prompts. The `qwen4` pre-tokenizer is upstream PR #33626 = qwen35 splitter + tiktoken `ignore_merges` (flag not yet implemented) |
-| M2 CPU reference layers | done: all layer math implemented and running on real weights (`sengine probe`) |
-| M3 CPU full model | done: greedy generation is coherent ("The capital of France is Paris"), per-position token ids and NLL match the upstream llama.cpp oracle across a 38-token text (continuous PPL 4.32 vs chunked 4.62; 3 positions with |dNLL| > 0.25, all from the oracle's q8 activation quantization). Oracle comparisons live in `tools/oracle_logits.cpp` |
-| M4 Metal substrate | in progress: capability probe (`sengine metal-probe`); kernel harness (`sengine metal-test`) validates Metal against the CPU oracle - dequant bit-exact and Wave32 matvec (cos 1.0, max|rel| ~1e-6) for **all 11 quant types**; HBM residency proven (`sengine metal-bw`: 3 GiB live slab, tail == head at ~280 GB/s, zero swapouts, wired host pool held); dual-queue overlap probe next |
+| `SG_CTX=n` | Longest conversation, up to 262144. Default: just enough for the prompt and answer. The longest prompt tested is 131,000 tokens. More context leaves less VRAM for experts. |
+| `SG_SESSION=file` | Saves the conversation state, so a long prompt that begins the same way is not read again in full. No gain on short prompts. |
+| `SG_VRAM_GIB=n` | VRAM to use. `ask.sh` sets 7.0. |
+| `SG_KV_TYPE=q8\|q4\|f32` | Precision of the attention memory. Default: q8, and q4 past 64k tokens. |
+| `SG_USAGE=file` | Remembers which experts were used and loads those first next time. |
+| `SG_RAM_KEEP=1` | Never gives RAM back to other apps. |
+| `SG_PACE=1` | No pauses when the machine is hot. |
 
-Known deltas vs the oracle (all understood): the oracle quantizes activations to q8 inside quantized matmuls, so its values carry ~0.5 % noise; the HC `inject` rows are pre-scaled by 1/hc upstream (same math, different placement).
+Close other GPU-heavy apps first, and run one model at a time.
 
-## Layout
+## Where the model lives
+
+| Part | Size | Place |
+|---|---:|---|
+| Experts | 9.9 GiB | VRAM and RAM, each expert in one of them |
+| Word-group table (PLE) | 10.8 GiB | SSD, about 1 KiB read per token |
+| Everything else | 2 GiB | VRAM |
+
+At 128k tokens it used 7.6 GiB of VRAM and at most 7.3 GiB of RAM.
+
+**When other apps need memory** (less than 28% free), sengine gives RAM back in
+256 MiB pieces and reads those experts from the SSD until there is room again.
+In a test where another program took 4 GB during a 900-token answer, swap did not
+grow (631 MB without this) and the answer took 32.5 s instead of 27.3. The text
+was the same.
+
+## What makes it fast
+
+- **Prompts go through in blocks of 2,048 tokens**, so each weight is unpacked
+  once for many tokens.
+- **8-bit dot products.** The GPU has an instruction for them that Metal never
+  uses. sengine patches it into its own compiled kernels, checks the result
+  against the CPU at every start, and falls back to 16-bit math if anything is off.
+- **Experts are placed by use.** The prompt shows which ones the answer will
+  need, and those move to VRAM: 96-97% of the next 64 tokens' experts are found there.
+- **One GPU submission per written token**, with the next prepared meanwhile.
+- **Kernels shaped for this GPU**: few registers per thread, no memory rows exactly
+  32 KB apart.
+
+## Limits
+
+- **No chat or server for Qwen4 yet**, and the menu-bar app does not use this
+  engine. It answers one prompt per start, always picks the likeliest token, and
+  shows the answer only at the end.
+- **It does not stop by itself.** It writes the number of tokens asked for;
+  `ask.sh` cuts the text at the end of the answer.
+- `sengine metal-slabs` was built as a test command. It reports "mismatched vs CPU
+  FAIL" and exits with 1 even when all went well, because `ask.sh` passes
+  placeholder reference tokens.
+- **Speculative decoding is off.** MTP is slower here. The DFlash 2 drafter ranged
+  from 0.89x to 1.20x in its three-prompt test, and helps only with predictable text.
+- **Heat.** After several long runs macOS slows the CPU, once to 20%, and a 12k prompt
+  then took 72 s instead of 22. Let it cool before timing anything.
+- **Ornith 1.5 gives wrong output on this branch.** Its support is on
+  `sengine-bonsai2`, not merged yet.
+
+## Tests
+
+```sh
+make test            # n-gram cache, no GPU or model needed
+make test-kvq        # 8-bit and 4-bit attention memory
+make bench-attn      # attention kernels
+make bench-select    # block selection for long contexts, checked against a CPU sort
+make test-dequant    # weight formats against ggml (needs a llama.cpp build)
+```
+
+## Files
 
 ```
-src/gguf.{h,c}       GGUF reader (mmap, split files, tensor inventory)
-src/model.{h,c}      qwen4exp hyperparameters + tensor check
-src/tokenizer.{h,c}  byte-level BPE tokenizer
-src/cpu.{h,c}        scalar float kernels (oracle)
-src/main.c           CLI
-tools/               unicode table generator
-DESIGN.md            architecture, constraints, milestones
+src/metal_backend.m   Qwen4 on the GPU: memory, prompt blocks, decode
+src/sengine.metal     its kernels
+src/dotpatch.c        the 8-bit dot product patch
+src/ple_cache.c       n-gram table reads from the SSD
+src/stream.c          expert reads from the SSD
+src/dflash.*          the DFlash 2 drafter
+src/genx.*            the backend for other models (`sengine run MODEL.gguf`)
+src/cpu.c, forward.c  slow CPU reference used to check the GPU
+src/gguf.c, model.c, tokenizer.c   model file, parameters, tokenizer
+tools/ask.sh          one question, one answer
+DESIGN.md             design, measurements, what did not work
 ```
