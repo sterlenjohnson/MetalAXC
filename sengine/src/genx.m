@@ -630,7 +630,8 @@ static void gx_open(const char *path, uint32_t ctx, uint32_t tile) {
         U.left += sg_gguf_tensor_nbytes(t) / (t->type == SG_GGML_TYPE_PTQ1_0 ? 28 : 34) * (t->type == SG_GGML_TYPE_PTQ1_0 ? 34 : 35) + 1024;
     }
 
-    M.n_layer = (uint32_t)kvn("block_count", 0); M.n_embd = (uint32_t)kvn("embedding_length", 0);
+    M.n_layer = (uint32_t)(kvn("block_count", 0) - kvn("nextn_predict_layers", 0));   // draft (MTP) blocks come last and are not run
+    M.n_embd = (uint32_t)kvn("embedding_length", 0);
     M.eps = (float)kvn("attention.layer_norm_rms_epsilon", 1e-5);
     M.n_ctx = ctx; M.tile = tile; M.mscale = 1; M.embd_scale = 1; M.act = EW_SILU_MUL;
     M.n_exp = (uint32_t)kvn("expert_count", 0); M.n_used = (uint32_t)kvn("expert_used_count", 0);
@@ -940,7 +941,7 @@ static void mix_attn(const gx_layer *L, uint32_t pos0, uint32_t T) {
     if (L->v.on) mm(&L->v, S.nrm, 0, nst(), S.c, 0, kd, T);
     if (M.qk_full) { rms(S.a, L->qn, S.a, qd, T); rms(S.b, L->kn, S.b, kd, T); }
     const int norm = L->has_qkn && !M.qk_full;
-    const gx_ref qo = { S.d, 0 }, ko = { L->kc.buf, 0 }, vo = { L->vc.buf, 0 };
+    const gx_ref qo = { S.d, 0 }, ko = L->kc, vo = L->vc;
     qk(S.a, M.q_gate ? 2 * hd : hd, qs, L->qn, qo, hd, qd, L->nh, L, pos0, T, norm, true, false, 0);
     qk(S.b, hd, kd, L->kn, ko, hd, kd, L->nkv, L, pos0, T, norm, true, true, L->rows);
     qk(L->v.on ? S.c : S.b, hd, kd, none, vo, hd, kd, L->nkv, L, pos0, T, M.v_norm ? 2 : 0, false, true, L->rows);
@@ -962,7 +963,7 @@ static void mix_attn(const gx_layer *L, uint32_t pos0, uint32_t T) {
     const bool block = blk && up && hd == 128 && T >= 32;
     [E setComputePipelineState:P(block ? P_BLK : up ? (hd == 64 ? P_PA64 : hd == 128 ? P_PA128 : hd == 256 ? P_PA256 : P_PA512)
                                     : hd == 64 ? P_AT64 : hd == 128 ? P_AT128 : hd == 256 ? P_AT256 : P_AT512, L->q8)];
-    [E setBuffer:S.d offset:0 atIndex:0]; [E setBuffer:L->kc.buf offset:0 atIndex:1]; [E setBuffer:L->vc.buf offset:0 atIndex:2];
+    [E setBuffer:S.d offset:0 atIndex:0]; [E setBuffer:L->kc.buf offset:L->kc.off atIndex:1]; [E setBuffer:L->vc.buf offset:L->vc.off atIndex:2];
     [E setBuffer:(segs ? S.part : S.c) offset:0 atIndex:3]; [E setBytes:&a length:sizeof(a) atIndex:4];
     if (block) [E dispatchThreadgroups:sz(L->nh, (T + 31) / 32, 1) threadsPerThreadgroup:sz(128, 1, 1)];
     else [E dispatchThreadgroups:sz(up ? L->nh / gq : L->nkv, segs ? segs : (T + batch - 1) / batch, 1) threadsPerThreadgroup:sz(32 * (up ? gq * batch : g), 1, 1)];
@@ -1384,6 +1385,18 @@ static bool rows_there(uint32_t p, uint32_t high) {
     }
     return true;
 }
+// A short request that has nothing to do with a long conversation (apps ask for
+// a title next to the first question) runs in the last GX_SIDE rows of the K/V
+// buffers, so the conversation does not have to be read again.
+#define GX_SIDE 8192u
+static void side_rows(bool on) {
+    for (uint32_t il = 0; il < M.n_layer; il++) {
+        gx_layer *L = &M.L[il];
+        if (L->mix != MIX_ATTN) continue;
+        const NSUInteger row = L->q8 ? (NSUInteger)L->nkv * L->hd / 32 * 36 : (NSUInteger)L->nkv * L->hd * 2;
+        L->kc.off = L->vc.off = on ? (M.n_ctx - GX_SIDE) * row : 0;
+    }
+}
 int gx_serve(const char *path) { @autoreleasepool {
     fflush(stdout);
     const int fd = dup(1);
@@ -1412,6 +1425,8 @@ int gx_serve(const char *path) { @autoreleasepool {
         if (n == 13 && !memcmp(t, "<|endoftext|>", 13)) ends[2] = v;
     }
     gx_ckpt ck[GX_CKPTS] = { { 0, nil } };
+    bool side_ok = M.n_ctx >= 4 * GX_SIDE;
+    for (uint32_t il = 0; il < M.n_layer; il++) if (M.L[il].mix == MIX_ATTN && M.L[il].rows < M.n_ctx) side_ok = false;   // sliding windows: no room behind them
     const NSUInteger nb = state_bytes();
     for (int i = 0; i < GX_CKPTS; i++) if ((ck[i].b = [G_dev newBufferWithLength:nb > 0 ? nb : 4 options:MTLResourceStorageModeShared]) == nil) die("serve", "no memory for the state copies");
     uint32_t *sid = S.ids.contents, *toks = malloc((size_t)M.n_ctx * 4), live = 0, high = 0;   // toks[0, live): what the K/V rows hold
@@ -1454,18 +1469,24 @@ int gx_serve(const char *path) { @autoreleasepool {
             if (e == q || prompt[i] >= M.n_vocab) { fprintf(out, "F bad token ids\n"); fflush(out); return 1; }
             q = e;
         }
-        if (max_new == 0 || max_new > M.n_ctx - np) max_new = M.n_ctx - np;
-        const double t0 = now_s();
         uint32_t common = 0, pos = 0;
         while (common < live && common < np && toks[common] == prompt[common]) common++;
+        const double t0 = now_s();
+        const bool side = side_ok && common < live / 2 && live >= 2048 && high <= M.n_ctx - GX_SIDE && np <= GX_SIDE / 8;
+        const uint32_t room = (side ? GX_SIDE : M.n_ctx) - np;
+        if (max_new == 0 || max_new > room) max_new = room;
         int best = -1;
-        for (int i = 0; i < GX_CKPTS; i++) {
+        for (int i = 0; i < GX_CKPTS && !side; i++) {
             if (ck[i].pos > common) ck[i].pos = 0;   // of text that is gone
             if (ck[i].pos > 0 && ck[i].pos < np && rows_there(ck[i].pos, high) && (best < 0 || ck[i].pos > ck[best].pos)) best = i;
         }
         if (best >= 0) { pos = ck[best].pos; state_copy(&ck[best], false); }
-        else { reset_state(); high = 0; }
-        memcpy(toks, prompt, (size_t)np * 4);
+        else reset_state();
+        if (side) side_rows(true);
+        else {
+            if (best < 0) high = 0;
+            memcpy(toks, prompt, (size_t)np * 4);
+        }
         memcpy(sid, prompt, (size_t)np * 4);
         const uint32_t start = pos;
         fprintf(out, "R %u %u\n", start, np);
@@ -1475,11 +1496,12 @@ int gx_serve(const char *path) { @autoreleasepool {
             // the last token goes alone: the next turn often differs from there on
             const uint32_t left = np - pos, T = left == 1 ? 1 : left - 1 < M.tile ? left - 1 : M.tile;
             const double tt = now_s();
-            if (left == 1) ckpt(&ck[1], pos);
+            if (side) {}
+            else if (left == 1) ckpt(&ck[1], pos);
             else if (left - 1 <= M.tile && pos > start) ckpt(&ck[0], pos);
             done(gx_encode(S.ids, pos, pos, T, 0, false, pos + T == np));
             pos += T;
-            if (pos > high) high = pos;
+            if (!side && pos > high) high = pos;
             fprintf(out, "P %u %u\n", pos, np);
             fflush(out);
             if (pos < np) {
@@ -1487,8 +1509,7 @@ int gx_serve(const char *path) { @autoreleasepool {
                 cancel = sg_sv_cancelled(&I);
             }
         }
-        ckpt(&ck[2], pos);
-        live = pos;
+        if (!side) { ckpt(&ck[2], pos); live = pos; }
         const double t_pre = now_s() - t0, t1 = now_s();
         const char *reason = cancel ? "cancel" : "length";
         uint32_t n_out = 0;
@@ -1502,12 +1523,14 @@ int gx_serve(const char *path) { @autoreleasepool {
             if (tok == ends[0] || tok == ends[1] || tok == ends[2]) { fin = true; reason = "stop"; }
             else if (n_out >= max_new) fin = true;
             else if (sg_sv_cancelled(&I)) { fin = true; reason = "cancel"; }
-            sid[pos] = toks[pos] = tok;   // the last one is run too: the next turn continues after it
+            if (side && fin) break;
+            sid[pos] = tok;   // the last one is run too: the next turn continues after it
+            if (!side) toks[pos] = tok;
             done(gx_encode(S.ids, pos, pos, 1, 0, false, !fin));
-            if (++pos > high) high = pos;
+            if (++pos > high && !side) high = pos;
         }
-        if (!cancel) ckpt(&ck[3], pos);
-        live = pos;
+        if (side) side_rows(false);
+        else { if (!cancel) ckpt(&ck[3], pos); live = pos; }
         fprintf(out, "D %s %u %u %.3f %.3f\n", reason, pos, n_out, t_pre, cancel ? 0.0 : now_s() - t1);
         fflush(out);
     }

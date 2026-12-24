@@ -526,6 +526,8 @@ def request(messages, body, effort, max_new, tools=(), stop=None):
         return default if v is None else kind(v)
     if not messages:
         raise Bad('no messages')
+    if str(body.get('model')).removesuffix(':latest').endswith('-nothink'):
+        effort = 'off'
     stop = [stop] if isinstance(stop, str) else [s for s in stop or [] if s]
     return {'messages': messages, 'tools': list(tools), 'effort': effort, 'max': int(max_new or 0), 'stop': stop,
             'temp': num('temperature', None, float), 'top_p': num('top_p', None, float), 'top_k': num('top_k', None, int),   # None: the model's own
@@ -895,10 +897,10 @@ class Handler(BaseHTTPRequestHandler):
         if path in ('', '/health', '/v1/health'):
             self.reply(200, {'status': 'ok'})
         elif path == '/v1/models':
-            self.reply(200, {'object': 'list', 'data': [{'id': name, 'object': 'model', 'created': 0, 'owned_by': 'local',
-                                                         'type': 'model', 'display_name': name, 'context_length': ctx}], 'has_more': False})
+            self.reply(200, {'object': 'list', 'data': [{'id': n, 'object': 'model', 'created': 0, 'owned_by': 'local', 'type': 'model',
+                                                         'display_name': n, 'context_length': ctx} for n in (name, name + '-nothink')], 'has_more': False})
         elif path == '/api/tags':
-            self.reply(200, {'models': [listed]})
+            self.reply(200, {'models': [listed, dict(listed, name=name + '-nothink', model=name + '-nothink')]})
         elif path == '/api/ps':
             self.reply(200, {'models': [dict(listed, context_length=ctx)]})
         elif path == '/api/version':
@@ -997,14 +999,14 @@ def main():
     a.add_argument('--port', type=int, default=8090)
     a.add_argument('--ctx', type=int, default=131072)
     a.add_argument('--name', help='what the model is called in the APIs')
-    a.add_argument('--loops', type=int, help='Dory 2: passes through the middle layers, 1 (fastest) to 4 (most accurate, the default)')
+    a.add_argument('--loops', type=int, default=2, help='Dory 2: passes through the middle layers, 1 (fastest) to 4 (most accurate); 2 is what NVIDIA suggests to start with')
     a.add_argument('--bin', default=os.path.join(here, 'build', 'sengine'))
     a.add_argument('--log', help='one JSON line per request: tokens, seconds, tok/s')
     a.add_argument('--engine-log', default=os.path.join(here, 'build', 'serve.log'))
     o = a.parse_args()
     arch, vocab = read_vocab(o.model)
     o.name = o.name or FORMATS[arch][1]
-    if o.loops:
+    if arch == 'dory2':
         os.environ['GX_LOOPS'] = str(o.loops)
     engine = Engine(o.bin, o.model, o.ctx, o.engine_log)
     Handler.sv = Server(engine, arch, vocab, o.log, o.name)

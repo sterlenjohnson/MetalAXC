@@ -101,7 +101,9 @@ python3 tools/serve.py MODEL.gguf     # http://127.0.0.1:8090, 131072 tokens of 
 | Anthropic Messages | `http://127.0.0.1:8090` |
 | Ollama | `http://127.0.0.1:8090` |
 
-The model name is `qwen4-35b-a3b` and any API key works. Only this Mac can
+The model name is `qwen4-35b-a3b` or `dory2-4b`, depending on the file, and any
+API key works. Add `-nothink` to the name for answers without thinking, for
+example as the small model that writes titles in OpenCode. Only this Mac can
 connect. One request runs at a time, and a chat that continues reuses what was
 already read. Tool calls work in the OpenAI and Anthropic APIs; with Ollama they
 are untested. Images are refused.
@@ -110,6 +112,32 @@ The server keeps its 6.5 GiB of experts in RAM. `SG_RAM_KEEP=0` lets it give
 some back when other programs need memory: that passed one short chat after a
 fix, at roughly half the speed on a hot machine, so it is off. After an engine
 error or a GPU reset the server stops and does not restart itself.
+
+### Nemotron Dory 2 4B
+
+```bash
+python3 tools/serve.py NVIDIA-Nemotron-Labs-Dory2.0-4B-Q4_K_M.gguf --loops 2
+```
+
+This model runs its 24 middle layers in a loop. `--loops` goes from 1 (fastest)
+to 4 (most accurate); 2 is the default. It takes 5.3 GiB of VRAM with 131072
+tokens of context at 2 loops, and nothing stays in RAM. The longest prompt tried
+so far is 16384 tokens.
+
+| Loops | Reads, 2048 tokens | Writes |
+|---|---|---|
+| 1 | 370 tok/s | 62 tok/s |
+| 2 | 249 tok/s | 43 tok/s |
+| 4 | 143 tok/s | 19 tok/s |
+| 4, llama.cpp (PR 32766, Vulkan) | 39 tok/s | 5.3 tok/s |
+
+One series on 2026-12-23. The machine was already warm for the 2 and 4 loop
+rows, so they are on the low side. Through the server, on a hot machine, it wrote
+14-22 tok/s at 2 loops. Checked against llama.cpp in fp32: the most likely token
+is the same at 153 of 153 positions.
+
+A short request that has nothing to do with a long conversation runs beside it,
+so the conversation is not read again.
 
 ## Where the model lives
 
@@ -176,7 +204,7 @@ src/dotpatch.c        the 8-bit dot product patch
 src/ple_cache.c       n-gram table reads from the SSD
 src/stream.c          expert reads from the SSD
 src/dflash.*          the DFlash 2 drafter
-src/genx.*            the backend for other models (`sengine run MODEL.gguf`)
+src/genx.*            the backend for other models (`sengine run MODEL.gguf`, `sengine serve`)
 src/cpu.c, forward.c  slow CPU reference used to check the GPU
 src/gguf.c, model.c, tokenizer.c   model file, parameters, tokenizer
 tools/ask.sh          one question, one answer
