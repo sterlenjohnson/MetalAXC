@@ -834,6 +834,7 @@ static void conv(id<MTLBuffer> x, NSUInteger xo, uint32_t xs, const gx_layer *L,
     [E setBuffer:L->conv_state.buf offset:0 atIndex:2]; [E setBuffer:y offset:0 atIndex:3];
     [E setBytes:&ch length:4 atIndex:4]; [E setBytes:&k length:4 atIndex:5]; [E setBytes:&T length:4 atIndex:6];
     [E setBytes:&xs length:4 atIndex:7]; [E setBytes:&ch length:4 atIndex:8]; [E setBytes:&dil length:4 atIndex:9];
+    [E setBuffer:L->conv_state.buf offset:0 atIndex:10];   // the new history replaces the old
     grid(ch, 1);
     tp("conv", 0);
 }
