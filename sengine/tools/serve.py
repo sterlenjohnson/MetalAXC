@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""serve.py MODEL.gguf [--port 8090] [--ctx 131072] [--log FILE]
+"""serve.py MODEL.gguf [--port 8090] [--ctx 131072] [--loops N] [--log FILE]
 
-Qwen4 on sengine behind the APIs that apps already speak, on this machine only:
+Qwen4 or Nemotron Dory 2 on sengine behind the APIs that apps already speak, on this machine only:
 
   OpenAI chat        POST /v1/chat/completions     base URL http://127.0.0.1:8090/v1
   OpenAI Responses   POST /v1/responses            the same base URL
@@ -27,10 +27,8 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-IM_START, IM_END, END_TEXT = 248045, 248046, 248044
-THINK, END_THINK, CALL, END_CALL = 248068, 248069, 248058, 248059
-EXPECT = {IM_START: '<|im_start|>', IM_END: '<|im_end|>', END_TEXT: '<|endoftext|>', THINK: '<think>',
-          END_THINK: '</think>', CALL: '<tool_call>', END_CALL: '</tool_call>'}
+MARKS = ('<|im_start|>', '<|im_end|>', '<|endoftext|>', '<think>', '</think>', '<tool_call>', '</tool_call>')
+IM_START = IM_END = END_TEXT = THINK = END_THINK = CALL = END_CALL = None   # their token ids: read_vocab
 
 
 class Bad(Exception):
@@ -39,6 +37,9 @@ class Bad(Exception):
 
 # ---- the model file: token texts ---------------------------------------------
 def read_vocab(path):
+    """The architecture and the bytes of every token; sets the ids of the marks."""
+    global IM_START, IM_END, END_TEXT, THINK, END_THINK, CALL, END_CALL
+    arch = None
     size = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
     with open(path, 'rb') as f:
         def string():
@@ -48,7 +49,9 @@ def read_vocab(path):
         for _ in range(n_keys):
             key, kind = string(), struct.unpack('<I', f.read(4))[0]
             if kind == 8:
-                string()
+                v = string()
+                if key == b'general.architecture':
+                    arch = v.decode()
             elif kind == 9:
                 item, n = struct.unpack('<IQ', f.read(12))
                 if item == 8:
@@ -65,10 +68,14 @@ def read_vocab(path):
     byte = {chr(b): b for b in plain}
     byte.update({chr(256 + i): b for i, b in enumerate(b for b in range(256) if b not in plain)})
     out = [bytes(byte[c] for c in t) if all(c in byte for c in t) else t.encode() for t in items]
-    for i, text in EXPECT.items():
-        if out[i] != text.encode():
-            raise SystemExit(f'token {i} is {out[i]!r}, not {text}: not the Qwen4 vocabulary')
-    return out
+    if arch not in FORMATS:
+        raise SystemExit(f'no chat format for {arch} here, only for ' + ', '.join(FORMATS))
+    where = {t: i for i, t in enumerate(items) if t in MARKS}
+    lacks = [t for t in MARKS if t not in where and t != '<|endoftext|>']
+    if lacks:
+        raise SystemExit(f'the vocabulary has no {lacks[0]}')
+    IM_START, IM_END, END_TEXT, THINK, END_THINK, CALL, END_CALL = (where.get(t) for t in MARKS)
+    return arch, out
 
 
 def gpu_resets():
@@ -209,7 +216,7 @@ def order_tools(messages):
     return out
 
 
-def render(engine, req, said):
+def render_qwen4(engine, req, said):
     enc = engine.encode
     ids = [IM_START] + enc(f'system\nReasoning effort is set to {req["effort"]}.' + ('\n\n' + TOOLS_HEAD if req['tools'] else ''))
     if req['tools']:
@@ -238,6 +245,118 @@ def render(engine, req, said):
     return ids + [IM_START] + enc('assistant\n') + head, head
 
 
+# Nemotron's template. Reasoning stays only in the turns after the last question.
+DORY_CALLS = """
+
+If you choose to call a function ONLY reply in the following format with NO suffix:
+
+<tool_call>
+<function=example_function_name>
+<parameter=example_parameter_1>
+value_1
+</parameter>
+<parameter=example_parameter_2>
+This is the value for the second parameter
+that can span
+multiple lines
+</parameter>
+</function>
+</tool_call>
+
+<IMPORTANT>
+Reminder:
+- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags
+- Required parameters MUST be specified
+- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after
+- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls
+</IMPORTANT>"""
+
+
+def jinja_str(v):
+    return 'True' if v is True else 'False' if v is False else 'None' if v is None else str(v)
+
+
+def extra_keys(d, handled):
+    return ''.join(f'\n<{k}>{dumps(v) if isinstance(v, (dict, list)) else jinja_str(v)}</{k}>'
+                   for k, v in d.items() if k not in handled) if isinstance(d, dict) else ''
+
+
+def dory_tool(f):
+    p = f.get('parameters')
+    out = f'\n<function>\n<name>{f.get("name")}</name>'
+    if f.get('description') is not None:
+        out += f'\n<description>{f["description"].strip()}</description>'
+    out += '\n<parameters>'
+    for name, x in ((p.get('properties') or {}) if isinstance(p, dict) else {}).items():
+        out += f'\n<parameter>\n<name>{name}</name>'
+        if 'type' in x:
+            out += f'\n<type>{jinja_str(x["type"])}</type>'
+        if 'description' in x:
+            out += f'\n<description>{x["description"].strip()}</description>'
+        if 'enum' in x:
+            out += f'\n<enum>{dumps(x["enum"])}</enum>'
+        out += extra_keys(x, ('name', 'type', 'description', 'enum')) + '\n</parameter>'
+    out += extra_keys(p, ('type', 'properties', 'required'))
+    if isinstance(p, dict) and 'required' in p:
+        out += f'\n<required>{dumps(p["required"])}</required>'
+    return out + '\n</parameters>' + extra_keys(f, ('type', 'name', 'description', 'parameters')) + '\n</function>'
+
+
+def render_dory2(engine, req, said):
+    enc = engine.encode
+    ms = order_tools(req['messages'])
+    system = ''
+    if ms[0]['role'] == 'system':
+        system, ms = ms[0]['content'], ms[1:]
+    ids = [IM_START]
+    text = 'system\n' + system
+    if req['tools']:
+        text += ('\n\n' if system else '') + '# Tools\n\nYou have access to the following functions:\n\n<tools>'
+        text += ''.join(dory_tool(t['function']) for t in req['tools']) + '\n</tools>'
+        a, b = DORY_CALLS.split('<tool_call>', 1)   # the marks are tokens of their own
+        b, c = b.split('</tool_call>', 1)
+        c, d = c.split('<tool_call></tool_call>', 1)
+        ids += enc(text + a) + [CALL] + enc(b) + [END_CALL] + enc(c) + [CALL, END_CALL] + enc(d)
+    else:
+        ids += enc(text)
+    ids += [IM_END] + enc('\n')
+    last = max((i for i, m in enumerate(ms) if m['role'] == 'user'), default=-1)
+    for i, m in enumerate(ms):
+        if m['role'] == 'tool':
+            first, end = i == 0 or ms[i - 1]['role'] != 'tool', i + 1 == len(ms) or ms[i + 1]['role'] != 'tool'
+            ids += ([IM_START] if i > 0 and first else []) + enc(('user\n' if i > 0 and first else '') + '<tool_response>\n' + m['content'] + '\n</tool_response>\n')
+            ids += [IM_END] + enc('\n') if end else []
+            continue
+        if m['role'] != 'assistant':
+            text = m['content']
+            if i == last and req['effort'] == 'low':
+                text += '\n\n{reasoning effort: efficient}'
+            ids += [IM_START] + enc(m['role'] + '\n' + text) + [IM_END] + enc('\n')
+            continue
+        ids += [IM_START] + enc('assistant\n')
+        reasoning = (m.get('reasoning') or '').strip() if i >= last else ''
+        raw = said.get(turn_key(reasoning, m['content'], m['calls'])) if i >= last else None
+        if raw is None and i >= last and not reasoning and (m['content'].strip() or m['calls']):
+            raw = said.get(turn_key(None, m['content'], m['calls']))
+        if raw is not None:
+            ids += raw
+        else:
+            text = m['content'].strip()
+            ids += [THINK] + (enc('\n' + reasoning + '\n') if reasoning else []) + [END_THINK] + enc(text + ('\n' if m['calls'] else ''))
+            for c in m['calls']:
+                ids += [CALL] + enc(call_text(c['name'], c['args'])) + [END_CALL] + enc('\n')
+        ids += [IM_END] + enc('\n')
+    head = [THINK, END_THINK] if req['effort'] == 'off' else [THINK] + enc('\n')
+    return ids + [IM_START] + enc('assistant\n') + head, head
+
+
+# architecture -> its format, model name, name for Ollama, temperature, top_p, top_k
+FORMATS = {
+    'qwen4exp': (render_qwen4, 'qwen4-35b-a3b', '35B', 0.7, 0.95, 20),
+    'dory2': (render_dory2, 'dory2-4b', '4B', 1.0, 0.95, 0),
+}
+
+
 def parse_call(text, tools):
     m = re.match(r'\s*<function=([^>\n]+)>\n?(.*?)(?:</function>)?\s*$', text, re.S)
     if m is None:
@@ -259,8 +378,9 @@ def parse_call(text, tools):
 
 
 class Server:
-    def __init__(self, engine, vocab, log, name):
-        self.engine, self.vocab, self.log, self.name = engine, vocab, log, name
+    def __init__(self, engine, arch, vocab, log, name):
+        self.engine, self.arch, self.vocab, self.log, self.name = engine, arch, vocab, log, name
+        self.format, _, self.size, self.temp, self.top_p, self.top_k = FORMATS[arch]
         self.said = collections.OrderedDict()      # an answer -> its tokens
         self.responses = collections.OrderedDict()  # Responses API: id -> messages so far
 
@@ -275,7 +395,7 @@ class Server:
         t_in = time.time()
         with self.engine.lock:
             self.engine.start()
-            ids, head = render(self.engine, req, self.said)
+            ids, head = self.format(self.engine, req, self.said)
             if len(ids) + 64 > self.engine.ctx:
                 raise Bad(f'the request ({len(ids)} tokens) exceeds the available context size ({self.engine.ctx} tokens)')
             yield ('ready',)
@@ -285,7 +405,7 @@ class Server:
             raw, calls, call, held, start, n_think, stopped = list(head), [], b'', '', 0, 0, False
             stops = req['stop']
             keep = max(map(len, stops), default=1) - 1
-            it = self.engine.generate(ids, req['max'], req['temp'], req['top_p'], req['top_k'], req['seed'])
+            it = self.engine.generate(ids, req['max'], *(d if v is None else v for v, d in ((req['temp'], self.temp), (req['top_p'], self.top_p), (req['top_k'], self.top_k))), req['seed'])
             end = None
 
             def say(piece, last=False):
@@ -401,14 +521,14 @@ def effort_of(e):
 
 
 def request(messages, body, effort, max_new, tools=(), stop=None):
-    def num(key, default):
+    def num(key, default, kind=int):
         v = body.get(key)
-        return default if v is None else v
+        return default if v is None else kind(v)
     if not messages:
         raise Bad('no messages')
     stop = [stop] if isinstance(stop, str) else [s for s in stop or [] if s]
     return {'messages': messages, 'tools': list(tools), 'effort': effort, 'max': int(max_new or 0), 'stop': stop,
-            'temp': float(num('temperature', 0.7)), 'top_p': float(num('top_p', 0.95)), 'top_k': int(num('top_k', 20)),
+            'temp': num('temperature', None, float), 'top_p': num('top_p', None, float), 'top_k': num('top_k', None, int),   # None: the model's own
             'seed': int(num('seed', time.time_ns() % 2**32))}
 
 
@@ -770,7 +890,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed():
             return
         path, name, ctx = urlsplit(self.path).path.rstrip('/'), self.sv.name, self.sv.engine.ctx
-        details = {'format': 'gguf', 'family': 'qwen4', 'families': ['qwen4'], 'parameter_size': '35B', 'quantization_level': 'IQ2_XS'}
+        details = {'format': 'gguf', 'family': self.sv.arch, 'families': [self.sv.arch], 'parameter_size': self.sv.size, 'quantization_level': ''}
         listed = {'name': name, 'model': name, 'modified_at': '2026-12-23T00:00:00Z', 'size': 0, 'digest': '', 'details': details}
         if path in ('', '/health', '/v1/health'):
             self.reply(200, {'status': 'ok'})
@@ -813,7 +933,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/v1/messages/count_tokens':
                 with sv.engine.lock:
                     sv.engine.start()
-                    return self.reply(200, {'input_tokens': len(render(sv.engine, from_anthropic(b), sv.said)[0])})
+                    return self.reply(200, {'input_tokens': len(sv.format(sv.engine, from_anthropic(b), sv.said)[0])})
             elif path in ('/api/chat', '/api/generate'):
                 chat, form, stream = path == '/api/chat', 'lines', b.get('stream') is not False
                 if not (b.get('messages') if chat else b.get('prompt')):   # Ollama: only load the model
@@ -821,8 +941,8 @@ class Handler(BaseHTTPRequestHandler):
                                             **({'message': {'role': 'assistant', 'content': ''}} if chat else {'response': ''})})
                 out = out_ollama(sv.run(from_ollama(b, chat), 'ollama'), b, sv.name, chat)
             elif path == '/api/show':
-                return self.reply(200, {'details': {'format': 'gguf', 'family': 'qwen4', 'parameter_size': '35B', 'quantization_level': 'IQ2_XS'},
-                                        'model_info': {'general.architecture': 'qwen4', 'qwen4.context_length': sv.engine.ctx},
+                return self.reply(200, {'details': {'format': 'gguf', 'family': sv.arch, 'parameter_size': sv.size, 'quantization_level': ''},
+                                        'model_info': {'general.architecture': sv.arch, sv.arch + '.context_length': sv.engine.ctx},
                                         'capabilities': ['completion', 'tools', 'thinking'], 'template': '', 'parameters': ''})
             else:
                 return self.refuse(404, 'not found')
@@ -876,13 +996,18 @@ def main():
     a.add_argument('model')
     a.add_argument('--port', type=int, default=8090)
     a.add_argument('--ctx', type=int, default=131072)
-    a.add_argument('--name', default='qwen4-35b-a3b')
+    a.add_argument('--name', help='what the model is called in the APIs')
+    a.add_argument('--loops', type=int, help='Dory 2: passes through the middle layers, 1 (fastest) to 4 (most accurate, the default)')
     a.add_argument('--bin', default=os.path.join(here, 'build', 'sengine'))
     a.add_argument('--log', help='one JSON line per request: tokens, seconds, tok/s')
     a.add_argument('--engine-log', default=os.path.join(here, 'build', 'serve.log'))
     o = a.parse_args()
+    arch, vocab = read_vocab(o.model)
+    o.name = o.name or FORMATS[arch][1]
+    if o.loops:
+        os.environ['GX_LOOPS'] = str(o.loops)
     engine = Engine(o.bin, o.model, o.ctx, o.engine_log)
-    Handler.sv = Server(engine, read_vocab(o.model), o.log, o.name)
+    Handler.sv = Server(engine, arch, vocab, o.log, o.name)
     http = ThreadingHTTPServer(('127.0.0.1', o.port), Handler)   # taken before the model is loaded
     http.daemon_threads = True
     t = time.time()

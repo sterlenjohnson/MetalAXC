@@ -14,6 +14,7 @@
 #import <Foundation/Foundation.h>
 
 #include "pace.h"
+#include "serve_io.h"
 #include "metal_backend.h"
 #include "tokenizer.h"
 #include "gx_format.h"
@@ -9139,48 +9140,6 @@ static uint32_t ml_sess_load(ml_ctx *C, ml_sess *Z, ml_layer_state *ST, const ui
 #define ML_SV_IM_END 248046
 #define ML_SV_END_TEXT 248044
 #define ML_SV_TAIL 24   // so few new tokens go through decode: no buffers change hands
-typedef struct { char *buf; size_t n, cap; bool eof; } ml_sv_in;
-
-static bool ml_sv_fill(ml_sv_in *I, bool wait) {
-    struct pollfd p = { .fd = 0, .events = POLLIN };
-    if (I->eof || (!wait && poll(&p, 1, 0) <= 0)) return false;
-    if (I->cap - I->n < 65536) {
-        char *b = realloc(I->buf, I->cap * 2 + 131072);
-        if (b == NULL) { I->eof = true; return false; }
-        I->buf = b;
-        I->cap = I->cap * 2 + 131072;
-    }
-    ssize_t r;
-    do r = read(0, I->buf + I->n, I->cap - I->n); while (r < 0 && errno == EINTR);
-    if (r <= 0) { I->eof = true; return false; }
-    I->n += (size_t)r;
-    return true;
-}
-static void ml_sv_drop(ml_sv_in *I, size_t n) { memmove(I->buf, I->buf + n, I->n - n); I->n -= n; }
-// A malloc'd line without its newline, or NULL at the end of the input.
-static char *ml_sv_line(ml_sv_in *I) {
-    for (size_t at = 0;;) {
-        char *nl = I->n > at ? memchr(I->buf + at, '\n', I->n - at) : NULL;
-        if (nl != NULL) {
-            const size_t len = (size_t)(nl - I->buf);
-            char *s = malloc(len + 1);
-            if (s == NULL) return NULL;
-            memcpy(s, I->buf, len);
-            s[len] = 0;
-            ml_sv_drop(I, len + 1);
-            return s;
-        }
-        at = I->n;
-        if (!ml_sv_fill(I, true)) return NULL;
-    }
-}
-static bool ml_sv_cancelled(ml_sv_in *I) {
-    while (ml_sv_fill(I, false)) {}
-    if (I->eof) return true;
-    if (I->n < 2 || I->buf[0] != 'X' || I->buf[1] != '\n') return false;
-    ml_sv_drop(I, 2);
-    return true;
-}
 
 // Decode's swaps in flight land, and none is left to replay: afterwards the
 // tiles may move experts.
@@ -9396,28 +9355,6 @@ static bool ml_sv_check(ml_ctx *C, ml_store *S, const char *when) {
     return done && bad[0] + bad[1] == 0;
 }
 
-// Temperature, top-k, top-p; temp <= 0: the most likely token.
-static uint32_t ml_sv_sample(const float *lg, uint32_t n, double temp, double top_p, uint32_t top_k, uint64_t *rng) {
-    if (temp <= 0) return ml_argmax(lg, n);
-    enum { KMAX = 64 };
-    const uint32_t k = top_k == 0 || top_k > KMAX ? KMAX : top_k;
-    uint32_t id[KMAX], m = 0;
-    for (uint32_t v = 0; v < n; v++) {   // id[] stays sorted, best first
-        if (m == k && lg[v] <= lg[id[m - 1]]) continue;
-        uint32_t j = m < k ? m++ : m - 1;
-        for (; j > 0 && lg[id[j - 1]] < lg[v]; j--) id[j] = id[j - 1];
-        id[j] = v;
-    }
-    double p[KMAX], sum = 0, cum = 0;
-    for (uint32_t i = 0; i < m; i++) sum += p[i] = exp((lg[id[i]] - lg[id[0]]) / temp);
-    uint32_t keep = 0;
-    while (keep < m && (keep == 0 || cum < top_p * sum)) cum += p[keep++];
-    *rng ^= *rng << 13; *rng ^= *rng >> 7; *rng ^= *rng << 17;
-    double r = (double)(*rng >> 11) / 9007199254740992.0 * cum;
-    for (uint32_t i = 0; i < keep; i++) if ((r -= p[i]) < 0) return id[i];
-    return id[keep - 1];
-}
-
 static int ml_serve(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST, ml_act *A, ml_tile *B, ml_out_head *H, FILE *out) {
     const sg_hparams *h = C->h;
     const uint32_t n = h->n_embd, n_layer = h->n_layer, tile_cap = B->cap;
@@ -9437,7 +9374,7 @@ static int ml_serve(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST, ml
     if (tk == NULL || embd == NULL || g_ram.stamp == NULL || prompt == NULL || !ml_sess_init(C, &Z, ST)) SV_FAIL("setup failed");
     g_ram.dec = true;
     ml_tp_init(C);
-    ml_sv_in I = { 0 };
+    sg_sv_in I = { 0 };
     bool lent[ML_MAX_CHUNKS] = { false };
     bool decoding = false;       // the tile's VRAM is lent and swaps may be in flight
     uint32_t live = 0;           // tokens in Z.toks whose K/V rows are valid
@@ -9445,15 +9382,15 @@ static int ml_serve(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST, ml
     int64_t prev_tok[8];
     fprintf(out, "READY %u %u\n", g_ctx, h->n_vocab);
     fflush(out);
-    for (char *line; (line = ml_sv_line(&I)) != NULL; free(line)) {
+    for (char *line; (line = sg_sv_line(&I)) != NULL; free(line)) {
         if (line[0] == 'X' || line[0] == 0) continue;   // a stop that came after the end
         if (line[0] == 'E') {
             const size_t len = strtoull(line + 1, NULL, 10);
-            while (I.n < len && ml_sv_fill(&I, true)) {}
+            while (I.n < len && sg_sv_fill(&I, true)) {}
             if (I.n < len) { free(line); break; }
             size_t nt = 0;
             uint32_t *ids = sg_tokenizer_encode(tk, I.buf, len, false, &nt);
-            ml_sv_drop(&I, len);
+            sg_sv_drop(&I, len);
             fprintf(out, "I %zu", nt);
             for (size_t i = 0; i < nt; i++) fprintf(out, " %u", ids[i]);
             fputc('\n', out);
@@ -9581,7 +9518,7 @@ static int ml_serve(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST, ml
                 fflush(out);
                 if (left > 1) {
                     sg_pace(now_s() - tt);
-                    cancel = ml_sv_cancelled(&I);
+                    cancel = sg_sv_cancelled(&I);
                 }
             }
             // rows read ahead for a tile that will not come
@@ -9647,14 +9584,14 @@ static int ml_serve(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST, ml
                 if (cb.status == MTLCommandBufferStatusError) { fail = "output head"; break; }
             }
             head_ready = true;
-            const uint32_t tok = ml_sv_sample((const float *)[H->logits contents], h->n_vocab, temp, top_p, top_k, &rng);
+            const uint32_t tok = sg_sv_sample((const float *)[H->logits contents], h->n_vocab, temp, top_p, top_k, &rng);
             C->best_ok = false;
             n_out++;
             fprintf(out, "T %u\n", tok);
             fflush(out);
             if (tok == ML_SV_IM_END || tok == ML_SV_END_TEXT) { fin = true; reason = "stop"; }
             else if (n_out >= max_new) fin = true;
-            else if (ml_sv_cancelled(&I)) { fin = true; reason = "cancel"; }
+            else if (sg_sv_cancelled(&I)) { fin = true; reason = "cancel"; }
             if (!sg_dequant_row(te->type, emb_tab + (size_t)tok * row_bytes, embd, n)) { fail = "embedding"; break; }
             for (uint32_t s = 0; s < h->n_hc; s++) memcpy((float *)[A->res contents] + (size_t)s * n, embd, n * sizeof(float));
             bool pn = !fin;

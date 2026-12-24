@@ -18,6 +18,7 @@ typedef struct {
 
 struct sg_tokenizer {
     const sg_gguf *g;
+    bool tekken;   // splitter, see split_match
     uint32_t       n_vocab;
     sg_str        *tokens;        // borrowed from the file mapping
     int32_t       *token_types;   // copied
@@ -86,6 +87,8 @@ static bool range_has(const sg_uni_range *r, uint32_t count, uint32_t cp) {
 static bool cp_is_letter(uint32_t cp) { return range_has(SG_UNI_L, SG_UNI_L_COUNT, cp); }
 static bool cp_is_mark(uint32_t cp)   { return range_has(SG_UNI_M, SG_UNI_M_COUNT, cp); }
 static bool cp_is_number(uint32_t cp) { return range_has(SG_UNI_N, SG_UNI_N_COUNT, cp); }
+static bool cp_is_lower(uint32_t cp)  { return range_has(SG_UNI_LL, SG_UNI_LL_COUNT, cp); }
+static bool cp_is_upper(uint32_t cp)  { return range_has(SG_UNI_LUT, SG_UNI_LUT_COUNT, cp); }   // and title case
 static bool cp_is_space(uint32_t cp)  { return range_has(SG_UNI_SPACE, SG_UNI_SPACE_COUNT, cp); }
 
 static size_t utf8_put(uint32_t cp, char *dst) {
@@ -175,11 +178,43 @@ static uint32_t lower_cp(uint32_t cp) {
     return (cp >= 'A' && cp <= 'Z') ? cp + 32 : cp;
 }
 
-static size_t split_match(const uint32_t *cps, size_t n, size_t i) {
+// The tekken splitter ("tekken", "pixtral") cuts words where a capital follows
+// a small letter. U: letters and marks but no small ones, l: but no capitals.
+//   [^\r\n\p{L}\p{N}]?U*l+ | [^\r\n\p{L}\p{N}]?U+l*
+// | \p{N} |  ?[^\s\p{L}\p{N}]+[\r\n/]* | the whitespace rules above
+static bool tek_u(uint32_t cp) { return (cp_is_letter(cp) && !cp_is_lower(cp)) || cp_is_mark(cp); }
+static bool tek_l(uint32_t cp) { return (cp_is_letter(cp) && !cp_is_upper(cp)) || cp_is_mark(cp); }
+static size_t tek_word(const uint32_t *cps, size_t n, size_t i) {
+    const bool pre = cps[i] != '\r' && cps[i] != '\n' && !cp_is_letter(cps[i]) && !cp_is_number(cps[i]);
+    for (int form = 0; form < 2; form++) for (int with = pre; with >= 0; with--) {
+        const size_t s = i + (size_t)with;
+        size_t j = s;
+        while (j < n && tek_u(cps[j])) j++;
+        if (form == 1) { if (j > s) return j - i; continue; }   // no small letter follows, or form 0 had matched
+        while (j > s && !(j < n && tek_l(cps[j]))) j--;         // U* gives back until l+ has its first
+        if (j >= n || !tek_l(cps[j])) continue;
+        while (j < n && tek_l(cps[j])) j++;
+        return j - i;
+    }
+    return 0;
+}
+
+static size_t split_match(const uint32_t *cps, size_t n, size_t i, bool tekken) {
     const uint32_t c = cps[i];
 
+    if (tekken) {
+        size_t j = i + (c == ' ');
+        const size_t w = tek_word(cps, n, i), s = j;
+        if (w > 0) return w;
+        while (j < n && !cp_is_space(cps[j]) && !cp_is_letter(cps[j]) && !cp_is_number(cps[j])) j++;
+        if (j > s) {
+            while (j < n && (cps[j] == '\r' || cps[j] == '\n' || cps[j] == '/')) j++;
+            return j - i;
+        }
+    }
+
     // 1. contractions
-    if (c == '\'' && i + 1 < n) {
+    if (!tekken && c == '\'' && i + 1 < n) {
         const uint32_t d = lower_cp(cps[i + 1]);
         if (d == 's' || d == 't' || d == 'm' || d == 'd') {
             return 2;
@@ -348,6 +383,12 @@ static void encode_piece(const sg_tokenizer *t, const char *s, size_t n,
         m += utf8_put(t->b2u[(unsigned char)s[i]], enc + m);
     }
 
+    const uint32_t whole = t->tekken ? vocab_find(t, enc, m) : UINT32_MAX;   // merges only cut what is no token
+    if (whole != UINT32_MAX) {
+        out_push(out, n_out, cap, whole);
+        free(enc);
+        return;
+    }
     uint32_t *sym = xmalloc((m + 1) * sizeof(uint32_t));
     size_t ns = 0;
     size_t i = 0;
@@ -374,7 +415,7 @@ static void encode_raw(const sg_tokenizer *t, const char *s, size_t n,
     const size_t nc = utf8_decode(s, n, cps, off);
     size_t i = 0;
     while (i < nc) {
-        size_t m = split_match(cps, nc, i);
+        size_t m = split_match(cps, nc, i, t->tekken);
         if (m == 0) m = 1;
         encode_piece(t, s + off[i], off[i + m] - off[i], out, n_out, cap);
         i += m;
@@ -405,6 +446,12 @@ sg_tokenizer *sg_tokenizer_init(const sg_gguf *g, char *err, size_t errlen) {
     t->tokens  = xmalloc(t->n_vocab * sizeof(sg_str));
     for (uint32_t i = 0; i < t->n_vocab; i++) {
         t->tokens[i] = tok_v->v.arr.items[i].v.str;
+    }
+
+    const sg_gguf_value *pre = sg_gguf_find(g, "tokenizer.ggml.pre");
+    if (pre != NULL && pre->type == SG_GGUF_TYPE_STRING) {
+        const sg_str p = pre->v.str;
+        t->tekken = (p.len == 6 && memcmp(p.data, "tekken", 6) == 0) || (p.len == 7 && memcmp(p.data, "pixtral", 7) == 0);
     }
 
     // token types (optional)

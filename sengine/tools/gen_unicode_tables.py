@@ -13,7 +13,7 @@ MAX = 0x110000
 
 
 def main() -> None:
-    ranges = {"L": [], "M": [], "N": [], "SPACE": []}
+    ranges = {"L": [], "M": [], "N": [], "SPACE": [], "LL": [], "LUT": []}   # LL: lower case, LUT: upper and title case
     starts = {k: None for k in ranges}
 
     for cp in range(MAX):
@@ -29,7 +29,7 @@ def main() -> None:
             kind = "SPACE"
 
         for k in ranges:
-            active = k == kind
+            active = k == kind or (k == "LL" and cat == "Ll") or (k == "LUT" and cat in ("Lu", "Lt"))
             if active and starts[k] is None:
                 starts[k] = cp
             elif not active and starts[k] is not None:
@@ -46,7 +46,7 @@ def main() -> None:
     out.write("#ifndef SENGINE_UNICODE_TABLES_H\n#define SENGINE_UNICODE_TABLES_H\n\n")
     out.write("#include <stdint.h>\n\n")
     out.write("typedef struct { uint32_t lo, hi; } sg_uni_range;\n\n")
-    for k in ("L", "M", "N", "SPACE"):
+    for k in ranges:
         rs = ranges[k]
         out.write("static const sg_uni_range SG_UNI_%s[] = {\n" % k)
         for i in range(0, len(rs), 6):

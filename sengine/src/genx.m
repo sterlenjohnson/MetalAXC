@@ -19,6 +19,8 @@
 #include <sys/time.h>
 #include <unistd.h>
 #include "pace.h"
+#include "serve_io.h"
+#include "tokenizer.h"
 #include "dequant.h"
 #include "genx.h"
 #include "gguf.h"
@@ -44,7 +46,11 @@ enum { EW_ADD, EW_SILU_MUL, EW_GELU_MUL, EW_MUL, EW_RELU2, EW_GATE, EW_SCALE, EW
 typedef struct { __unsafe_unretained id<MTLBuffer> buf; NSUInteger off; } gx_ref;
 typedef struct { gx_ref r; gx_layout l; uint32_t n_in, n_out, n_exp; uint64_t stride, stage; bool on;
     id<MTLBuffer> __unsafe_unretained host, at; } gx_w;   // experts: r = VRAM pool, host pool, slot table
-enum { MIX_ATTN = 1, MIX_GDN, MIX_CONV, MIX_MAMBA2, MIX_NONE };
+enum { MIX_ATTN = 1, MIX_GDN, MIX_CONV, MIX_MAMBA2, MIX_NONE, MIX_GDP };
+typedef struct { uint32_t n, ys, flags; float eps; } gx_cnorm_args;
+typedef struct { uint32_t n, op; float eps; } gx_loop_args;
+typedef struct { uint32_t hk, hv, m, T, xs, gs, ys; } gx_gdp_args;
+typedef struct { gx_ref w, b, mix, exit; } gx_loopc;   // what one loop number turns the conditioning into
 typedef struct { uint32_t hd, heads_per_group, T, xs, dts, ys, b_off, c_off; } gx_mamba_args;
 
 typedef struct {
@@ -67,6 +73,8 @@ typedef struct {
     gx_ref attn_norm, ffn_norm, post_attn, post_ffn;
     bool has_post_attn, has_post_ffn;
     float out_scale;
+    gx_w ad_down, ad_up;               // Dory 2: adapter; norm offset, output gate and adapter gate of this loop
+    gx_ref norm_b, res_gate, ad_gate; bool cond;
 } gx_layer;
 
 typedef struct {
@@ -86,6 +94,8 @@ typedef struct {
     gx_w embd, head;
     gx_ref out_norm;
     gx_layer L[GX_MAXL];
+    uint32_t n_in, n_rec, loops, house;   // Dory 2: input layers, looped layers, loops, writes per token
+    gx_loopc loop[16]; gx_w st_up; gx_ref st_bias;
     uint64_t vram;
 } gx_model;
 
@@ -102,10 +112,10 @@ static void die(const char *what, const char *why) { fprintf(stderr, "genx: %s: 
 
 // ---- pipelines --------------------------------------------------------------
 enum { P_MV, P_MM_L, P_MM_M, P_MM_S, P_MMX, P_MVX, P_EMBED, P_RMS, P_ADDRMS, P_QK, P_AT64, P_AT128, P_AT256, P_AT512, P_PA64, P_PA128, P_PA256, P_PA512, P_BLK, P_MERGE, P_EW, P_ARGMAX,
-       P_ROUTE, P_COUNT, P_TILES, P_SLOTS, P_COMB, P_MAMBA, P_SHGATE, P_FETCH, P_GDN, P_GDNR, P_CONV, P_GATES, P_L2N, P_N };
+       P_ROUTE, P_COUNT, P_TILES, P_SLOTS, P_COMB, P_MAMBA, P_SHGATE, P_FETCH, P_CNORM, P_LOOP, P_GDP, P_GDN, P_GDNR, P_CONV, P_GATES, P_L2N, P_N };
 static const char *P_NAME[P_N] = { "gx_mv", "gx_mm_l", "gx_mm_m", "gx_mm_s", "gx_mmx", "gx_mvx", "gx_embed", "gx_rms", "gx_addrms", "gx_qk",
     "gx_attn_64", "gx_attn_128", "gx_attn_256", "gx_attn_512", "gx_pair_64", "gx_pair_128", "gx_pair_256", "gx_pair_512", "gx_block_128", "gx_attn_merge", "gx_ew", "gx_argmax", "gx_route", "gx_moe_count", "gx_moe_tiles",
-    "gx_moe_slots", "gx_moe_comb", "gx_mamba2", "gx_shgate", "gx_fetch", "gdn_seq", "gdn_seq_rows", "conv1d_seq", "t_ssm_gates", "t_l2norm" };
+    "gx_moe_slots", "gx_moe_comb", "gx_mamba2", "gx_shgate", "gx_fetch", "gx_cnorm", "gx_loop", "gx_gdp", "gdn_seq", "gdn_seq_rows", "conv1d_seq", "t_ssm_gates", "t_l2norm" };
 
 static id<MTLLibrary> compile(const char *src) {
     MTLCompileOptions *o = [MTLCompileOptions new];
@@ -144,7 +154,8 @@ static id<MTLComputePipelineState> P(int p, uint32_t type) {
 }
 
 static struct {
-    id<MTLBuffer> x, nrm, a, b, c, d, e, f, logits, out_id, ids, moe_ids, moe_w, slot, tok, cnt, off, tiles, ind, use, stage, dump, part;
+    id<MTLBuffer> x, nrm, a, b, c, d, e, f, logits, out_id, ids, moe_ids, moe_w, slot, tok, cnt, off, tiles, ind, use, stage, dump, part, st, h, in, last;   // last: serve reads the logits of the last row here
+  
 } S;
 
 // ---- memory and weights -------------------------------------------------------
@@ -446,7 +457,7 @@ static void inv_table(int slot, uint32_t hd, double base, const float *factors) 
 // GX_KV=f16 or q8. Without it only the models checked with 8-bit rows use them.
 static bool kv_q8(void) {
     const char *v = getenv("GX_KV");
-    if (v == NULL) return !strcmp(M.arch, "nemotron_h_moe");
+    if (v == NULL) return !strcmp(M.arch, "nemotron_h_moe") || !strcmp(M.arch, "dory2");
     if (!strcmp(v, "f16")) return false;
     if (strcmp(v, "q8") != 0) die("GX_KV", "use f16 or q8");
     return true;
@@ -461,6 +472,140 @@ static bool pair_ok(const gx_layer *L) {
     if (pair < 0) pair = getenv("GX_PAIR") == NULL || atoi(getenv("GX_PAIR")) != 0;
     return pair && L->nh / L->nkv % pair_heads(L) == 0;
 }
+// ---- Dory 2: conditioning ------------------------------------------------------
+// The conditioning of a loop depends on its number only, so every projection of
+// it is computed here once.
+static float *lin(const char *base, const float *x, uint32_t n_in, uint32_t n_out) {   // W x + b
+    char nm[160];
+    snprintf(nm, sizeof(nm), "%s.weight", base);
+    const sg_gguf_tensor_info *t = tensor(nm, true);
+    uint32_t bs, bb;
+    if (t->dims[0] != n_in || t->dims[1] != n_out || !sg_ggml_type_traits(t->type, &bs, &bb) || n_in % bs != 0) die(nm, "unexpected shape");
+    const uint8_t *src = tensor_bytes(t, nm, 0);
+    float *row = malloc((size_t)n_in * 4), *y = malloc((size_t)n_out * 4), *b = malloc((size_t)n_out * 4);
+    for (uint32_t i = 0; i < n_out; i++) {
+        if (!sg_dequant_row(t->type, src + (size_t)i * (n_in / bs * bb), row, n_in)) die(nm, "unsupported type");
+        y[i] = 0;
+        for (uint32_t j = 0; j < n_in; j++) y[i] += row[j] * x[j];
+    }
+    snprintf(nm, sizeof(nm), "%s.bias", base);
+    t = tensor(nm, true);
+    if (sg_gguf_tensor_nelements(t) != n_out || !sg_dequant_row(t->type, tensor_bytes(t, nm, 0), b, n_out)) die(nm, "unexpected bias");
+    for (uint32_t i = 0; i < n_out; i++) y[i] += b[i];
+    free(row); free(b);
+    return y;
+}
+static gx_ref lin_ref(const char *base, const float *c, uint32_t n_in, uint32_t n_out, float add) {
+    float *y = lin(base, c, n_in, n_out);
+    for (uint32_t i = 0; i < n_out; i++) y[i] += add;
+    const gx_ref r = vecf(y, n_out);
+    free(y);
+    return r;
+}
+static gx_ref scaled_norm(const char *norm, const char *gamma, const float *c, uint32_t nc) {   // norm * (1 + gamma(c))
+    const sg_gguf_tensor_info *t = tensor(norm, true);
+    float *w = malloc((size_t)M.n_embd * 4), *g = lin(gamma, c, nc, M.n_embd);
+    if (sg_gguf_tensor_nelements(t) != M.n_embd || !sg_dequant_row(t->type, tensor_bytes(t, norm, 0), w, M.n_embd)) die(norm, "unexpected norm");
+    for (uint32_t i = 0; i < M.n_embd; i++) w[i] *= 1 + g[i];
+    const gx_ref r = vecf(w, M.n_embd);
+    free(w); free(g);
+    return r;
+}
+static void dory_open(const char *path) {
+    const uint32_t n = M.n_embd, n_phys = M.n_layer, nc = (uint32_t)kvn("loop_conditioning.hidden_size", 0), most = (uint32_t)kvn("loop_conditioning.max_loops", 0);
+    const uint32_t rank = (uint32_t)kvn("loop_adapter_rank", 0), n_out = (uint32_t)kvn("output_layer_count", 0);
+    const uint32_t nh = (uint32_t)kvn("attention.head_count", 0), nkv = (uint32_t)kvn("attention.head_count_kv", 0), hd = (uint32_t)kvn("attention.key_length", 0);
+    M.n_in = (uint32_t)kvn("input_layer_count", 0); M.n_rec = (uint32_t)kvn("recurrent_layer_count", 0);
+    if (M.loops == 0) M.loops = (uint32_t)kvn("num_loops", 0);
+    M.s_nv = (uint32_t)kvn("ssm.time_step_rank", 0); M.s_nk = (uint32_t)kvn("ssm.group_count", 0); M.house = (uint32_t)kvn("ssm.householder_count", 0);
+    char key[96];
+    snprintf(key, sizeof(key), "%s.layer_pattern", M.arch);
+    const sg_gguf_value *pat = sg_gguf_find(M.g, key), *mixing = kv("loop_input_mixing");
+    if (pat == NULL || pat->type != SG_GGUF_TYPE_STRING || pat->v.str.len != n_phys || !M.n_in || !M.n_rec || !n_out || M.n_in + M.n_rec + n_out != n_phys) die(path, "bad layer pattern");
+    if (M.loops < 1 || M.loops > most || most > 16 || M.n_in + M.n_rec * M.loops + n_out > GX_MAXL) die("--loops", "outside what the model was trained for");
+    if (nc < 2 || nc % 2 || nc > 1024 || !rank || rank % 4 || !M.s_nk || M.s_nv % M.s_nk || !M.house || kvn("ssm.state_size", 0) != 64 || kvn("ssm.inner_size", 0) != M.s_nv * 32.0 ||
+        kvn("ssm.conv_kernel", 0) != 4 || hd != 128 || !nkv || nh % nkv) die(path, "Dory 2 shape not supported");
+    const uint32_t vd = M.s_nv * 32, kd = M.s_nk * 64;
+    float *c[16];
+    for (uint32_t k = 0; k < M.loops; k++) {
+        float e[2048];
+        const float in[2] = { (float)(k + 1) / (float)M.loops, (float)M.loops / (float)most };
+        for (uint32_t j = 0; j < 2; j++) for (uint32_t i = 0; i < nc / 2; i++) {
+            const float a = 100.0f * in[j] * expf(-logf(100.0f) / (float)(nc / 2) * (float)i);
+            e[j * nc + i] = cosf(a); e[j * nc + nc / 2 + i] = sinf(a);
+        }
+        float *u = lin("loop_cond_up", e, 2 * nc, nc);
+        for (uint32_t i = 0; i < nc; i++) u[i] /= 1 + expf(-u[i]);
+        c[k] = lin("loop_cond_down", u, nc, nc);
+        free(u);
+        if (k > 0) {
+            M.loop[k].w = scaled_norm("loop_entry_norm.weight", "loop_entry_gamma", c[k], nc);
+            M.loop[k].b = lin_ref("loop_entry_beta", c[k], nc, n, 0);
+            float *z = calloc(n, 4);
+            M.loop[k].mix = mixing != NULL && num(mixing, 0) != 0 ? lin_ref("loop_input_mix", c[k], nc, n, 0) : vecf(z, n);
+            free(z);
+        }
+        float al[8192], *x = lin("loop_exit_gate", c[k], nc, n);
+        const sg_gguf_tensor_info *t = tensor("state_alpha.weight", true);
+        if (n > 8192 || sg_gguf_tensor_nelements(t) != n || !sg_dequant_row(t->type, tensor_bytes(t, "state_alpha.weight", 0), al, n)) die(path, "bad state_alpha");
+        for (uint32_t i = 0; i < n; i++) x[i] = (x[i] + (k == 0 ? 1 : 0)) * (al[i] > 20 ? al[i] : log1pf(expf(al[i])));
+        M.loop[k].exit = vecf(x, n);
+        free(x);
+    }
+    M.st_up = matrix("state_update.weight", true);
+    vec("state_update.bias", &M.st_bias, true);
+    static gx_layer ph[GX_MAXL];   // weights, shared by the loops
+    char nm[128], nb[128];
+#define N(suffix) (snprintf(nm, sizeof(nm), "blk.%u." suffix, p), nm)
+    for (uint32_t p = 0; p < n_phys; p++) {
+        gx_layer *L = &ph[p];
+        const char kind = pat->v.str.data[p];
+        L->mix = kind == 'M' ? MIX_GDP : kind == '*' ? MIX_ATTN : MIX_NONE;
+        L->out_scale = 1; L->nh = nh; L->nkv = nkv; L->hd = hd; L->rows = M.n_ctx;
+        if (kind == '*') {
+            L->q = matrix(N("attn_q.weight"), true); L->k = matrix(N("attn_k.weight"), true);
+            L->v = matrix(N("attn_v.weight"), true); L->o = matrix(N("attn_output.weight"), true);
+            if (L->q.n_out != nh * hd || L->k.n_out != nkv * hd || L->v.n_out != nkv * hd || L->o.n_in != nh * hd) die(nm, "unexpected attention size");
+            L->q8 = kv_q8() && pair_ok(L);
+        } else if (kind == 'M') {
+            L->q = matrix(N("attn_q.weight"), true); L->k = matrix(N("attn_k.weight"), true); L->v = matrix(N("attn_v.weight"), true);
+            L->z = matrix(N("attn_gate.weight"), true); L->o = matrix(N("ssm_out.weight"), true);
+            L->alpha = matrix(N("ssm_alpha.weight"), true); L->beta = matrix(N("ssm_beta.weight"), true);
+            if (L->q.n_out != kd || L->k.n_out != M.house * kd || L->v.n_out != M.house * vd || L->z.n_out != vd || L->o.n_in != vd ||
+                L->alpha.n_out != M.s_nv || L->beta.n_out != M.house * M.s_nv) die(nm, "unexpected delta product size");
+            vec(N("ssm_conv1d.weight"), &L->conv_w, true); vec(N("ssm_dt.bias"), &L->dt, true);
+            vec(N("ssm_a"), &L->a, true); vec(N("ssm_norm.weight"), &L->ssm_norm, true);
+        } else if (kind == '-') { L->up = matrix(N("ffn_up.weight"), true); L->down = matrix(N("ffn_down.weight"), true); }
+        else die(path, "bad layer pattern");
+        if (p < M.n_in) { vec(N("attn_norm.weight"), &L->attn_norm, true); continue; }
+        L->cond = true;
+        L->ad_down = matrix(N("loop_adapter_down.weight"), true); L->ad_up = matrix(N("loop_adapter_up.weight"), true);
+        if (L->ad_down.n_out != rank || L->ad_up.n_in != rank) die(nm, "unexpected adapter size");
+    }
+    M.n_layer = M.n_in + M.n_rec * M.loops + n_out;
+    for (uint32_t il = 0; il < M.n_layer; il++) {   // a layer per loop: own state and conditioning
+        const uint32_t past = M.n_in + M.n_rec * M.loops, k = il < M.n_in ? 0 : il < past ? (il - M.n_in) / M.n_rec : M.loops - 1;
+        const uint32_t p = il < M.n_in ? il : il < past ? M.n_in + (il - M.n_in) % M.n_rec : il - past + M.n_in + M.n_rec;
+        gx_layer *L = &M.L[il];
+        *L = ph[p];
+        if (L->mix == MIX_ATTN) {
+            const NSUInteger vals = (NSUInteger)L->rows * nkv * hd, kvb = L->q8 ? vals / 32 * 36 : vals * 2;
+            M.kv_bytes += 2 * kvb;
+            L->kc.buf = vram(kvb); L->vc.buf = vram(kvb);
+        } else if (L->mix == MIX_GDP) {
+            L->conv_state.buf = zeroed((NSUInteger)(M.house * vd + (M.house + 1) * kd) * 3 * 4);
+            L->ssm_state.buf = zeroed((NSUInteger)vd * 64 * 4);
+        }
+        if (!L->cond) continue;
+        snprintf(nb, sizeof(nb), "blk.%u.loop_gamma", p);
+        L->attn_norm = scaled_norm(N("attn_norm.weight"), nb, c[k], nc);
+        L->norm_b = lin_ref(N("loop_beta"), c[k], nc, n, 0);
+        L->res_gate = lin_ref(N("loop_gate"), c[k], nc, n, 1);
+        L->ad_gate = lin_ref(N("loop_adapter_gate"), c[k], nc, rank, 0);
+    }
+#undef N
+    for (uint32_t k = 0; k < M.loops; k++) free(c[k]);
+}
 static void gx_open(const char *path, uint32_t ctx, uint32_t tile) {
     char err[256];
     M.g = sg_gguf_open(path, err, sizeof(err));
@@ -469,8 +614,9 @@ static void gx_open(const char *path, uint32_t ctx, uint32_t tile) {
     if (a == NULL || a->type != SG_GGUF_TYPE_STRING || a->v.str.len >= sizeof(M.arch)) die(path, "no architecture");
     memcpy(M.arch, a->v.str.data, a->v.str.len);
     const bool qwen3 = !strcmp(M.arch, "qwen3"), q35moe = !strcmp(M.arch, "qwen35moe"), qwen35 = q35moe || !strcmp(M.arch, "qwen35"), gemma = !strcmp(M.arch, "gemma4"),
-               olmoe = !strcmp(M.arch, "olmoe"), nemo = !strcmp(M.arch, "nemotron_h_moe") || !strcmp(M.arch, "nemotron_h"), lfm = !strcmp(M.arch, "lfm2moe") || !strcmp(M.arch, "lfm2");
-    if (!(qwen3 || qwen35 || gemma || olmoe || lfm || nemo)) die(M.arch, "architecture not supported by this backend");
+               olmoe = !strcmp(M.arch, "olmoe"), nemo = !strcmp(M.arch, "nemotron_h_moe") || !strcmp(M.arch, "nemotron_h"), lfm = !strcmp(M.arch, "lfm2moe") || !strcmp(M.arch, "lfm2"),
+               dory = !strcmp(M.arch, "dory2");
+    if (!(dory || qwen3 || qwen35 || gemma || olmoe || lfm || nemo)) die(M.arch, "architecture not supported by this backend");
 
     for (id<MTLDevice> d in MTLCopyAllDevices()) if (!d.isLowPower) G_dev = d;
     if (G_dev == nil) die("GPU", "no discrete GPU found");
@@ -520,6 +666,8 @@ static void gx_open(const char *path, uint32_t ctx, uint32_t tile) {
     if (!M.head.on) M.head = M.embd;
     if (!vec("output_norm.weight", &M.out_norm, false)) vec("token_embd_norm.weight", &M.out_norm, true);
 
+    if (M.loops && !dory) die("--loops", "only Dory 2 has loops");
+    if (dory) { M.single = true; M.act = EW_RELU2; dory_open(path); return; }
     char nm[128];
 #define N(suffix) (snprintf(nm, sizeof(nm), "blk.%u." suffix, il), nm)
     for (uint32_t il = 0; il < M.n_layer; il++) {
@@ -680,6 +828,7 @@ static void scratch(bool all_logits) {
         if (L->q.n_out > wide) wide = L->q.n_out;
         if (L->qkv.n_out > wide) wide = L->qkv.n_out;
         if (L->sh_up.n_out > wide) wide = L->sh_up.n_out;
+        if (L->mix == MIX_GDP && L->v.n_out + L->k.n_out + L->q.n_out > wide) wide = L->v.n_out + L->k.n_out + L->q.n_out;
         moe |= L->moe;
     }
     if (ff > wide) wide = ff;
@@ -691,6 +840,7 @@ static void scratch(bool all_logits) {
     for (uint32_t i = 0; i < M.n_layer; i++) if ((NSUInteger)M.L[i].nh * (M.L[i].hd + 4) > pn) pn = (NSUInteger)M.L[i].nh * (M.L[i].hd + 4);
     S.part = vram((pn ? pn : 1) * GX_SEGS * 4);
     S.e = vram(T * 4096); S.f = vram(T * n * 4);
+    if (M.loops) { S.st = vram(T * n * 4); S.h = vram(T * n * 4); S.in = vram(T * n * 4); }
     S.logits = vram((all_logits ? T : 1) * M.n_vocab * 4);
     S.ids = [G_dev newBufferWithLength:(M.n_ctx + 8) * 4 options:MTLResourceStorageModeShared];
     S.out_id = [G_dev newBufferWithLength:(M.n_ctx + 8) * 4 options:MTLResourceStorageModeShared];
@@ -898,6 +1048,62 @@ static void mix_mamba2(const gx_layer *L, uint32_t T) {   // in: [z | x B C | dt
     mm(&L->o, S.c, 0, di, S.f, 0, n, T);
 }
 
+static void mix_gdp(const gx_layer *L, uint32_t T) {
+    const uint32_t n = M.n_embd, m = M.house, hv = M.s_nv, hk = M.s_nk, vd = hv * 32, kd = hk * 64, cd = m * vd + (m + 1) * kd, gs = (m + 1) * hv, head = 64;
+    const float eps = 1e-6f;
+    mm(&L->v, S.nrm, 0, nst(), S.a, 0, cd, T);
+    mm(&L->k, S.nrm, 0, nst(), S.a, m * vd, cd, T);
+    mm(&L->q, S.nrm, 0, nst(), S.a, m * (vd + kd), cd, T);
+    mm(&L->z, S.nrm, 0, nst(), S.b, 0, vd, T);
+    mm(&L->alpha, S.nrm, 0, nst(), S.d, 0, gs, T);
+    mm(&L->beta, S.nrm, 0, nst(), S.d, hv, gs, T);
+    conv(S.a, 0, cd, L, S.c, cd, 4, T);
+    ew(EW_SILU, S.c, 0, cd, S.c, 0, cd, S.c, cd, cd, T, 0);
+    [E setComputePipelineState:P(P_L2N, 0)];
+    [E setBuffer:S.c offset:(NSUInteger)m * vd * 4 atIndex:0]; [E setBytes:&head length:4 atIndex:1];
+    [E setBytes:&eps length:4 atIndex:2]; [E setBytes:&cd length:4 atIndex:3];
+    [E dispatchThreadgroups:sz((m + 1) * hk, T, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+    const gx_gdp_args a = { hk, hv, m, T, cd, gs, vd };
+    [E setComputePipelineState:P(P_GDP, 0)];
+    [E setBuffer:L->ssm_state.buf offset:0 atIndex:0]; [E setBuffer:S.c offset:0 atIndex:1]; [E setBuffer:S.d offset:0 atIndex:2];
+    [E setBuffer:L->dt.buf offset:L->dt.off atIndex:3]; [E setBuffer:L->a.buf offset:L->a.off atIndex:4];
+    [E setBuffer:S.a offset:0 atIndex:5]; [E setBytes:&a length:sizeof(a) atIndex:6];
+    [E dispatchThreadgroups:sz(hv, 1, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+    tp("gdp", 0);
+    ew(EW_SILU_MUL, S.b, 0, vd, S.a, 0, vd, S.a, vd, vd, T, 0);
+    rmsw(S.a, L->ssm_norm, hk, S.a, vd / hk, vd / hk, T * hk);
+    mm(&L->o, S.a, 0, vd, S.f, 0, n, T);
+}
+// add: S.x += S.f, gated by the layer from; to: S.nrm = the normed input of that layer, or of the output matrix
+static void cnorm(const gx_layer *from, const gx_layer *to, bool norm, uint32_t T) {
+    const uint32_t n = M.n_embd;
+    const gx_ref none = { S.x, 0 }, w = to ? to->attn_norm : M.out_norm, b = to && to->cond ? to->norm_b : none, g = from && from->cond ? from->res_gate : none;
+    const gx_cnorm_args a = { n, nst(), (from != NULL) | (from && from->cond ? 2u : 0) | (norm ? 4u : 0) | (to && to->cond ? 8u : 0), M.eps };
+    [E setComputePipelineState:P(P_CNORM, 0)];
+    [E setBuffer:S.x offset:0 atIndex:0]; [E setBuffer:S.f offset:0 atIndex:1]; [E setBuffer:g.buf offset:g.off atIndex:2];
+    [E setBuffer:w.buf offset:w.off atIndex:3]; [E setBuffer:b.buf offset:b.off atIndex:4]; [E setBuffer:S.nrm offset:0 atIndex:5];
+    [E setBytes:&a length:sizeof(a) atIndex:6];
+    [E dispatchThreadgroups:sz(T, 1, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+    tp("add + norm", 0);
+    if (!norm || !to || !to->cond) return;
+    const uint32_t r = to->ad_down.n_out;
+    mm(&to->ad_down, S.nrm, 0, nst(), S.a, 0, r, T);
+    ew(EW_MUL, S.a, 0, r, to->ad_gate.buf, to->ad_gate.off / 4, 0, S.a, r, r, T, 0);
+    mm(&to->ad_up, S.a, 0, r, S.b, 0, n, T);
+    ew(EW_ADD, S.nrm, 0, nst(), S.b, 0, n, S.nrm, nst(), n, T, 0);
+}
+static void loop_op(uint32_t op, const gx_loopc *c, uint32_t T) {
+    const gx_ref none = { S.x, 0 }, w = op == 1 ? c->w : op == 2 ? c->exit : none, b = op == 1 ? c->b : op == 2 ? M.st_bias : none, mix = op == 1 ? c->mix : none;
+    const gx_loop_args a = { M.n_embd, op, M.eps };
+    if (op == 2) mm(&M.st_up, S.in, 0, M.n_embd, S.f, 0, M.n_embd, T);
+    [E setComputePipelineState:P(P_LOOP, 0)];
+    [E setBuffer:S.x offset:0 atIndex:0]; [E setBuffer:S.st offset:0 atIndex:1]; [E setBuffer:S.h offset:0 atIndex:2];
+    [E setBuffer:S.in offset:0 atIndex:3]; [E setBuffer:S.f offset:0 atIndex:4]; [E setBuffer:w.buf offset:w.off atIndex:5];
+    [E setBuffer:b.buf offset:b.off atIndex:6]; [E setBuffer:mix.buf offset:mix.off atIndex:7]; [E setBytes:&a length:sizeof(a) atIndex:8];
+    [E dispatchThreadgroups:sz(T, 1, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+    tp("loop", 0);
+}
+
 static void ffn_dense(const gx_layer *L, uint32_t T) {
     const uint32_t n = M.n_embd, ff = L->up.n_out, fs = ff + pad();
     if (L->gate.on) mm(&L->gate, S.nrm, 0, nst(), S.a, 0, fs, T);
@@ -1012,6 +1218,24 @@ static id<MTLCommandBuffer> gx_encode(id<MTLBuffer> ids, uint32_t idx0, uint32_t
         const uint64_t pr = L->mix == MIX_ATTN ? (uint64_t)T * pos0 : 0;
         if (hostb + L->host_bytes > GX_HOST_CB || (pairs > 0 && pairs + pr > 64ull << 20)) { [E endEncoding]; submit(G_cb); G_cb = [G_q commandBuffer]; E = [G_cb computeCommandEncoder]; hostb = pairs = 0; }
         hostb += L->host_bytes; pairs += pr;
+        if (M.loops) {
+            const uint32_t past = M.n_in + M.n_rec * M.loops, next = il + 1;
+            if (L->mix == MIX_ATTN) mix_attn(L, pos0, T);
+            else if (L->mix == MIX_GDP) mix_gdp(L, T);
+            else ffn_dense(L, T);
+            probe(L->mix == MIX_ATTN ? "attention" : L->mix == MIX_GDP ? "gdp" : "ffn", S.f, (NSUInteger)T * n);
+            const bool edge = next >= M.n_in && next <= past && (next - M.n_in) % M.n_rec == 0;
+            const gx_layer *to = next < M.n_layer ? &M.L[next] : NULL;
+            cnorm(L, to, !edge, T);
+            if (!edge) continue;
+            const uint32_t k = (next - M.n_in) / M.n_rec;   // loops finished
+            if (k > 0) loop_op(2, &M.loop[k - 1], T);
+            if (k < M.loops) loop_op(k > 0, &M.loop[k], T);
+            probe("loop", S.x, (NSUInteger)T * n);
+            if (T > 1) { [E endEncoding]; submit(G_cb); G_cb = [G_q commandBuffer]; E = [G_cb computeCommandEncoder]; hostb = pairs = 0; }
+            cnorm(NULL, to, true, T);
+            continue;
+        }
         if (M.single) {
             if (L->mix == MIX_ATTN) mix_attn(L, pos0, T);
             else if (L->mix == MIX_MAMBA2) mix_mamba2(L, T);
@@ -1048,6 +1272,10 @@ static id<MTLCommandBuffer> gx_encode(id<MTLBuffer> ids, uint32_t idx0, uint32_t
     if (all) {
         id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
         [bl copyFromBuffer:S.logits sourceOffset:0 toBuffer:S.dump destinationOffset:0 size:(NSUInteger)T * M.n_vocab * 4];
+        [bl endEncoding];
+    } else if (want && S.last != nil) {
+        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+        [bl copyFromBuffer:S.logits sourceOffset:0 toBuffer:S.last destinationOffset:0 size:(NSUInteger)M.n_vocab * 4];
         [bl endEncoding];
     }
     submit(cb);
@@ -1118,9 +1346,177 @@ static void save_use(const char *path) {
     if ((f = fopen(path, "wb")) == NULL || fwrite(u, 4, N, f) != N) die(path, "cannot write");
     fclose(f);
 }
+// ---- serve: one loaded model, one conversation ----------------------------------
+// The protocol is described at ml_serve in metal_backend.m. K/V rows stay where
+// they are; what the recurrent layers carry is copied at a few positions, and a
+// prompt resumes at the last of them that lies inside the text it shares with
+// the conversation so far.
+#define GX_CKPTS 4   // start of the last prompt tile, one token before the prompt's end, its end, the answer's end
+typedef struct { uint32_t pos; id<MTLBuffer> b; } gx_ckpt;
+static NSUInteger state_bytes(void) {
+    NSUInteger n = 0;
+    for (uint32_t il = 0; il < M.n_layer; il++) n += M.L[il].conv_state.buf.length + M.L[il].ssm_state.buf.length;
+    return n;
+}
+static void state_copy(gx_ckpt *c, bool save) {
+    id<MTLCommandBuffer> cb = [G_q commandBuffer];
+    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+    NSUInteger o = 0;
+    for (uint32_t il = 0; il < M.n_layer; il++) {
+        const gx_ref r[2] = { M.L[il].conv_state, M.L[il].ssm_state };
+        for (int i = 0; i < 2; i++) if (r[i].buf != nil) {
+            const NSUInteger n = r[i].buf.length;
+            if (save) [bl copyFromBuffer:r[i].buf sourceOffset:0 toBuffer:c->b destinationOffset:o size:n];
+            else [bl copyFromBuffer:c->b sourceOffset:o toBuffer:r[i].buf destinationOffset:0 size:n];
+            o += n;
+        }
+    }
+    [bl endEncoding]; [cb commit];
+    done(cb);
+}
+static void ckpt(gx_ckpt *c, uint32_t pos) { state_copy(c, true); c->pos = pos; }
+// Does every sliding window still hold the rows position p needs? They are
+// overwritten a ring length later; high: the furthest position written.
+static bool rows_there(uint32_t p, uint32_t high) {
+    for (uint32_t il = 0; il < M.n_layer; il++) {
+        const gx_layer *L = &M.L[il];
+        if (L->mix == MIX_ATTN && L->rows < M.n_ctx && (uint64_t)high + L->win > (uint64_t)p + L->rows) return false;
+    }
+    return true;
+}
+int gx_serve(const char *path) { @autoreleasepool {
+    fflush(stdout);
+    const int fd = dup(1);
+    FILE *out;
+    if (fd < 0 || dup2(2, 1) < 0 || (out = fdopen(fd, "w")) == NULL) return 1;
+    const uint32_t ctx = getenv("SG_CTX") ? (uint32_t)atoi(getenv("SG_CTX")) : 32768;
+    if (ctx < 64) die("SG_CTX", "too small");
+    M.vram_limit = (uint64_t)((getenv("GX_VRAM_GIB") ? atof(getenv("GX_VRAM_GIB")) : 7.4) * 1073741824.0);
+    if (getenv("GX_LOOPS")) M.loops = (uint32_t)atoi(getenv("GX_LOOPS"));
+    gx_open(path, (ctx + 31) / 32 * 32, 512);
+    scratch(false);
+    place_experts();
+    loaded();
+    S.last = [G_dev newBufferWithLength:(NSUInteger)M.n_vocab * 4 options:MTLResourceStorageModeShared];
+    printf("genx: %s, %u layers, %.2f GiB VRAM, %.2f GiB host, KV cache %.2f GiB for %u tokens\n", M.arch, M.n_layer, (double)M.vram / 1073741824.0,
+           (double)M.host / 1073741824.0, (double)M.kv_bytes / 1073741824.0, M.n_ctx);
+    char err[256];
+    sg_tokenizer *tk = sg_tokenizer_init(M.g, err, sizeof(err));
+    if (tk == NULL) die("tokenizer", err);
+    const sg_gguf_value *ev = sg_gguf_find(M.g, "tokenizer.ggml.eos_token_id");
+    uint32_t ends[3] = { (uint32_t)num(ev, UINT32_MAX), UINT32_MAX, UINT32_MAX };
+    for (uint32_t v = 0; v < M.n_vocab && v < sg_tokenizer_n_vocab(tk); v++) {
+        size_t n;
+        const char *t = sg_tokenizer_token_text(tk, v, &n);
+        if (n == 10 && !memcmp(t, "<|im_end|>", 10)) ends[1] = v;
+        if (n == 13 && !memcmp(t, "<|endoftext|>", 13)) ends[2] = v;
+    }
+    gx_ckpt ck[GX_CKPTS] = { { 0, nil } };
+    const NSUInteger nb = state_bytes();
+    for (int i = 0; i < GX_CKPTS; i++) if ((ck[i].b = [G_dev newBufferWithLength:nb > 0 ? nb : 4 options:MTLResourceStorageModeShared]) == nil) die("serve", "no memory for the state copies");
+    uint32_t *sid = S.ids.contents, *toks = malloc((size_t)M.n_ctx * 4), live = 0, high = 0;   // toks[0, live): what the K/V rows hold
+    uint32_t *prompt = malloc((size_t)M.n_ctx * 4);
+    if (toks == NULL || prompt == NULL) die("serve", "out of memory");
+    for (uint32_t i = 0; i < 40; i++) sid[i] = i;
+    done(gx_encode(S.ids, 0, 0, 32, 0, false, true)); done(gx_encode(S.ids, 0, 32, 1, 0, false, true));   // pipelines
+    reset_state();
+    sg_sv_in I = { 0 };
+    fprintf(out, "READY %u %u\n", M.n_ctx, M.n_vocab);
+    fflush(out);
+    for (char *line; (line = sg_sv_line(&I)) != NULL; free(line)) {
+        if (line[0] == 'X' || line[0] == 0) continue;
+        if (line[0] == 'E') {
+            const size_t len = strtoull(line + 1, NULL, 10);
+            while (I.n < len && sg_sv_fill(&I, true)) {}
+            if (I.n < len) { free(line); break; }
+            size_t nt = 0;
+            uint32_t *ids = sg_tokenizer_encode(tk, I.buf, len, false, &nt);
+            sg_sv_drop(&I, len);
+            fprintf(out, "I %zu", nt);
+            for (size_t i = 0; i < nt; i++) fprintf(out, " %u", ids[i]);
+            fputc('\n', out);
+            fflush(out);
+            free(ids);
+            continue;
+        }
+        if (line[0] != 'G') { fprintf(out, "F unknown request\n"); fflush(out); return 1; }
+        char *q = line + 1;
+        uint32_t max_new = (uint32_t)strtoul(q, &q, 10);
+        const double temp = strtod(q, &q), top_p = strtod(q, &q);
+        const uint32_t top_k = (uint32_t)strtoul(q, &q, 10);
+        uint64_t rng = strtoull(q, &q, 10) * 0x9E3779B97F4A7C15ull + 0x2545F4914F6CDD1Dull;
+        if (rng == 0) rng = 1;
+        const uint32_t np = (uint32_t)strtoul(q, &q, 10);
+        if (np == 0 || np >= M.n_ctx) { fprintf(out, "D too_long 0 0 0 0\n"); fflush(out); continue; }
+        for (uint32_t i = 0; i < np; i++) {
+            char *e;
+            prompt[i] = (uint32_t)strtoul(q, &e, 10);
+            if (e == q || prompt[i] >= M.n_vocab) { fprintf(out, "F bad token ids\n"); fflush(out); return 1; }
+            q = e;
+        }
+        if (max_new == 0 || max_new > M.n_ctx - np) max_new = M.n_ctx - np;
+        const double t0 = now_s();
+        uint32_t common = 0, pos = 0;
+        while (common < live && common < np && toks[common] == prompt[common]) common++;
+        int best = -1;
+        for (int i = 0; i < GX_CKPTS; i++) {
+            if (ck[i].pos > common) ck[i].pos = 0;   // of text that is gone
+            if (ck[i].pos > 0 && ck[i].pos < np && rows_there(ck[i].pos, high) && (best < 0 || ck[i].pos > ck[best].pos)) best = i;
+        }
+        if (best >= 0) { pos = ck[best].pos; state_copy(&ck[best], false); }
+        else { reset_state(); high = 0; }
+        memcpy(toks, prompt, (size_t)np * 4);
+        memcpy(sid, prompt, (size_t)np * 4);
+        const uint32_t start = pos;
+        fprintf(out, "R %u %u\n", start, np);
+        fflush(out);
+        bool cancel = false;
+        while (pos < np && !cancel) @autoreleasepool {
+            // the last token goes alone: the next turn often differs from there on
+            const uint32_t left = np - pos, T = left == 1 ? 1 : left - 1 < M.tile ? left - 1 : M.tile;
+            const double tt = now_s();
+            if (left == 1) ckpt(&ck[1], pos);
+            else if (left - 1 <= M.tile && pos > start) ckpt(&ck[0], pos);
+            done(gx_encode(S.ids, pos, pos, T, 0, false, pos + T == np));
+            pos += T;
+            if (pos > high) high = pos;
+            fprintf(out, "P %u %u\n", pos, np);
+            fflush(out);
+            if (pos < np) {
+                if (T == M.tile) sg_pace(now_s() - tt);
+                cancel = sg_sv_cancelled(&I);
+            }
+        }
+        ckpt(&ck[2], pos);
+        live = pos;
+        const double t_pre = now_s() - t0, t1 = now_s();
+        const char *reason = cancel ? "cancel" : "length";
+        uint32_t n_out = 0;
+        for (bool fin = cancel; !fin;) @autoreleasepool {
+            float *lg = S.last.contents;
+            if (M.softcap > 0) for (uint32_t i = 0; i < M.n_vocab; i++) lg[i] = M.softcap * tanhf(lg[i] / M.softcap);
+            const uint32_t tok = sg_sv_sample(lg, M.n_vocab, temp, top_p, top_k, &rng);
+            n_out++;
+            fprintf(out, "T %u\n", tok);
+            fflush(out);
+            if (tok == ends[0] || tok == ends[1] || tok == ends[2]) { fin = true; reason = "stop"; }
+            else if (n_out >= max_new) fin = true;
+            else if (sg_sv_cancelled(&I)) { fin = true; reason = "cancel"; }
+            sid[pos] = toks[pos] = tok;   // the last one is run too: the next turn continues after it
+            done(gx_encode(S.ids, pos, pos, 1, 0, false, !fin));
+            if (++pos > high) high = pos;
+        }
+        if (!cancel) ckpt(&ck[3], pos);
+        live = pos;
+        fprintf(out, "D %s %u %u %.3f %.3f\n", reason, pos, n_out, t_pre, cancel ? 0.0 : now_s() - t1);
+        fflush(out);
+    }
+    return 0;
+} }
+
 int gx_main(int argc, char **argv) { @autoreleasepool {
     if (argc < 1) {
-        fprintf(stderr, "usage: sengine run MODEL (--prompt-ids \"...\" | --ids-file F) [--gen N] [--dump F [--dump-from POS]] [--tile N] [--hot F] [--warm]\n"
+        fprintf(stderr, "usage: sengine run MODEL (--prompt-ids \"...\" | --ids-file F) [--gen N] [--dump F [--dump-from POS]] [--tile N] [--hot F] [--warm] [--loops N]\n"
                         "       sengine run MODEL --bench PP TG [REPS]\n");
         return 2;
     }
@@ -1135,6 +1531,7 @@ int gx_main(int argc, char **argv) { @autoreleasepool {
         else if (!strcmp(argv[i], "--dump") && more) dumpf = argv[++i];
         else if (!strcmp(argv[i], "--dump-from") && more) G_from = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--warm")) warm = true;
+        else if (!strcmp(argv[i], "--loops") && more) M.loops = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--hot") && more) hot = argv[++i];
         else if (!strcmp(argv[i], "--tile") && more) tile = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--bench") && i + 2 < argc) {

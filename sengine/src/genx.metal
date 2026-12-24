@@ -892,3 +892,79 @@ kernel void gx_shgate(device const float *x [[buffer(0)]], device const float *w
     s = 1.0f / (1.0f + exp(-simd_sum(s)));
     for (uint i = lane; i < a.n / 4; i += 32) yr[i] += er[i] * s;
 }
+
+// ---- Dory 2: a looped block with loop conditioning ----------------------------
+// flags: 1 x += f, 2 with f scaled by gate, 4 y = x / rms(x) * w, 8 plus b
+struct gx_cnorm_args { uint n, ys, flags; float eps; };
+kernel void gx_cnorm(device float *x [[buffer(0)]], device const float *f [[buffer(1)]], device const float *gate [[buffer(2)]],
+                     device const float *w [[buffer(3)]], device const float *b [[buffer(4)]], device float *y [[buffer(5)]],
+                     constant gx_cnorm_args &a [[buffer(6)]],
+                     uint t [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    device float4 *xr = (device float4 *)(x + (ulong)t * a.n);
+    device const float4 *fr = (device const float4 *)(f + (ulong)t * a.n);
+    device float4 *yr = (device float4 *)(y + (ulong)t * a.ys);
+    float s = 0.0f;
+    for (uint i = lane; i < a.n / 4; i += 32) {
+        float4 v = xr[i];
+        if (a.flags & 1) { v += (a.flags & 2) ? fr[i] * ((device const float4 *)gate)[i] : fr[i]; xr[i] = v; }
+        s += dot(v, v);
+    }
+    if (!(a.flags & 4)) return;
+    s = 1.0f / sqrt(simd_sum(s) / float(a.n) + a.eps);
+    for (uint i = lane; i < a.n / 4; i += 32) {
+        const float4 v = xr[i] * s * ((device const float4 *)w)[i];
+        yr[i] = (a.flags & 8) ? v + ((device const float4 *)b)[i] : v;
+    }
+}
+
+// op 0: the input block's output x becomes state and h; the first loop reads their sum
+// op 1: a later loop reads norm(state + h) * w + b + h * mix
+// op 2: state += sigmoid(u + b) * w * (x - state), and x = state
+struct gx_loop_args { uint n, op; float eps; };
+kernel void gx_loop(device float4 *x [[buffer(0)]], device float4 *st [[buffer(1)]], device float4 *h [[buffer(2)]],
+                    device float4 *in [[buffer(3)]], device const float4 *u [[buffer(4)]], device const float4 *w [[buffer(5)]],
+                    device const float4 *b [[buffer(6)]], device const float4 *mix [[buffer(7)]], constant gx_loop_args &a [[buffer(8)]],
+                    uint t [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint n = a.n / 4;
+    const ulong o = (ulong)t * n;
+    float s = 0.0f;
+    for (uint i = lane; i < n; i += 32) {
+        if (a.op == 0) { const float4 v = x[o + i]; st[o + i] = v; h[o + i] = v; in[o + i] = v + v; x[o + i] = v + v; }
+        else if (a.op == 1) { const float4 v = st[o + i] + h[o + i]; in[o + i] = v; s += dot(v, v); }
+        else { const float4 v = st[o + i], r = v + w[i] / (1.0f + exp(-(u[o + i] + b[i]))) * (x[o + i] - v); st[o + i] = r; x[o + i] = r; }
+    }
+    if (a.op != 1) return;
+    s = 1.0f / sqrt(simd_sum(s) / float(a.n) + a.eps);
+    for (uint i = lane; i < n; i += 32) x[o + i] = in[o + i] * s * w[i] + b[i] + h[o + i] * mix[i];
+}
+
+// Gated DeltaProduct: a token decays the state once, then writes m (key, value)
+// pairs one after the other and reads with its query. A thread owns the 64
+// numbers of one value row; the 32 rows of a head make a group.
+struct gx_gdp_args { uint hk, hv, m, T, xs, gs, ys; };   // x: m value blocks, m key blocks, the query
+kernel void gx_gdp(device float4 *state [[buffer(0)]], device const float *x [[buffer(1)]], device const float *ab [[buffer(2)]],
+                   device const float *dt [[buffer(3)]], device const float *A [[buffer(4)]], device float *y [[buffer(5)]],
+                   constant gx_gdp_args &a [[buffer(6)]],
+                   uint h [[threadgroup_position_in_grid]], uint row [[thread_index_in_threadgroup]]) {
+    const uint vd = a.hv * 32, kd = a.hk * 64, r = h * 32 + row, g = h / (a.hv / a.hk);
+    float4 S[16];
+    for (uint i = 0; i < 16; i++) S[i] = state[r * 16 + i];
+    for (uint t = 0; t < a.T; t++) {
+        device const float *xr = x + (ulong)t * a.xs, *gr = ab + (ulong)t * a.gs;   // gates: alpha, then m betas
+        const float q = gr[h] + dt[h], sp = q > 20.0f ? q : log(1.0f + exp(q)), da = exp(sp * A[h]);
+        for (uint i = 0; i < 16; i++) S[i] *= da;
+        for (uint j = 0; j < a.m; j++) {
+            device const float4 *k = (device const float4 *)(xr + a.m * vd + j * kd + g * 64);
+            float4 K[16];
+            float d = 0.0f;
+            for (uint i = 0; i < 16; i++) { K[i] = k[i]; d += dot(S[i], K[i]); }
+            d = (xr[j * vd + r] - d) / (1.0f + exp(-gr[(1 + j) * a.hv + h]));
+            for (uint i = 0; i < 16; i++) S[i] += K[i] * d;
+        }
+        device const float4 *qr = (device const float4 *)(xr + a.m * (vd + kd) + g * 64);
+        float o = 0.0f;
+        for (uint i = 0; i < 16; i++) o += dot(S[i], qr[i]);
+        y[(ulong)t * a.ys + r] = o * 0.125f;   // 1 / sqrt(64)
+    }
+    for (uint i = 0; i < 16; i++) state[r * 16 + i] = S[i];
+}

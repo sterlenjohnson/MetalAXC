@@ -454,6 +454,11 @@ static int cmd_metal_slabs(const char *path, int argc, char **argv) {
 static int cmd_serve(const char *path) {
     char err[512];
     sg_gguf *g = sg_gguf_open(path, err, sizeof(err));
+    const sg_gguf_value *arch = g != NULL ? sg_gguf_find(g, "general.architecture") : NULL;
+    if (arch != NULL && arch->type == SG_GGUF_TYPE_STRING && !(arch->v.str.len >= 5 && memcmp(arch->v.str.data, "qwen4", 5) == 0)) {
+        sg_gguf_close(g);
+        return gx_serve(path);
+    }
     sg_model m;
     if (g == NULL || !sg_model_init(&m, g, err, sizeof(err))) {
         fprintf(stderr, "sengine: %s\n", err);
