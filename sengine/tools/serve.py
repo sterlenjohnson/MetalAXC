@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""serve.py MODEL.gguf [--port 8090] [--ctx 131072] [--loops N] [--log FILE]
+"""serve.py MODEL.gguf [--port 8090] [--ctx 131072] [--slots N] [--loops N] [--log FILE]
 
 Qwen4 or Nemotron Dory 2 on sengine behind the APIs that apps already speak, on this machine only:
 
@@ -8,9 +8,11 @@ Qwen4 or Nemotron Dory 2 on sengine behind the APIs that apps already speak, on 
   Anthropic          POST /v1/messages             base URL http://127.0.0.1:8090
   Ollama             POST /api/chat, /api/generate host     http://127.0.0.1:8090
 
-One engine process, one conversation in VRAM, one request at a time. A request
-that continues the last conversation only reads its new tokens. Any API key is
-accepted. Standard library only.
+One engine process, one request at a time. --slots N keeps N conversations in
+VRAM (Qwen4), --ctx tokens each: a request that continues one of them only reads
+its new tokens, and requests of several agents take turns. After an error the
+engine is started again, at most 3 times an hour; after a GPU reset it is not.
+Any API key is accepted. Standard library only.
 """
 import argparse
 import codecs
@@ -18,6 +20,8 @@ import collections
 import json
 import os
 import re
+import select
+import socket
 import struct
 import subprocess
 import sys
@@ -87,36 +91,52 @@ def gpu_resets():
 
 # ---- the engine process --------------------------------------------------------
 class Engine:
-    def __init__(self, binary, model, ctx, err_path):
-        self.cmd, self.ctx, self.err_path = [binary, 'serve', model], ctx, err_path
+    RETRIES, WINDOW = 3, 3600   # starts after an error, within so many seconds
+
+    def __init__(self, binary, model, ctx, err_path, slots=1):
+        self.cmd, self.ctx, self.err_path, self.slots = [binary, 'serve', model], ctx, err_path, slots
         self.lock = threading.Lock()   # held for a whole request
-        self.p, self.dead = None, False
+        self.p, self.starts = None, []
+        self.down = None   # why the engine stays off
         self.ids = collections.OrderedDict()   # text -> token ids
+        self.resets = gpu_resets()
+        threading.Thread(target=self.watch, daemon=True).start()
 
     def start(self):
+        """Loads the model unless it is loaded; the caller holds the lock."""
+        if self.down:
+            raise RuntimeError(self.down)
         if self.p is not None and self.p.poll() is None:
             return
-        if self.dead:   # never start again by itself: after a GPU hang that can take the Mac down
-            raise RuntimeError('the engine has stopped, start serve.py again')
-        self.dead = True
-        self.p = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=open(self.err_path, 'a'), env=dict(os.environ, SG_CTX=str(self.ctx)))
-        threading.Thread(target=self.watch, daemon=True).start()
+        now = time.time()
+        self.starts = [t for t in self.starts if now - t < self.WINDOW]
+        if len(self.starts) > self.RETRIES:
+            self.down = f'the engine failed {len(self.starts)} times within an hour and stays off. See {self.err_path}, then start serve.py again'
+            raise RuntimeError(self.down)
+        if self.starts:
+            print(f'serve: starting the engine again ({len(self.starts)} of {self.RETRIES})', file=sys.stderr, flush=True)
+            time.sleep(15 * len(self.starts))   # its memory goes back, and watch() hears of a GPU reset
+            if self.down:
+                raise RuntimeError(self.down)
+        self.starts.append(time.time())
+        self.p = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(self.err_path, 'a'),
+                                  env=dict(os.environ, SG_CTX=str(self.ctx), SG_SLOTS=str(self.slots)))
         self.read('READY')
 
     def watch(self):
-        """Quits at the first GPU reset macOS reports, and when the engine is gone."""
-        resets = gpu_resets()
-        while True:
+        """At the first GPU reset macOS reports the engine goes off for good: loading
+        the model again on a GPU that hangs can take the Mac down."""
+        while not self.down:
             time.sleep(1)
-            why = 'the GPU was reset' if gpu_resets() - resets else 'the engine ended' if self.p is None or self.p.poll() is not None else None
-            if why is None:
-                continue
-            print(f'serve: {why}, stopping', file=sys.stderr, flush=True)
-            if self.p is not None:
-                self.p.kill()
-            time.sleep(1)   # the error answer goes out
-            os._exit(1)
+            if gpu_resets() - self.resets:
+                self.down = 'macOS reset the GPU. The engine stays off, because loading it again could take the Mac down. Restart the Mac, then start serve.py again'
+                print(f'serve: {self.down}', file=sys.stderr, flush=True)
+                p = self.p
+                if p is not None:
+                    p.kill()
+
+    def state(self):
+        return 'off' if self.down else 'ready' if self.p is not None and self.p.poll() is None else 'not loaded'
 
     def stop(self):
         if self.p is not None:
@@ -129,17 +149,24 @@ class Engine:
             self.p = None
 
     def send(self, data):
-        self.p.stdin.write(data)
-        self.p.stdin.flush()
+        try:
+            self.p.stdin.write(data)
+            self.p.stdin.flush()
+        except OSError:
+            self.fail(f'see {self.err_path}')
 
     def read(self, *kinds):
         line = self.p.stdout.readline().decode().split()
         if not line or line[0] == 'F' or line[0] not in kinds:
-            self.p.kill()
-            self.p.wait()
-            self.p = None
-            raise RuntimeError('the engine stopped: ' + (' '.join(line) or f'see {self.err_path}'))
+            self.fail(' '.join(line[1:] if line and line[0] == 'F' else line) or f'see {self.err_path}')
         return line
+
+    def fail(self, why):
+        p, self.p = self.p, None
+        p.kill()
+        p.wait()
+        time.sleep(1.5)   # a GPU reset shows up in watch()
+        raise RuntimeError(self.down or f'the engine stopped ({why}). It starts again with the next request: send this one again')
 
     def encode(self, text):
         if not text:
@@ -170,6 +197,8 @@ class Engine:
                     yield 'end', r[1], int(r[2]), int(r[3]), float(r[4]), float(r[5])
                     return
                 else:
+                    if r[0] == 'R':
+                        self.slot = int(r[3]) if len(r) > 3 else 0
                     yield ('start' if r[0] == 'R' else 'progress'), int(r[1])
         finally:
             if not ended and self.p is not None:   # the client went away
@@ -486,7 +515,7 @@ class Server:
                 info = {'reason': 'calls' if calls and e[1] == 'stop' else 'stop' if stopped else e[1], 'prompt': len(ids),
                         'cached': start, 'out': e[3], 'thinking': n_think, 'prompt_s': e[4], 'decode_s': e[5], 'calls': len(calls)}
                 if self.log:
-                    row = dict(info, api=api, at=round(t_in, 2), wait_s=round(time.time() - t_in - e[4] - e[5], 2),
+                    row = dict(info, api=api, slot=getattr(self.engine, 'slot', 0), at=round(t_in, 2), wait_s=round(time.time() - t_in - e[4] - e[5], 2),
                                pp=round((len(ids) - start) / e[4], 1) if e[4] else None,
                                tg=round(e[3] / e[5], 1) if e[5] else None)
                     with open(self.log, 'a') as f:
@@ -904,6 +933,13 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def gone(self):
+        """The client has closed the connection."""
+        try:
+            return bool(select.select([self.connection], [], [], 0)[0]) and not self.connection.recv(1, socket.MSG_PEEK)
+        except OSError:
+            return True
+
     def do_GET(self):
         if not self.allowed():
             return
@@ -911,7 +947,9 @@ class Handler(BaseHTTPRequestHandler):
         details = {'format': 'gguf', 'family': self.sv.arch, 'families': [self.sv.arch], 'parameter_size': self.sv.size, 'quantization_level': ''}
         listed = {'name': name, 'model': name, 'modified_at': '2026-12-23T00:00:00Z', 'size': 0, 'digest': '', 'details': details}
         if path in ('', '/health', '/v1/health'):
-            self.reply(200, {'status': 'ok'})
+            state = self.sv.engine.state()
+            self.reply(503 if state == 'off' else 200, {'status': 'ok' if state != 'off' else 'off', 'engine': state, 'why': self.sv.engine.down or '',
+                                                        'context': ctx, 'conversations': self.sv.engine.slots})
         elif path == '/v1/models':
             self.reply(200, {'object': 'list', 'data': [{'id': n, 'object': 'model', 'created': 0, 'owned_by': 'local', 'type': 'model',
                                                          'display_name': n, 'context_length': ctx} for n in (name, name + '-nothink')], 'has_more': False})
@@ -971,6 +1009,8 @@ class Handler(BaseHTTPRequestHandler):
                             self.reply(200, data)
                         continue
                     if not stream:
+                        if self.gone():
+                            raise BrokenPipeError
                         continue
                     if not started:   # only now: errors before this get their own status
                         started = True
@@ -1008,7 +1048,9 @@ class Handler(BaseHTTPRequestHandler):
         except RuntimeError as e:
             print(f'serve: {e}', file=sys.stderr, flush=True)
             if not started:
-                self.refuse(500, str(e))
+                return self.refuse(503, str(e))
+            err = {'type': 'error', 'error': {'type': 'api_error', 'message': str(e)}}   # never a silent end
+            self.wfile.write((f'event: error\ndata: {dumps(err)}\n\n' if form == 'sse' else dumps({'error': str(e)}) + '\n').encode())
 
 
 def main():
@@ -1016,7 +1058,8 @@ def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument('model')
     a.add_argument('--port', type=int, default=8090)
-    a.add_argument('--ctx', type=int, default=131072)
+    a.add_argument('--ctx', type=int, default=131072, help='tokens per conversation')
+    a.add_argument('--slots', type=int, default=1, help='conversations kept at once (Qwen4), for several agents; slots x ctx <= 131072 fits in 8 GB')
     a.add_argument('--name', help='what the model is called in the APIs')
     a.add_argument('--loops', type=int, default=2, help='Dory 2: passes through the middle layers, 1 (fastest) to 4 (most accurate); 2 is what NVIDIA suggests to start with')
     a.add_argument('--temp', type=float, help='temperature for apps that send none (default: what the model recommends)')
@@ -1028,7 +1071,9 @@ def main():
     o.name = o.name or FORMATS[arch][1]
     if arch == 'dory2':
         os.environ['GX_LOOPS'] = str(o.loops)
-    engine = Engine(o.bin, o.model, o.ctx, o.engine_log)
+    if o.slots > 1 and arch != 'qwen4exp':
+        a.error('--slots needs a Qwen4 model')
+    engine = Engine(o.bin, o.model, o.ctx, o.engine_log, o.slots)
     Handler.sv = Server(engine, arch, vocab, o.log, o.name)
     if o.temp is not None:
         Handler.sv.temp = o.temp
@@ -1037,7 +1082,7 @@ def main():
     t = time.time()
     try:
         engine.start()
-        print(f'ready in {time.time() - t:.1f} s: http://127.0.0.1:{o.port} ({o.name}, {o.ctx} tokens)', flush=True)
+        print(f'ready in {time.time() - t:.1f} s: http://127.0.0.1:{o.port} ({o.name}, {o.slots} x {o.ctx} tokens)', flush=True)
         http.serve_forever()
     except KeyboardInterrupt:
         pass

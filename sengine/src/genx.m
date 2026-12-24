@@ -620,7 +620,9 @@ static void gx_open(const char *path, uint32_t ctx, uint32_t tile) {
     if (!(dory || qwen3 || qwen35 || gemma || olmoe || lfm || nemo)) die(M.arch, "architecture not supported by this backend");
 
     for (id<MTLDevice> d in MTLCopyAllDevices()) if (!d.isLowPower) G_dev = d;
-    if (G_dev == nil) die("GPU", "no discrete GPU found");
+    if (G_dev == nil) die("GPU", "no discrete AMD GPU found, sengine cannot run on this Mac");
+    if ([G_dev.name rangeOfString:@"5600M"].location == NSNotFound)
+        fprintf(stderr, "sengine: %s is not tested, only the Radeon Pro 5600M is. Check the answers.\n", G_dev.name.UTF8String);
     G_q = [G_dev newCommandQueue]; G_hold = [NSMutableArray new]; G_ps = [NSMutableDictionary new];
     G_lib = compile(GX_MSL_SOURCE);
     for (int i = 0; i < 2; i++) U.st[i] = [G_dev newBufferWithLength:GX_STAGE options:MTLResourceStorageModeShared];

@@ -8,8 +8,8 @@ METALLIB   := xcrun -sdk macosx metallib
 # fast-math stays OFF until the kernels reach oracle parity
 METALFLAGS := -O2 -fno-fast-math -gline-tables-only -MMD -MP -Isrc
 
-# Reference ggml build used as the oracle by test-dequant.
-GGML_DIR ?= /Users/sterlenjohnson/llama-attn
+# A built llama.cpp checkout, the reference of test-dequant: make test-dequant GGML_DIR=...
+GGML_DIR ?= $(HOME)/llama.cpp
 GGML_INC := -isystem $(GGML_DIR)/ggml/include -isystem $(GGML_DIR)/ggml/src
 GGML_LIB := -L$(GGML_DIR)/build/bin -lggml-base -Wl,-rpath,$(GGML_DIR)/build/bin
 
@@ -114,12 +114,20 @@ build/bench_genx: tests/bench_genx.m src/gx_format.c src/gx_format.h src/dequant
 bench-genx: build/bench_genx build/genx_inlined.metal
 	lockf /private/tmp/sengine-gpu.lock ./build/bench_genx build/genx_inlined.metal $(ARGS)
 
+# The HTTP server against a stand-in engine: tools, queue, cancelling, restarts.
+test-serve:
+	python3 tests/test_serve.py
+
 # Host-only tests: no model file, no GPU.
-test: test-ple-cache
+test: test-ple-cache test-serve
+
+# A real model behind the server: make test-model MODEL=file.gguf
+test-model: $(TARGET)
+	lockf -t 0 /private/tmp/sengine-gpu.lock python3 tests/test_model.py $(MODEL)
 
 clean:
 	rm -rf build
 
 -include $(wildcard build/*.d)
 
-.PHONY: all clean test test-dequant test-ple-cache test-kvq bench-attn bench-select bench-genx
+.PHONY: all clean test test-serve test-model test-dequant test-ple-cache test-kvq bench-attn bench-select bench-genx

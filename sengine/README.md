@@ -118,12 +118,25 @@ again after it. Turn it off in `opencode.json`:
 "compaction": { "background": false }
 ```
 
+**Several agents.** `--slots 2 --ctx 65536` keeps two Qwen4 conversations in VRAM,
+65,536 tokens each, for the space of one with 131,072. Requests still run one
+after the other, but neither agent has to read its conversation again after the
+other's turn. Ready-made settings for Pi and OpenCode are in [`examples/`](examples).
+
+**In the background:** `python3 tools/service.py start MODEL.gguf --slots 2 --ctx 65536`,
+then `status` and `stop`. It does not start at login.
+
+**When something fails**, the agent gets an error that says so, and the next
+request starts the engine again, at most 3 times an hour. After a GPU reset the
+engine stays off, because loading it on a GPU that hangs can take the Mac down:
+restart the Mac first. `GET /health` tells the state. `python3 tools/doctor.py
+MODEL.gguf` checks the Mac and the model file before a start.
+
 The server keeps its 6.5 GiB of experts in RAM. `SG_RAM_KEEP=0` lets it give
 some back when other programs need memory: that passed one short chat after a
-fix, at roughly half the speed on a hot machine, so it is off. After an engine
-error or a GPU reset the server stops and does not restart itself.
+fix, at roughly half the speed on a hot machine, so it is off.
 
-### Nemotron Dory 2 4B
+### Nemotron Dory 2 4B (experimental)
 
 ```bash
 python3 tools/serve.py NVIDIA-Nemotron-Labs-Dory2.0-4B-Q4_K_M.gguf --loops 2
@@ -131,20 +144,19 @@ python3 tools/serve.py NVIDIA-Nemotron-Labs-Dory2.0-4B-Q4_K_M.gguf --loops 2
 
 This model runs its 24 middle layers in a loop. `--loops` goes from 1 (fastest)
 to 4 (most accurate); 2 is the default. It takes 5.3 GiB of VRAM with 131072
-tokens of context at 2 loops, and nothing stays in RAM. The longest prompt tried
-so far is 16384 tokens.
+tokens of context at 2 loops, and nothing stays in RAM. Its tool calls are less
+reliable than Qwen4's: once it wrote made-up call syntax and then repeated one
+word, which the server now cuts off. `--temp 0.6` helped (9 of 9 calls right).
 
-| Loops | Reads, 2048 tokens | Writes |
-|---|---|---|
-| 1 | 370 tok/s | 62 tok/s |
-| 2 | 249 tok/s | 43 tok/s |
-| 4 | 143 tok/s | 19 tok/s |
-| 4, llama.cpp (PR 32766, Vulkan) | 39 tok/s | 5.3 tok/s |
+Reading at 2 loops, 2026-12-23: a 4,096-token prompt at 438 tok/s and a
+16,384-token prompt at about 370-410, both from a cool start; 211-223 on a hot
+machine. In agent use on a hot machine it slows down with length: 351 tok/s at
+9,000 tokens, 126 at 54,000 and 68 at 111,000, and it writes 23 to 12 tok/s.
 
-One series on 2026-12-23. The machine was already warm for the 2 and 4 loop
-rows, so they are on the low side. Through the server, on a hot machine, it wrote
-14-22 tok/s at 2 loops. Checked against llama.cpp in fp32: the most likely token
-is the same at 153 of 153 positions.
+Before the 8-bit kernels it read 2,048 tokens at 370, 249 and 143 tok/s with 1, 2
+and 4 loops; llama.cpp (PR 32766, Vulkan) read at 39 and wrote at 5.3 tok/s with 4
+loops. Checked against llama.cpp in fp32 (also before the 8-bit kernels): the most
+likely token is the same at 153 of 153 positions.
 
 A short request that has nothing to do with a long conversation runs beside it,
 so the conversation is not read again.
@@ -180,25 +192,29 @@ was the same.
 
 ## Limits
 
-- **No chat or server for Qwen4 yet**, and the menu-bar app does not use this
-  engine. It answers one prompt per start, always picks the likeliest token, and
-  shows the answer only at the end.
-- **It does not stop by itself.** It writes the number of tokens asked for;
-  `ask.sh` cuts the text at the end of the answer.
+- **One GPU.** Only the Radeon Pro 5600M (8 GB) in a Mac with 16 GB of RAM is
+  tested. Without a discrete AMD GPU it stops with a message; on another one it
+  warns.
+- **Models:** Qwen4-35B-A3B is the main one. Dory 2 is experimental. The server
+  has no chat format for the other models of the general backend.
+- **Heat.** Full speed lasts 30 to 40 seconds from a cool start. In long agent
+  work expect about a third to a half of the speeds above, and let it cool before
+  timing anything.
+- `tools/ask.sh` always writes the number of tokens asked for and cuts the text at
+  the end of the answer. The server stops where the model does.
 - `sengine metal-slabs` was built as a test command. It reports "mismatched vs CPU
   FAIL" and exits with 1 even when all went well, because `ask.sh` passes
   placeholder reference tokens.
 - **Speculative decoding is off.** MTP is slower here. The DFlash 2 drafter ranged
   from 0.89x to 1.20x in its three-prompt test, and helps only with predictable text.
-- **Heat.** After several long runs macOS slows the CPU, once to 20%, and a 12k prompt
-  then took 72 s instead of 22. Let it cool before timing anything.
 - **Ornith 1.5 gives wrong output on this branch.** Its support is on
   `sengine-bonsai2`, not merged yet.
 
 ## Tests
 
 ```sh
-make test            # n-gram cache, no GPU or model needed
+make test            # n-gram cache, and the server against a stand-in engine; no GPU or model
+make test-model MODEL=file.gguf   # a real model: saved answers, tools, two conversations, restart
 make test-kvq        # 8-bit and 4-bit attention memory
 make bench-attn      # attention kernels
 make bench-select    # block selection for long contexts, checked against a CPU sort
@@ -218,5 +234,9 @@ src/genx.*            the backend for other models (`sengine run MODEL.gguf`, `s
 src/cpu.c, forward.c  slow CPU reference used to check the GPU
 src/gguf.c, model.c, tokenizer.c   model file, parameters, tokenizer
 tools/ask.sh          one question, one answer
+tools/serve.py        the HTTP server; service.py runs it in the background, doctor.py checks the Mac
+examples/             settings for Pi and OpenCode
 DESIGN.md             design, measurements, what did not work
 ```
+
+MIT license, see [`LICENSE`](LICENSE).

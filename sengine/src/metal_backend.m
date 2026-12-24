@@ -51,11 +51,13 @@
 static id<MTLDevice> pick_device(void) {
     NSArray<id<MTLDevice>> *devs = MTLCopyAllDevices();
     for (id<MTLDevice> d in devs) {
-        if (!d.isLowPower) {
-            return d;   // the discrete 5600M, never the UHD 630
-        }
+        if (d.isLowPower || d.hasUnifiedMemory) continue;   // the discrete 5600M, never the UHD 630
+        if ([d.name rangeOfString:@"5600M"].location == NSNotFound)
+            fprintf(stderr, "sengine: %s is not tested, only the Radeon Pro 5600M is. Check the answers.\n", d.name.UTF8String);
+        return d;
     }
-    return devs.count > 0 ? devs[0] : MTLCreateSystemDefaultDevice();
+    fprintf(stderr, "sengine: no discrete AMD GPU found, sengine cannot run on this Mac\n");
+    exit(1);
 }
 
 static id<MTLLibrary> load_library(id<MTLDevice> dev, NSError **err) {
@@ -771,8 +773,10 @@ static void ref_router(const float *logits, uint32_t ne, uint32_t k, uint32_t *i
 // The default limit. Tiles of 4096 halve the expert copies of an 8000-token
 // prompt but save only 3% of its time, and sessions resume at tile starts.
 #define ML_TILE_AUTO 2048
+#define ML_SLOTS_MAX 4
 #define ML_CTX_MAX 262144   // a bound for arrays; VRAM decides (the budget in sg_metal_slabs)
 static uint32_t g_ctx = 32768;
+static uint32_t g_slots = 1;   // serve: conversations kept at once, g_ctx positions each (SG_SLOTS)
 static FILE *g_serve;   // sg_metal_serve: where the answers go
 // Row formats of the decode KV (kv_elem in sengine.metal).
 enum { ML_KV_F32 = 0, ML_KV_Q4 = 1, ML_KV_Q8 = 2 };
@@ -789,7 +793,7 @@ static uint32_t ml_kv_type(void) {
     if (o != NULL) return atoi(o) == 0 ? ML_KV_F32 : ML_KV_Q4;
     // q8 rows past 64k positions push more experts to the host than one
     // submission can map (5.75 GiB)
-    return g_ctx > 65536 ? ML_KV_Q4 : ML_KV_Q8;
+    return g_ctx * g_slots > 65536 ? ML_KV_Q4 : ML_KV_Q8;
 }
 static size_t ml_kv_row_bytes(uint32_t fmt, uint32_t kv_dim) {
     return fmt == ML_KV_F32 ? (size_t)kv_dim * 4 : (size_t)kv_dim / 32 * (fmt == ML_KV_Q4 ? 18 : 36);
@@ -9126,18 +9130,18 @@ static uint32_t ml_sess_load(ml_ctx *C, ml_sess *Z, ml_layer_state *ST, const ui
     return pos;
 }
 
-// ---- serve: one loaded model, one conversation, many turns ------------------
+// ---- serve: one loaded model, g_slots conversations, many turns --------------
 // `sengine serve MODEL` (tools/serve.py talks to it). Requests are lines on
 // stdin, answers lines on the original stdout; diagnostics go to stderr.
 //   E BYTES\n<text>               -> I N id...            (plain text to tokens)
-//   G MAX TEMP TOP_P TOP_K SEED N id...  -> R start n     (resumed at start)
+//   G MAX TEMP TOP_P TOP_K SEED N id...  -> R start n slot  (resumed at start)
 //                                    P done n             (prompt progress)
 //                                    T id                 (one per token)
 //                                    D reason pos n_out prompt_s decode_s
 //   X  during G: stop. The state stays usable.
 //   F message: the engine failed and exits.
 // The sequence state lives in the KV buffers and in ml_sess's checkpoints (no
-// file): a prompt that continues the last one only reads its new tokens.
+// file): a prompt that continues a kept one only reads its new tokens.
 #define ML_SV_IM_END 248046
 #define ML_SV_END_TEXT 248044
 #define ML_SV_TAIL 24   // so few new tokens go through decode: no buffers change hands
@@ -9356,7 +9360,46 @@ static bool ml_sv_check(ml_ctx *C, ml_store *S, const char *when) {
     return done && bad[0] + bad[1] == 0;
 }
 
-static int ml_serve(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST, ml_act *A, ml_tile *B, ml_out_head *H, FILE *out) {
+// A conversation: its tokens and checkpoints, and its own K/V rows and indexer
+// keys. The recurrent buffers are shared: every request restores a checkpoint
+// into them (or zeros), whichever conversation ran before.
+typedef struct {
+    ml_sess Z;
+    ml_layer_state *ST;
+    uint32_t live;           // tokens in Z.toks whose K/V rows are valid
+    uint64_t used;           // when it last ran; 0 = never
+} ml_chat;
+static bool ml_chat_init(ml_ctx *C, ml_chat *s, ml_layer_state *ST0, bool first) {
+    const uint32_t n_layer = C->h->n_layer;
+    s->ST = ST0;
+    if (!first) {
+        s->ST = calloc(n_layer, sizeof(ml_layer_state));
+        if (s->ST == NULL) return false;
+        for (uint32_t il = 0; il < n_layer; il++) {
+            if (C->h->is_recr[il]) s->ST[il] = ST0[il];
+            else if (!ml_state_init(C, &s->ST[il], il)) return false;
+        }
+    }
+    return ml_sess_init(C, &s->Z, s->ST);
+}
+// *best: the checkpoint to resume at (-1: none), *common: tokens that stay.
+static ml_chat *ml_chat_pick(ml_chat *slots, const uint32_t *prompt, uint32_t n_prompt, int *best, uint32_t *common) {
+    ml_chat *pick = NULL, *old = &slots[0];
+    uint32_t top = 0;
+    *best = -1;
+    *common = 0;
+    for (ml_chat *s = slots; s < slots + g_slots; s++) {
+        uint32_t c = 0;
+        while (c < s->live && c < n_prompt && s->Z.toks[c] == prompt[c]) c++;
+        for (int i = 0; i < ML_CKPTS; i++) {
+            const uint32_t p = s->Z.hd.ck[i].pos;
+            if (p > top && p <= c && p < n_prompt) { top = p; pick = s; *best = i; *common = c; }
+        }
+        if (s->used < old->used) old = s;
+    }
+    return pick != NULL ? pick : old;
+}
+static int ml_serve(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST0, ml_act *A, ml_tile *B, ml_out_head *H, FILE *out) {
     const sg_hparams *h = C->h;
     const uint32_t n = h->n_embd, n_layer = h->n_layer, tile_cap = B->cap;
     id<MTLBuffer> const unp = g_mm_unp, dotx = g_dot_x;
@@ -9369,16 +9412,17 @@ static int ml_serve(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST, ml
     const uint64_t row_bytes = sg_gguf_tensor_nbytes(te) / te->dims[1];
     const uint8_t *emb_tab = sg_gguf_tensor_data(C->m->g, te);
     float *embd = malloc(n * sizeof(float));
-    static ml_sess Z;
     g_ram.stamp = calloc((size_t)S->n_load * h->n_expert, sizeof(uint32_t));
     uint32_t *prompt = malloc((size_t)g_ctx * sizeof(uint32_t));
-    if (tk == NULL || embd == NULL || g_ram.stamp == NULL || prompt == NULL || !ml_sess_init(C, &Z, ST)) SV_FAIL("setup failed");
+    if (tk == NULL || embd == NULL || g_ram.stamp == NULL || prompt == NULL) SV_FAIL("setup failed");
+    static ml_chat slots[ML_SLOTS_MAX];
+    for (uint32_t s = 0; s < g_slots; s++) if (!ml_chat_init(C, &slots[s], ST0, s == 0)) SV_FAIL("no memory for the conversations");
+    uint64_t turn = 0;
     g_ram.dec = true;
     ml_tp_init(C);
     sg_sv_in I = { 0 };
     bool lent[ML_MAX_CHUNKS] = { false };
     bool decoding = false;       // the tile's VRAM is lent and swaps may be in flight
-    uint32_t live = 0;           // tokens in Z.toks whose K/V rows are valid
     id<MTLBuffer> idx_last = nil;
     int64_t prev_tok[8];
     fprintf(out, "READY %u %u\n", g_ctx, h->n_vocab);
@@ -9423,20 +9467,21 @@ static int ml_serve(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST, ml
         if (!ids_ok) SV_FAIL("bad token ids");
         if (max_new == 0 || max_new > g_ctx - n_prompt - 3) max_new = g_ctx - n_prompt - 3;
         const double t0 = now_s();
-        // ---- where to start: the longest checkpoint inside the common prefix
-        uint32_t common = 0;
-        while (common < live && common < n_prompt && Z.toks[common] == prompt[common]) common++;
+        // ---- where to start: the slot with the longest usable checkpoint; a new
+        // conversation takes an empty slot, or the one unused for longest
         int best = -1;
-        for (int i = 0; i < ML_CKPTS; i++) {
-            const uint32_t p = Z.hd.ck[i].pos;
-            if (p > common) { Z.hd.ck[i].pos = 0; continue; }   // of text that is gone
-            if (p > 0 && p < n_prompt && (best < 0 || p > Z.hd.ck[best].pos)) best = i;
-        }
+        uint32_t common = 0, si = 0;
+        ml_chat *sl = ml_chat_pick(slots, prompt, n_prompt, &best, &common);
+        si = (uint32_t)(sl - slots);
+        sl->used = ++turn;
+        ml_sess *const Z = &sl->Z;
+        ml_layer_state *const ST = sl->ST;
+        for (int i = 0; i < ML_CKPTS; i++) if (Z->hd.ck[i].pos > common) Z->hd.ck[i].pos = 0;   // of text that is gone
         uint32_t start = 0;
         if (best >= 0) {
-            start = Z.hd.ck[best].pos;
-            memcpy(prev_tok, Z.hd.ck[best].prev_tok, sizeof(prev_tok));
-            if (!ml_sess_rec(C, &Z, ST, best, false)) SV_FAIL("restoring a checkpoint failed");
+            start = Z->hd.ck[best].pos;
+            memcpy(prev_tok, Z->hd.ck[best].prev_tok, sizeof(prev_tok));
+            if (!ml_sess_rec(C, Z, ST, best, false)) SV_FAIL("restoring a checkpoint failed");
         } else {
             for (int i = 0; i < 8; i++) prev_tok[i] = -1;
             for (uint32_t il = 0; il < n_layer; il++) {
@@ -9446,9 +9491,9 @@ static int ml_serve(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST, ml
                 if (!h->is_recr[il]) memset(ST[il].idx_raw_h, 0, (size_t)ML_RAW_ROWS * h->indexer_head_size * 4);
             }
         }
-        memcpy(Z.toks, prompt, (size_t)n_prompt * sizeof(uint32_t));
-        live = start;
-        fprintf(out, "R %u %u\n", start, n_prompt);
+        memcpy(Z->toks, prompt, (size_t)n_prompt * sizeof(uint32_t));
+        sl->live = start;
+        fprintf(out, "R %u %u %u\n", start, n_prompt, si);
         fflush(out);
         bool cancel = false, head_ready = false;
         uint32_t pos = start;
@@ -9499,7 +9544,7 @@ static int ml_serve(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST, ml
                 const uint32_t tn = n_prompt - pos < tile_len ? n_prompt - pos : tile_len;
                 const uint32_t left = (n_prompt - pos + tile_len - 1) / tile_len;
                 const double tt = now_s();
-                if (pos > start && left <= 2 && !ml_sess_ckpt(C, &Z, ST, (int)left - 1, pos, prev_tok)) { fail = "checkpoint"; break; }
+                if (pos > start && left <= 2 && !ml_sess_ckpt(C, Z, ST, (int)left - 1, pos, prev_tok)) { fail = "checkpoint"; break; }
                 B->seed = left == 1 && B->stq != nil && S->slots[0] != NULL;
                 if (B->seed && B->seed_ev == nil) {
                     B->seed_ev = [C->dev newSharedEvent];
@@ -9529,9 +9574,9 @@ static int ml_serve(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST, ml
             }
             g_ram.bounce = nil;
         }
-        if (fail == NULL && pos > start && !ml_sess_ckpt(C, &Z, ST, 2, pos, prev_tok)) fail = "checkpoint";
+        if (fail == NULL && pos > start && !ml_sess_ckpt(C, Z, ST, 2, pos, prev_tok)) fail = "checkpoint";
         if (fail != NULL) SV_FAIL(fail);
-        live = pos;
+        sl->live = pos;
         const double t_pre = now_s() - t0;
         if (cancel) {
             fprintf(out, "D cancel %u 0 %.3f 0\n", pos, t_pre);
@@ -9601,11 +9646,11 @@ static int ml_serve(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST, ml
             if (!ml_ram_decode(C, S, &pn)) { fail = "host memory"; break; }
             C->pre_next = pn;
             if (!ml_token_onecb(C, S, LS, ST, A, tok, pos, prev_tok, idx_last, H, NULL)) { fail = "a token failed"; break; }
-            Z.toks[pos++] = tok;
+            Z->toks[pos++] = tok;
         }
-        if (fail == NULL && !ml_sess_ckpt(C, &Z, ST, 3, pos, prev_tok)) fail = "checkpoint";
+        if (fail == NULL && !ml_sess_ckpt(C, Z, ST, 3, pos, prev_tok)) fail = "checkpoint";
         if (fail != NULL) SV_FAIL(fail);
-        live = pos;
+        sl->live = pos;
         fprintf(out, "D %s %u %u %.3f %.3f\n", reason, pos, n_out, t_pre, now_s() - t1);
         fflush(out);
     }
@@ -10972,6 +11017,11 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
                 return 1;
             }
             g_ctx = (uint32_t)ctx;
+            if (g_serve != NULL && getenv("SG_SLOTS") != NULL) {
+                const long ns = atol(getenv("SG_SLOTS"));
+                if (ns < 1 || ns > ML_SLOTS_MAX) { printf("serve: SG_SLOTS=%ld outside [1, %d]\n", ns, ML_SLOTS_MAX); return 1; }
+                g_slots = (uint32_t)ns;
+            }
             ml_tile_size_for(g_serve != NULL ? g_ctx : n_prompt);
             g_kv_dev = ml_kv_dev_mode(h);
             printf("context: %u positions\n", g_ctx);
@@ -11013,7 +11063,7 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
                                 + (g_kv_dev ? 0 : (uint64_t)2 * kv_dim_b * 4);     // f32 staging of one layer
         const uint64_t KV_BYTES    = getenv("SG_KV_GIB") != NULL
                                          ? (uint64_t)(atof(getenv("SG_KV_GIB")) * (double)(1ull << 30))
-                                         : (uint64_t)g_ctx * kv_pos + kv_fixed + (64ull << 20);
+                                         : g_slots * ((uint64_t)g_ctx * kv_pos + kv_fixed) + (64ull << 20);
         const uint64_t HOST_BUDGET = (uint64_t)(7.0 * (double)(1ull << 30));
 
         uint64_t total = 0, experts = 0, ple = 0;
