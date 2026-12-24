@@ -105,7 +105,7 @@ enum { P_MV, P_MM_L, P_MM_M, P_MM_S, P_MMX, P_MVX, P_EMBED, P_RMS, P_ADDRMS, P_Q
        P_ROUTE, P_COUNT, P_TILES, P_SLOTS, P_COMB, P_MAMBA, P_SHGATE, P_FETCH, P_GDN, P_GDNR, P_CONV, P_GATES, P_L2N, P_N };
 static const char *P_NAME[P_N] = { "gx_mv", "gx_mm_l", "gx_mm_m", "gx_mm_s", "gx_mmx", "gx_mvx", "gx_embed", "gx_rms", "gx_addrms", "gx_qk",
     "gx_attn_64", "gx_attn_128", "gx_attn_256", "gx_attn_512", "gx_pair_64", "gx_pair_128", "gx_pair_256", "gx_pair_512", "gx_block_128", "gx_attn_merge", "gx_ew", "gx_argmax", "gx_route", "gx_moe_count", "gx_moe_tiles",
-    "gx_moe_slots", "gx_moe_comb", "gx_mamba2", "gx_shgate", "gx_fetch", "gdn_seq", "gdn_seq_row", "conv1d_seq", "t_ssm_gates", "t_l2norm" };
+    "gx_moe_slots", "gx_moe_comb", "gx_mamba2", "gx_shgate", "gx_fetch", "gdn_seq", "gdn_seq_rows", "conv1d_seq", "t_ssm_gates", "t_l2norm" };
 
 static id<MTLLibrary> compile(const char *src) {
     MTLCompileOptions *o = [MTLCompileOptions new];
@@ -872,7 +872,7 @@ static void mix_gdn(const gx_layer *L, uint32_t T) {
     [E setBuffer:S.c offset:0 atIndex:2]; [E setBuffer:S.c offset:(NSUInteger)2 * kd * 4 atIndex:3];
     [E setBuffer:S.e offset:decay atIndex:4]; [E setBuffer:S.e offset:beta atIndex:5];
     [E setBuffer:S.a offset:0 atIndex:6]; [E setBytes:&ga length:sizeof(ga) atIndex:7];
-    [E dispatchThreadgroups:sz(rowk ? nv : (nv * head + 7) / 8, 1, 1) threadsPerThreadgroup:sz(rowk ? 128 : 256, 1, 1)];
+    [E dispatchThreadgroups:sz(rowk ? nv * 16 : (nv * head + 7) / 8, 1, 1) threadsPerThreadgroup:sz(rowk ? 32 : 256, 1, 1)];
     tp("gdn", 0);
     rms(S.a, L->ssm_norm, S.a, head, T * nv);
     ew(EW_SILU_MUL, S.b, 0, vd, S.a, 0, vd, S.a, vd, vd, T, 0);

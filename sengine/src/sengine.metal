@@ -3473,55 +3473,69 @@ kernel void gdn_seq(device float        *S     [[buffer(0)]],
     else                   gdn_seq_body<1>(S, k, q, v, decay, beta, out, a, tg, lane, sg, n_sg, kq);
 }
 
-// gdn_seq for head 128 with one thread per state row: the row stays in 32
-// float4 registers for the whole tile and its dot products need no sum across
-// lanes. One threadgroup (128 threads) per head.
-#define GDN_ROW_BATCH 16
-kernel void gdn_seq_row(device float        *S     [[buffer(0)]],
-                        device const float  *k     [[buffer(1)]],
-                        device const float  *q     [[buffer(2)]],
-                        device const float  *v     [[buffer(3)]],
-                        device const float  *decay [[buffer(4)]],
-                        device const float  *beta  [[buffer(5)]],
-                        device float        *out   [[buffer(6)]],
-                        constant gdn_seq_args &a   [[buffer(7)]],
-                        uint hh [[threadgroup_position_in_grid]],
-                        uint j  [[thread_index_in_threadgroup]]) {
-    threadgroup float4 ks[GDN_ROW_BATCH][33], qs[GDN_ROW_BATCH][33];
-    const uint g = hh % a.n_k;
-    device float4 *Mr = (device float4 *)(S + ((ulong)hh * 128 + j) * 128);
-    float4 m[32];
+// gdn_seq for head 128: a simdgroup holds 8 state rows, a lane 4 of their
+// columns, one threadgroup (32 threads) per 8 rows. The time goes with the
+// registers a thread needs, not with loads: 2048 tokens take 4.9 ms with these
+// 8 float4, 6.5 with 16, 9.1 with 32, 7.7 with a whole row in each thread.
+#define GDN_ROWS 8
+// x[i] of row i, summed over the simdgroup; the sum of row lane % R is returned.
+// Keep lo and hi: with x[i + h] and x[i] picked inside the sum the compiler
+// makes the whole kernel 2.5 times slower (12.2 ms).
+template <uint R> static inline float gdn_rowsum(thread float *x, uint lane) {
+    float n[R];
     #pragma clang loop unroll(full)
-    for (uint i = 0; i < 32; i++) m[i] = Mr[i];
-    for (uint t0 = 0; t0 < a.T; t0 += GDN_ROW_BATCH) {
-        const uint nt = min((uint)GDN_ROW_BATCH, a.T - t0);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint i = j; i < nt * 32; i += 128) {
-            const uint b = i / 32, e = i % 32;
-            ks[b][e] = ((device const float4 *)(k + (ulong)(t0 + b) * a.k_stride + (ulong)g * 128))[e];
-            qs[b][e] = ((device const float4 *)(q + (ulong)(t0 + b) * a.q_stride + (ulong)g * 128))[e];
+    for (uint h = R / 2; h > 0; h /= 2) {   // the lanes h apart split the rows between them
+        const bool up = lane & h;
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < h; i++) {
+            const float lo = x[i], hi = x[i + h];
+            n[i] = (up ? hi : lo) + simd_shuffle_xor(up ? lo : hi, h);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint b = 0; b < nt; b++) {
-            const ulong t = t0 + b;
-            const float dcy = decay[t * a.d_stride + hh], bt = beta[t * a.d_stride + hh];
-            const float vj = v[t * a.v_stride + (ulong)hh * 128 + j];
-            float4 s = 0.0f, o = 0.0f;
-            #pragma clang loop unroll(full)
-            for (uint i = 0; i < 32; i++) { m[i] *= dcy; s = fma(m[i], ks[b][i], s); }
-            const float dj = (vj - (s.x + s.y + s.z + s.w)) * bt;
-            #pragma clang loop unroll(full)
-            for (uint i = 0; i < 32; i++) { m[i] = fma(float4(dj), ks[b][i], m[i]); o = fma(m[i], qs[b][i], o); }
-            out[t * a.o_stride + (ulong)hh * 128 + j] = (o.x + o.y + o.z + o.w) * a.scale;
-        }
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < h; i++) x[i] = n[i];
+    }
+    float r = x[0];
+    #pragma clang loop unroll(full)
+    for (uint h = R; h < 32; h *= 2) r += simd_shuffle_xor(r, h);
+    return r;
+}
+kernel void gdn_seq_rows(device float        *S     [[buffer(0)]],
+                         device const float  *k     [[buffer(1)]],
+                         device const float  *q     [[buffer(2)]],
+                         device const float  *v     [[buffer(3)]],
+                         device const float  *decay [[buffer(4)]],
+                         device const float  *beta  [[buffer(5)]],
+                         device float        *out   [[buffer(6)]],
+                         constant gdn_seq_args &a   [[buffer(7)]],
+                         uint tg   [[threadgroup_position_in_grid]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    const uint hh = tg / (128 / GDN_ROWS), r0 = tg % (128 / GDN_ROWS) * GDN_ROWS, g = hh % a.n_k;
+    const ulong row = (ulong)hh * 128 + r0 + lane % GDN_ROWS;
+    device float4 *Mr = (device float4 *)(S + ((ulong)hh * 128 + r0) * 128) + lane;
+    float4 m[GDN_ROWS];
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < GDN_ROWS; i++) m[i] = Mr[i * 32];
+    for (uint t = 0; t < a.T; t++) {
+        const float4 kv = ((device const float4 *)(k + (ulong)t * a.k_stride + (ulong)g * 128))[lane];
+        const float4 qv = ((device const float4 *)(q + (ulong)t * a.q_stride + (ulong)g * 128))[lane];
+        const float dcy = decay[(ulong)t * a.d_stride + hh], bt = beta[(ulong)t * a.d_stride + hh];
+        const float vj = v[(ulong)t * a.v_stride + row];
+        float x[GDN_ROWS];
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < GDN_ROWS; i++) { m[i] *= dcy; x[i] = dot(m[i], kv); }
+        const float dj = (vj - gdn_rowsum<GDN_ROWS>(x, lane)) * bt;
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < GDN_ROWS; i++) { m[i] = fma(float4(simd_broadcast(dj, i)), kv, m[i]); x[i] = dot(m[i], qv); }
+        const float o = gdn_rowsum<GDN_ROWS>(x, lane) * a.scale;
+        if (lane < GDN_ROWS) out[(ulong)t * a.o_stride + row] = o;
     }
     #pragma clang loop unroll(full)
-    for (uint i = 0; i < 32; i++) Mr[i] = m[i];
+    for (uint i = 0; i < GDN_ROWS; i++) Mr[i * 32] = m[i];
 }
 
 // gdn_seq for head 128 and few tokens: 4 state rows a simdgroup, 4 columns a
-// lane, so a row is one contiguous load (gdn_seq_row: 72 us for 4 tokens, this
-// 24). The new state goes to D, which may be S.
+// lane, so a row is one contiguous load (a whole row in each thread: 72 us for 4
+// tokens, this 24). The new state goes to D, which may be S.
 kernel void gdn_few(device const float4 *S     [[buffer(0)]],
                     device const float  *k     [[buffer(1)]],
                     device const float  *q     [[buffer(2)]],

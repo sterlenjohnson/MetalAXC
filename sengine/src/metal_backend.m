@@ -1969,7 +1969,7 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
     C->mmq    = ml_pipe(dev, lib, @"mm_q", &err);
     C->gdnseq = ml_pipe(dev, lib, @"gdn_seq", &err);
     if (getenv("SG_GDN_ROW") == NULL || atoi(getenv("SG_GDN_ROW")) != 0)   // SG_GDN_ROW=0: one simdgroup per row
-        C->gdnrow = ml_pipe(dev, lib, @"gdn_seq_row", &err);
+        C->gdnrow = ml_pipe(dev, lib, @"gdn_seq_rows", &err);
     C->gdnfew = ml_pipe(dev, lib, @"gdn_few", &err);
     C->convseq = ml_pipe(dev, lib, @"conv1d_seq", &err);
     C->mmqg   = ml_pipe(dev, lib, @"mm_qg", &err);
@@ -5318,7 +5318,7 @@ static void ml_t_ssm(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, m
         [enc setBuffer:B->attn offset:0 atIndex:6]; [enc setBytes:&ga length:sizeof(ga) atIndex:7];
         ml_tp(enc, "s: silu+l2norm", 0);
         if (few) [enc dispatchThreadgroups:MTLSizeMake(nv * 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        else [enc dispatchThreadgroups:MTLSizeMake(rowk ? nv : (nv * head + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(rowk ? 128 : 256, 1, 1)];
+        else [enc dispatchThreadgroups:MTLSizeMake(rowk ? nv * 16 : (nv * head + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(rowk ? 32 : 256, 1, 1)];
         ml_tp(enc, "gdn seq", 4.0 * nv * head * head * T);
     }
     ml_rmsrows(enc, C->rms, B->attn, L->ssm_norm, B->tmp, head, T * nv, eps);
@@ -9393,7 +9393,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
         [e2 setBuffer:S1 offset:0 atIndex:0]; [e2 setBuffer:kb offset:0 atIndex:1]; [e2 setBuffer:qb offset:0 atIndex:2];
         [e2 setBuffer:vb offset:0 atIndex:3]; [e2 setBuffer:db offset:0 atIndex:4]; [e2 setBuffer:bb offset:0 atIndex:5];
         [e2 setBuffer:o1 offset:0 atIndex:6]; [e2 setBytes:&ga length:sizeof(ga) atIndex:7];
-        [e2 dispatchThreadgroups:MTLSizeMake(rowk ? n_v : (n_v * head + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(rowk ? 128 : 256, 1, 1)];
+        [e2 dispatchThreadgroups:MTLSizeMake(rowk ? n_v * 16 : (n_v * head + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(rowk ? 32 : 256, 1, 1)];
         [e2 endEncoding]; [c2 commit]; [c2 waitUntilCompleted];
         double md = 0, mx = 0, sdm = 0;
         const float *a0 = [o0 contents], *a1 = [o1 contents];

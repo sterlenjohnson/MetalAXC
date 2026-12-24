@@ -405,8 +405,12 @@ sequential. The record's MoE cache review is the prior art.
   about 0.9 s per tile over all layers. Shorter ones copy only the experts
   they use, once routed (`SG_TILE_DEMAND=0` reads them in place, as before:
   a 32-token prompt then takes 6.7 s instead of 0.7).
-- Recurrent layers update their state in `gdn_seq_row`, one thread per state
-  row (`SG_GDN_ROW=0` for the older kernel; twice as slow).
+- Recurrent layers update their state in `gdn_seq_rows`, 8 rows a simdgroup and 4
+  columns a lane (`SG_GDN_ROW=0` for the oldest kernel). What counts is how many
+  registers a thread needs: 2048 tokens take 5.1 ms, 7.7 with a whole row in each
+  thread. Slower still: k and q as constants (15), blocks of 16 tokens as in arXiv
+  2406.06484 (11.7), k and q broadcast between lanes (8.9). 4096-token prompt:
+  6.70 s, before 6.80-6.84.
 - While one prompt tile runs, the next tile's PLE rows are gathered from host
   memory. `SG_PLE_SYNC=1` turns that off; the logits are identical.
 
