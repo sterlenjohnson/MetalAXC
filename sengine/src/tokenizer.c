@@ -606,12 +606,10 @@ char *sg_tokenizer_decode(const sg_tokenizer *t, const uint32_t *ids, size_t n,
         size_t j = 0;
         while (j < tok->len) {
             const char *p = tok->data + j;
-            const size_t l = utf8_seq_len(p);
-            uint32_t cp = 0xFFFD;
-            uint32_t tmp[1];
-            uint32_t off[2];
-            (void)tmp;
-            if (utf8_decode(p, l, &cp, off) != 1) cp = 0xFFFD;
+            const size_t want = utf8_seq_len(p), left = tok->len - j;
+            const size_t l = want < left ? want : left;
+            uint32_t cps[4], off[5];   // broken UTF-8 decodes to one entry per byte
+            const uint32_t cp = utf8_decode(p, l, cps, off) == 1 ? cps[0] : 0xFFFD;
             if (cp < 0x200 && t->u2b[cp] >= 0) {
                 char_push(&out, &len, &cap, (char)t->u2b[cp]);
             } else {

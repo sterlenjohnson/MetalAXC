@@ -190,6 +190,10 @@ bool sg_model_init(sg_model *m, sg_gguf *g, char *err, size_t errlen) {
         if (!need_u32(g, "qwen4exp.ple.eos_token_id", &h->ple_eos_token, err, errlen)) return false;
         opt_u32(g, "qwen4exp.ple.image_token_id", &h->ple_image_token);
         h->ple_n_heads = (h->ple_ngram - 1) * h->ple_heads_per_ngram;
+        if (h->ple_ngram > 8) {   // context arrays and ple_layer_multipliers hold 8
+            snprintf(err, errlen, "PLE n-gram size %u is more than 8", h->ple_ngram);
+            return false;
+        }
         if (h->ple_n_heads == 0 || h->ple_n_heads > SG_MAX_PLE_HEADS) {
             snprintf(err, errlen, "PLE head count %u out of range", h->ple_n_heads);
             return false;
@@ -207,6 +211,10 @@ bool sg_model_init(sg_model *m, sg_gguf *g, char *err, size_t errlen) {
         for (uint32_t i = 0; i < h->ple_n_heads; i++) {
             h->ple_head_offsets[i] = arr_u64(off, i);
             h->ple_head_vocab[i]   = arr_u64(vsz, i);
+            if (h->ple_head_vocab[i] == 0) {
+                snprintf(err, errlen, "PLE head %u has an empty vocabulary", i);
+                return false;
+            }
         }
         for (uint64_t i = 0; i < mul->v.arr.n && i < 8; i++) {
             h->ple_layer_multipliers[i] = arr_u64(mul, i);

@@ -1,0 +1,902 @@
+#!/usr/bin/env python3
+"""serve.py MODEL.gguf [--port 8090] [--ctx 131072] [--log FILE]
+
+Qwen4 on sengine behind the APIs that apps already speak, on this machine only:
+
+  OpenAI chat        POST /v1/chat/completions     base URL http://127.0.0.1:8090/v1
+  OpenAI Responses   POST /v1/responses            the same base URL
+  Anthropic          POST /v1/messages             base URL http://127.0.0.1:8090
+  Ollama             POST /api/chat, /api/generate host     http://127.0.0.1:8090
+
+One engine process, one conversation in VRAM, one request at a time. A request
+that continues the last conversation only reads its new tokens. Any API key is
+accepted. Standard library only.
+"""
+import argparse
+import codecs
+import collections
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+IM_START, IM_END, END_TEXT = 248045, 248046, 248044
+THINK, END_THINK, CALL, END_CALL = 248068, 248069, 248058, 248059
+EXPECT = {IM_START: '<|im_start|>', IM_END: '<|im_end|>', END_TEXT: '<|endoftext|>', THINK: '<think>',
+          END_THINK: '</think>', CALL: '<tool_call>', END_CALL: '</tool_call>'}
+
+
+class Bad(Exception):
+    """The request is wrong; the client gets this text with status 400."""
+
+
+# ---- the model file: token texts ---------------------------------------------
+def read_vocab(path):
+    size = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+    with open(path, 'rb') as f:
+        def string():
+            return f.read(struct.unpack('<Q', f.read(8))[0])
+        f.read(8)
+        _, n_keys = struct.unpack('<QQ', f.read(16))
+        for _ in range(n_keys):
+            key, kind = string(), struct.unpack('<I', f.read(4))[0]
+            if kind == 8:
+                string()
+            elif kind == 9:
+                item, n = struct.unpack('<IQ', f.read(12))
+                if item == 8:
+                    items = [string().decode('utf8') for _ in range(n)]
+                    if key == b'tokenizer.ggml.tokens':
+                        break
+                else:
+                    f.seek(size[item] * n, 1)
+            else:
+                f.seek(size[kind], 1)
+        else:
+            raise SystemExit('no tokens in ' + path)
+    plain = [*range(33, 127), *range(161, 173), *range(174, 256)]
+    byte = {chr(b): b for b in plain}
+    byte.update({chr(256 + i): b for i, b in enumerate(b for b in range(256) if b not in plain)})
+    out = [bytes(byte[c] for c in t) if all(c in byte for c in t) else t.encode() for t in items]
+    for i, text in EXPECT.items():
+        if out[i] != text.encode():
+            raise SystemExit(f'token {i} is {out[i]!r}, not {text}: not the Qwen4 vocabulary')
+    return out
+
+
+def gpu_resets():
+    try:
+        return {f for f in os.listdir('/Library/Logs/DiagnosticReports') if f.endswith('.gpuRestart')}
+    except OSError:
+        return set()
+
+
+# ---- the engine process --------------------------------------------------------
+class Engine:
+    def __init__(self, binary, model, ctx, err_path):
+        self.cmd, self.ctx, self.err_path = [binary, 'serve', model], ctx, err_path
+        self.lock = threading.Lock()   # held for a whole request
+        self.p, self.dead = None, False
+        self.ids = collections.OrderedDict()   # text -> token ids
+
+    def start(self):
+        if self.p is not None and self.p.poll() is None:
+            return
+        if self.dead:   # never start again by itself: after a GPU hang that can take the Mac down
+            raise RuntimeError('the engine has stopped, start serve.py again')
+        self.dead = True
+        self.p = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=open(self.err_path, 'a'), env=dict(os.environ, SG_CTX=str(self.ctx)))
+        threading.Thread(target=self.watch, daemon=True).start()
+        self.read('READY')
+
+    def watch(self):
+        """Quits at the first GPU reset macOS reports, and when the engine is gone."""
+        resets = gpu_resets()
+        while True:
+            time.sleep(1)
+            why = 'the GPU was reset' if gpu_resets() - resets else 'the engine ended' if self.p is None or self.p.poll() is not None else None
+            if why is None:
+                continue
+            print(f'serve: {why}, stopping', file=sys.stderr, flush=True)
+            if self.p is not None:
+                self.p.kill()
+            time.sleep(1)   # the error answer goes out
+            os._exit(1)
+
+    def stop(self):
+        if self.p is not None:
+            try:
+                self.p.stdin.close()
+                self.p.wait(20)
+            except (OSError, subprocess.TimeoutExpired):
+                self.p.kill()
+                self.p.wait()
+            self.p = None
+
+    def send(self, data):
+        self.p.stdin.write(data)
+        self.p.stdin.flush()
+
+    def read(self, *kinds):
+        line = self.p.stdout.readline().decode().split()
+        if not line or line[0] == 'F' or line[0] not in kinds:
+            self.p.kill()
+            self.p.wait()
+            self.p = None
+            raise RuntimeError('the engine stopped: ' + (' '.join(line) or f'see {self.err_path}'))
+        return line
+
+    def encode(self, text):
+        if not text:
+            return []
+        got = self.ids.get(text)
+        if got is None:
+            data = text.encode('utf8', 'replace')
+            self.send(b'E %d\n' % len(data) + data)
+            got = self.ids[text] = [int(x) for x in self.read('I')[2:]]
+            while len(self.ids) > 4096:
+                self.ids.popitem(last=False)
+        else:
+            self.ids.move_to_end(text)
+        return got
+
+    def generate(self, ids, max_new, temp, top_p, top_k, seed):
+        """Yields ('start', n), ('progress', n), ('token', id), ('end', reason, pos, n, prompt_s, decode_s)."""
+        self.send(('G %d %g %g %d %d %d %s\n' % (max_new, temp, top_p, top_k, seed, len(ids),
+                                                  ' '.join(map(str, ids)))).encode())
+        ended = False
+        try:
+            while True:
+                r = self.read('R', 'P', 'T', 'D')
+                if r[0] == 'T':
+                    yield 'token', int(r[1])
+                elif r[0] == 'D':
+                    ended = True
+                    yield 'end', r[1], int(r[2]), int(r[3]), float(r[4]), float(r[5])
+                    return
+                else:
+                    yield ('start' if r[0] == 'R' else 'progress'), int(r[1])
+        finally:
+            if not ended and self.p is not None:   # the client went away
+                self.send(b'X\n')
+                while self.read('R', 'P', 'T', 'D')[0] != 'D':
+                    pass
+
+
+# ---- the chat format (the model's own template) ---------------------------------
+TOOLS_HEAD = ('# Tools\n\nYou may call one or more functions to assist with the user query.\n\n'
+              'You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n')
+TOOLS_TAIL = '</tools>\n\nIf you choose to call a function, use exactly this format:\n'
+TOOLS_FORM = ('\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n')
+
+
+def dumps(x):
+    return json.dumps(x, ensure_ascii=False)
+
+
+def call_text(name, args):
+    return f'\n<function={name}>\n' + ''.join(
+        f'<parameter={k}>\n{v if isinstance(v, str) else dumps(v)}\n</parameter>\n' for k, v in args.items()) + '</function>\n'
+
+
+def turn_key(reasoning, content, calls):
+    return dumps([reasoning, content.strip(), [[c['name'], c['args']] for c in calls]])
+
+
+def order_tools(messages):
+    """Tool results in the order of the calls they answer."""
+    out, run, order = [], [], {}
+    for m in messages + [None]:
+        if m is not None and m['role'] == 'tool':
+            run.append(m)
+            continue
+        if all(r.get('call_id') in order for r in run):
+            run.sort(key=lambda r: order[r['call_id']])
+        out += run
+        run = []
+        if m is not None:
+            if m['role'] == 'assistant':
+                order = {c['id']: i for i, c in enumerate(m['calls'])}
+            out.append(m)
+    return out
+
+
+def render(engine, req, said):
+    enc = engine.encode
+    ids = [IM_START] + enc(f'system\nReasoning effort is set to {req["effort"]}.' + ('\n\n' + TOOLS_HEAD if req['tools'] else ''))
+    if req['tools']:
+        ids += enc(''.join(dumps(t) + '\n' for t in req['tools']) + TOOLS_TAIL)
+        ids += [CALL] + enc(TOOLS_FORM) + [END_CALL]
+    ids += [IM_END] + enc('\n')
+    for m in order_tools(req['messages']):
+        ids += [IM_START]
+        if m['role'] != 'assistant':
+            ids += enc(m['role'] + '\n' + m['content'] + ('\n' if m['role'] == 'tool' else ''))
+        else:
+            ids += enc('assistant\n')
+            reasoning = (m.get('reasoning') or '').strip()
+            # the very tokens the model wrote, when this is an answer of ours
+            raw = said.get(turn_key(reasoning, m['content'], m['calls']))
+            if raw is None and not reasoning and (m['content'].strip() or m['calls']):
+                raw = said.get(turn_key(None, m['content'], m['calls']))
+            if raw is not None:
+                ids += raw
+            else:
+                ids += [THINK] + enc(reasoning) + [END_THINK] + enc(m['content'].strip())
+                for c in m['calls']:
+                    ids += [CALL] + enc(call_text(c['name'], c['args'])) + [END_CALL]
+        ids += [IM_END] + enc('\n')
+    head = [THINK, END_THINK] if req['effort'] == 'off' else [THINK]
+    return ids + [IM_START] + enc('assistant\n') + head, head
+
+
+def parse_call(text, tools):
+    m = re.match(r'\s*<function=([^>\n]+)>\n?(.*?)(?:</function>)?\s*$', text, re.S)
+    if m is None:
+        return None
+    name, props = m[1].strip(), {}
+    for t in tools:
+        if t['function'].get('name') == name:
+            props = (t['function'].get('parameters') or {}).get('properties') or {}
+    args = {}
+    for k, v in re.findall(r'<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>', m[2], re.S):
+        kind = (props.get(k.strip()) or {}).get('type')
+        if kind is not None and kind != 'string' and not (isinstance(kind, list) and 'string' in kind) or kind is None and k.strip() in props:
+            try:
+                v = json.loads(v)
+            except ValueError:
+                pass
+        args[k.strip()] = v
+    return {'id': 'call_' + uuid.uuid4().hex[:24], 'name': name, 'args': args}
+
+
+class Server:
+    def __init__(self, engine, vocab, log, name):
+        self.engine, self.vocab, self.log, self.name = engine, vocab, log, name
+        self.said = collections.OrderedDict()      # an answer -> its tokens
+        self.responses = collections.OrderedDict()  # Responses API: id -> messages so far
+
+    def remember(self, raw, reasoning, content, calls):
+        for r in (reasoning.strip(), None):   # None: for clients that do not send the thinking back
+            self.said[turn_key(r, content, calls)] = raw
+        while len(self.said) > 2048:
+            self.said.popitem(last=False)
+
+    def run(self, req, api):
+        """Yields ('ready',), ('wait', n, total), ('reasoning', s), ('text', s), ('call', call), ('end', info)."""
+        t_in = time.time()
+        with self.engine.lock:
+            self.engine.start()
+            ids, head = render(self.engine, req, self.said)
+            if len(ids) + 64 > self.engine.ctx:
+                raise Bad(f'the request ({len(ids)} tokens) exceeds the available context size ({self.engine.ctx} tokens)')
+            yield ('ready',)
+            utf8 = codecs.getincrementaldecoder('utf8')('replace')
+            mode = 'text' if req['effort'] == 'off' else 'reasoning'
+            said = {'reasoning': '', 'text': ''}
+            raw, calls, call, held, start, n_think, stopped = list(head), [], b'', '', 0, 0, False
+            stops = req['stop']
+            keep = max(map(len, stops), default=1) - 1
+            it = self.engine.generate(ids, req['max'], req['temp'], req['top_p'], req['top_k'], req['seed'])
+            end = None
+
+            def say(piece, last=False):
+                """The part of held + piece that can go out: no white space at the ends, no stop text."""
+                nonlocal held, stopped
+                held += piece
+                if not said[mode]:
+                    held = held.lstrip()
+                if mode == 'text':
+                    at = min((i for i in (held.find(s) for s in stops) if i >= 0), default=-1)
+                    if at >= 0:
+                        held, stopped, last = held[:at], True, True
+                n = len(held.rstrip())
+                if not last and mode == 'text':
+                    n = min(n, len(held) - keep)
+                out, held = held[:max(n, 0)], '' if last else held[max(n, 0):]
+                said[mode] += out
+                return out
+            try:
+                for ev in it:
+                    if ev[0] == 'start':
+                        start = ev[1]
+                    if ev[0] in ('start', 'progress'):
+                        yield 'wait', ev[1], len(ids)
+                    elif ev[0] == 'end':
+                        end = ev
+                    else:
+                        t = ev[1]
+                        if t in (IM_END, END_TEXT):
+                            continue
+                        raw.append(t)
+                        n_think += mode == 'reasoning'
+                        if t in (END_THINK, CALL) and mode != 'call':
+                            s = say(utf8.decode(b'', True), True)
+                            if s:
+                                yield mode, s
+                            mode, call = ('text', b'') if t == END_THINK else ('call', b'')
+                        elif t == END_CALL and mode == 'call':
+                            c = parse_call(call.decode('utf8', 'replace'), req['tools'])
+                            mode = 'text'
+                            if c is not None:
+                                calls.append(c)
+                                yield 'call', c
+                            else:   # not a call after all: show it
+                                s = say('<tool_call>' + call.decode('utf8', 'replace') + '</tool_call>')
+                                if s:
+                                    yield mode, s
+                        elif mode == 'call':
+                            call += self.vocab[t]
+                        else:
+                            s = say(utf8.decode(self.vocab[t]))
+                            if s:
+                                yield mode, s
+                            if stopped:
+                                break
+                if mode != 'call' and not stopped:
+                    s = say(utf8.decode(b'', True), True)
+                    if s:
+                        yield mode, s
+            finally:
+                it.close()
+                self.remember(raw, said['reasoning'], said['text'], calls)
+                e = end or ('end', 'stopped', 0, len(raw) - len(head), 0, 0)
+                info = {'reason': 'calls' if calls and e[1] == 'stop' else 'stop' if stopped else e[1], 'prompt': len(ids),
+                        'cached': start, 'out': e[3], 'thinking': n_think, 'prompt_s': e[4], 'decode_s': e[5], 'calls': len(calls)}
+                if self.log:
+                    row = dict(info, api=api, at=round(t_in, 2), wait_s=round(time.time() - t_in - e[4] - e[5], 2),
+                               pp=round((len(ids) - start) / e[4], 1) if e[4] else None,
+                               tg=round(e[3] / e[5], 1) if e[5] else None)
+                    with open(self.log, 'a') as f:
+                        f.write(json.dumps(row) + '\n')
+            yield 'end', info
+
+
+# ---- the APIs: request -> our form ----------------------------------------------
+def text_of(content):
+    if content is None:
+        return ''
+    if isinstance(content, str):
+        return content
+    out = ''
+    for c in content:
+        if isinstance(c, str):
+            out += c
+        elif c.get('type') in ('text', 'input_text', 'output_text'):
+            out += c.get('text') or ''
+        elif c.get('type') in ('refusal',):
+            out += c.get('refusal') or ''
+        else:
+            raise Bad(f'this model reads text only, not {c.get("type")}')
+    return out
+
+
+def args_of(a):
+    if isinstance(a, str):
+        try:
+            a = json.loads(a or '{}')
+        except ValueError:
+            a = {'arguments': a}
+    return a if isinstance(a, dict) else {'arguments': a}
+
+
+def msg(role, content='', **more):
+    if role == 'developer':
+        role = 'system'
+    if role not in ('system', 'user', 'assistant', 'tool'):
+        raise Bad(f'unknown role {role}')
+    return dict({'role': role, 'content': content}, **(dict({'calls': []}, **more) if role == 'assistant' else more))
+
+
+def effort_of(e):
+    return {None: 'high', 'none': 'off', 'off': 'off', 'minimal': 'low', 'low': 'low', 'medium': 'high', 'high': 'high'}.get(e, 'xhigh')
+
+
+def request(messages, body, effort, max_new, tools=(), stop=None):
+    def num(key, default):
+        v = body.get(key)
+        return default if v is None else v
+    if not messages:
+        raise Bad('no messages')
+    stop = [stop] if isinstance(stop, str) else [s for s in stop or [] if s]
+    return {'messages': messages, 'tools': list(tools), 'effort': effort, 'max': int(max_new or 0), 'stop': stop,
+            'temp': float(num('temperature', 0.7)), 'top_p': float(num('top_p', 0.95)), 'top_k': int(num('top_k', 20)),
+            'seed': int(num('seed', time.time_ns() % 2**32))}
+
+
+def func_tools(tools):
+    out = []
+    for t in tools or []:
+        if t.get('type', 'function') == 'function':
+            f = t.get('function') or {k: v for k, v in t.items() if k in ('name', 'description', 'parameters')}
+            out.append({'type': 'function', 'function': f})
+    return out
+
+
+def from_openai(b):
+    ms = []
+    for m in b.get('messages') or []:
+        if m.get('role') == 'assistant':
+            calls = [{'id': c.get('id'), 'name': c['function']['name'], 'args': args_of(c['function'].get('arguments'))}
+                     for c in m.get('tool_calls') or []]
+            ms.append(msg('assistant', text_of(m.get('content')), reasoning=m.get('reasoning_content') or m.get('reasoning'), calls=calls))
+        elif m.get('role') == 'tool':
+            ms.append(msg('tool', text_of(m.get('content')), call_id=m.get('tool_call_id')))
+        else:
+            ms.append(msg(m.get('role'), text_of(m.get('content'))))
+    kw = b.get('chat_template_kwargs') or {}
+    effort = effort_of(b.get('reasoning_effort') or kw.get('reasoning_effort'))
+    if kw.get('enable_thinking') is False:
+        effort = 'off'
+    tools = [] if b.get('tool_choice') == 'none' else func_tools(b.get('tools'))
+    return request(ms, b, effort, b.get('max_completion_tokens') or b.get('max_tokens'), tools, b.get('stop'))
+
+
+def from_anthropic(b):
+    ms = [msg('system', text_of(b['system']))] if b.get('system') else []
+    for m in b.get('messages') or []:
+        content = m.get('content')
+        if isinstance(content, str):
+            content = [{'type': 'text', 'text': content}]
+        text, think, calls = [], '', []
+        for c in content or []:
+            kind = c.get('type')
+            if kind == 'tool_use':
+                calls.append({'id': c.get('id'), 'name': c['name'], 'args': args_of(c.get('input'))})
+            elif kind == 'thinking':
+                think += c.get('thinking') or ''
+            elif kind == 'redacted_thinking':
+                pass
+            elif kind == 'tool_result':
+                ms.append(msg('tool', text_of(c.get('content')), call_id=c.get('tool_use_id')))
+            else:
+                text.append(c)
+        if m.get('role') == 'assistant':
+            ms.append(msg('assistant', text_of(text), reasoning=think, calls=calls))
+        elif text:
+            ms.append(msg(m.get('role'), text_of(text)))
+    think = (b.get('thinking') or {}).get('type', 'disabled')
+    effort = 'off' if think == 'disabled' else effort_of((b.get('output_config') or {}).get('effort'))
+    tools = [{'type': 'function', 'function': {'name': t['name'], 'description': t.get('description', ''), 'parameters': t['input_schema']}}
+             for t in b.get('tools') or [] if 'input_schema' in t]
+    if (b.get('tool_choice') or {}).get('type') == 'none':
+        tools = []
+    return request(ms, b, effort, b.get('max_tokens'), tools, b.get('stop_sequences'))
+
+
+def from_responses(b, server):
+    ms = []
+    if b.get('previous_response_id'):
+        if b['previous_response_id'] not in server.responses:
+            raise Bad('previous_response_id is not known here (only the latest are kept)')
+        ms = list(server.responses[b['previous_response_id']])
+    items = b.get('input') or []
+    if isinstance(items, str):
+        items = [{'role': 'user', 'content': items}]
+
+    def turn():   # one assistant message for its reasoning, text and calls
+        if not ms or ms[-1]['role'] != 'assistant':
+            ms.append(msg('assistant', reasoning=''))
+        return ms[-1]
+    for i in items:
+        kind = i.get('type', 'message')
+        if kind == 'function_call':
+            turn()['calls'].append({'id': i.get('call_id'), 'name': i['name'], 'args': args_of(i.get('arguments'))})
+        elif kind == 'function_call_output':
+            ms.append(msg('tool', text_of(i.get('output')), call_id=i.get('call_id')))
+        elif kind == 'reasoning':
+            t = turn()
+            t['reasoning'] += ''.join(p.get('text') or '' for p in (i.get('content') or i.get('summary') or []))
+        elif kind == 'message' and i.get('role') == 'assistant':
+            turn()['content'] += text_of(i.get('content'))
+        elif kind == 'message':
+            ms.append(msg(i.get('role'), text_of(i.get('content'))))
+        else:
+            raise Bad(f'input items of type {kind} are not supported')
+    history = ms
+    if b.get('instructions'):
+        ms = [msg('system', b['instructions'])] + ms
+    tools = [] if b.get('tool_choice') == 'none' else func_tools(b.get('tools'))
+    return request(ms, b, effort_of((b.get('reasoning') or {}).get('effort')), b.get('max_output_tokens'), tools), history
+
+
+def from_ollama(b, chat):
+    if chat:
+        ms = []
+        for m in b.get('messages') or []:
+            if m.get('images'):
+                raise Bad('this model reads text only, not images')
+            if m.get('role') == 'assistant':
+                calls = [{'id': None, 'name': c['function']['name'], 'args': args_of(c['function'].get('arguments'))}
+                         for c in m.get('tool_calls') or []]
+                ms.append(msg('assistant', m.get('content') or '', reasoning=m.get('thinking'), calls=calls))
+            else:
+                ms.append(msg(m.get('role'), m.get('content') or ''))
+    else:
+        if b.get('images'):
+            raise Bad('this model reads text only, not images')
+        ms = ([msg('system', b['system'])] if b.get('system') else []) + [msg('user', b.get('prompt') or '')]
+    o = b.get('options') or {}
+    think = b.get('think')
+    effort = 'off' if think is False else effort_of(think if isinstance(think, str) else None)
+    n = o.get('num_predict')
+    return request(ms, o, effort, n if n and n > 0 else 0, func_tools(b.get('tools')), o.get('stop'))
+
+
+# ---- the APIs: our events -> answer -----------------------------------------------
+def rates(i):
+    return {'prompt_n': i['prompt'] - i['cached'], 'cache_n': i['cached'], 'prompt_ms': round(i['prompt_s'] * 1e3, 1),
+            'prompt_per_second': round((i['prompt'] - i['cached']) / i['prompt_s'], 1) if i['prompt_s'] else 0,
+            'predicted_n': i['out'], 'predicted_ms': round(i['decode_s'] * 1e3, 1),
+            'predicted_per_second': round(i['out'] / i['decode_s'], 1) if i['decode_s'] else 0}
+
+
+def out_openai(events, body, name):
+    rid, made = 'chatcmpl-' + uuid.uuid4().hex, int(time.time())
+    base = {'id': rid, 'created': made, 'model': body.get('model') or name}
+    chunk = lambda delta, fin=None: dict(base, object='chat.completion.chunk', choices=[{'index': 0, 'delta': delta, 'finish_reason': fin}])
+    text, think, calls, n = '', '', [], 0
+    for e in events:
+        if e[0] == 'ready':
+            yield None, chunk({'role': 'assistant', 'content': ''})
+        elif e[0] == 'reasoning':
+            think += e[1]
+            yield None, chunk({'reasoning_content': e[1]})
+        elif e[0] == 'text':
+            text += e[1]
+            yield None, chunk({'content': e[1]})
+        elif e[0] == 'call':
+            c = {'id': e[1]['id'], 'type': 'function', 'function': {'name': e[1]['name'], 'arguments': dumps(e[1]['args'])}}
+            calls.append(c)
+            yield None, chunk({'tool_calls': [dict(c, index=n)]})
+            n += 1
+        elif e[0] == 'wait':
+            yield 'wait', e
+        else:
+            i = e[1]
+            fin = {'calls': 'tool_calls', 'length': 'length'}.get(i['reason'], 'stop')
+            usage = {'prompt_tokens': i['prompt'], 'completion_tokens': i['out'], 'total_tokens': i['prompt'] + i['out'],
+                     'prompt_tokens_details': {'cached_tokens': i['cached']}, 'completion_tokens_details': {'reasoning_tokens': i['thinking']}}
+            yield None, chunk({}, fin)
+            yield None, dict(base, object='chat.completion.chunk', choices=[], usage=usage, timings=rates(i))
+            m = {'role': 'assistant', 'content': text or None}
+            if think:
+                m['reasoning_content'] = think
+            if calls:
+                m['tool_calls'] = calls
+            yield 'full', dict(base, object='chat.completion', choices=[{'index': 0, 'message': m, 'finish_reason': fin}],
+                               usage=usage, timings=rates(i))
+
+
+def out_anthropic(events, body, name):
+    base = {'id': 'msg_' + uuid.uuid4().hex, 'type': 'message', 'role': 'assistant', 'model': body.get('model') or name,
+            'stop_reason': None, 'stop_sequence': None}
+    blocks, kind = [], None
+
+    def close():
+        if kind == 'thinking':
+            yield 'content_block_delta', {'index': len(blocks) - 1, 'delta': {'type': 'signature_delta', 'signature': 'local'}}
+        if kind is not None:
+            yield 'content_block_stop', {'index': len(blocks) - 1}
+    for e in events:
+        if e[0] == 'ready':
+            yield 'message_start', {'message': dict(base, content=[], usage={'input_tokens': 0, 'output_tokens': 0})}
+        elif e[0] == 'wait':
+            yield 'ping', {}
+        elif e[0] in ('reasoning', 'text'):
+            want = 'thinking' if e[0] == 'reasoning' else 'text'
+            if kind != want:
+                yield from close()
+                kind = want
+                blocks.append({'type': want, want: '', **({'signature': 'local'} if want == 'thinking' else {})})
+                yield 'content_block_start', {'index': len(blocks) - 1, 'content_block': dict(blocks[-1], **({'signature': ''} if want == 'thinking' else {}))}
+            blocks[-1][want] += e[1]
+            yield 'content_block_delta', {'index': len(blocks) - 1, 'delta': {'type': want + '_delta', want: e[1]}}
+        elif e[0] == 'call':
+            yield from close()
+            kind = 'tool_use'
+            blocks.append({'type': 'tool_use', 'id': 'toolu_' + e[1]['id'][5:], 'name': e[1]['name'], 'input': e[1]['args']})
+            yield 'content_block_start', {'index': len(blocks) - 1, 'content_block': dict(blocks[-1], input={})}
+            yield 'content_block_delta', {'index': len(blocks) - 1, 'delta': {'type': 'input_json_delta', 'partial_json': dumps(e[1]['args'])}}
+        else:
+            i = e[1]
+            yield from close()
+            why = {'calls': 'tool_use', 'length': 'max_tokens'}.get(i['reason'], 'end_turn')
+            usage = {'input_tokens': i['prompt'] - i['cached'], 'cache_read_input_tokens': i['cached'], 'cache_creation_input_tokens': 0,
+                     'output_tokens': i['out']}
+            yield 'message_delta', {'delta': {'stop_reason': why, 'stop_sequence': None}, 'usage': usage}
+            yield 'message_stop', {}
+            yield 'full', dict(base, content=blocks, stop_reason=why, usage=usage)
+
+
+def out_responses(events, body, name, server, history):
+    rid = 'resp_' + uuid.uuid4().hex
+    base = {'id': rid, 'object': 'response', 'created_at': int(time.time()), 'model': body.get('model') or name, 'error': None,
+            'incomplete_details': None, 'instructions': body.get('instructions'), 'metadata': body.get('metadata') or {},
+            'parallel_tool_calls': True, 'tools': body.get('tools') or [], 'tool_choice': body.get('tool_choice') or 'auto'}
+    items, kind, seq = [], None, 0
+    text = {'reasoning': '', 'text': ''}
+    calls = []
+
+    def ev(t, **kw):
+        nonlocal seq
+        seq += 1
+        return t, dict(kw, sequence_number=seq - 1)
+
+    def close():
+        at = len(items) - 1
+        if kind is None:
+            return
+        it = items[at]
+        if kind in ('reasoning', 'text'):
+            part = it['content'][0]
+            name_ = 'reasoning_text' if kind == 'reasoning' else 'output_text'
+            yield ev(f'response.{name_}.done', item_id=it['id'], output_index=at, content_index=0, text=part['text'])
+            yield ev('response.content_part.done', item_id=it['id'], output_index=at, content_index=0, part=part)
+        it['status'] = 'completed'
+        yield ev('response.output_item.done', output_index=at, item=it)
+    for e in events:
+        if e[0] == 'ready':
+            yield ev('response.created', response=dict(base, status='in_progress', output=[], usage=None))
+            yield ev('response.in_progress', response=dict(base, status='in_progress', output=[], usage=None))
+        elif e[0] == 'wait':
+            yield 'wait', e
+        elif e[0] in ('reasoning', 'text'):
+            if kind != e[0]:
+                yield from close()
+                kind = e[0]
+                it = {'id': 'rs_' + uuid.uuid4().hex, 'type': 'reasoning', 'summary': []} if kind == 'reasoning' else \
+                     {'id': 'msg_' + uuid.uuid4().hex, 'type': 'message', 'role': 'assistant'}
+                items.append(dict(it, status='in_progress', content=[]))
+                yield ev('response.output_item.added', output_index=len(items) - 1, item=dict(items[-1]))
+                part = {'type': 'reasoning_text', 'text': ''} if kind == 'reasoning' else {'type': 'output_text', 'text': '', 'annotations': []}
+                yield ev('response.content_part.added', item_id=it['id'], output_index=len(items) - 1, content_index=0, part=dict(part))
+                items[-1]['content'] = [part]
+            items[-1]['content'][0]['text'] += e[1]
+            text[kind] += e[1]
+            yield ev('response.reasoning_text.delta' if kind == 'reasoning' else 'response.output_text.delta',
+                     item_id=items[-1]['id'], output_index=len(items) - 1, content_index=0, delta=e[1])
+        elif e[0] == 'call':
+            yield from close()
+            kind = 'call'
+            calls.append(e[1])
+            it = {'id': 'fc_' + uuid.uuid4().hex, 'type': 'function_call', 'call_id': e[1]['id'], 'name': e[1]['name'],
+                  'arguments': '', 'status': 'in_progress'}
+            items.append(it)
+            yield ev('response.output_item.added', output_index=len(items) - 1, item=dict(it))
+            it['arguments'] = dumps(e[1]['args'])
+            yield ev('response.function_call_arguments.delta', item_id=it['id'], output_index=len(items) - 1, delta=it['arguments'])
+            yield ev('response.function_call_arguments.done', item_id=it['id'], output_index=len(items) - 1, arguments=it['arguments'])
+        else:
+            i = e[1]
+            yield from close()
+            cut = i['reason'] == 'length'
+            usage = {'input_tokens': i['prompt'], 'input_tokens_details': {'cached_tokens': i['cached']}, 'output_tokens': i['out'],
+                     'output_tokens_details': {'reasoning_tokens': i['thinking']}, 'total_tokens': i['prompt'] + i['out']}
+            done = dict(base, status='incomplete' if cut else 'completed', output=items, usage=usage)
+            if cut:
+                done['incomplete_details'] = {'reason': 'max_output_tokens'}
+            if body.get('store') is not False:
+                server.responses[rid] = history + [msg('assistant', text['text'], reasoning=text['reasoning'], calls=calls)]
+                while len(server.responses) > 64:
+                    server.responses.popitem(last=False)
+            yield ev('response.incomplete' if cut else 'response.completed', response=done)
+            yield 'full', done
+
+
+def out_ollama(events, body, name, chat):
+    def row(piece=None, **kw):
+        r = {'model': body.get('model') or name, 'created_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
+        if chat:
+            r['message'] = dict({'role': 'assistant', 'content': ''}, **(piece or {}))
+        else:
+            r['response'] = (piece or {}).get('content', '')
+            if (piece or {}).get('thinking'):
+                r['thinking'] = piece['thinking']
+        return dict(r, **dict({'done': False}, **kw))
+    text, think, calls = '', '', []
+    for e in events:
+        if e[0] == 'reasoning':
+            think += e[1]
+            yield None, row({'thinking': e[1]})
+        elif e[0] == 'text':
+            text += e[1]
+            yield None, row({'content': e[1]})
+        elif e[0] == 'call':
+            c = {'function': {'name': e[1]['name'], 'arguments': e[1]['args']}}
+            calls.append(c)
+            yield None, row({'tool_calls': [c]})
+        elif e[0] == 'end':
+            i = e[1]
+            ns = lambda s: int(s * 1e9)
+            end = {'done': True, 'done_reason': 'length' if i['reason'] == 'length' else 'stop',
+                   'total_duration': ns(i['prompt_s'] + i['decode_s']), 'load_duration': 0, 'prompt_eval_count': i['prompt'],
+                   'prompt_eval_duration': ns(i['prompt_s']), 'eval_count': i['out'], 'eval_duration': ns(i['decode_s'])}
+            yield None, row(**end)
+            whole = {'content': text}
+            if think:
+                whole['thinking'] = think
+            if calls:
+                whole['tool_calls'] = calls
+            yield 'full', row(whole, **end)
+
+
+# ---- HTTP -------------------------------------------------------------------------
+LOCAL = ('127.0.0.1', 'localhost', '::1')
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = 'sengine'
+    sv = None
+
+    def log_message(self, *a):
+        pass
+
+    def reply(self, code, obj):
+        data = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def refuse(self, code, text):
+        path = urlsplit(self.path).path
+        kind = 'invalid_request_error' if code < 500 else 'api_error'
+        if path.startswith('/api/'):
+            self.reply(code, {'error': text})
+        elif path.startswith('/v1/messages'):
+            self.reply(code, {'type': 'error', 'error': {'type': kind, 'message': text}})
+        else:
+            self.reply(code, {'error': {'message': text, 'type': kind, 'code': code}})
+
+    def allowed(self):
+        """Web pages must not reach the model: no foreign Origin, and no foreign name for this machine."""
+        origin, host = self.headers.get('Origin'), self.headers.get('Host') or ''
+        if (origin and urlsplit(origin).hostname not in LOCAL) or urlsplit('//' + host).hostname not in LOCAL:
+            self.refuse(403, 'only programs on this machine')
+            return False
+        return True
+
+    def do_GET(self):
+        if not self.allowed():
+            return
+        path, name, ctx = urlsplit(self.path).path.rstrip('/'), self.sv.name, self.sv.engine.ctx
+        details = {'format': 'gguf', 'family': 'qwen4', 'families': ['qwen4'], 'parameter_size': '35B', 'quantization_level': 'IQ2_XS'}
+        listed = {'name': name, 'model': name, 'modified_at': '2026-12-23T00:00:00Z', 'size': 0, 'digest': '', 'details': details}
+        if path in ('', '/health', '/v1/health'):
+            self.reply(200, {'status': 'ok'})
+        elif path == '/v1/models':
+            self.reply(200, {'object': 'list', 'data': [{'id': name, 'object': 'model', 'created': 0, 'owned_by': 'local',
+                                                         'type': 'model', 'display_name': name, 'context_length': ctx}], 'has_more': False})
+        elif path == '/api/tags':
+            self.reply(200, {'models': [listed]})
+        elif path == '/api/ps':
+            self.reply(200, {'models': [dict(listed, context_length=ctx)]})
+        elif path == '/api/version':
+            self.reply(200, {'version': '0.12.0'})
+        else:
+            self.refuse(404, 'not found')
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.end_headers()
+
+    def do_POST(self):
+        if not self.allowed():
+            return
+        path = urlsplit(self.path).path.rstrip('/')
+        sv, started = self.sv, False
+        try:
+            try:
+                b = json.loads(self.rfile.read(int(self.headers.get('Content-Length') or 0)) or b'{}')
+                if not isinstance(b, dict):
+                    raise ValueError
+            except ValueError:
+                raise Bad('the body is not a JSON object') from None
+            stream, form = bool(b.get('stream')), 'sse'
+            if path in ('/v1/chat/completions', '/chat/completions'):
+                out = out_openai(sv.run(from_openai(b), 'openai'), b, sv.name)
+            elif path in ('/v1/responses', '/responses'):
+                req, history = from_responses(b, sv)
+                out = out_responses(sv.run(req, 'responses'), b, sv.name, sv, history)
+            elif path == '/v1/messages':
+                out = out_anthropic(sv.run(from_anthropic(b), 'anthropic'), b, sv.name)
+            elif path == '/v1/messages/count_tokens':
+                with sv.engine.lock:
+                    sv.engine.start()
+                    return self.reply(200, {'input_tokens': len(render(sv.engine, from_anthropic(b), sv.said)[0])})
+            elif path in ('/api/chat', '/api/generate'):
+                chat, form, stream = path == '/api/chat', 'lines', b.get('stream') is not False
+                if not (b.get('messages') if chat else b.get('prompt')):   # Ollama: only load the model
+                    return self.reply(200, {'model': sv.name, 'created_at': '2026-12-23T00:00:00Z', 'done': True, 'done_reason': 'load',
+                                            **({'message': {'role': 'assistant', 'content': ''}} if chat else {'response': ''})})
+                out = out_ollama(sv.run(from_ollama(b, chat), 'ollama'), b, sv.name, chat)
+            elif path == '/api/show':
+                return self.reply(200, {'details': {'format': 'gguf', 'family': 'qwen4', 'parameter_size': '35B', 'quantization_level': 'IQ2_XS'},
+                                        'model_info': {'general.architecture': 'qwen4', 'qwen4.context_length': sv.engine.ctx},
+                                        'capabilities': ['completion', 'tools', 'thinking'], 'template': '', 'parameters': ''})
+            else:
+                return self.refuse(404, 'not found')
+            try:
+                for kind, data in out:
+                    if kind == 'full':
+                        if not stream:
+                            self.reply(200, data)
+                        continue
+                    if not stream:
+                        continue
+                    if not started:   # only now: errors before this get their own status
+                        started = True
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'text/event-stream' if form == 'sse' else 'application/x-ndjson')
+                        self.send_header('Cache-Control', 'no-cache')
+                        self.send_header('Connection', 'close')
+                        self.end_headers()
+                    if kind == 'wait':
+                        line = f': reading the prompt, {data[1]} of {data[2]} tokens\n\n'
+                    elif form == 'lines':
+                        line = dumps(data) + '\n'
+                    elif kind is None:
+                        line = f'data: {dumps(data)}\n\n'
+                    else:
+                        line = f'event: {kind}\ndata: {dumps(dict(data, type=kind))}\n\n'
+                    self.wfile.write(line.encode())
+                    self.wfile.flush()
+                if started and path.endswith('/chat/completions'):
+                    self.wfile.write(b'data: [DONE]\n\n')
+            finally:
+                out.close()
+                self.close_connection = True
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        except Bad as e:
+            self.refuse(400, str(e))
+        except (KeyError, TypeError, AttributeError, ValueError) as e:
+            if started:
+                raise
+            self.refuse(400, f'the request is not in the expected form: {type(e).__name__} {e}')
+        except RuntimeError as e:
+            print(f'serve: {e}', file=sys.stderr, flush=True)
+            if not started:
+                self.refuse(500, str(e))
+
+
+def main():
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    a.add_argument('model')
+    a.add_argument('--port', type=int, default=8090)
+    a.add_argument('--ctx', type=int, default=131072)
+    a.add_argument('--name', default='qwen4-35b-a3b')
+    a.add_argument('--bin', default=os.path.join(here, 'build', 'sengine'))
+    a.add_argument('--log', help='one JSON line per request: tokens, seconds, tok/s')
+    a.add_argument('--engine-log', default=os.path.join(here, 'build', 'serve.log'))
+    o = a.parse_args()
+    engine = Engine(o.bin, o.model, o.ctx, o.engine_log)
+    Handler.sv = Server(engine, read_vocab(o.model), o.log, o.name)
+    http = ThreadingHTTPServer(('127.0.0.1', o.port), Handler)   # taken before the model is loaded
+    http.daemon_threads = True
+    t = time.time()
+    try:
+        engine.start()
+        print(f'ready in {time.time() - t:.1f} s: http://127.0.0.1:{o.port} ({o.name}, {o.ctx} tokens)', flush=True)
+        http.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        engine.stop()
+
+
+if __name__ == '__main__':
+    import signal
+    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
+    main()

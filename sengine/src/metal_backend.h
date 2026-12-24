@@ -19,6 +19,10 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
                    const uint32_t *oracle, uint32_t ub, const uint32_t *prompt,
                    uint32_t n_prompt);
 
+// Keeps the model loaded and answers requests from stdin (tools/serve.py; the
+// protocol is at ml_serve in metal_backend.m).
+int sg_metal_serve(sg_model *m);
+
 // Dual-queue overlap probe: blit (SDMA) vs compute (VALU) concurrency with
 // MTLEvent, from the wired no-copy host buffer, at 128 MiB and 1 MiB.
 int sg_metal_overlap(void);

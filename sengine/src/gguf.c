@@ -542,7 +542,7 @@ bool sg_ggml_type_traits(uint32_t type, uint32_t *block, uint32_t *bytes) {
 uint64_t sg_gguf_tensor_nelements(const sg_gguf_tensor_info *t) {
     uint64_t n = 1;
     for (uint32_t d = 0; d < t->n_dims; d++) {
-        n *= t->dims[d];
+        if (__builtin_mul_overflow(n, t->dims[d], &n)) return UINT64_MAX;   // no file holds it
     }
     return n;
 }
@@ -553,5 +553,6 @@ uint64_t sg_gguf_tensor_nbytes(const sg_gguf_tensor_info *t) {
         return 0;
     }
     const uint64_t n = sg_gguf_tensor_nelements(t);
-    return n / block * bytes;
+    uint64_t size;
+    return __builtin_mul_overflow(n / block, (uint64_t)bytes, &size) || n == UINT64_MAX ? UINT64_MAX : size;
 }

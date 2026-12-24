@@ -451,6 +451,20 @@ static int cmd_metal_slabs(const char *path, int argc, char **argv) {
     return rc;
 }
 
+static int cmd_serve(const char *path) {
+    char err[512];
+    sg_gguf *g = sg_gguf_open(path, err, sizeof(err));
+    sg_model m;
+    if (g == NULL || !sg_model_init(&m, g, err, sizeof(err))) {
+        fprintf(stderr, "sengine: %s\n", err);
+        if (g != NULL) sg_gguf_close(g);
+        return 1;
+    }
+    const int rc = sg_metal_serve(&m);
+    sg_gguf_close(g);
+    return rc;
+}
+
 static int cmd_metal_overlap(void) {
     return sg_metal_overlap();
 }
@@ -794,6 +808,7 @@ static int usage(void) {
             "  dump MODEL.gguf TENSOR [COUNT]      print dequantized values of a tensor\n"
             "  metal-test MODEL.gguf               validate the Metal kernels against the CPU oracle\n"
             "  metal-bw [--vram GiB] [--host GiB]   HBM residency / bandwidth probe\n"
+            "  serve MODEL.gguf                    keep the model loaded for tools/serve.py\n"
             "  metal-slabs MODEL.gguf              M6 slab layout + expert round-trip\n"
             "       [--wave-test] [--gen N [--oracle \"ids\"] [--ub N]] [--prompt-ids \"ids\"]\n"
             "       [--headroom-mb M]               wave regimes / M8 grouped prefill\n"
@@ -816,6 +831,7 @@ int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "metal-bw") == 0) {
         return cmd_metal_bw(argc - 2, argv + 2);
     }
+    if (strcmp(argv[1], "serve") == 0 && argc == 3) return cmd_serve(argv[2]);
     if (strcmp(argv[1], "metal-slabs") == 0 && argc >= 3) {
         return cmd_metal_slabs(argv[2], argc - 3, argv + 3);
     }

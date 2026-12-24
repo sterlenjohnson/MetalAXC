@@ -15,6 +15,7 @@
 
 #include "pace.h"
 #include "metal_backend.h"
+#include "tokenizer.h"
 #include "gx_format.h"
 #include "cpu.h"
 #include "cpu_expert.h"
@@ -31,6 +32,7 @@
 
 #include <libgen.h>
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
@@ -769,6 +771,7 @@ static void ref_router(const float *logits, uint32_t ne, uint32_t k, uint32_t *i
 #define ML_TILE_AUTO 2048
 #define ML_CTX_MAX 262144   // a bound for arrays; VRAM decides (the budget in sg_metal_slabs)
 static uint32_t g_ctx = 32768;
+static FILE *g_serve;   // sg_metal_serve: where the answers go
 // Row formats of the decode KV (kv_elem in sengine.metal).
 enum { ML_KV_F32 = 0, ML_KV_Q4 = 1, ML_KV_Q8 = 2 };
 // SG_KV_TYPE=f32|q4|q8 (default q8, q4 past 64k positions); SG_KV_Q4=0/1 are the older f32/q4.
@@ -1873,10 +1876,10 @@ static bool ml_diff_ok(const char *name, const ml_diff *d, uint32_t n) {
 // A model outside that shape would make kernels return early (stale outputs)
 // or overflow host arrays, so refuse it up front.
 static bool ml_shape_ok(const sg_hparams *h) {
-    if (h->n_expert == 0 || h->n_expert > 256 || h->n_expert % 32 != 0 ||
+    if (h->n_expert != 256 ||   // loc is filled n_expert apart and read 256 apart
         h->n_expert_used == 0 || h->n_expert_used > 8 || h->n_expert_used > h->n_expert) {
         fprintf(stderr, "metal: unsupported routing shape %u experts / %u used "
-                        "(need n_expert %% 32 == 0, <= 256, used <= 8)\n",
+                        "(need 256 experts, 1 to 8 used)\n",
                 h->n_expert, h->n_expert_used);
         return false;
     }
@@ -5830,14 +5833,15 @@ static bool ml_ram_adapt(ml_ctx *C, ml_store *S, ml_tile *B, uint32_t left) {
     if (left == 1) want = g_ram.dec ? (want < ML_RAM_DEC_MAX ? want : ML_RAM_DEC_MAX) : 0;
     if (left == 1 && want > was) want = was;
     if (want > S->n_host_chunks) want = S->n_host_chunks;
-    if (want == was || (left == 0 && want < was)) return true;
-    if (want > was && g_ram.bounce == nil) {
+    // chunks that decode went without are missing here too: their records need the reader
+    if ((want > was || (was > 0 && want > 0)) && g_ram.bounce == nil) {
         if (g_ram.files == NULL) g_ram.files = sg_stream_open(C->m->g, false);
         g_ram.bounce = [C->dev newBufferWithLength:(NSUInteger)ML_RAM_SLOTS * ML_RAM_BATCH * B->stg_rec options:MTLResourceStorageModeShared];
         if (g_ram.q == nil) g_ram.q = dispatch_queue_create("sengine.ram", DISPATCH_QUEUE_SERIAL);
         for (int b = 0; b < 2; b++) if (B->stg_late[b] == nil) B->stg_late[b] = dispatch_group_create();
-        if (g_ram.files == NULL || g_ram.bounce == nil) { keep = 1; return true; }
+        if (g_ram.files == NULL || g_ram.bounce == nil) { keep = 1; return was == 0; }
     }
+    if (want == was || (left == 0 && want < was)) return true;
     // no copy may still read a chunk that goes
     for (int b = 0; b < 2; b++) {
         if (!ml_t_stage_wait(B, b)) { g_ram.failed = true; return false; }
@@ -6183,6 +6187,12 @@ static bool ml_t_ffn(ml_ctx *C, ml_layer *L, ml_store *S, ml_tile *B, uint32_t T
     static int demand = -1;
     if (demand < 0) demand = getenv("SG_TILE_DEMAND") == NULL || atoi(getenv("SG_TILE_DEMAND")) != 0;
     const bool dem = demand && !staged_l && B->stq != nil && B->stg[sb] != nil;
+    for (uint32_t e = 0; e < ne && g_ram.n_gone > 0; e++) {
+        const ml_loc *l = &S->loc[(size_t)L->il * 256 + e];
+        if (counts[e] == 0 || l->tier == 1 || (staged_l && B->stg_idx[sb][e] >= 0) || !g_ram.gone[l->host_off / ML_HOST_CHUNK]) continue;
+        fprintf(stderr, "tile: layer %u expert %u is in a chunk that was given back\n", L->il, e);
+        return false;
+    }
     id<MTLCommandBuffer> cb = [C->queue commandBuffer];
     if (dem) {
         B->stg_layer[sb] = -1;
@@ -6698,6 +6708,20 @@ static uint64_t ml_tbase(const ml_ctx *C) {
     return C->promo_temp.gpuAddress + (C->promo_async && (C->tok & 1) ? C->promo_temp_bytes : 0);
 }
 
+// The experts' addresses, and the host chunks each size class is in.
+static void ml_onecb_map(ml_ctx *C, const ml_store *S) {
+    const sg_hparams *h = C->h;
+    ml_xtab_sync(C, S);
+    memset(C->cls_chunks, 0, sizeof(C->cls_chunks));
+    for (uint32_t il = 0; il < h->n_layer; il++) {
+        const uint32_t c = S->cls_of_layer[il];
+        for (uint32_t e = 0; e < h->n_expert; e++) {
+            const ml_loc *l = &S->loc[(size_t)il * 256 + e];
+            if (l->tier == 0 && !g_ram.gone[l->host_off / ML_HOST_CHUNK]) C->cls_chunks[c] |= 1u << (l->host_off / ML_HOST_CHUNK);
+        }
+    }
+}
+
 static bool ml_onecb_init(ml_ctx *C, const ml_store *S) {
     const sg_hparams *h = C->h;
     if (h->n_expert > 256 || h->n_expert_used > 8) return false;
@@ -6717,15 +6741,7 @@ static bool ml_onecb_init(ml_ctx *C, const ml_store *S) {
     if (C->route_i2 == nil || C->route_p2 == nil) return false;
     C->xtab = ml_alloc_bytes(C->dev, (size_t)h->n_layer_all * 256 * sizeof(uint64_t));
     if (C->route_i == nil || C->route_p == nil || C->xtab == nil) return false;
-    ml_xtab_sync(C, S);
-    memset(C->cls_chunks, 0, sizeof(C->cls_chunks));
-    for (uint32_t il = 0; il < h->n_layer; il++) {
-        const uint32_t c = S->cls_of_layer[il];
-        for (uint32_t e = 0; e < h->n_expert; e++) {
-            const ml_loc *l = &S->loc[(size_t)il * 256 + e];
-            if (l->tier == 0 && !g_ram.gone[l->host_off / ML_HOST_CHUNK]) C->cls_chunks[c] |= 1u << (l->host_off / ML_HOST_CHUNK);
-        }
-    }
+    ml_onecb_map(C, S);
     for (int c = 0; c < 3; c++) {
         printf("onecb: class %d records in %d host chunks (%.2f GiB mapped per submission)\n", c,
                __builtin_popcount(C->cls_chunks[c]), __builtin_popcount(C->cls_chunks[c]) / 4.0);
@@ -9108,6 +9124,557 @@ static uint32_t ml_sess_load(ml_ctx *C, ml_sess *Z, ml_layer_state *ST, const ui
     return pos;
 }
 
+// ---- serve: one loaded model, one conversation, many turns ------------------
+// `sengine serve MODEL` (tools/serve.py talks to it). Requests are lines on
+// stdin, answers lines on the original stdout; diagnostics go to stderr.
+//   E BYTES\n<text>               -> I N id...            (plain text to tokens)
+//   G MAX TEMP TOP_P TOP_K SEED N id...  -> R start n     (resumed at start)
+//                                    P done n             (prompt progress)
+//                                    T id                 (one per token)
+//                                    D reason pos n_out prompt_s decode_s
+//   X  during G: stop. The state stays usable.
+//   F message: the engine failed and exits.
+// The sequence state lives in the KV buffers and in ml_sess's checkpoints (no
+// file): a prompt that continues the last one only reads its new tokens.
+#define ML_SV_IM_END 248046
+#define ML_SV_END_TEXT 248044
+#define ML_SV_TAIL 24   // so few new tokens go through decode: no buffers change hands
+typedef struct { char *buf; size_t n, cap; bool eof; } ml_sv_in;
+
+static bool ml_sv_fill(ml_sv_in *I, bool wait) {
+    struct pollfd p = { .fd = 0, .events = POLLIN };
+    if (I->eof || (!wait && poll(&p, 1, 0) <= 0)) return false;
+    if (I->cap - I->n < 65536) {
+        char *b = realloc(I->buf, I->cap * 2 + 131072);
+        if (b == NULL) { I->eof = true; return false; }
+        I->buf = b;
+        I->cap = I->cap * 2 + 131072;
+    }
+    ssize_t r;
+    do r = read(0, I->buf + I->n, I->cap - I->n); while (r < 0 && errno == EINTR);
+    if (r <= 0) { I->eof = true; return false; }
+    I->n += (size_t)r;
+    return true;
+}
+static void ml_sv_drop(ml_sv_in *I, size_t n) { memmove(I->buf, I->buf + n, I->n - n); I->n -= n; }
+// A malloc'd line without its newline, or NULL at the end of the input.
+static char *ml_sv_line(ml_sv_in *I) {
+    for (size_t at = 0;;) {
+        char *nl = I->n > at ? memchr(I->buf + at, '\n', I->n - at) : NULL;
+        if (nl != NULL) {
+            const size_t len = (size_t)(nl - I->buf);
+            char *s = malloc(len + 1);
+            if (s == NULL) return NULL;
+            memcpy(s, I->buf, len);
+            s[len] = 0;
+            ml_sv_drop(I, len + 1);
+            return s;
+        }
+        at = I->n;
+        if (!ml_sv_fill(I, true)) return NULL;
+    }
+}
+static bool ml_sv_cancelled(ml_sv_in *I) {
+    while (ml_sv_fill(I, false)) {}
+    if (I->eof) return true;
+    if (I->n < 2 || I->buf[0] != 'X' || I->buf[1] != '\n') return false;
+    ml_sv_drop(I, 2);
+    return true;
+}
+
+// Decode's swaps in flight land, and none is left to replay: afterwards the
+// tiles may move experts.
+static bool ml_sv_settle(ml_ctx *C, ml_store *S) {
+    ml_io_flush(C);
+    if (!C->promo_async || C->dma_seq == 0) return true;
+    if (!ml_ram_io_done(C)) return false;
+    id<MTLCommandBuffer> cb = [C->queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (C->dma_seq >= 2) ml_promo_fill_encode(C, S, enc, C->dma_seq - 2);
+    ml_promo_fill_encode(C, S, enc, C->dma_seq - 1);
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    C->fills_last = false;
+    C->n_pin3 = 0;
+    ml_xtab_sync(C, S);
+    return cb.status != MTLCommandBufferStatusError;
+}
+
+// Undoes ml_tile_lend: the chunks it moved (lent[]) go back to host memory and
+// the tile's buffers get their VRAM again, with undefined contents.
+static bool ml_sv_unlend(ml_ctx *C, ml_store *S, ml_tile *B, bool *lent, uint32_t cap, id<MTLBuffer> unp, id<MTLBuffer> dotx) {
+    if (B->cap != 0) return true;
+    for (uint32_t c = 0; c < S->n_host_chunks; c++) {
+        if (!lent[c]) continue;
+        @autoreleasepool {
+            id<MTLBuffer> v = S->host_chunks[c];
+            const size_t len = v.length;
+            void *p = NULL;
+            if (posix_memalign(&p, 16384, len) != 0) return false;
+            if (mlock(p, len) != 0) fprintf(stderr, "serve: host chunk %u is not wired: %s\n", c, strerror(errno));
+            id<MTLBuffer> b = [C->dev newBufferWithBytesNoCopy:p length:len options:MTLResourceStorageModeShared |
+                               (S->host_track ? MTLResourceHazardTrackingModeTracked : MTLResourceHazardTrackingModeUntracked) deallocator:nil];
+            if (b == nil) { munlock(p, len); free(p); return false; }
+            id<MTLCommandBuffer> cb = [C->queue commandBuffer];
+            id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+            [be copyFromBuffer:v sourceOffset:0 toBuffer:b destinationOffset:0 size:len];
+            [be endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status == MTLCommandBufferStatusError) return false;
+            S->host_chunks[c] = b;
+            S->host_wired[c] = p;
+            lent[c] = false;
+            CFRelease((__bridge CFTypeRef)v);   // ml_tile_lend's ml_hold
+        }
+    }
+    id<MTLBuffer> back[] = { B->res, B->xn, B->gate, B->di_a, B->di_f, B->mixed, B->qkvz, B->ba, B->decay, B->beta,
+                             B->conv, B->attn, B->tmp, B->normed, B->out, B->logits, B->h1, B->h2, B->eout, B->so,
+                             B->su, B->sd, B->preg, B->st_res, B->st_mixed, B->st_dif, B->topk_i, B->topk_p,
+                             B->tok_idx, B->inv, B->grp, B->qfull, B->qn, B->gatev, B->kn, B->vnew, B->aout, B->kbuf,
+                             B->vbuf, B->idxq, B->ipool, B->iscore, B->iblk, B->idxraw, B->ple_sh, B->ple_emb, B->pkey,
+                             B->pq, B->pval, B->pgated, B->pconv, B->stg[0], B->stg[1], unp, dotx };
+    for (size_t i = 0; i < sizeof(back) / sizeof(back[0]); i++) [back[i] setPurgeableState:MTLPurgeableStateNonVolatile];
+    g_mm_unp = unp;
+    g_dot_x = dotx;
+    B->stg_layer[0] = B->stg_layer[1] = -1;
+    B->cap = cap;
+    return true;
+}
+
+// Decode evicts across the layers of a class, so a layer can end up with more
+// host records than the tile's staging buffer holds (stg_cap, sized for the
+// even split at load). The rest would be read in place: 40x slower, and not at
+// all from a chunk given back. Moves the most used host records of such layers
+// into slots of layers that have residents to spare. Nothing may be in flight.
+static bool ml_sv_even(ml_ctx *C, ml_store *S, ml_tile *B) {
+    enum { BATCH = 16 };
+    const uint32_t ne = C->h->n_expert, nl = C->h->n_layer;
+    if (B->stg_cap == 0 || B->stg_cap >= ne) return true;
+    const uint32_t least = ne - B->stg_cap;   // residents a layer needs
+    const double t0 = now_s();
+    uint32_t have[SG_MAX_LAYERS] = { 0 }, moved = 0, short_l = 0;
+    for (uint32_t i = 0; i < nl * ne; i++) have[i / ne] += S->loc[i].tier == 1;
+    for (uint32_t il = 0; il < nl; il++) short_l += have[il] < least;
+    if (short_l == 0) return true;
+    const uint64_t st = B->stg_rec;
+    id<MTLBuffer> tmp = [C->dev newBufferWithLength:(NSUInteger)(2 * BATCH * st) options:MTLResourceStorageModeShared];
+    if (tmp == nil) return false;
+    for (bool more = true; more;) @autoreleasepool {
+        struct { uint32_t in, c; uint64_t slot_at, hole; } sw[BATCH];
+        uint32_t n = 0;
+        more = false;
+        for (uint32_t il = 0; il < nl && n < BATCH; il++) {
+            const uint32_t c = S->cls_of_layer[il];
+            while (have[il] < least && n < BATCH) {
+                int32_t hot = -1, cold = -1;
+                for (uint32_t e = 0; e < ne; e++) {
+                    const uint32_t i = il * ne + e;
+                    if (S->loc[i].tier == 0 && (hot < 0 || S->pfreq[i] > S->pfreq[hot])) hot = (int32_t)i;
+                }
+                for (uint32_t j = 0; j < S->cls[c].n_slots; j++) {
+                    const ml_slot *sl = &S->slots[c][j];
+                    if (!sl->valid || sl->pinned || sl->own.layer >= nl || have[sl->own.layer] <= least) continue;
+                    const uint32_t i = sl->own.layer * ne + sl->own.expert;
+                    if (cold < 0 || S->pfreq[i] < S->pfreq[cold]) cold = (int32_t)i;
+                }
+                if (hot < 0 || cold < 0) break;   // the class has no more to give
+                const uint32_t slot = S->loc[cold].slot;
+                const uint64_t hole = S->loc[hot].host_off;
+                sw[n].in = (uint32_t)hot;
+                sw[n].c = c;
+                sw[n].slot_at = S->cls[c].base + (uint64_t)slot * S->cls[c].slot_bytes;
+                sw[n++].hole = hole;
+                have[(uint32_t)cold / ne]--;
+                have[il]++;
+                S->loc[cold].tier = 0;
+                S->loc[cold].host_off = hole;
+                S->loc[hot].tier = 1;
+                S->loc[hot].cls = (uint8_t)c;
+                S->loc[hot].slot = slot;
+                S->slots[c][slot].own = (ml_owner){ (uint16_t)il, (uint16_t)((uint32_t)hot % ne) };
+                S->slots[c][slot].use_gen = ++S->gen;
+                more = true;
+            }
+        }
+        if (n == 0) break;
+        // a batch may touch a slot or a hole twice only if a record moved twice:
+        // it cannot, a layer is short or has some to spare, never both
+        for (int phase = 0; phase < 2; phase++) {
+            id<MTLCommandBuffer> cb = [C->queue commandBuffer];
+            id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+            for (uint32_t j = 0; j < n; j++) {
+                const NSUInteger rec = (NSUInteger)S->cls[sw[j].c].slot_bytes, out = (NSUInteger)(2 * j * st), in = out + (NSUInteger)st;
+                const uint32_t ch = (uint32_t)(sw[j].hole / ML_HOST_CHUNK);
+                const NSUInteger at = (NSUInteger)(sw[j].hole % ML_HOST_CHUNK);
+                if (phase == 0) {
+                    [be copyFromBuffer:S->arena sourceOffset:(NSUInteger)sw[j].slot_at toBuffer:tmp destinationOffset:out size:rec];
+                    if (!g_ram.gone[ch]) [be copyFromBuffer:S->host_chunks[ch] sourceOffset:at toBuffer:tmp destinationOffset:in size:rec];
+                } else {
+                    if (!g_ram.gone[ch]) [be copyFromBuffer:tmp sourceOffset:out toBuffer:S->host_chunks[ch] destinationOffset:at size:rec];
+                    [be copyFromBuffer:tmp sourceOffset:in toBuffer:S->arena destinationOffset:(NSUInteger)sw[j].slot_at size:rec];
+                }
+            }
+            [be endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status == MTLCommandBufferStatusError) return false;
+            for (uint32_t j = 0; j < n && phase == 0; j++)   // a record of a missing chunk is in the file
+                if (g_ram.gone[sw[j].hole / ML_HOST_CHUNK] &&
+                    !ml_rec_read(C, sw[j].in / ne, sw[j].in % ne, (uint8_t *)[tmp contents] + (2 * j + 1) * st)) return false;
+        }
+        moved += n;
+    }
+    uint32_t still = 0;
+    for (uint32_t il = 0; il < nl; il++) still += have[il] < least;
+    printf("serve: %u layers had too many experts in RAM, %u swapped in %.2f s, %u layers left\n", short_l, moved, now_s() - t0, still);
+    return true;
+}
+
+// SG_SERVE_CHECK=1: every expert record where decode or a tile would read it,
+// against the model file. Nothing may be in flight. ~8 GB of reads.
+static bool ml_sv_check(ml_ctx *C, ml_store *S, const char *when) {
+    static int on = -1;
+    if (on < 0) on = getenv("SG_SERVE_CHECK") != NULL && atoi(getenv("SG_SERVE_CHECK")) != 0;
+    if (!on) return true;
+    if (g_ram.files == NULL && (g_ram.files = sg_stream_open(C->m->g, false)) == NULL) return false;
+    enum { BATCH = 64 };
+    const uint32_t ne = C->h->n_expert, total = S->n_load * ne;
+    uint64_t st = 0;
+    for (int c = 0; c < 3; c++) if (S->cls[c].slot_bytes > st) st = S->cls[c].slot_bytes;
+    id<MTLBuffer> got = [C->dev newBufferWithLength:BATCH * st options:MTLResourceStorageModeShared];
+    uint8_t *want = malloc(BATCH * st);
+    if (got == nil || want == NULL) { free(want); return false; }
+    uint32_t bad[2] = { 0 }, seen[2] = { 0 };
+    bool done = true;
+    for (uint32_t i0 = 0; i0 < total && done; i0 += BATCH) @autoreleasepool {
+        const uint32_t n = total - i0 < BATCH ? total - i0 : BATCH;
+        id<MTLCommandBuffer> cb = [C->queue commandBuffer];
+        id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+        for (uint32_t j = 0; j < n; j++) {
+            const ml_loc *l = &S->loc[i0 + j];
+            const uint32_t c = S->cls_of_layer[(i0 + j) / ne];
+            if (l->tier != 1 && g_ram.gone[l->host_off / ML_HOST_CHUNK]) continue;
+            [be copyFromBuffer:l->tier == 1 ? S->arena : S->host_chunks[l->host_off / ML_HOST_CHUNK]
+                  sourceOffset:(NSUInteger)(l->tier == 1 ? S->cls[c].base + (uint64_t)l->slot * S->cls[c].slot_bytes : l->host_off % ML_HOST_CHUNK)
+                      toBuffer:got destinationOffset:(NSUInteger)(j * st) size:(NSUInteger)S->cls[c].slot_bytes];
+        }
+        [be endEncoding];
+        [cb commit];
+        __block _Atomic bool ok = true;
+        dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t j) {
+            if (!ml_rec_read(C, (i0 + (uint32_t)j) / ne, (i0 + (uint32_t)j) % ne, want + j * st)) ok = false;
+        });
+        [cb waitUntilCompleted];
+        done = ok && cb.status != MTLCommandBufferStatusError;
+        if (!done) fprintf(stderr, "check %s: from layer %u expert %u: file %s, copy %s\n", when, i0 / ne, i0 % ne, ok ? "ok" : "failed",
+                           cb.status == MTLCommandBufferStatusError ? cb.error.localizedDescription.UTF8String : "ok");
+        for (uint32_t j = 0; j < n && done; j++) {
+            const ml_loc *l = &S->loc[i0 + j];
+            const uint32_t il = (i0 + j) / ne;
+            if (l->tier != 1 && g_ram.gone[l->host_off / ML_HOST_CHUNK]) continue;
+            seen[l->tier == 1]++;
+            const uint8_t *a = (const uint8_t *)[got contents] + j * st, *b = want + j * st;
+            uint64_t len = 0;
+            for (int p = 0; p < 3; p++) {
+                static const char *const EXP[] = { "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight" };
+                len += sg_gguf_tensor_nbytes(sg_model_findf(C->m, "blk.%u.%s", il, EXP[p])) / ne;
+            }
+            if (memcmp(a, b, (size_t)len) == 0) continue;
+            uint64_t at = 0;
+            while (a[at] == b[at]) at++;
+            if (bad[0] + bad[1] < 12)
+                fprintf(stderr, "check %s: layer %u expert %u in %s %u differs from byte %llu\n", when, il, (i0 + j) % ne,
+                        l->tier == 1 ? "VRAM slot" : "host chunk", l->tier == 1 ? l->slot : (uint32_t)(l->host_off / ML_HOST_CHUNK), (unsigned long long)at);
+            bad[l->tier == 1]++;
+        }
+    }
+    free(want);
+    fprintf(stderr, "check %s: %u of %u host and %u of %u VRAM records are wrong%s, %u chunks missing\n", when,
+            bad[0], seen[0], bad[1], seen[1], done ? "" : " (not finished)", g_ram.n_gone);
+    return done && bad[0] + bad[1] == 0;
+}
+
+// Temperature, top-k, top-p; temp <= 0: the most likely token.
+static uint32_t ml_sv_sample(const float *lg, uint32_t n, double temp, double top_p, uint32_t top_k, uint64_t *rng) {
+    if (temp <= 0) return ml_argmax(lg, n);
+    enum { KMAX = 64 };
+    const uint32_t k = top_k == 0 || top_k > KMAX ? KMAX : top_k;
+    uint32_t id[KMAX], m = 0;
+    for (uint32_t v = 0; v < n; v++) {   // id[] stays sorted, best first
+        if (m == k && lg[v] <= lg[id[m - 1]]) continue;
+        uint32_t j = m < k ? m++ : m - 1;
+        for (; j > 0 && lg[id[j - 1]] < lg[v]; j--) id[j] = id[j - 1];
+        id[j] = v;
+    }
+    double p[KMAX], sum = 0, cum = 0;
+    for (uint32_t i = 0; i < m; i++) sum += p[i] = exp((lg[id[i]] - lg[id[0]]) / temp);
+    uint32_t keep = 0;
+    while (keep < m && (keep == 0 || cum < top_p * sum)) cum += p[keep++];
+    *rng ^= *rng << 13; *rng ^= *rng >> 7; *rng ^= *rng << 17;
+    double r = (double)(*rng >> 11) / 9007199254740992.0 * cum;
+    for (uint32_t i = 0; i < keep; i++) if ((r -= p[i]) < 0) return id[i];
+    return id[keep - 1];
+}
+
+static int ml_serve(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST, ml_act *A, ml_tile *B, ml_out_head *H, FILE *out) {
+    const sg_hparams *h = C->h;
+    const uint32_t n = h->n_embd, n_layer = h->n_layer, tile_cap = B->cap;
+    id<MTLBuffer> const unp = g_mm_unp, dotx = g_dot_x;
+#define SV_FAIL(msg) do { fprintf(out, "F %s\n", msg); fflush(out); return 1; } while (0)
+    if (!g_kv_dev || tile_cap == 0 || !ml_decode_gpu_sel(h) || S->n_load != n_layer || h->n_expert != 256)
+        SV_FAIL("serve needs SG_ONECB=1 SG_PREFILL_TILE=1 and this model's layout");
+    char err[256];
+    sg_tokenizer *tk = sg_tokenizer_init(C->m->g, err, sizeof(err));
+    const sg_gguf_tensor_info *te = sg_model_find(C->m, "token_embd.weight");
+    const uint64_t row_bytes = sg_gguf_tensor_nbytes(te) / te->dims[1];
+    const uint8_t *emb_tab = sg_gguf_tensor_data(C->m->g, te);
+    float *embd = malloc(n * sizeof(float));
+    static ml_sess Z;
+    g_ram.stamp = calloc((size_t)S->n_load * h->n_expert, sizeof(uint32_t));
+    uint32_t *prompt = malloc((size_t)g_ctx * sizeof(uint32_t));
+    if (tk == NULL || embd == NULL || g_ram.stamp == NULL || prompt == NULL || !ml_sess_init(C, &Z, ST)) SV_FAIL("setup failed");
+    g_ram.dec = true;
+    ml_tp_init(C);
+    ml_sv_in I = { 0 };
+    bool lent[ML_MAX_CHUNKS] = { false };
+    bool decoding = false;       // the tile's VRAM is lent and swaps may be in flight
+    uint32_t live = 0;           // tokens in Z.toks whose K/V rows are valid
+    id<MTLBuffer> idx_last = nil;
+    int64_t prev_tok[8];
+    fprintf(out, "READY %u %u\n", g_ctx, h->n_vocab);
+    fflush(out);
+    for (char *line; (line = ml_sv_line(&I)) != NULL; free(line)) {
+        if (line[0] == 'X' || line[0] == 0) continue;   // a stop that came after the end
+        if (line[0] == 'E') {
+            const size_t len = strtoull(line + 1, NULL, 10);
+            while (I.n < len && ml_sv_fill(&I, true)) {}
+            if (I.n < len) { free(line); break; }
+            size_t nt = 0;
+            uint32_t *ids = sg_tokenizer_encode(tk, I.buf, len, false, &nt);
+            ml_sv_drop(&I, len);
+            fprintf(out, "I %zu", nt);
+            for (size_t i = 0; i < nt; i++) fprintf(out, " %u", ids[i]);
+            fputc('\n', out);
+            fflush(out);
+            free(ids);
+            continue;
+        }
+        if (line[0] != 'G') SV_FAIL("unknown request");
+        char *q = line + 1;
+        uint32_t max_new = (uint32_t)strtoul(q, &q, 10);
+        const double temp = strtod(q, &q), top_p = strtod(q, &q);
+        const uint32_t top_k = (uint32_t)strtoul(q, &q, 10);
+        uint64_t rng = strtoull(q, &q, 10) * 0x9E3779B97F4A7C15ull + 0x2545F4914F6CDD1Dull;
+        if (rng == 0) rng = 1;
+        const uint32_t n_prompt = (uint32_t)strtoul(q, &q, 10);
+        // one position for the stop token, two that decode may write ahead
+        if (n_prompt == 0 || n_prompt + 4 > g_ctx) {
+            fprintf(out, "D too_long 0 0 0 0\n");
+            fflush(out);
+            continue;
+        }
+        bool ids_ok = true;
+        for (uint32_t i = 0; i < n_prompt; i++) {
+            char *e;
+            prompt[i] = (uint32_t)strtoul(q, &e, 10);
+            if (e == q || prompt[i] >= h->n_vocab) ids_ok = false;
+            q = e;
+        }
+        if (!ids_ok) SV_FAIL("bad token ids");
+        if (max_new == 0 || max_new > g_ctx - n_prompt - 3) max_new = g_ctx - n_prompt - 3;
+        const double t0 = now_s();
+        // ---- where to start: the longest checkpoint inside the common prefix
+        uint32_t common = 0;
+        while (common < live && common < n_prompt && Z.toks[common] == prompt[common]) common++;
+        int best = -1;
+        for (int i = 0; i < ML_CKPTS; i++) {
+            const uint32_t p = Z.hd.ck[i].pos;
+            if (p > common) { Z.hd.ck[i].pos = 0; continue; }   // of text that is gone
+            if (p > 0 && p < n_prompt && (best < 0 || p > Z.hd.ck[best].pos)) best = i;
+        }
+        uint32_t start = 0;
+        if (best >= 0) {
+            start = Z.hd.ck[best].pos;
+            memcpy(prev_tok, Z.hd.ck[best].prev_tok, sizeof(prev_tok));
+            if (!ml_sess_rec(C, &Z, ST, best, false)) SV_FAIL("restoring a checkpoint failed");
+        } else {
+            for (int i = 0; i < 8; i++) prev_tok[i] = -1;
+            for (uint32_t il = 0; il < n_layer; il++) {
+                id<MTLBuffer> b[3];
+                const uint32_t nb = ml_rec_parts(&ST[il], b);
+                for (uint32_t i = 0; i < nb; i++) ml_zero_buf(C, b[i]);
+                if (!h->is_recr[il]) memset(ST[il].idx_raw_h, 0, (size_t)ML_RAW_ROWS * h->indexer_head_size * 4);
+            }
+        }
+        memcpy(Z.toks, prompt, (size_t)n_prompt * sizeof(uint32_t));
+        live = start;
+        fprintf(out, "R %u %u\n", start, n_prompt);
+        fflush(out);
+        bool cancel = false, head_ready = false;
+        uint32_t pos = start;
+        const char *fail = NULL;
+        C->best_ok = false;
+        if (decoding && n_prompt - start <= ML_SV_TAIL) {
+            // ---- a few tokens: through decode, everything stays where it is
+            for (; pos < n_prompt && fail == NULL; pos++) @autoreleasepool {
+                bool pn = false;
+                if (!sg_dequant_row(te->type, emb_tab + (size_t)prompt[pos] * row_bytes, embd, n)) { fail = "embedding"; break; }
+                for (uint32_t s = 0; s < h->n_hc; s++) memcpy((float *)[A->res contents] + (size_t)s * n, embd, n * sizeof(float));
+                C->free_run = false;
+                if (!ml_ram_decode(C, S, &pn)) { fail = "host memory"; break; }
+                C->pre_next = false;
+                if (!ml_token_onecb(C, S, LS, ST, A, prompt[pos], pos, prev_tok, idx_last, H, NULL)) fail = "a prompt token failed";
+            }
+            head_ready = true;
+        } else {
+            if (decoding) @autoreleasepool {
+                if (!ml_sv_settle(C, S)) SV_FAIL("the expert swaps did not finish");
+            }
+            if (decoding && !ml_sv_unlend(C, S, B, lent, tile_cap, unp, dotx)) SV_FAIL("the prompt buffers did not come back");
+            if (decoding && !ml_sv_even(C, S, B)) SV_FAIL("evening out the experts failed");
+            if (decoding && !ml_sv_check(C, S, "after decode")) SV_FAIL("the experts are damaged");
+            decoding = false;
+            C->onecb = false;
+            C->dsel_on = false;
+            // decode copies a finished block's key to VRAM one token late
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [C->queue commandBuffer];
+                id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+                const NSUInteger kb = (NSUInteger)h->indexer_head_size * 4;
+                for (uint32_t il = 0; il < n_layer; il++) {
+                    const uint32_t r = h->is_recr[il] ? 0 : h->compress_ratio[il];
+                    if (r == 0 || start == 0 || start % r != 0) continue;
+                    const NSUInteger off = (NSUInteger)(start / r - 1) * kb;
+                    [be copyFromBuffer:ST[il].idx_pool sourceOffset:off toBuffer:ST[il].pool_dev destinationOffset:off size:kb];
+                }
+                [be endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (cb.status == MTLCommandBufferStatusError) fail = "indexer keys";
+            }
+            // ---- the new part of the prompt, in equal tiles
+            const uint32_t n_new = n_prompt - start, n_tiles = (n_new + tile_cap - 1) / tile_cap;
+            const uint32_t tile_len = (n_new + n_tiles - 1) / n_tiles;
+            while (pos < n_prompt && fail == NULL && !cancel) @autoreleasepool {
+                const uint32_t tn = n_prompt - pos < tile_len ? n_prompt - pos : tile_len;
+                const uint32_t left = (n_prompt - pos + tile_len - 1) / tile_len;
+                const double tt = now_s();
+                if (pos > start && left <= 2 && !ml_sess_ckpt(C, &Z, ST, (int)left - 1, pos, prev_tok)) { fail = "checkpoint"; break; }
+                B->seed = left == 1 && B->stq != nil && S->slots[0] != NULL;
+                if (B->seed && B->seed_ev == nil) {
+                    B->seed_ev = [C->dev newSharedEvent];
+                    B->seed_ev2 = [C->dev newSharedEvent];
+                    if (B->seed_ev == nil || B->seed_ev2 == nil) { fail = "events"; break; }
+                }
+                g_ple_ahead.want = prompt + pos + tn;
+                g_ple_ahead.want_T = pos + tn >= n_prompt ? 0 : n_prompt - pos - tn < tile_len ? n_prompt - pos - tn : tile_len;
+                // a short tile copies its experts from the host chunks themselves: all must be there
+                for (uint32_t c = 0; c < S->n_host_chunks && tile_len < ml_t_stage_min() && fail == NULL; c++)
+                    if (g_ram.gone[c] && !ml_ram_back(C, S, c)) fail = "host memory";
+                if (fail != NULL) break;
+                if (!ml_ram_adapt(C, S, B, tile_len < ml_t_stage_min() ? 1 : left)) { fail = "host memory"; break; }
+                if (!ml_prefill_tile(C, S, LS, ST, A, B, prompt + pos, tn, pos, prev_tok)) { fail = "a prompt tile failed"; break; }
+                pos += tn;
+                fprintf(out, "P %u %u\n", pos, n_prompt);
+                fflush(out);
+                if (left > 1) {
+                    sg_pace(now_s() - tt);
+                    cancel = ml_sv_cancelled(&I);
+                }
+            }
+            // rows read ahead for a tile that will not come
+            if (cancel && g_ple_ahead.g != nil) {
+                dispatch_group_wait(g_ple_ahead.g, DISPATCH_TIME_FOREVER);
+                g_ple_ahead.g = nil;
+            }
+            g_ram.bounce = nil;
+        }
+        if (fail == NULL && pos > start && !ml_sess_ckpt(C, &Z, ST, 2, pos, prev_tok)) fail = "checkpoint";
+        if (fail != NULL) SV_FAIL(fail);
+        live = pos;
+        const double t_pre = now_s() - t0;
+        if (cancel) {
+            fprintf(out, "D cancel %u 0 %.3f 0\n", pos, t_pre);
+            fflush(out);
+            continue;
+        }
+        // ---- to decode
+        const double t1 = now_s();
+        if (!decoding) @autoreleasepool {
+            for (int b = 0; b < 2; b++) if (!ml_t_stage_wait(B, b)) fail = "expert copies";
+            if (fail == NULL && !ml_sv_check(C, S, "after the prompt")) SV_FAIL("the experts are damaged");
+            if (g_ram.n_gone > 0) {
+                const bool none[ML_MAX_CHUNKS] = { false };
+                if (fail == NULL && !ml_ram_sort(C, S, none)) fail = "ordering the experts";
+                if (fail == NULL && !ml_sv_check(C, S, "after ordering")) SV_FAIL("the experts are damaged");
+            }
+            bool host[ML_MAX_CHUNKS];
+            for (uint32_t c = 0; c < S->n_host_chunks; c++) host[c] = S->host_wired[c] != NULL;
+            if (fail == NULL && !ml_tile_lend(C, S, B)) fail = "lending the prompt buffers";
+            for (uint32_t c = 0; c < S->n_host_chunks; c++) lent[c] = host[c] && S->host_wired[c] == NULL;
+            C->onecb = true;
+            if (fail == NULL && idx_last == nil) {
+                idx_last = ml_alloc(C->dev, (size_t)n_layer * h->indexer_head_size);
+                C->dsel_score = ml_alloc_private(C->dev, (size_t)ml_max_pools(h) * 4);
+                C->dsel_blk = ml_alloc_private(C->dev, (size_t)h->indexer_top_k * 4);
+                C->dsel_idx = ml_alloc_private(C->dev, ((size_t)h->indexer_top_k + 64) * 4);
+                if (idx_last == nil || C->dsel_score == nil || C->dsel_blk == nil || C->dsel_idx == nil ||
+                    !ml_onecb_init(C, S) || !ml_promo_init(C) || !C->promo_async) fail = "decode setup";
+            } else if (fail == NULL) {
+                ml_onecb_map(C, S);
+            }
+            C->dsel_on = true;
+            g_ram.want = g_ram.n_gone;
+            decoding = true;
+        }
+        if (fail != NULL) SV_FAIL(fail);
+        // ---- the answer. Every token sent is also run, the last one too: its
+        // command buffers may be built already and carry expert swaps, and the
+        // next turn continues after it.
+        const char *reason = "length";
+        uint32_t n_out = 0;
+        for (bool fin = false; !fin && fail == NULL;) @autoreleasepool {
+            if (!head_ready) {
+                id<MTLCommandBuffer> cb = [C->queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                ml_hc_final(enc, C, H, A);
+                ml_mv_fast(C, enc, &H->lm_head, A->mixed, 0, H->logits, 0);
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (cb.status == MTLCommandBufferStatusError) { fail = "output head"; break; }
+            }
+            head_ready = true;
+            const uint32_t tok = ml_sv_sample((const float *)[H->logits contents], h->n_vocab, temp, top_p, top_k, &rng);
+            C->best_ok = false;
+            n_out++;
+            fprintf(out, "T %u\n", tok);
+            fflush(out);
+            if (tok == ML_SV_IM_END || tok == ML_SV_END_TEXT) { fin = true; reason = "stop"; }
+            else if (n_out >= max_new) fin = true;
+            else if (ml_sv_cancelled(&I)) { fin = true; reason = "cancel"; }
+            if (!sg_dequant_row(te->type, emb_tab + (size_t)tok * row_bytes, embd, n)) { fail = "embedding"; break; }
+            for (uint32_t s = 0; s < h->n_hc; s++) memcpy((float *)[A->res contents] + (size_t)s * n, embd, n * sizeof(float));
+            bool pn = !fin;
+            C->free_run = temp <= 0;
+            C->pre_next = pn;
+            if (!ml_ram_decode(C, S, &pn)) { fail = "host memory"; break; }
+            C->pre_next = pn;
+            if (!ml_token_onecb(C, S, LS, ST, A, tok, pos, prev_tok, idx_last, H, NULL)) { fail = "a token failed"; break; }
+            Z.toks[pos++] = tok;
+        }
+        if (fail == NULL && !ml_sess_ckpt(C, &Z, ST, 3, pos, prev_tok)) fail = "checkpoint";
+        if (fail != NULL) SV_FAIL(fail);
+        live = pos;
+        fprintf(out, "D %s %u %u %.3f %.3f\n", reason, pos, n_out, t_pre, now_s() - t1);
+        fflush(out);
+    }
+#undef SV_FAIL
+    return 0;
+}
+
 static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_prompt,
                   uint32_t n_gen, const uint32_t *oracle, uint32_t ub_in) {
     const sg_hparams *h = C->h;
@@ -9192,6 +9759,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
         }
     }
     printf("gen: layer+head setup %.1f s\n", now_s() - t_setup);
+    if (g_serve != NULL) return ml_serve(C, S, LS, ST, &A, &TB, &H, g_serve);
     if (getenv("SG_EMPTY_CB") != NULL) {
         // Diagnostic: per-command-buffer round-trip cost in this process.
         const double te = now_s();
@@ -10466,7 +11034,7 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
                 return 1;
             }
             g_ctx = (uint32_t)ctx;
-            ml_tile_size_for(n_prompt);
+            ml_tile_size_for(g_serve != NULL ? g_ctx : n_prompt);
             g_kv_dev = ml_kv_dev_mode(h);
             printf("context: %u positions\n", g_ctx);
             if (oracle_in != NULL) {
@@ -11049,6 +11617,20 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
     }
 }
 
+
+int sg_metal_serve(sg_model *m) {
+    // the settings of a normal run; the caller's own win
+    setenv("SG_CTX", "131072", 0);
+    setenv("SG_VRAM_GIB", "7.0", 0);
+    setenv("SG_ONECB", "1", 0);
+    setenv("SG_PREFILL_TILE", "1", 0);
+    setenv("SG_RAM_KEEP", "1", 0);   // giving host chunks back between turns still corrupts a later turn
+    fflush(stdout);
+    const int fd = dup(1);
+    if (fd < 0 || dup2(2, 1) < 0 || (g_serve = fdopen(fd, "w")) == NULL) return 1;
+    const uint32_t one = 1;
+    return sg_metal_slabs(m, 0, false, 1, &one, 0, &one, 1);
+}
 
 // SG_MV_BENCH=1: GPU time of matvec on whole real tensors held in Private
 // VRAM, the way decode sees them (expert stacks: one 8-expert wave). 20
