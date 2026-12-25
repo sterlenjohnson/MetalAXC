@@ -7,19 +7,25 @@
 #include <stdlib.h>
 
 bool sg_mv(const sg_matrix *m, const float *x, float *y) {
-    float *row = malloc((size_t)m->n_in * sizeof(float));
-    if (row == NULL) {
-        return false;
+    float stack_row[8192];
+    float *heap_row = NULL;
+    float *row = stack_row;
+    if (m->n_in > sizeof(stack_row) / sizeof(stack_row[0])) {
+        heap_row = malloc((size_t)m->n_in * sizeof(float));
+        if (heap_row == NULL) {
+            return false;
+        }
+        row = heap_row;
     }
     const uint8_t *w = m->data;
     for (uint32_t o = 0; o < m->n_out; o++) {
         if (!sg_dequant_row(m->type, w + (size_t)o * m->row_bytes, row, m->n_in)) {
-            free(row);
+            free(heap_row);
             return false;
         }
         y[o] = sg_dot(row, x, m->n_in);
     }
-    free(row);
+    free(heap_row);
     return true;
 }
 

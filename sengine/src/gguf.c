@@ -32,10 +32,21 @@ struct sg_gguf {
     uint64_t              n_kv;
     sg_gguf_kv           *kv;
     sg_gguf_tensor_info  *tensors;
+    uint32_t             *tensor_tab;   // tensor index + 1; 0 = empty
+    uint32_t              tensor_mask;
     uint32_t              alignment;
     int                   n_shards;
     sg_shard             *shards;
 };
+
+static uint64_t hash_str(const char *s, size_t len) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint8_t)s[i];
+        h *= 0x100000001b3ull;
+    }
+    return h;
+}
 
 typedef struct {
     const uint8_t *p;
@@ -365,6 +376,11 @@ sg_gguf *sg_gguf_open(const char *path, char *err, size_t errlen) {
             sg_gguf_close(g);
             return NULL;
         }
+        if (nkv > GGUF_MAX_ELEMS || nkv > g->shards[0].size) {
+            set_err(err, errlen, "%s: absurd kv count", path);
+            sg_gguf_close(g);
+            return NULL;
+        }
         g->n_tensors = nt;
         g->n_kv      = nkv;
     }
@@ -377,6 +393,11 @@ sg_gguf *sg_gguf_open(const char *path, char *err, size_t errlen) {
         uint64_t nt = 0, nkv = 0;
         if (!rd_u32(&r, &magic) || !rd_u32(&r, &version) || !rd_u64(&r, &nt) || !rd_u64(&r, &nkv)) {
             set_err(err, errlen, "%s: truncated header", g->shards[i].path);
+            sg_gguf_close(g);
+            return NULL;
+        }
+        if (nt > GGUF_MAX_ELEMS || total_tensors > GGUF_MAX_ELEMS - nt) {
+            set_err(err, errlen, "%s: absurd tensor count", g->shards[i].path);
             sg_gguf_close(g);
             return NULL;
         }
@@ -399,6 +420,28 @@ sg_gguf *sg_gguf_open(const char *path, char *err, size_t errlen) {
         }
     }
     g->n_tensors = cursor;
+
+    // Build an open-addressed index for O(1) tensor name lookup.
+    if (g->n_tensors > 0) {
+        uint64_t cap = 64;
+        while (cap < g->n_tensors * 2) {
+            cap <<= 1;
+        }
+        if (cap <= UINT32_MAX) {
+            g->tensor_tab = calloc((size_t)cap, sizeof(uint32_t));
+            if (g->tensor_tab != NULL) {
+                g->tensor_mask = (uint32_t)(cap - 1);
+                for (uint64_t i = 0; i < g->n_tensors; i++) {
+                    const sg_str *nm = &g->tensors[i].name;
+                    uint32_t slot = (uint32_t)hash_str(nm->data, (size_t)nm->len) & g->tensor_mask;
+                    while (g->tensor_tab[slot] != 0) {
+                        slot = (slot + 1) & g->tensor_mask;
+                    }
+                    g->tensor_tab[slot] = (uint32_t)(i + 1);
+                }
+            }
+        }
+    }
     return g;
 }
 
@@ -410,6 +453,7 @@ void sg_gguf_close(sg_gguf *g) {
         free_value(&g->kv[i].value);
     }
     free(g->kv);
+    free(g->tensor_tab);
     free(g->tensors);
     if (g->shards != NULL) {
         for (int i = 0; i < g->n_shards; i++) {
@@ -445,12 +489,41 @@ const sg_gguf_tensor_info *sg_gguf_tensor_at(const sg_gguf *g, uint64_t i) {
 
 const sg_gguf_tensor_info *sg_gguf_find_tensor(const sg_gguf *g, const char *name) {
     const size_t len = strlen(name);
+    if (g->tensor_tab != NULL) {
+        uint32_t slot = (uint32_t)hash_str(name, len) & g->tensor_mask;
+        for (;;) {
+            const uint32_t entry = g->tensor_tab[slot];
+            if (entry == 0) {
+                return NULL;
+            }
+            const sg_gguf_tensor_info *t = &g->tensors[entry - 1];
+            if (t->name.len == len && memcmp(t->name.data, name, len) == 0) {
+                return t;
+            }
+            slot = (slot + 1) & g->tensor_mask;
+        }
+    }
     for (uint64_t i = 0; i < g->n_tensors; i++) {
         if (g->tensors[i].name.len == len && memcmp(g->tensors[i].name.data, name, len) == 0) {
             return &g->tensors[i];
         }
     }
     return NULL;
+}
+
+void sg_gguf_shed_cache(sg_gguf *g) {
+    if (g == NULL || g->shards == NULL) {
+        return;
+    }
+    for (int i = 0; i < g->n_shards; i++) {
+        sg_shard *s = &g->shards[i];
+        if (s->fd >= 0) {
+            (void)fcntl(s->fd, F_NOCACHE, 1);
+        }
+        if (s->map != NULL && s->size > 0) {
+            (void)madvise((void *)s->map, s->size, MADV_DONTNEED);
+        }
+    }
 }
 
 const char *sg_gguf_shard_path(const sg_gguf *g, uint32_t shard) {
@@ -538,6 +611,9 @@ bool sg_ggml_type_traits(uint32_t type, uint32_t *block, uint32_t *bytes) {
 uint64_t sg_gguf_tensor_nelements(const sg_gguf_tensor_info *t) {
     uint64_t n = 1;
     for (uint32_t d = 0; d < t->n_dims; d++) {
+        if (t->dims[d] != 0 && n > UINT64_MAX / t->dims[d]) {
+            return 0;
+        }
         n *= t->dims[d];
     }
     return n;
@@ -549,5 +625,12 @@ uint64_t sg_gguf_tensor_nbytes(const sg_gguf_tensor_info *t) {
         return 0;
     }
     const uint64_t n = sg_gguf_tensor_nelements(t);
-    return n / block * bytes;
+    if (n % block != 0) {
+        return 0;
+    }
+    const uint64_t nb = n / block;
+    if (nb > UINT64_MAX / bytes) {
+        return 0;
+    }
+    return nb * bytes;
 }

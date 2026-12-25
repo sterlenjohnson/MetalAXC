@@ -2,6 +2,7 @@
 // M1: `sengine tok MODEL.gguf --text "..." | --file FILE [--roundtrip]`.
 
 #include "gguf.h"
+#include "governor.h"
 #include "model.h"
 #include "forward.h"
 #include "tokenizer.h"
@@ -14,8 +15,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static int usage(void);
+
+static double main_now_s(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
 
 static const char *meta_type_name(uint32_t t) {
     switch (t) {
@@ -88,15 +96,29 @@ static int cmp_kv(const void *a, const void *b) {
 
 // Space separated token ids, as used by --prompt-ids and --oracle.
 static uint32_t *parse_ids(const char *s, size_t *n_out) {
-    uint32_t *ids = malloc(128 * sizeof(uint32_t));
-    size_t n = 0;
+    size_t cap = 64, n = 0;
+    uint32_t *ids = malloc(cap * sizeof(uint32_t));
+    if (ids == NULL) {
+        *n_out = 0;
+        return NULL;
+    }
     const char *p = s;
-    while (ids != NULL && *p != '\0' && n < 128) {
-        while (*p == ' ') p++;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
         if (*p == '\0') break;
         char *end = NULL;
         const unsigned long v = strtoul(p, &end, 10);
         if (end == p) break;
+        if (n == cap) {
+            cap *= 2;
+            uint32_t *grown = realloc(ids, cap * sizeof(uint32_t));
+            if (grown == NULL) {
+                free(ids);
+                *n_out = 0;
+                return NULL;
+            }
+            ids = grown;
+        }
         ids[n++] = (uint32_t)v;
         p = end;
     }
@@ -388,11 +410,24 @@ static int cmd_metal_bw(int argc, char **argv) {
     return sg_metal_bw(vram, host) == 0 ? 0 : 1;
 }
 
+static bool parse_kv_type(const char *s, sg_kv_type *out) {
+    if (strcmp(s, "auto") == 0) { *out = SG_KV_AUTO; return true; }
+    if (strcmp(s, "f32") == 0)  { *out = SG_KV_F32;  return true; }
+    if (strcmp(s, "f16") == 0 || strcmp(s, "fp16") == 0) { *out = SG_KV_F16;  return true; }
+    if (strcmp(s, "q8_0") == 0 || strcmp(s, "q8") == 0)  { *out = SG_KV_Q8_0; return true; }
+    if (strcmp(s, "q5_0") == 0 || strcmp(s, "q5") == 0)  { *out = SG_KV_Q5_0; return true; }
+    if (strcmp(s, "q4_0") == 0 || strcmp(s, "q4") == 0)  { *out = SG_KV_Q4_0; return true; }
+    return false;
+}
+
 static int cmd_metal_slabs(const char *path, int argc, char **argv) {
     uint32_t headroom_mb = 0;
     bool wave_test = false;
     uint32_t n_gen = 0;
     uint32_t ub = 0;
+    uint32_t ctx_len = 0;
+    uint32_t fill_kv = 0;
+    sg_kv_type kv_type = SG_KV_AUTO;
     const char *oracle_str = NULL;
     const char *prompt_str = NULL;
     for (int i = 0; i < argc; i++) {
@@ -406,6 +441,15 @@ static int cmd_metal_slabs(const char *path, int argc, char **argv) {
             oracle_str = argv[++i];
         } else if (strcmp(argv[i], "--ub") == 0 && i + 1 < argc) {
             ub = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) {
+            ctx_len = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--fill-kv") == 0 && i + 1 < argc) {
+            fill_kv = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--kv-type") == 0 && i + 1 < argc) {
+            if (!parse_kv_type(argv[++i], &kv_type)) {
+                fprintf(stderr, "sengine: unknown --kv-type (expected auto|f32|f16|q8_0|q5_0|q4_0)\n");
+                return 1;
+            }
         } else if (strcmp(argv[i], "--prompt-ids") == 0 && i + 1 < argc) {
             prompt_str = argv[++i];
         } else {
@@ -424,25 +468,24 @@ static int cmd_metal_slabs(const char *path, int argc, char **argv) {
         sg_gguf_close(g);
         return 1;
     }
-    uint32_t oracle[128];
+    uint32_t *oracle = NULL;
     size_t n_oracle = 0;
     if (oracle_str != NULL) {
-        uint32_t *ids = parse_ids(oracle_str, &n_oracle);
-        if (ids == NULL || n_oracle > 128) { free(ids); return usage(); }
-        memcpy(oracle, ids, n_oracle * sizeof(uint32_t));
-        free(ids);
+        oracle = parse_ids(oracle_str, &n_oracle);
+        if (oracle == NULL) { sg_gguf_close(g); return usage(); }
     }
-    uint32_t prompt[128];
+    uint32_t *prompt = NULL;
     size_t n_prompt = 0;
     if (prompt_str != NULL) {
-        uint32_t *ids = parse_ids(prompt_str, &n_prompt);
-        if (ids == NULL || n_prompt == 0 || n_prompt > 128) { free(ids); return usage(); }
-        memcpy(prompt, ids, n_prompt * sizeof(uint32_t));
-        free(ids);
+        prompt = parse_ids(prompt_str, &n_prompt);
+        if (prompt == NULL || n_prompt == 0) { free(oracle); free(prompt); sg_gguf_close(g); return usage(); }
     }
     const int rc = sg_metal_slabs(&m, headroom_mb, wave_test, n_gen,
                                   n_oracle == n_gen ? oracle : NULL, ub,
-                                  n_prompt ? prompt : NULL, (uint32_t)n_prompt);
+                                  n_prompt ? prompt : NULL, (uint32_t)n_prompt,
+                                  ctx_len, fill_kv, kv_type);
+    free(oracle);
+    free(prompt);
     sg_gguf_close(g);
     return rc;
 }
@@ -564,6 +607,11 @@ static int cmd_gen(const char *path, int argc, char **argv) {
     sg_model m;
     sg_tokenizer *tok = NULL;
     sg_forward *f = NULL;
+    // The CPU reference path does not allocate Metal's VRAM/wired pools.
+    // sg_gov_step applies the brake; ub_cap, parallel_stage and cold_mode are
+    // Metal-only controls and are intentionally not consumed here.
+    sg_gov *gov = sg_gov_open(NULL);
+    sg_gov_set_phase(gov, SG_GOV_PHASE_LOAD);
     int rc = 1;
     if (!sg_model_init(&m, g, err, sizeof(err))) {
         fprintf(stderr, "sengine: %s\n", err);
@@ -575,6 +623,9 @@ static int cmd_gen(const char *path, int argc, char **argv) {
         fprintf(stderr, "sengine: %s\n", err);
         goto done;
     }
+    // Zero footprint means "not applicable" for the CPU-only path; it does
+    // not allocate the Metal VRAM or wired-host pools reported by metal-slabs.
+    sg_gov_set_footprint(gov, 0, 0, 0);
 
     uint32_t eos = UINT32_MAX;
     const sg_gguf_value *ev = sg_gguf_find(g, "tokenizer.ggml.eos_token_id");
@@ -594,18 +645,24 @@ static int cmd_gen(const char *path, int argc, char **argv) {
 
     uint32_t pos = 0;
     for (size_t i = 0; i < n_ids; i++) {
+        const double t0 = main_now_s();
         if (!sg_forward_token(f, ids[i], pos++)) {
             fprintf(stderr, "sengine: forward failed\n");
             free(ids);
             goto done;
         }
+        const uint32_t step_us = (uint32_t)((main_now_s() - t0) * 1e6);
+        (void)sg_gov_step(gov, SG_GOV_PHASE_PREFILL, (uint64_t)(i + 1), step_us, 1, 0,
+                          false, false, true, g);
         if (trace_logits) {
             print_top5(stderr, sg_forward_logits(f), m.hp.n_vocab, "prompt", pos - 1);
         }
     }
     free(ids);
+    sg_gguf_shed_cache(g);
 
     for (uint32_t i = 0; i < n_gen; i++) {
+        const double t0 = main_now_s();
         const uint32_t next = sg_sample_greedy(f);
         if (ids_out) {
             printf("%u ", next);   // a reference sequence: no EOS stop
@@ -627,11 +684,16 @@ static int cmd_gen(const char *path, int argc, char **argv) {
             fprintf(stderr, "sengine: forward failed\n");
             goto done;
         }
+        const uint32_t step_us = (uint32_t)((main_now_s() - t0) * 1e6);
+        (void)sg_gov_step(gov, SG_GOV_PHASE_DECODE, (uint64_t)(i + 1), step_us, 1, 0,
+                          false, false, i + 1 < n_gen, g);
     }
     printf("\n");
     rc = 0;
 
 done:
+    sg_gov_set_phase(gov, SG_GOV_PHASE_IDLE);
+    sg_gov_close(gov);
     sg_forward_free(f);
     sg_tokenizer_free(tok);
     sg_gguf_close(g);
@@ -702,6 +764,11 @@ static int cmd_ppl(const char *path, int argc, char **argv) {
     sg_model m;
     sg_tokenizer *tok = NULL;
     sg_forward *f = NULL;
+    // The CPU reference path does not allocate Metal's VRAM/wired pools.
+    // sg_gov_step applies the brake; ub_cap, parallel_stage and cold_mode are
+    // Metal-only controls and are intentionally not consumed here.
+    sg_gov *gov = sg_gov_open(NULL);
+    sg_gov_set_phase(gov, SG_GOV_PHASE_LOAD);
     char *text = NULL;
     uint32_t *ids = NULL;
     int rc = 1;
@@ -739,10 +806,14 @@ static int cmd_ppl(const char *path, int argc, char **argv) {
         sg_forward_reset(f);
         chunks++;
         for (uint32_t i = 0; i < n_ctx; i++) {
+            const double t0 = main_now_s();
             if (!sg_forward_token(f, ids[start + i], i)) {
                 fprintf(stderr, "sengine: forward failed\n");
                 goto done;
             }
+            const uint32_t step_us = (uint32_t)((main_now_s() - t0) * 1e6);
+            (void)sg_gov_step(gov, SG_GOV_PHASE_DECODE, count + 1, step_us, 1, 0,
+                              false, false, true, g);
             if (i + 1 < n_ctx) {
                 const float *logits = sg_forward_logits(f);
                 float mx = -INFINITY;
@@ -755,7 +826,8 @@ static int cmd_ppl(const char *path, int argc, char **argv) {
                 }
                 const double lse = (double)mx + log(sum);
                 const double lp = lse - (double)logits[ids[start + i + 1]];
-                fprintf(stderr, "LP %u %u %.6f\n", i, ids[start + i + 1], lp);                nll += lp;
+                fprintf(stderr, "LP %u %u %.6f\n", i, ids[start + i + 1], lp);
+                nll += lp;
                 count++;
             }
         }
@@ -767,6 +839,8 @@ static int cmd_ppl(const char *path, int argc, char **argv) {
     rc = 0;
 
 done:
+    sg_gov_set_phase(gov, SG_GOV_PHASE_IDLE);
+    sg_gov_close(gov);
     free(text);
     free(ids);
     sg_forward_free(f);
@@ -792,7 +866,7 @@ static int usage(void) {
             "  metal-bw [--vram GiB] [--host GiB]   HBM residency / bandwidth probe\n"
             "  metal-slabs MODEL.gguf              M6 slab layout + expert round-trip\n"
             "       [--wave-test] [--gen N [--oracle \"ids\"] [--ub N]] [--prompt-ids \"ids\"]\n"
-            "       [--headroom-mb M]               wave regimes / M8 grouped prefill\n"
+            "       [--ctx N] [--fill-kv P] [--kv-type auto|f32|f16|q8_0|q5_0|q4_0] [--headroom-mb M]\n"
             "  metal-overlap                       dual-queue blit/compute overlap probe\n"
             "  tok  MODEL.gguf --text TEXT          encode/decode TEXT\n"
             "  tok  MODEL.gguf --file FILE          encode/decode a file\n"
@@ -801,16 +875,19 @@ static int usage(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc >= 2 && strcmp(argv[1], "metal-probe") == 0) {
+    if (argc < 2) {
+        return usage();
+    }
+    if (strcmp(argv[1], "metal-probe") == 0) {
         return sg_metal_probe() == 0 ? 0 : 1;
     }
-    if (argc >= 2 && strcmp(argv[1], "metal-bw") == 0) {
+    if (strcmp(argv[1], "metal-bw") == 0) {
         return cmd_metal_bw(argc - 2, argv + 2);
     }
     if (strcmp(argv[1], "metal-slabs") == 0 && argc >= 3) {
         return cmd_metal_slabs(argv[2], argc - 3, argv + 3);
     }
-    if (argc >= 2 && strcmp(argv[1], "metal-overlap") == 0) {
+    if (strcmp(argv[1], "metal-overlap") == 0) {
         return cmd_metal_overlap();
     }
     if (argc < 3) {

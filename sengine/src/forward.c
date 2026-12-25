@@ -119,6 +119,19 @@ static bool alloc_f32(float **p, size_t n) {
     return *p != NULL;
 }
 
+static bool trace_on(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("SG_TRACE") != NULL;
+    return on != 0;
+}
+
+static size_t ple_hist_slots(const sg_hparams *h) {
+    if (h->ple_conv_kernel > 1 && h->ple_ngram > 0) {
+        return (size_t)(h->ple_conv_kernel - 1) * h->ple_ngram;
+    }
+    return 1;
+}
+
 static void trace_vec(const char *name, const float *x, uint32_t n);
 
 sg_forward *sg_forward_init(sg_model *m, char *err, size_t errlen) {
@@ -179,8 +192,8 @@ sg_forward *sg_forward_init(sg_model *m, char *err, size_t errlen) {
         alloc_f32(&f->ple_norm_k, h->n_embd_out) &&
         alloc_f32(&f->ple_norm_q, h->n_embd_out) &&
         alloc_f32(&f->ple_norm_c, h->n_embd_out) &&
-        alloc_f32(&f->ple_conv_w, (size_t)4 * h->n_embd_out) &&
-        alloc_f32(&f->ple_hist, (size_t)9 * h->n_embd_out) &&
+        alloc_f32(&f->ple_conv_w, (size_t)(h->ple_conv_kernel ? h->ple_conv_kernel : 4) * h->n_embd_out) &&
+        alloc_f32(&f->ple_hist, ple_hist_slots(h) * h->n_embd_out) &&
         alloc_f32(&f->ple_conv, h->n_embd_out) &&
         alloc_f32(&f->ple_s, h->n_hc) &&
         alloc_f32(&f->final, h->n_embd) &&
@@ -338,7 +351,7 @@ static bool hc_mix_tensors(sg_forward *f, const sg_gguf_tensor_info *tn,
     if (inject != NULL && !sg_mv(&inject_m, f->xn, inject)) {
         return false;
     }
-    if (inject != NULL) {
+    if (inject != NULL && trace_on()) {
         trace_vec("hc_inject", inject, hc);
         // fused-split check: evaluate the other candidate slice too
         sg_matrix alt;
@@ -367,7 +380,7 @@ void sg_hc_combine(const sg_forward *f, float *res_hc, const float *block_out,
 // SG_TRACE=1 prints component RMS to stderr in the same spirit as the
 // upstream oracle dump.
 static void trace_vec(const char *name, const float *x, uint32_t n) {
-    if (getenv("SG_TRACE") == NULL) return;
+    if (!trace_on()) return;
     double s = 0.0;
     for (uint32_t i = 0; i < n; i++) s += (double)x[i] * x[i];
     fprintf(stderr, "TRACE %-24s n=%-5u rms=%.6g v0=%.4g v1=%.4g v2=%.4g v3=%.4g\n",
@@ -979,12 +992,12 @@ bool sg_forward_token(sg_forward *f, uint32_t token, uint32_t pos) {
             return false;
         }
         sg_hc_combine(f, f->res, f->mixed, f->inject);
-        if (getenv("SG_TRACE") != NULL) {
+        if (trace_on()) {
             fprintf(stderr, "layer %2u res rms %.4g\n", il, (double)vec_rms(f->res, h->n_embd_out));
             trace_vec("res_after_ffn", f->res, h->n_embd_out);
         }
     }
-    if (getenv("SG_TRACE") != NULL) {
+    if (trace_on()) {
         fprintf(stderr, "final res rms %.4g\n", (double)vec_rms(f->res, h->n_embd_out));
     }
 
@@ -1020,12 +1033,15 @@ void sg_forward_reset(sg_forward *f) {
         }
         sg_attn_state *as = &f->attn_state[i];
         if (as->ready) {
+            const uint32_t ratio = h->compress_ratio[i] ? h->compress_ratio[i] : 1;
+            const size_t n_pool = SG_REF_CTX / ratio + 1;
             memset(as->k, 0, (size_t)SG_REF_CTX * h->n_head_kv * h->n_embd_head_k * sizeof(float));
             memset(as->v, 0, (size_t)SG_REF_CTX * h->n_head_kv * h->n_embd_head_v * sizeof(float));
             memset(as->idx_raw, 0, (size_t)SG_REF_CTX * h->indexer_head_size * sizeof(float));
+            memset(as->idx_pool, 0, n_pool * h->indexer_head_size * sizeof(float));
         }
     }
-    memset(f->ple_hist, 0, (size_t)9 * h->n_embd_out * sizeof(float));
+    memset(f->ple_hist, 0, ple_hist_slots(h) * h->n_embd_out * sizeof(float));
     for (uint32_t i = 0; i < 8; i++) {
         f->prev_tok[i] = -1;
     }

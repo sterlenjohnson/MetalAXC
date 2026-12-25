@@ -123,7 +123,7 @@ bool sg_model_init(sg_model *m, sg_gguf *g, char *err, size_t errlen) {
         return false;
     }
     for (int i = 0; i < 4; i++) {
-        h->rope_sections[i] = (uint32_t)sections->v.arr.items[i].v.i32;
+        h->rope_sections[i] = (uint32_t)arr_u64(sections, (uint64_t)i);
     }
 
     if (!need_u32(g, "qwen4exp.expert_count", &h->n_expert, err, errlen)) return false;

@@ -65,12 +65,26 @@ build/test_ple_cache: tests/test_ple_cache.c $(PLE_TEST_SRCS) src/ple_cache.h | 
 test-ple-cache: build/test_ple_cache
 	./build/test_ple_cache
 
+CORE_TEST_SRCS := src/slab.c src/cpu.c src/dequant.c src/gguf.c src/tokenizer.c src/governor.c
+build/test_core: tests/test_core.c $(CORE_TEST_SRCS) | build
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/test_core.c $(CORE_TEST_SRCS)
+
+test-core: build/test_core
+	./build/test_core
+
+# Standalone Rust thermal/RAM governor helper daemon.
+govd:
+	cargo build --release --manifest-path govd/Cargo.toml
+
+test-govd:
+	cargo test --manifest-path govd/Cargo.toml
+
 # Host-only tests: no model file, no GPU.
-test: test-ple-cache
+test: test-ple-cache test-core
 
 clean:
 	rm -rf build
 
 -include $(wildcard build/*.d)
 
-.PHONY: all clean test test-dequant test-ple-cache
+.PHONY: all clean test test-dequant test-ple-cache test-core govd test-govd

@@ -100,6 +100,12 @@ const char *sg_gguf_shard_path(const sg_gguf *g, uint32_t shard);
 // offset), for pread()-style readers.
 uint64_t sg_gguf_tensor_file_offset(const sg_gguf *g, const sg_gguf_tensor_info *t);
 
+// Advises the OS to drop clean file-backed pages of the GGUF shard mappings
+// from the unified buffer cache (madvise MADV_DONTNEED + F_NOCACHE). Call after
+// loading weights into VRAM / wired host memory to prevent macOS VM compressor
+// pressure.
+void sg_gguf_shed_cache(sg_gguf *g);
+
 // ggml type helpers.
 const char *sg_ggml_type_name(uint32_t type);
 bool        sg_ggml_type_traits(uint32_t type, uint32_t *block, uint32_t *bytes);

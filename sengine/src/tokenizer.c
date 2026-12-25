@@ -33,6 +33,7 @@ struct sg_tokenizer {
         uint32_t type;
     } *specials;
     uint32_t       n_specials;
+    uint8_t        special_first[256]; // bit 0: non-parse_special, bit 1: parse_special
 
     uint32_t       b2u[256];
     int32_t        u2b[0x200];
@@ -341,14 +342,18 @@ static void encode_piece(const sg_tokenizer *t, const char *s, size_t n,
     if (n == 0) {
         return;
     }
+    char enc_stack[512];
+    uint32_t sym_stack[512];
     const size_t enc_cap = n * 3 + 1;
-    char *enc = xmalloc(enc_cap);
+    char *enc = enc_cap <= sizeof(enc_stack) ? enc_stack : xmalloc(enc_cap);
     size_t m = 0;
     for (size_t i = 0; i < n; i++) {
         m += utf8_put(t->b2u[(unsigned char)s[i]], enc + m);
     }
 
-    uint32_t *sym = xmalloc((m + 1) * sizeof(uint32_t));
+    uint32_t *sym = (m + 1) <= (sizeof(sym_stack) / sizeof(sym_stack[0]))
+                        ? sym_stack
+                        : xmalloc((m + 1) * sizeof(uint32_t));
     size_t ns = 0;
     size_t i = 0;
     while (i < m) {
@@ -363,8 +368,8 @@ static void encode_piece(const sg_tokenizer *t, const char *s, size_t n,
     for (size_t k = 0; k < ns; k++) {
         out_push(out, n_out, cap, sym[k]);
     }
-    free(sym);
-    free(enc);
+    if (sym != sym_stack) free(sym);
+    if (enc != enc_stack) free(enc);
 }
 
 static void encode_raw(const sg_tokenizer *t, const char *s, size_t n,
@@ -486,6 +491,11 @@ sg_tokenizer *sg_tokenizer_init(const sg_gguf *g, char *err, size_t errlen) {
             }
             t->specials[t->n_specials].id   = id;
             t->specials[t->n_specials].type = (uint32_t)ty;
+            if (t->tokens[id].len > 0) {
+                const uint8_t fb = (uint8_t)t->tokens[id].data[0];
+                t->special_first[fb] |= 2u;
+                if (ty == 4) t->special_first[fb] |= 1u;
+            }
             t->n_specials++;
         }
         // longest text first
@@ -546,13 +556,17 @@ const char *sg_tokenizer_token_text(const sg_tokenizer *t, uint32_t id, size_t *
 
 static int special_at(const sg_tokenizer *t, const char *text, size_t len,
                       size_t pos, bool parse_special) {
+    const uint8_t mask = parse_special ? 2u : 1u;
+    if ((t->special_first[(uint8_t)text[pos]] & mask) == 0) {
+        return -1;
+    }
     for (uint32_t i = 0; i < t->n_specials; i++) {
         const uint32_t id = t->specials[i].id;
         const uint32_t ty = t->specials[i].type;
         const bool matchable = parse_special ? (ty == 2 || ty == 3 || ty == 4) : (ty == 4);
         if (!matchable) continue;
         const sg_str *tok = &t->tokens[id];
-        if (tok->len <= len - pos && memcmp(text + pos, tok->data, tok->len) == 0) {
+        if (tok->len > 0 && tok->len <= len - pos && memcmp(text + pos, tok->data, tok->len) == 0) {
             return (int)id;
         }
     }
@@ -606,14 +620,14 @@ char *sg_tokenizer_decode(const sg_tokenizer *t, const uint32_t *ids, size_t n,
         size_t j = 0;
         while (j < tok->len) {
             const char *p = tok->data + j;
-            const size_t l = utf8_seq_len(p);
-            uint32_t cp = 0xFFFD;
-            uint32_t tmp[1];
-            uint32_t off[2];
-            (void)tmp;
-            if (utf8_decode(p, l, &cp, off) != 1) cp = 0xFFFD;
-            if (cp < 0x200 && t->u2b[cp] >= 0) {
-                char_push(&out, &len, &cap, (char)t->u2b[cp]);
+            const size_t rem = tok->len - j;
+            size_t l = utf8_seq_len(p);
+            if (l > rem) l = rem;
+            uint32_t cp[4];
+            uint32_t off[5];
+            const size_t nc = utf8_decode(p, l, cp, off);
+            if (nc == 1 && cp[0] < 0x200 && t->u2b[cp[0]] >= 0) {
+                char_push(&out, &len, &cap, (char)t->u2b[cp[0]]);
             } else {
                 for (size_t k = 0; k < l; k++) {
                     char_push(&out, &len, &cap, p[k]);

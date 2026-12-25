@@ -110,6 +110,50 @@ int main(void) {
         CHECK(memcmp(rows[0], want, ROW) == 0, "split row bytes");
     }
 
+    // 5. LRU eviction order: fill the ring, touch page 0 so page 1 becomes LRU,
+    //    then fetch a new page and verify page 0 still hits while page 1 misses.
+    {
+        sg_ple_cache_free(pc);
+        // minimum ring is 2 * SG_MAX_PLE_HEADS = 128 pages; grow file to 132 pages
+        const uint64_t need_pages = 2 * SG_MAX_PLE_HEADS + 4;
+        write_rows(f, 8 * rows_per_page, (need_pages - 8) * rows_per_page);
+        pc = sg_ple_cache_init(path, 0, ROW, 0, 2 * SG_MAX_PLE_HEADS, err, sizeof(err));
+        if (pc == NULL) { fprintf(stderr, "init lru: %s\n", err); return 1; }
+        const uint32_t cap = 2 * SG_MAX_PLE_HEADS;
+        // Fill all `cap` pages sequentially (pages 0 .. cap-1)
+        for (uint32_t p = 0; p < cap; p++) {
+            const uint64_t r = (uint64_t)p * rows_per_page;
+            CHECK(sg_ple_cache_fetch_rows(pc, &r, 1) && sg_ple_wait(pc, rows), "fill p=%u", p);
+            CHECK(row_matches(rows[0], r), "fill bytes p=%u", p);
+        }
+        // Touch page 0 so it moves to MRU; page 1 is now the LRU victim
+        const uint64_t r_p0 = 0;
+        sg_ple_cache_stats(pc, &st);
+        const uint64_t h_before = st.hit, rd_before = st.read;
+        CHECK(sg_ple_cache_fetch_rows(pc, &r_p0, 1) && sg_ple_wait(pc, rows), "touch p0");
+        CHECK(row_matches(rows[0], r_p0), "p0 bytes on hit");
+        sg_ple_cache_stats(pc, &st);
+        CHECK(st.hit == h_before + 1 && st.read == rd_before, "p0 fast-path hit");
+
+        // Fetch page `cap`: must evict page 1, keeping page 0 resident
+        const uint64_t r_new = (uint64_t)cap * rows_per_page;
+        CHECK(sg_ple_cache_fetch_rows(pc, &r_new, 1) && sg_ple_wait(pc, rows), "fetch new");
+        CHECK(row_matches(rows[0], r_new), "new page bytes");
+
+        // Page 0 must still hit; page 1 must miss
+        sg_ple_cache_stats(pc, &st);
+        const uint64_t rd1 = st.read;
+        CHECK(sg_ple_cache_fetch_rows(pc, &r_p0, 1) && sg_ple_wait(pc, rows), "p0 after evict");
+        sg_ple_cache_stats(pc, &st);
+        CHECK(st.read == rd1, "p0 should remain resident after LRU eviction");
+
+        const uint64_t r_p1 = rows_per_page;
+        CHECK(sg_ple_cache_fetch_rows(pc, &r_p1, 1) && sg_ple_wait(pc, rows), "p1 after evict");
+        CHECK(row_matches(rows[0], r_p1), "p1 re-read bytes");
+        sg_ple_cache_stats(pc, &st);
+        CHECK(st.read == rd1 + 1, "p1 should have been evicted as LRU");
+    }
+
     sg_ple_cache_free(pc);
     fclose(f);
     unlink(path);

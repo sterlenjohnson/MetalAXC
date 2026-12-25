@@ -53,6 +53,13 @@ bool sg_ple_prefetch(sg_ple_cache *pc, const sg_hparams *h, uint32_t token,
 // Reads explicit rows (tests, and the PLE layer when no prefetch ran).
 bool sg_ple_cache_fetch_rows(sg_ple_cache *pc, const uint64_t *rows, uint32_t n);
 
+// Parallel batched PLE fetch + dequantization for prefill: deduplicates and
+// fetches all missing pages across T tokens using up to 8 F_NOCACHE pread
+// workers, shifts prev_tok identically to per-token PLE, and populates the LRU.
+bool sg_ple_fetch_batch(sg_ple_cache *pc, const sg_hparams *h,
+                        const uint32_t *tokens, uint32_t T,
+                        int64_t *prev_tok, float *out_rows);
+
 // Waits for the request and returns one pointer per row. Pointers stay valid
 // until the next fetch.
 bool sg_ple_wait(sg_ple_cache *pc, const uint8_t *rows[SG_MAX_PLE_HEADS]);
