@@ -8,7 +8,7 @@ import sys
 out, inp = sys.stdout, sys.stdin.buffer
 out.write('READY 4096 300\n')
 out.flush()
-kept = {}
+LONG = ' '.join(map(str, range(900))).encode()
 while line := inp.readline():
     if line[:1] == b'E':
         d = inp.read(int(line[1:]))
@@ -28,12 +28,20 @@ while line := inp.readline():
             sys.exit(1)
         answer = {'loop': b'ab' * 2000, 'slow': b'x y z ' * 600}.get(do, b'ok ' + do.encode())
         n, why = 0, 'stop'
+        if do == 'long':   # goes on after what the prompt already has of it
+            had = ids[len(ids) - ids[::-1].index(260):]
+            answer = LONG[len(had):]
         for t in answer:
             out.write(f'T {t}\n')
             out.flush()
             n += 1
             if do == 'slow' and select.select([inp], [], [], 0.01)[0] and inp.readline() == b'X\n':
                 why = 'cancel'
+                break
+            if do == 'long' and select.select([inp], [], [], 0.0005)[0] and inp.readline() == b'X\n':
+                why = 'cancel'
+                if n < len(answer):
+                    out.write(f'T {answer[n]}\n')
                 break
             if do == 'loop' and select.select([inp], [], [], 0)[0] and inp.readline() == b'X\n':
                 why = 'cancel'

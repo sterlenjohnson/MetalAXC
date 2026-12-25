@@ -9138,7 +9138,8 @@ static uint32_t ml_sess_load(ml_ctx *C, ml_sess *Z, ml_layer_state *ST, const ui
 //                                    P done n             (prompt progress)
 //                                    T id                 (one per token)
 //                                    D reason pos n_out prompt_s decode_s
-//   X  during G: stop. The state stays usable.
+//   X  during G: stop. The state stays usable, and the same prompt followed by
+//      the tokens sent so far goes on where it stopped.
 //   F message: the engine failed and exits.
 // The sequence state lives in the KV buffers and in ml_sess's checkpoints (no
 // file): a prompt that continues a kept one only reads its new tokens.
@@ -9650,6 +9651,11 @@ static int ml_serve(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST0, m
         }
         if (fail == NULL && !ml_sess_ckpt(C, Z, ST, 3, pos, prev_tok)) fail = "checkpoint";
         if (fail != NULL) SV_FAIL(fail);
+        if (strcmp(reason, "cancel") == 0) {
+            // one more token, sent but not run: a prompt that ends with it resumes at
+            // the checkpoint, so a stopped answer can go on later
+            fprintf(out, "T %u\n", sg_sv_sample((const float *)[H->logits contents], h->n_vocab, temp, top_p, top_k, &rng));
+        }
         sl->live = pos;
         fprintf(out, "D %s %u %u %.3f %.3f\n", reason, pos, n_out, t_pre, now_s() - t1);
         fflush(out);

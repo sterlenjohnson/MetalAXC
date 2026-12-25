@@ -89,6 +89,13 @@ ts = [threading.Thread(target=lambda k: rs.__setitem__(k, says(ask(port, f'!{k}'
 [x.start() for x in ts]
 [x.join() for x in ts]
 check('6 requests at once: each its own answer', all(rs[k] == 'ok ' + k for k in rs) and len(rs) == 6, rs)
+serve.Engine.SLICE = {'progress': 0.1, 'token': 0.1}
+want, done = ' '.join(map(str, range(900))), []
+ts = [threading.Thread(target=lambda: done.append(('long', says(ask(port, '!long'))))), threading.Thread(target=lambda: done.append(('long', says(ask(port, '!long'))))),
+      threading.Thread(target=lambda: (real_sleep(0.05), done.append(('short', says(ask(port, '!eight'))))))]
+[x.start() for x in ts]
+[x.join() for x in ts]
+check('two long answers taking turns come out whole', [x[1] for x in done if x[0] == 'long'] == [want] * 2, [(x[0], len(x[1])) for x in done])
 got = ask(port, 'x' * 5000)
 check('too long: status 400 and the size', got[0] == 400 and 'context' in got[1], got)
 check('an unknown path: status 404', ask(port, 'x', path='/v1/none')[0] == 404)

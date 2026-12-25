@@ -89,13 +89,39 @@ def gpu_resets():
         return set()
 
 
+class Turns:
+    """A lock that is handed over in the order of asking."""
+
+    def __init__(self):
+        self.cv, self.queue = threading.Condition(), collections.deque()   # queue[0] has it
+
+    def ask(self):
+        me = object()
+        with self.cv:
+            self.queue.append(me)
+        return me
+
+    def wait(self, me, timeout=None):
+        with self.cv:
+            return self.cv.wait_for(lambda: self.queue[0] is me, timeout)
+
+    def leave(self, me):
+        with self.cv:
+            if me in self.queue:
+                self.queue.remove(me)
+                self.cv.notify_all()
+
+    def waiting(self):
+        return len(self.queue) - 1
+
+
 # ---- the engine process --------------------------------------------------------
 class Engine:
     RETRIES, WINDOW = 3, 3600   # starts after an error, within so many seconds
 
     def __init__(self, binary, model, ctx, err_path, slots=1):
         self.cmd, self.ctx, self.err_path, self.slots = [binary, 'serve', model], ctx, err_path, slots
-        self.lock = threading.Lock()   # held for a whole request
+        self.turns = Turns()
         self.p, self.starts = None, []
         self.down = None   # why the engine stays off
         self.ids = collections.OrderedDict()   # text -> token ids
@@ -103,7 +129,7 @@ class Engine:
         threading.Thread(target=self.watch, daemon=True).start()
 
     def start(self):
-        """Loads the model unless it is loaded; the caller holds the lock."""
+        """Loads the model unless it is loaded; the caller has the turn."""
         if self.down:
             raise RuntimeError(self.down)
         if self.p is not None and self.p.poll() is None:
@@ -181,6 +207,39 @@ class Engine:
         else:
             self.ids.move_to_end(text)
         return got
+
+    SLICE = {'progress': 60, 'token': 20}   # seconds of reading or writing before another request gets its turn
+
+    def share(self, me, ids, max_new, *how, seed):
+        """generate() for the holder of turn `me[0]`. When other conversations wait it
+        stops, lets them run and goes on where it was: there must be a slot for each."""
+        out, first, spent = [], True, [0, 0]
+        while True:
+            it, cut, t = self.generate(ids + out, max_new and max_new - len(out), *how, seed + len(out)), False, time.time()
+            try:
+                for ev in it:
+                    if ev[0] == 'end':
+                        break
+                    if ev[0] == 'token':
+                        out.append(ev[1])
+                    if first or ev[0] != 'start':
+                        yield ev
+                    first = False
+                    if ev[0] in self.SLICE and not cut and time.time() - t > self.SLICE[ev[0]] and 0 < self.turns.waiting() < self.slots:
+                        cut = True
+                        self.send(b'X\n')
+            finally:
+                it.close()
+            spent = [spent[0] + ev[4], spent[1] + ev[5]]
+            why = 'stop' if out and out[-1] in (IM_END, END_TEXT) else 'length' if max_new and len(out) >= max_new else ev[1]
+            if not cut or why != 'cancel':
+                yield 'end', why, ev[2], len(out), *spent
+                return
+            self.turns.leave(me[0])
+            me[0] = self.turns.ask()
+            while not self.turns.wait(me[0], 10):
+                yield 'progress', len(ids)
+            self.start()
 
     def generate(self, ids, max_new, temp, top_p, top_k, seed):
         """Yields ('start', n), ('progress', n), ('token', id), ('end', reason, pos, n, prompt_s, decode_s)."""
@@ -430,9 +489,10 @@ class Server:
         t_in = time.time()
         # one request at a time: clients give up when a queued one stays silent
         # (OpenCode after 300 s without response headers)
-        while not self.engine.lock.acquire(timeout=10):
-            yield 'wait', 0, 0
+        me = [self.engine.turns.ask()]
         try:
+            while not self.engine.turns.wait(me[0], 10):
+                yield 'wait', 0, 0
             self.engine.start()
             ids, head = self.format(self.engine, req, self.said)
             if len(ids) + 64 > self.engine.ctx:
@@ -444,7 +504,7 @@ class Server:
             raw, calls, call, held, start, n_think, stopped = list(head), [], b'', '', 0, 0, False
             stops = req['stop']
             keep = max(map(len, stops), default=1) - 1
-            it = self.engine.generate(ids, req['max'], *(d if v is None else v for v, d in ((req['temp'], self.temp), (req['top_p'], self.top_p), (req['top_k'], self.top_k))), req['seed'])
+            it = self.engine.share(me, ids, req['max'], *(d if v is None else v for v, d in ((req['temp'], self.temp), (req['top_p'], self.top_p), (req['top_k'], self.top_k))), seed=req['seed'])
             end = None
 
             def say(piece, last=False):
@@ -522,7 +582,7 @@ class Server:
                         f.write(json.dumps(row) + '\n')
             yield 'end', info
         finally:
-            self.engine.lock.release()
+            self.engine.turns.leave(me[0])
 
 
 # ---- the APIs: request -> our form ----------------------------------------------
@@ -987,9 +1047,13 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/v1/messages':
                 out = out_anthropic(sv.run(from_anthropic(b), 'anthropic'), b, sv.name)
             elif path == '/v1/messages/count_tokens':
-                with sv.engine.lock:
+                me = sv.engine.turns.ask()
+                try:
+                    sv.engine.turns.wait(me)
                     sv.engine.start()
                     return self.reply(200, {'input_tokens': len(sv.format(sv.engine, from_anthropic(b), sv.said)[0])})
+                finally:
+                    sv.engine.turns.leave(me)
             elif path in ('/api/chat', '/api/generate'):
                 chat, form, stream = path == '/api/chat', 'lines', b.get('stream') is not False
                 if not (b.get('messages') if chat else b.get('prompt')):   # Ollama: only load the model
