@@ -23,7 +23,7 @@ a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDes
 a.add_argument('model')
 a.add_argument('--save', action='store_true')
 a.add_argument('--long', type=int, default=12000, help='tokens of the long prompt')
-a.add_argument('--bin', default=os.path.join(here, '..', 'build', 'sengine'))
+a.add_argument('--bin', default=os.path.join(here, '..', 'build', 'metalaxc'))
 a.add_argument('--port', type=int, default=8097)
 o = a.parse_args()
 url, bad = f'http://127.0.0.1:{o.port}', 0

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """serve.py MODEL.gguf [--port 8090] [--ctx 131072] [--slots N] [--loops N] [--log FILE]
 
-Qwen4 or Nemotron Dory 2 on sengine behind the APIs that apps already speak, on this machine only:
+Qwen4 or Nemotron Dory 2 on MetalAXC behind the APIs that apps already speak, on this machine only:
 
   OpenAI chat        POST /v1/chat/completions     base URL http://127.0.0.1:8090/v1
   OpenAI Responses   POST /v1/responses            the same base URL
@@ -901,7 +901,7 @@ LOCAL = ('127.0.0.1', 'localhost', '::1')
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = 'sengine'
+    server_version = 'MetalAXC'
     sv = None
 
     def log_message(self, *a):
@@ -1063,7 +1063,7 @@ def main():
     a.add_argument('--name', help='what the model is called in the APIs')
     a.add_argument('--loops', type=int, default=2, help='Dory 2: passes through the middle layers, 1 (fastest) to 4 (most accurate); 2 is what NVIDIA suggests to start with')
     a.add_argument('--temp', type=float, help='temperature for apps that send none (default: what the model recommends)')
-    a.add_argument('--bin', default=os.path.join(here, 'build', 'sengine'))
+    a.add_argument('--bin', default=os.path.join(here, 'build', 'metalaxc'))
     a.add_argument('--log', help='one JSON line per request: tokens, seconds, tok/s')
     a.add_argument('--engine-log', default=os.path.join(here, 'build', 'serve.log'))
     o = a.parse_args()

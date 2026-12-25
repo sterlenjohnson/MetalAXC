@@ -1,5 +1,5 @@
-// sengine CLI. M0: `sengine info MODEL.gguf [--tensors]`.
-// M1: `sengine tok MODEL.gguf --text "..." | --file FILE [--roundtrip]`.
+// MetalAXC CLI. M0: `metalaxc info MODEL.gguf [--tensors]`.
+// M1: `metalaxc tok MODEL.gguf --text "..." | --file FILE [--roundtrip]`.
 
 #include "genx.h"
 #include "gguf.h"
@@ -112,7 +112,7 @@ static int cmd_info(const char *path, bool want_tensors) {
     char err[512];
     sg_gguf *g = sg_gguf_open(path, err, sizeof(err));
     if (g == NULL) {
-        fprintf(stderr, "sengine: %s\n", err);
+        fprintf(stderr, "metalaxc: %s\n", err);
         return 1;
     }
 
@@ -229,12 +229,12 @@ static int cmd_tok(const char *path, int argc, char **argv) {
     char err[512];
     sg_gguf *g = sg_gguf_open(path, err, sizeof(err));
     if (g == NULL) {
-        fprintf(stderr, "sengine: %s\n", err);
+        fprintf(stderr, "metalaxc: %s\n", err);
         return 1;
     }
     sg_tokenizer *t = sg_tokenizer_init(g, err, sizeof(err));
     if (t == NULL) {
-        fprintf(stderr, "sengine: %s\n", err);
+        fprintf(stderr, "metalaxc: %s\n", err);
         sg_gguf_close(g);
         return 1;
     }
@@ -244,7 +244,7 @@ static int cmd_tok(const char *path, int argc, char **argv) {
     if (file != NULL) {
         owned = read_file(file, &len);
         if (owned == NULL) {
-            fprintf(stderr, "sengine: cannot read %s\n", file);
+            fprintf(stderr, "metalaxc: cannot read %s\n", file);
             sg_tokenizer_free(t);
             sg_gguf_close(g);
             return 1;
@@ -293,12 +293,12 @@ static int cmd_model(const char *path) {
     char err[512];
     sg_gguf *g = sg_gguf_open(path, err, sizeof(err));
     if (g == NULL) {
-        fprintf(stderr, "sengine: %s\n", err);
+        fprintf(stderr, "metalaxc: %s\n", err);
         return 1;
     }
     sg_model m;
     if (!sg_model_init(&m, g, err, sizeof(err))) {
-        fprintf(stderr, "sengine: %s\n", err);
+        fprintf(stderr, "metalaxc: %s\n", err);
         sg_gguf_close(g);
         return 1;
     }
@@ -419,12 +419,12 @@ static int cmd_metal_slabs(const char *path, int argc, char **argv) {
     char err[512];
     sg_gguf *g = sg_gguf_open(path, err, sizeof(err));
     if (g == NULL) {
-        fprintf(stderr, "sengine: %s\n", err);
+        fprintf(stderr, "metalaxc: %s\n", err);
         return 1;
     }
     sg_model m;
     if (!sg_model_init(&m, g, err, sizeof(err))) {
-        fprintf(stderr, "sengine: %s\n", err);
+        fprintf(stderr, "metalaxc: %s\n", err);
         sg_gguf_close(g);
         return 1;
     }
@@ -461,7 +461,7 @@ static int cmd_serve(const char *path) {
     }
     sg_model m;
     if (g == NULL || !sg_model_init(&m, g, err, sizeof(err))) {
-        fprintf(stderr, "sengine: %s\n", err);
+        fprintf(stderr, "metalaxc: %s\n", err);
         if (g != NULL) sg_gguf_close(g);
         return 1;
     }
@@ -478,12 +478,12 @@ static int cmd_metal_test(const char *path) {
     char err[512];
     sg_gguf *g = sg_gguf_open(path, err, sizeof(err));
     if (g == NULL) {
-        fprintf(stderr, "sengine: %s\n", err);
+        fprintf(stderr, "metalaxc: %s\n", err);
         return 1;
     }
     sg_model m;
     if (!sg_model_init(&m, g, err, sizeof(err))) {
-        fprintf(stderr, "sengine: %s\n", err);
+        fprintf(stderr, "metalaxc: %s\n", err);
         sg_gguf_close(g);
         return 1;
     }
@@ -508,23 +508,23 @@ static int cmd_probe(const char *path, int argc, char **argv) {
     char err[512];
     sg_gguf *g = sg_gguf_open(path, err, sizeof(err));
     if (g == NULL) {
-        fprintf(stderr, "sengine: %s\n", err);
+        fprintf(stderr, "metalaxc: %s\n", err);
         return 1;
     }
     sg_model m;
     if (!sg_model_init(&m, g, err, sizeof(err))) {
-        fprintf(stderr, "sengine: %s\n", err);
+        fprintf(stderr, "metalaxc: %s\n", err);
         sg_gguf_close(g);
         return 1;
     }
     if (layer >= m.hp.n_layer_all) {
-        fprintf(stderr, "sengine: layer %u out of range\n", layer);
+        fprintf(stderr, "metalaxc: layer %u out of range\n", layer);
         sg_gguf_close(g);
         return 1;
     }
     sg_forward *f = sg_forward_init(&m, err, sizeof(err));
     if (f == NULL) {
-        fprintf(stderr, "sengine: %s\n", err);
+        fprintf(stderr, "metalaxc: %s\n", err);
         sg_gguf_close(g);
         return 1;
     }
@@ -581,7 +581,7 @@ static int cmd_gen(const char *path, int argc, char **argv) {
     char err[512];
     sg_gguf *g = sg_gguf_open(path, err, sizeof(err));
     if (g == NULL) {
-        fprintf(stderr, "sengine: %s\n", err);
+        fprintf(stderr, "metalaxc: %s\n", err);
         return 1;
     }
     sg_model m;
@@ -589,13 +589,13 @@ static int cmd_gen(const char *path, int argc, char **argv) {
     sg_forward *f = NULL;
     int rc = 1;
     if (!sg_model_init(&m, g, err, sizeof(err))) {
-        fprintf(stderr, "sengine: %s\n", err);
+        fprintf(stderr, "metalaxc: %s\n", err);
         goto done;
     }
     tok = sg_tokenizer_init(g, err, sizeof(err));
     f = sg_forward_init(&m, err, sizeof(err));
     if (tok == NULL || f == NULL) {
-        fprintf(stderr, "sengine: %s\n", err);
+        fprintf(stderr, "metalaxc: %s\n", err);
         goto done;
     }
 
@@ -610,7 +610,7 @@ static int cmd_gen(const char *path, int argc, char **argv) {
                         ? parse_ids(prompt_ids, &n_ids)
                         : sg_tokenizer_encode(tok, prompt, strlen(prompt), false, &n_ids);
     if (ids == NULL || n_ids == 0) {
-        fprintf(stderr, "sengine: empty prompt\n");
+        fprintf(stderr, "metalaxc: empty prompt\n");
         free(ids);
         goto done;
     }
@@ -618,7 +618,7 @@ static int cmd_gen(const char *path, int argc, char **argv) {
     uint32_t pos = 0;
     for (size_t i = 0; i < n_ids; i++) {
         if (!sg_forward_token(f, ids[i], pos++)) {
-            fprintf(stderr, "sengine: forward failed\n");
+            fprintf(stderr, "metalaxc: forward failed\n");
             free(ids);
             goto done;
         }
@@ -647,7 +647,7 @@ static int cmd_gen(const char *path, int argc, char **argv) {
             }
         }
         if (i + 1 < n_gen && !sg_forward_token(f, next, pos++)) {
-            fprintf(stderr, "sengine: forward failed\n");
+            fprintf(stderr, "metalaxc: forward failed\n");
             goto done;
         }
     }
@@ -666,12 +666,12 @@ static int cmd_dump(const char *path, const char *name, uint32_t count) {
     char err[512];
     sg_gguf *g = sg_gguf_open(path, err, sizeof(err));
     if (g == NULL) {
-        fprintf(stderr, "sengine: %s\n", err);
+        fprintf(stderr, "metalaxc: %s\n", err);
         return 1;
     }
     const sg_gguf_tensor_info *t = sg_gguf_find_tensor(g, name);
     if (t == NULL) {
-        fprintf(stderr, "sengine: no tensor %s\n", name);
+        fprintf(stderr, "metalaxc: no tensor %s\n", name);
         sg_gguf_close(g);
         return 1;
     }
@@ -680,7 +680,7 @@ static int cmd_dump(const char *path, const char *name, uint32_t count) {
     const void *data = sg_gguf_tensor_data(g, t);
     float *vals = malloc((size_t)count * sizeof(float));
     if (data == NULL || vals == NULL || !sg_dequant_row(t->type, data, vals, count)) {
-        fprintf(stderr, "sengine: cannot dequantize %s (type %s)\n", name, sg_ggml_type_name(t->type));
+        fprintf(stderr, "metalaxc: cannot dequantize %s (type %s)\n", name, sg_ggml_type_name(t->type));
         free(vals);
         sg_gguf_close(g);
         return 1;
@@ -719,7 +719,7 @@ static int cmd_ppl(const char *path, int argc, char **argv) {
     char err[512];
     sg_gguf *g = sg_gguf_open(path, err, sizeof(err));
     if (g == NULL) {
-        fprintf(stderr, "sengine: %s\n", err);
+        fprintf(stderr, "metalaxc: %s\n", err);
         return 1;
     }
     sg_model m;
@@ -730,20 +730,20 @@ static int cmd_ppl(const char *path, int argc, char **argv) {
     int rc = 1;
 
     if (!sg_model_init(&m, g, err, sizeof(err))) {
-        fprintf(stderr, "sengine: %s\n", err);
+        fprintf(stderr, "metalaxc: %s\n", err);
         goto done;
     }
     tok = sg_tokenizer_init(g, err, sizeof(err));
     f = sg_forward_init(&m, err, sizeof(err));
     if (tok == NULL || f == NULL) {
-        fprintf(stderr, "sengine: %s\n", err);
+        fprintf(stderr, "metalaxc: %s\n", err);
         goto done;
     }
 
     size_t len = 0;
     text = read_file(file, &len);
     if (text == NULL) {
-        fprintf(stderr, "sengine: cannot read %s\n", file);
+        fprintf(stderr, "metalaxc: cannot read %s\n", file);
         goto done;
     }
     size_t n_tok = 0;
@@ -752,7 +752,7 @@ static int cmd_ppl(const char *path, int argc, char **argv) {
         n_ctx = (uint32_t)n_tok;   // one continuous pass: context carries across positions
     }
     if (ids == NULL || n_tok < n_ctx) {
-        fprintf(stderr, "sengine: %zu tokens, need at least %u\n", n_tok, n_ctx);
+        fprintf(stderr, "metalaxc: %zu tokens, need at least %u\n", n_tok, n_ctx);
         goto done;
     }
 
@@ -763,7 +763,7 @@ static int cmd_ppl(const char *path, int argc, char **argv) {
         chunks++;
         for (uint32_t i = 0; i < n_ctx; i++) {
             if (!sg_forward_token(f, ids[start + i], i)) {
-                fprintf(stderr, "sengine: forward failed\n");
+                fprintf(stderr, "metalaxc: forward failed\n");
                 goto done;
             }
             if (i + 1 < n_ctx) {
@@ -800,7 +800,7 @@ done:
 
 static int usage(void) {
     fprintf(stderr,
-            "usage: sengine <command> MODEL.gguf\n"
+            "usage: metalaxc <command> MODEL.gguf\n"
             "\n"
             "commands:\n"
             "  info MODEL.gguf [--tensors]          print metadata, type histogram and totals\n"
@@ -826,6 +826,7 @@ static int usage(void) {
 
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);   // a killed run still shows how far it got
+    if (argc < 2) return usage();
 
     if (argc >= 2 && strcmp(argv[1], "metal-probe") == 0) {
         return sg_metal_probe() == 0 ? 0 : 1;
@@ -875,9 +876,9 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "cpu-expert-bench") == 0 && argc == 3) {
         char err[512];
         sg_gguf *g = sg_gguf_open(argv[2], err, sizeof(err));
-        if (g == NULL) { fprintf(stderr, "sengine: %s\n", err); return 1; }
+        if (g == NULL) { fprintf(stderr, "metalaxc: %s\n", err); return 1; }
         sg_model m;
-        if (!sg_model_init(&m, g, err, sizeof(err))) { fprintf(stderr, "sengine: %s\n", err); sg_gguf_close(g); return 1; }
+        if (!sg_model_init(&m, g, err, sizeof(err))) { fprintf(stderr, "metalaxc: %s\n", err); sg_gguf_close(g); return 1; }
         const int rc = sg_cpu_expert_bench(&m);
         sg_gguf_close(g);
         return rc;

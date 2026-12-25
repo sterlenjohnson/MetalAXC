@@ -1,4 +1,4 @@
-// sengine Metal kernels, M4 bring-up: dequant + Wave32 matvec for all 11
+// MetalAXC Metal kernels, M4 bring-up: dequant + Wave32 matvec for all 11
 // quant types of the 35B, validated against the C oracle.
 //
 // Rules learned on this hardware:

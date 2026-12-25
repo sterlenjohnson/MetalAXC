@@ -1,15 +1,15 @@
 {
  "$schema": "https://opencode.ai/config.json",
- "model": "sengine/qwen4",
+ "model": "metalaxc/qwen4",
  "providers": {
-  "sengine": {
-   "name": "sengine",
+  "metalaxc": {
+   "name": "MetalAXC",
    "package": "@opencode/ai/providers/openai-compatible",
    "settings": {"baseURL": "http://127.0.0.1:8090/v1", "apiKey": "local"},
    "models": {
     "qwen4": {
      "modelID": "qwen4-35b-a3b",
-     "name": "Qwen4 35B (sengine)",
+     "name": "Qwen4 35B (MetalAXC)",
      "capabilities": {"tools": true, "input": ["text"], "output": ["text"]},
      "limit": {"context": 65536, "output": 8192}
     }

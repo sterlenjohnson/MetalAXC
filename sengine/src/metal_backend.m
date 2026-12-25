@@ -53,10 +53,10 @@ static id<MTLDevice> pick_device(void) {
     for (id<MTLDevice> d in devs) {
         if (d.isLowPower || d.hasUnifiedMemory) continue;   // the discrete 5600M, never the UHD 630
         if ([d.name rangeOfString:@"5600M"].location == NSNotFound)
-            fprintf(stderr, "sengine: %s is not tested, only the Radeon Pro 5600M is. Check the answers.\n", d.name.UTF8String);
+            fprintf(stderr, "metalaxc: %s is not tested, only the Radeon Pro 5600M is. Check the answers.\n", d.name.UTF8String);
         return d;
     }
-    fprintf(stderr, "sengine: no discrete AMD GPU found, sengine cannot run on this Mac\n");
+    fprintf(stderr, "metalaxc: no discrete AMD GPU found, MetalAXC cannot run on this Mac\n");
     exit(1);
 }
 
@@ -67,7 +67,7 @@ static id<MTLLibrary> load_library(id<MTLDevice> dev, NSError **err) {
         char dir[PATH_MAX];
         snprintf(dir, sizeof(dir), "%s", exe);
         char lib[PATH_MAX];
-        snprintf(lib, sizeof(lib), "%s/sengine.metallib", dirname(dir));   // next to the binary, not cwd
+        snprintf(lib, sizeof(lib), "%s/metalaxc.metallib", dirname(dir));   // next to the binary, not cwd
         if (access(lib, R_OK) == 0) {
             return [dev newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:lib]]
                                     error:err];
@@ -1415,7 +1415,7 @@ id<MTLComputePipelineState> sg_dot_make(id<MTLDevice> dev, id<MTLLibrary> lib, b
     NSError *err = nil;
     char why[160] = "";
     NSURL *url = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:
-                  [NSString stringWithFormat:@"sengine-dot-%@.metallib", [NSUUID UUID].UUIDString]]];
+                  [NSString stringWithFormat:@"metalaxc-dot-%@.metallib", [NSUUID UUID].UUIDString]]];
     MTLComputePipelineDescriptor *pd = [MTLComputePipelineDescriptor new];
     pd.computeFunction = [lib newFunctionWithName:grouped ? @"mm_dotg" : @"mm_dot"];
     id<MTLComputePipelineState> ps = nil;
@@ -5843,7 +5843,7 @@ static bool ml_ram_adapt(ml_ctx *C, ml_store *S, ml_tile *B, uint32_t left) {
     if ((want > was || (was > 0 && want > 0)) && g_ram.bounce == nil) {
         if (g_ram.files == NULL) g_ram.files = sg_stream_open(C->m->g, false);
         g_ram.bounce = [C->dev newBufferWithLength:(NSUInteger)ML_RAM_SLOTS * ML_RAM_BATCH * B->stg_rec options:MTLResourceStorageModeShared];
-        if (g_ram.q == nil) g_ram.q = dispatch_queue_create("sengine.ram", DISPATCH_QUEUE_SERIAL);
+        if (g_ram.q == nil) g_ram.q = dispatch_queue_create("metalaxc.ram", DISPATCH_QUEUE_SERIAL);
         for (int b = 0; b < 2; b++) if (B->stg_late[b] == nil) B->stg_late[b] = dispatch_group_create();
         if (g_ram.files == NULL || g_ram.bounce == nil) { keep = 1; return was == 0; }
     }
@@ -7233,7 +7233,7 @@ static bool ml_promo_init(ml_ctx *C) {
         memset([C->cpu_pref contents], 1, (size_t)h->n_layer * 256);
         C->cpu_tmp = malloc((size_t)8 * h->n_embd * sizeof(float));
         C->cpu_scr = malloc((size_t)8 * 2 * h->n_ff_exp * sizeof(float));
-        C->cpu_q = dispatch_queue_create("sengine.cpu-experts", DISPATCH_QUEUE_SERIAL);
+        C->cpu_q = dispatch_queue_create("metalaxc.cpu-experts", DISPATCH_QUEUE_SERIAL);
         if (C->cpu_ev == nil || C->cpu_out == nil || C->cpu_tmp == NULL || C->cpu_scr == NULL) return false;
         C->ev_base = 0;
         fprintf(stderr, "onecb: CPU computes up to %u cold experts per layer in parallel\n", C->cpu_max);
@@ -9131,7 +9131,7 @@ static uint32_t ml_sess_load(ml_ctx *C, ml_sess *Z, ml_layer_state *ST, const ui
 }
 
 // ---- serve: one loaded model, g_slots conversations, many turns --------------
-// `sengine serve MODEL` (tools/serve.py talks to it). Requests are lines on
+// `metalaxc serve MODEL` (tools/serve.py talks to it). Requests are lines on
 // stdin, answers lines on the original stdout; diagnostics go to stderr.
 //   E BYTES\n<text>               -> I N id...            (plain text to tokens)
 //   G MAX TEMP TOP_P TOP_K SEED N id...  -> R start n slot  (resumed at start)

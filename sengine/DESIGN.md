@@ -1,4 +1,4 @@
-# sengine design
+# MetalAXC design
 
 A from-scratch C inference engine for one machine: the 2019 16-inch MacBook Pro
 (`MacBookPro16,4`) with the Radeon Pro 5600M (8 GB HBM2), 16 GB DDR4 and the
@@ -28,7 +28,7 @@ transfer overlapped with compute.
 | Heat | CPU and GPU share one heat pipe and one power budget | shared too, but far more headroom |
 | VRAM/page migration | explicit blits, no residency magic | zero-copy shared buffers |
 
-Probed on this machine (`sengine metal-probe`):
+Probed on this machine (`metalaxc metal-probe`):
 
 - 2 Metal devices: `AMD Radeon Pro 5600M` (discrete, no unified memory, not low power) and `Intel(R) UHD Graphics 630` (low power, unified). The system default currently resolves to the 5600M, but selection by `!isLowPower` is part of the backend because battery mode can switch it.
 - `maxBufferLength` on the 5600M: **3.5 GiB** - a single 8 GB slab is impossible, so the backend uses a slab allocator with byte offsets from day one.
@@ -194,7 +194,7 @@ Notes:
   penalty), so CPU staging is bandwidth-limited by the CPU, not the mapping.
 
 - Decode matvec is dequant-ALU bound, not occupancy- or x-bound (measured
-  2026-12-18, `SG_MV_BENCH=1 sengine metal-test`, Private VRAM, one 32-lane
+  2026-12-18, `SG_MV_BENCH=1 metalaxc metal-test`, Private VRAM, one 32-lane
   threadgroup per row): every format lands near 100-130 G elements/s, which is
   40 GB/s for IQ2 experts and 85-97 GB/s for Q6_K, against ~380 GB/s of HBM.
   The output head alone is 4.9 ms/token (398 MiB at 85 GB/s). Packing 2-16
@@ -414,7 +414,7 @@ sequential. The record's MoE cache review is the prior art.
 - While one prompt tile runs, the next tile's PLE rows are gathered from host
   memory. `SG_PLE_SYNC=1` turns that off; the logits are identical.
 
-### genx: the general graph backend (`sengine run`)
+### genx: the general graph backend (`metalaxc run`)
 
 `src/genx.{m,metal}` runs other GGUF models with shared kernels; an
 architecture only fills a layer table. Families: qwen3, qwen35, qwen35moe,

@@ -365,6 +365,12 @@ sg_gguf *sg_gguf_open(const char *path, char *err, size_t errlen) {
             sg_gguf_close(g);
             return NULL;
         }
+        // every key and tensor takes at least one byte of its file
+        if (nkv > GGUF_MAX_ELEMS || nkv > g->shards[0].size) {
+            set_err(err, errlen, "%s: absurd kv count", path);
+            sg_gguf_close(g);
+            return NULL;
+        }
         g->n_tensors = nt;
         g->n_kv      = nkv;
     }
@@ -377,6 +383,11 @@ sg_gguf *sg_gguf_open(const char *path, char *err, size_t errlen) {
         uint64_t nt = 0, nkv = 0;
         if (!rd_u32(&r, &magic) || !rd_u32(&r, &version) || !rd_u64(&r, &nt) || !rd_u64(&r, &nkv)) {
             set_err(err, errlen, "%s: truncated header", g->shards[i].path);
+            sg_gguf_close(g);
+            return NULL;
+        }
+        if (nt > GGUF_MAX_ELEMS || nt > g->shards[i].size || total_tensors > GGUF_MAX_ELEMS - nt) {
+            set_err(err, errlen, "%s: absurd tensor count", g->shards[i].path);
             sg_gguf_close(g);
             return NULL;
         }

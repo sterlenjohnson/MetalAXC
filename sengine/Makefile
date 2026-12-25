@@ -13,9 +13,9 @@ GGML_DIR ?= $(HOME)/llama.cpp
 GGML_INC := -isystem $(GGML_DIR)/ggml/include -isystem $(GGML_DIR)/ggml/src
 GGML_LIB := -L$(GGML_DIR)/build/bin -lggml-base -Wl,-rpath,$(GGML_DIR)/build/bin
 
-TARGET := build/sengine
-AIR    := build/sengine.air
-MLIB   := build/sengine.metallib
+TARGET := build/metalaxc
+AIR    := build/metalaxc.air
+MLIB   := build/metalaxc.metallib
 SRCS   := $(wildcard src/*.c)
 OBJS   := $(SRCS:src/%.c=build/%.o)
 OBJS   += $(patsubst src/%.m,build/%.o,$(wildcard src/*.m))
@@ -57,6 +57,7 @@ build/cpu_expert.o: CFLAGS += -mavx2 -mfma -mf16c -O3
 
 $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $(OBJS) $(LDFLAGS) $(FRAMEWORKS)
+	ln -sf metalaxc build/sengine   # the old name, for scripts that still use it
 
 build/%.o: src/%.c | build
 	$(CC) $(CFLAGS) -c -o $@ $<
@@ -79,6 +80,14 @@ build/test_ple_cache: tests/test_ple_cache.c $(PLE_TEST_SRCS) src/ple_cache.h | 
 
 test-ple-cache: build/test_ple_cache
 	./build/test_ple_cache
+
+# The reader, tokenizer, slab and dequantizer: no model file, no GPU.
+CORE_TEST_SRCS := src/slab.c src/cpu.c src/dequant.c src/gguf.c src/tokenizer.c
+build/test_core: tests/test_core.c $(CORE_TEST_SRCS) | build
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/test_core.c $(CORE_TEST_SRCS)
+
+test-core: build/test_core
+	./build/test_core
 
 # Tile attention kernels against each other on random data: GPU, no model file.
 build/bench_attn: tests/bench_attn.m | build
@@ -119,7 +128,7 @@ test-serve:
 	python3 tests/test_serve.py
 
 # Host-only tests: no model file, no GPU.
-test: test-ple-cache test-serve
+test: test-ple-cache test-core test-serve
 
 # A real model behind the server: make test-model MODEL=file.gguf
 test-model: $(TARGET)
@@ -130,4 +139,4 @@ clean:
 
 -include $(wildcard build/*.d)
 
-.PHONY: all clean test test-serve test-model test-dequant test-ple-cache test-kvq bench-attn bench-select bench-genx
+.PHONY: all clean test test-serve test-model test-dequant test-ple-cache test-core test-kvq bench-attn bench-select bench-genx

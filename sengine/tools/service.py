@@ -14,7 +14,7 @@ import time
 import urllib.request
 
 here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-LABEL, home = 'local.sengine.serve', os.path.expanduser('~')
+LABEL, home = 'local.metalaxc.serve', os.path.expanduser('~')
 PLIST, LOG = os.path.join(here, 'build', LABEL + '.plist'), os.path.join(here, 'build', 'service.log')
 where = f'gui/{os.getuid()}'
 

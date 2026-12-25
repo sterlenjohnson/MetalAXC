@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""doctor.py [MODEL.gguf]: can this Mac run sengine, and is it in shape to? Changes nothing."""
+"""doctor.py [MODEL.gguf]: can this Mac run MetalAXC, and is it in shape to? Changes nothing."""
 import os
 import platform
 import re
@@ -35,13 +35,13 @@ if any('5600M' in g for g in gpus):
 elif any('Radeon' in g or 'AMD' in g for g in gpus):
     say('?', f"GPU: {', '.join(gpus)}. Only the Radeon Pro 5600M (8 GB) is tested; others may be slow, run out of memory or give wrong answers")
 else:
-    say('NO', f"GPU: {', '.join(gpus) or 'none found'}. sengine needs a discrete AMD GPU; on Apple silicon use llama.cpp or MLX")
+    say('NO', f"GPU: {', '.join(gpus) or 'none found'}. MetalAXC needs a discrete AMD GPU; on Apple silicon use llama.cpp or MLX")
 say('ok' if platform.machine() == 'x86_64' else 'NO', f'processor: {platform.machine()}, macOS {platform.mac_ver()[0]}')
 ram = int(sh('sysctl', '-n', 'hw.memsize') or 0) >> 30
 free = int(sh('sysctl', '-n', 'kern.memorystatus_level') or 0)
 say('ok' if ram >= 16 else 'NO', f'memory: {ram} GB')
 say('ok' if free >= 50 else '?', f'free now: {free}%' + ('' if free >= 50 else '. Qwen4 wants about half of it: close other apps first'))
-exe = os.path.join(here, 'build', 'sengine')
+exe = os.path.join(here, 'build', 'metalaxc')
 say('ok' if os.access(exe, os.X_OK) else 'NO', 'engine built' if os.access(exe, os.X_OK) else 'engine not built: run make')
 now = time.time()
 d = '/Library/Logs/DiagnosticReports'

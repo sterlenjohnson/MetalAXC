@@ -1,11 +1,13 @@
-# sengine: Qwen4-35B on a 2019 MacBook Pro
+# MetalAXC: Qwen4-35B on a 2019 MacBook Pro
 
-sengine is an inference engine written from scratch in C and Metal for one
+MetalAXC is an inference engine written from scratch in C and Metal for one
 machine: the 16-inch MacBook Pro with an Intel i9-9880H, 16 GB of RAM and a
 Radeon Pro 5600M (8 GB). Its main model is **Qwen4-35B-A3B**, a
 mixture-of-experts model whose 22.8 GiB file is larger than RAM.
 
 It reads prompts at about 600 tokens per second and writes about 30.
+
+The code and older notes also call it sengine, its name until 2026-12-25 (`build/sengine` still works).
 
 Status on 2026-12-23, branch `sengine-df-all`. The reasons and measurements
 behind it are in [`DESIGN.md`](DESIGN.md).
@@ -37,10 +39,10 @@ other rows shortly before the latest prompt speedup (about 2%).
 ### Against llama.cpp
 
 Same file and machine, llama.cpp `ce04536` with Vulkan (MoltenVK) and the best
-settings of those tried. One run each. sengine read real text, llama.cpp the
+settings of those tried. One run each. MetalAXC read real text, llama.cpp the
 tokens of `llama-bench`.
 
-| | sengine | llama.cpp | |
+| | MetalAXC | llama.cpp | |
 |---|---:|---:|---:|
 | 2k prompt | 620 tok/s | 166 | 3.7x |
 | 4k prompt | 611 | 176 | 3.5x |
@@ -171,7 +173,7 @@ so the conversation is not read again.
 
 At 128k tokens it used 7.6 GiB of VRAM and at most 7.3 GiB of RAM.
 
-**When other apps need memory** (less than 28% free), sengine gives RAM back in
+**When other apps need memory** (less than 28% free), MetalAXC gives RAM back in
 256 MiB pieces and reads those experts from the SSD until there is room again.
 In a test where another program took 4 GB during a 900-token answer, swap did not
 grow (631 MB without this) and the answer took 32.5 s instead of 27.3. The text
@@ -182,7 +184,7 @@ was the same.
 - **Prompts go through in blocks of 2,048 tokens**, so each weight is unpacked
   once for many tokens.
 - **8-bit dot products.** The GPU has an instruction for them that Metal never
-  uses. sengine patches it into its own compiled kernels, checks the result
+  uses. MetalAXC patches it into its own compiled kernels, checks the result
   against the CPU at every start, and falls back to 16-bit math if anything is off.
 - **Experts are placed by use.** The prompt shows which ones the answer will
   need, and those move to VRAM: 96-97% of the next 64 tokens' experts are found there.
@@ -202,7 +204,7 @@ was the same.
   timing anything.
 - `tools/ask.sh` always writes the number of tokens asked for and cuts the text at
   the end of the answer. The server stops where the model does.
-- `sengine metal-slabs` was built as a test command. It reports "mismatched vs CPU
+- `metalaxc metal-slabs` was built as a test command. It reports "mismatched vs CPU
   FAIL" and exits with 1 even when all went well, because `ask.sh` passes
   placeholder reference tokens.
 - **Speculative decoding is off.** MTP is slower here. The DFlash 2 drafter ranged
@@ -230,7 +232,7 @@ src/dotpatch.c        the 8-bit dot product patch
 src/ple_cache.c       n-gram table reads from the SSD
 src/stream.c          expert reads from the SSD
 src/dflash.*          the DFlash 2 drafter
-src/genx.*            the backend for other models (`sengine run MODEL.gguf`, `sengine serve`)
+src/genx.*            the backend for other models (`metalaxc run MODEL.gguf`, `metalaxc serve`)
 src/cpu.c, forward.c  slow CPU reference used to check the GPU
 src/gguf.c, model.c, tokenizer.c   model file, parameters, tokenizer
 tools/ask.sh          one question, one answer

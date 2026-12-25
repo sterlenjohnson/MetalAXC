@@ -34,6 +34,7 @@ struct sg_tokenizer {
         uint32_t type;
     } *specials;
     uint32_t       n_specials;
+    uint8_t        special_first[256];   // by first byte: 1 = user-defined, 2 = any special
 
     uint32_t       b2u[256];
     int32_t        u2b[0x200];
@@ -42,7 +43,7 @@ struct sg_tokenizer {
 static void *xmalloc(size_t n) {
     void *p = malloc(n ? n : 1);
     if (p == NULL) {
-        fprintf(stderr, "sengine: out of memory\n");
+        fprintf(stderr, "metalaxc: out of memory\n");
         abort();
     }
     return p;
@@ -51,7 +52,7 @@ static void *xmalloc(size_t n) {
 static void *xrealloc(void *p, size_t n) {
     void *q = realloc(p, n ? n : 1);
     if (q == NULL) {
-        fprintf(stderr, "sengine: out of memory\n");
+        fprintf(stderr, "metalaxc: out of memory\n");
         abort();
     }
     return q;
@@ -533,6 +534,9 @@ sg_tokenizer *sg_tokenizer_init(const sg_gguf *g, char *err, size_t errlen) {
             }
             t->specials[t->n_specials].id   = id;
             t->specials[t->n_specials].type = (uint32_t)ty;
+            if (t->tokens[id].len > 0) {
+                t->special_first[(uint8_t)t->tokens[id].data[0]] |= ty == 4 ? 3u : 2u;
+            }
             t->n_specials++;
         }
         // longest text first
@@ -593,13 +597,15 @@ const char *sg_tokenizer_token_text(const sg_tokenizer *t, uint32_t id, size_t *
 
 static int special_at(const sg_tokenizer *t, const char *text, size_t len,
                       size_t pos, bool parse_special) {
+    // called at every byte of the text: most bytes start no special token
+    if ((t->special_first[(uint8_t)text[pos]] & (parse_special ? 2u : 1u)) == 0) return -1;
     for (uint32_t i = 0; i < t->n_specials; i++) {
         const uint32_t id = t->specials[i].id;
         const uint32_t ty = t->specials[i].type;
         const bool matchable = parse_special ? (ty == 2 || ty == 3 || ty == 4) : (ty == 4);
         if (!matchable) continue;
         const sg_str *tok = &t->tokens[id];
-        if (tok->len <= len - pos && memcmp(text + pos, tok->data, tok->len) == 0) {
+        if (tok->len > 0 && tok->len <= len - pos && memcmp(text + pos, tok->data, tok->len) == 0) {
             return (int)id;
         }
     }

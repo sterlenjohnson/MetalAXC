@@ -25,7 +25,7 @@ bool sg_cpu_experts(uint32_t n, const uint8_t *const (*w)[3], const sg_expert_ge
 bool sg_cpu_row_dot(uint32_t type, const uint8_t *row, const float *x, uint32_t n_in, float *out);
 
 #include "model.h"
-// sengine cpu-expert-bench: oracle check and timing on real expert weights.
+// metalaxc cpu-expert-bench: oracle check and timing on real expert weights.
 int sg_cpu_expert_bench(const sg_model *m);
 
 #endif

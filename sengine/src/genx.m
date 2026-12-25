@@ -8,8 +8,8 @@
 // decode token, and the next token's id stays on the GPU, so decode command
 // buffers are queued ahead without a CPU round trip.
 //
-//   sengine run MODEL --prompt-ids "1 2 3" [--gen N] [--dump FILE] [--tile N]
-//   sengine run MODEL --bench PP TG
+//   metalaxc run MODEL --prompt-ids "1 2 3" [--gen N] [--dump FILE] [--tile N]
+//   metalaxc run MODEL --bench PP TG
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <math.h>
@@ -620,9 +620,9 @@ static void gx_open(const char *path, uint32_t ctx, uint32_t tile) {
     if (!(dory || qwen3 || qwen35 || gemma || olmoe || lfm || nemo)) die(M.arch, "architecture not supported by this backend");
 
     for (id<MTLDevice> d in MTLCopyAllDevices()) if (!d.isLowPower) G_dev = d;
-    if (G_dev == nil) die("GPU", "no discrete AMD GPU found, sengine cannot run on this Mac");
+    if (G_dev == nil) die("GPU", "no discrete AMD GPU found, MetalAXC cannot run on this Mac");
     if ([G_dev.name rangeOfString:@"5600M"].location == NSNotFound)
-        fprintf(stderr, "sengine: %s is not tested, only the Radeon Pro 5600M is. Check the answers.\n", G_dev.name.UTF8String);
+        fprintf(stderr, "metalaxc: %s is not tested, only the Radeon Pro 5600M is. Check the answers.\n", G_dev.name.UTF8String);
     G_q = [G_dev newCommandQueue]; G_hold = [NSMutableArray new]; G_ps = [NSMutableDictionary new];
     G_lib = compile(GX_MSL_SOURCE);
     for (int i = 0; i < 2; i++) U.st[i] = [G_dev newBufferWithLength:GX_STAGE options:MTLResourceStorageModeShared];
@@ -1622,8 +1622,8 @@ int gx_serve(const char *path) { @autoreleasepool {
 
 int gx_main(int argc, char **argv) { @autoreleasepool {
     if (argc < 1) {
-        fprintf(stderr, "usage: sengine run MODEL (--prompt-ids \"...\" | --ids-file F) [--gen N] [--dump F [--dump-from POS]] [--tile N] [--hot F] [--warm] [--loops N]\n"
-                        "       sengine run MODEL --bench PP TG [REPS]\n");
+        fprintf(stderr, "usage: metalaxc run MODEL (--prompt-ids \"...\" | --ids-file F) [--gen N] [--dump F [--dump-from POS]] [--tile N] [--hot F] [--warm] [--loops N]\n"
+                        "       metalaxc run MODEL --bench PP TG [REPS]\n");
         return 2;
     }
     const char *path = argv[0], *ids = NULL, *dumpf = NULL, *idf = NULL, *hot = NULL;

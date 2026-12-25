@@ -146,7 +146,7 @@ bool sg_cpu_experts(uint32_t n, const uint8_t *const (*w)[3], const sg_expert_ge
     return ok;
 }
 
-// ---- bench: sengine cpu-expert-bench MODEL ---------------------------------
+// ---- bench: metalaxc cpu-expert-bench MODEL ---------------------------------
 
 #include "model.h"
 #include <stdio.h>
