@@ -2,9 +2,9 @@
 set -euo pipefail
 
 # Downloads the GGUF models the assistant needs (skips files already present).
-#   - ornith-1.0-9b-Q4_K_M-outq5_K.gguf (chat model, ~5.1 GiB, served on GPU via llama-server). Built here:
+#   - Ornith-1.5-9B-Q4_K_M-outq5_K.gguf (chat model, ~5.2 GiB, served on GPU via llama-server). Built here:
 #     the published Q4_K_M is downloaded, then only its Q6_K output tensor is requantized to Q5_K
-#     (decode +2.2% for +0.32% perplexity, see engine/RESULTS.md). Needs llama-quantize from the Vulkan build.
+#     (measured on Ornith 1.0: decode +2.2% for +0.32% perplexity, see engine/RESULTS.md). Needs llama-quantize from the Vulkan build.
 #   - nomic-embed-text v1.5 Q4_K_M (embeddings, served CPU on a second port)
 # Edit HF_BASE if you mirror to a self-hosted instance.
 
@@ -24,12 +24,12 @@ fetch() {
   curl -L -o "$out" "$url"
 }
 
-BASE="$MODELS_DIR/ornith-1.0-9b-Q4_K_M.gguf"
-CHAT="$MODELS_DIR/ornith-1.0-9b-Q4_K_M-outq5_K.gguf"
+BASE="$MODELS_DIR/Ornith-1.5-9B-Q4_K_M.gguf"
+CHAT="$MODELS_DIR/Ornith-1.5-9B-Q4_K_M-outq5_K.gguf"
 if [ -f "$CHAT" ]; then
   echo "skip (exists): $CHAT"
 else
-  fetch "ornith-ai/Ornith-1.0-9B-GGUF" "ornith-1.0-9b-Q4_K_M.gguf" "$BASE"
+  fetch "ornith-ai/Ornith-1.5-9B-GGUF" "Ornith-1.5-9B-Q4_K_M.gguf" "$BASE"
   echo "requantize output tensor -> Q5_K: $CHAT"
   "$LLAMA_QUANTIZE" --allow-requantize --output-tensor-type q5_K "$BASE" "$CHAT" Q4_K_M 2
 fi

@@ -37,6 +37,7 @@
 
 typedef struct { uint32_t n_in, n_out, T, xs, ys, row_bytes, off_b, off_s, off_d, flags; } gx_mat_args;
 typedef struct { uint32_t n, xs, ys, has_w; float eps; } gx_rms_args;
+typedef struct { uint32_t n, block, xs, ys, hd, nk, rep, inv; } gx_had_args;
 typedef struct { uint32_t hd, xh, xs, yh, ys, pos0, norm, rope, half_out; float eps, mscale; uint32_t rows; } gx_qk_args;
 typedef struct { uint32_t hd, nh, nkv, pos0, win; float scale; uint32_t segs, rows, batch, T, gq; } gx_attn_args;
 #define GX_SEGS 16u   // most key ranges of a one-token attention (gx_attn_merge holds 32)
@@ -45,7 +46,7 @@ typedef struct { uint32_t n_exp, k, T, sigmoid, bias, norm; float scale; uint32_
 enum { EW_ADD, EW_SILU_MUL, EW_GELU_MUL, EW_MUL, EW_RELU2, EW_GATE, EW_SCALE, EW_SILU, EW_BIAS_SILU };
 
 typedef struct { __unsafe_unretained id<MTLBuffer> buf; NSUInteger off; } gx_ref;
-typedef struct { gx_ref r; gx_layout l; uint32_t n_in, n_out, n_exp; uint64_t stride, stage; bool on;
+typedef struct { gx_ref r; gx_layout l; uint32_t n_in, n_out, n_exp; uint64_t stride, stage; bool on, had, grouped;   // had: reads its input through the Hadamard transform
     id<MTLBuffer> __unsafe_unretained host, at; } gx_w;   // experts: r = VRAM pool, host pool, slot table
 enum { MIX_ATTN = 1, MIX_GDN, MIX_CONV, MIX_MAMBA2, MIX_NONE, MIX_GDP };
 typedef struct { uint32_t n, ys, flags; float eps; } gx_cnorm_args;
@@ -93,6 +94,8 @@ typedef struct {
     uint32_t n_exp, n_used; float exp_scale;
     uint32_t s_head, s_nv, s_nk;       // gated linear attention
     gx_w embd, head;
+    uint32_t had_block; bool had_embd;  // weights in a Hadamard-rotated basis
+    struct { uint32_t n; gx_ref r; } sign[4];
     gx_ref out_norm;
     gx_layer L[GX_MAXL];
     uint32_t n_in, n_rec, loops, house;   // Dory 2: input layers, looped layers, loops, writes per token
@@ -112,10 +115,10 @@ static double now_s(void) { struct timeval t; gettimeofday(&t, NULL); return (do
 static void die(const char *what, const char *why) { fprintf(stderr, "genx: %s: %s\n", what, why ? why : "failed"); exit(1); }
 
 // ---- pipelines --------------------------------------------------------------
-enum { P_MV, P_MM_L, P_MM_M, P_MM_S, P_MMX, P_MVX, P_EMBED, P_RMS, P_ADDRMS, P_QK, P_AT64, P_AT128, P_AT256, P_AT512, P_PA64, P_PA128, P_PA256, P_PA512, P_BLK, P_MERGE, P_EW, P_ARGMAX,
+enum { P_MV, P_MV2, P_MV4, P_PACKX, P_MVP, P_MM_L, P_MM_M, P_MM_S, P_MM_T, P_MMX, P_MVX, P_EMBED, P_RMS, P_ADDRMS, P_QK, P_AT64, P_AT128, P_AT256, P_AT512, P_PA64, P_PA128, P_PA256, P_PA512, P_BLK, P_MERGE, P_EW, P_ARGMAX, P_HAD,
        P_ROUTE, P_COUNT, P_TILES, P_SLOTS, P_COMB, P_MAMBA, P_SHGATE, P_FETCH, P_CNORM, P_LOOP, P_GDP, P_GDPR, P_GDPG, P_DOTW, P_GDN, P_GDNR, P_CONV, P_GATES, P_L2N, P_DOTX, P_N };
-static const char *P_NAME[P_N] = { "gx_mv", "gx_mm_l", "gx_mm_m", "gx_mm_s", "gx_mmx", "gx_mvx", "gx_embed", "gx_rms", "gx_addrms", "gx_qk",
-    "gx_attn_64", "gx_attn_128", "gx_attn_256", "gx_attn_512", "gx_pair_64", "gx_pair_128", "gx_pair_256", "gx_pair_512", "gx_block_128", "gx_attn_merge", "gx_ew", "gx_argmax", "gx_route", "gx_moe_count", "gx_moe_tiles",
+static const char *P_NAME[P_N] = { "gx_mv", "gx_mv2", "gx_mv4", "gx_packx", "gx_mvp", "gx_mm_l", "gx_mm_m", "gx_mm_s", "gx_mm_t", "gx_mmx", "gx_mvx", "gx_embed", "gx_rms", "gx_addrms", "gx_qk",
+    "gx_attn_64", "gx_attn_128", "gx_attn_256", "gx_attn_512", "gx_pair_64", "gx_pair_128", "gx_pair_256", "gx_pair_512", "gx_block_128", "gx_attn_merge", "gx_ew", "gx_argmax", "gx_hadamard", "gx_route", "gx_moe_count", "gx_moe_tiles",
     "gx_moe_slots", "gx_moe_comb", "gx_mamba2", "gx_shgate", "gx_fetch", "gx_cnorm", "gx_loop", "gx_gdp", "gx_gdp_rows", "gx_gdp_gates", "gx_dot_w", "gdn_seq", "gdn_seq_rows", "conv1d_seq", "t_ssm_gates", "t_l2norm", "dot_x" };
 
 static id<MTLLibrary> compile(const char *src) {
@@ -155,7 +158,7 @@ static id<MTLComputePipelineState> P(int p, uint32_t type) {
 }
 
 static struct {
-    id<MTLBuffer> x, nrm, a, b, c, d, e, f, logits, out_id, ids, moe_ids, moe_w, slot, tok, cnt, off, tiles, ind, use, stage, dump, part, st, h, in, dw, dx, last;   // dw, dx: weights and activations in int8;   // last: serve reads the logits of the last row here
+    id<MTLBuffer> x, nrm, a, b, c, d, e, f, logits, out_id, ids, moe_ids, moe_w, slot, tok, cnt, off, tiles, ind, use, stage, dump, part, st, h, in, dw, dx, last, had, pack;   // dw, dx: weights and activations in int8;   // last: serve reads the logits of the last row here
   
 } S;
 
@@ -293,6 +296,15 @@ static const uint8_t *weight_rows(const gx_w *w, const char *name, uint64_t *rb,
     if (!sg_stream_tensor(U.files, &b, ^(uint64_t off, const uint8_t *p, size_t k) { memcpy(rows + off, p, k); })) die(name, "read failed");
     return rows;
 }
+static bool had_listed(const char *key, const char *name) {
+    const sg_gguf_value *v = M.had_block ? sg_gguf_find(M.g, key) : NULL;
+    if (v == NULL || v->type != SG_GGUF_TYPE_ARRAY || v->v.arr.type != SG_GGUF_TYPE_STRING) return false;
+    for (uint64_t i = 0; i < v->v.arr.n; i++) {
+        const sg_str *s = &v->v.arr.items[i].v.str;
+        if (s->len == strlen(name) && memcmp(s->data, name, s->len) == 0) return true;
+    }
+    return false;
+}
 static gx_w matrix(const char *name, bool must) {
     gx_w w = shape(name, must);
     if (!w.on) return w;
@@ -300,6 +312,7 @@ static gx_w matrix(const char *name, bool must) {
     const uint8_t *src = weight_rows(&w, name, &rb, &type);
     w.r = place(w.stride);
     upload(w.r, &w.l, src, rb, w.n_out, type);
+    w.had = had_listed("prism.hadamard.weight_names", name);
     return w;
 }
 // Experts are placed last, into what the VRAM limit leaves. With --hot the
@@ -607,6 +620,30 @@ static void dory_open(const char *path) {
 #undef N
     for (uint32_t k = 0; k < M.loops; k++) free(c[k]);
 }
+static bool kvb(const char *full) { const sg_gguf_value *v = sg_gguf_find(M.g, full); return v != NULL && v->type == SG_GGUF_TYPE_BOOL && v->v.b; }
+// Weights stored as W D H (signs D, normalized blockwise Hadamard H): the
+// activations go through D, then H, before the product.
+static void had_open(const char *path, bool known) {
+    const sg_gguf_value *b = sg_gguf_find(M.g, "prism.hadamard.block_size"), *w = sg_gguf_find(M.g, "prism.hadamard.sign_widths"),
+                        *d = sg_gguf_find(M.g, "prism.hadamard.sign_values");
+    if (sg_gguf_find(M.g, "prism.hadamard.version") == NULL) return;
+    if (!known) die(path, "rotated weights are not supported for this architecture");
+    if (num(sg_gguf_find(M.g, "prism.hadamard.version"), 0) != 1) die(path, "prism.hadamard version not supported");
+    M.had_block = (uint32_t)num(b, 0);
+    if (M.had_block < 128 || M.had_block > 4096 || (M.had_block & (M.had_block - 1))) die(path, "Hadamard block size not supported");
+    if (w == NULL || d == NULL || w->type != SG_GGUF_TYPE_ARRAY || d->type != SG_GGUF_TYPE_ARRAY || w->v.arr.n > 4) die(path, "Hadamard signs missing");
+    uint64_t at = 0;
+    for (uint64_t i = 0; i < w->v.arr.n; i++) {
+        const uint32_t n = (uint32_t)num(&w->v.arr.items[i], 0);
+        if (n == 0 || n % M.had_block || at + n > d->v.arr.n) die(path, "bad Hadamard sign widths");
+        float *f = malloc(n * 4ul);
+        for (uint32_t j = 0; j < n; j++) f[j] = (float)num(&d->v.arr.items[at + j], 0);
+        at += n;
+        M.sign[i].n = n; M.sign[i].r = vecf(f, n);
+        free(f);
+    }
+    M.had_embd = had_listed("prism.hadamard.inverse_weight_names", "token_embd.weight");
+}
 static void gx_open(const char *path, uint32_t ctx, uint32_t tile) {
     char err[256];
     M.g = sg_gguf_open(path, err, sizeof(err));
@@ -664,6 +701,7 @@ static void gx_open(const char *path, uint32_t ctx, uint32_t tile) {
     } else inv_table(0, rot, base, NULL);
     if (qwen35) { M.s_head = (uint32_t)kvn("ssm.state_size", 0); M.s_nv = (uint32_t)kvn("ssm.time_step_rank", 0); M.s_nk = (uint32_t)kvn("ssm.group_count", 0); }
 
+    had_open(path, qwen35);
     M.embd = matrix("token_embd.weight", true);
     M.n_vocab = M.embd.n_out;
     M.head = matrix("output.weight", false);
@@ -720,6 +758,7 @@ static void gx_open(const char *path, uint32_t ctx, uint32_t tile) {
             L->qkv = matrix(N("attn_qkv.weight"), true); L->z = matrix(N("attn_gate.weight"), true);
             L->alpha = matrix(N("ssm_alpha.weight"), true); L->beta = matrix(N("ssm_beta.weight"), true);
             L->o = matrix(N("ssm_out.weight"), true);
+            L->o.grouped = L->o.had && kvb("prism.hadamard.gdn_v_grouped") && M.s_nv > M.s_nk;
             vec(N("ssm_conv1d.weight"), &L->conv_w, true); vec(N("ssm_dt.bias"), &L->dt, true);
             vec(N("ssm_a"), &L->a, true); vec(N("ssm_norm.weight"), &L->ssm_norm, true);
             L->conv_state.buf = zeroed((NSUInteger)L->qkv.n_out * 3 * 4);
@@ -837,6 +876,12 @@ static void scratch(bool all_logits) {
     }
     if (ff > wide) wide = ff;
     wide += pad();
+    if (M.had_block) {
+        NSUInteger in = n;
+        for (uint32_t i = 0; i < M.n_layer; i++) { if (M.L[i].down.n_in > in) in = M.L[i].down.n_in; if (M.L[i].o.n_in > in) in = M.L[i].o.n_in; }
+        S.had = vram(T * (in + pad()) * 4);
+    }
+    S.pack = vram(16 * wide * 2);   // widest input of a matrix, 16 tokens in fp16
     S.x = vram(T * n * 4); S.nrm = vram(T * nst() * 4);
     S.a = vram(T * wide * 4); S.b = vram(T * wide * 4);
     S.c = vram(T * (moe && n * M.n_used > wide ? n * M.n_used : wide) * 4); S.d = vram(T * wide * 4);
@@ -931,17 +976,64 @@ static bool mm_dot(const gx_w *w, id<MTLBuffer> x, NSUInteger xo, uint32_t xs, i
     }
     return true;
 }
+// S.had = transform of x; q, k, v and the two halves of a feed-forward layer
+// read the same normed rows, so the last transform of S.nrm is kept until
+// S.nrm (or S.had) is written again
+static NSInteger had_key = -1;
+static void hadamard(id<MTLBuffer> x, NSUInteger xo, uint32_t xs, uint32_t n, id<MTLBuffer> y, uint32_t ys, uint32_t T, bool grouped, bool inv) {
+    gx_ref d = { nil, 0 };
+    for (int i = 0; i < 4; i++) if (M.sign[i].n == n) d = M.sign[i].r;
+    const gx_had_args a = { n, M.had_block, xs, ys, M.s_head, M.s_nk, grouped ? M.s_nv / M.s_nk : 1, inv };
+    [E setComputePipelineState:P(P_HAD, 0)];
+    [E setBuffer:x offset:xo * 4 atIndex:0]; [E setBuffer:d.buf offset:d.off atIndex:1];
+    [E setBuffer:y offset:0 atIndex:2]; [E setBytes:&a length:sizeof(a) atIndex:3];
+    [E setThreadgroupMemoryLength:M.had_block / 128 * 33 * 16 atIndex:0];
+    [E dispatchThreadgroups:sz(n / M.had_block, T, 1) threadsPerThreadgroup:sz(M.had_block > 1024 ? 256 : M.had_block / 4, 1, 1)];
+    tp("hadamard", 0);
+}
 static void mm(const gx_w *w, id<MTLBuffer> x, NSUInteger xo, uint32_t xs, id<MTLBuffer> y, NSUInteger yo, uint32_t ys, uint32_t T) {
+    if (w->had) {
+        const uint32_t hs = w->n_in + pad();
+        if (x != S.nrm || had_key != (NSInteger)xo) hadamard(x, xo, xs, w->n_in, S.had, hs, T, w->grouped, false);
+        had_key = x == S.nrm ? (NSInteger)xo : -1;
+        x = S.had; xo = 0; xs = hs;
+    }
     if (mm_dot(w, x, xo, xs, y, yo, ys, T)) return;
     const gx_mat_args a = margs(w, T, xs, ys, 0);
-    const int p = T == 1 ? P_MV : T > 48 ? P_MM_L : T > 16 ? P_MM_M : P_MM_S;
+    static int most = -1;   // GX_MVC: longest tile that goes through the few-token kernels
+    if (most < 0) { most = getenv("GX_MVC") ? atoi(getenv("GX_MVC")) : 12; if (most > 16) most = 16; }
+    if (T > 2 && T <= (uint32_t)most && w->l.type != SG_GGML_TYPE_F32) {
+        const uint32_t slots = (T + 3) / 4 * 4;
+        if ((NSUInteger)slots * w->n_in * 2 > S.pack.length) die("matrix", "input wider than the packing buffer");
+        const struct { uint32_t n, T, xs, C; } pa = { w->n_in, T, xs, 4 };
+        [E setComputePipelineState:P(P_PACKX, 0)];
+        [E setBuffer:x offset:xo * 4 atIndex:0]; [E setBuffer:S.pack offset:0 atIndex:1]; [E setBytes:&pa length:sizeof(pa) atIndex:2];
+        grid(w->n_in / 4, slots);
+        tp("packx", 0);
+        [E setComputePipelineState:P(P_MVP, w->l.type)];
+        [E setBuffer:w->r.buf offset:w->r.off atIndex:0]; [E setBuffer:S.pack offset:0 atIndex:1];
+        [E setBuffer:y offset:yo * 4 atIndex:2]; [E setBytes:&a length:sizeof(a) atIndex:3];
+        [E dispatchThreadgroups:sz((w->n_out + 11) / 12, slots / 4, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+        if (TP.on) { char l[64]; snprintf(l, sizeof(l), "mvp %s %ux%u", sg_ggml_type_name(w->l.type), w->n_in, w->n_out); tp(l, 2.0 * w->n_in * w->n_out * T); }
+        return;
+    }
+    if (T > 1 && T <= (uint32_t)most) {
+        const uint32_t c = T == 2 ? 2 : 4;
+        [E setComputePipelineState:P(c == 2 ? P_MV2 : P_MV4, w->l.type)];
+        [E setBuffer:w->r.buf offset:w->r.off atIndex:0]; [E setBuffer:x offset:xo * 4 atIndex:1];
+        [E setBuffer:y offset:yo * 4 atIndex:2]; [E setBytes:&a length:sizeof(a) atIndex:3];
+        [E dispatchThreadgroups:sz((w->n_out + 3) / 4, (T + c - 1) / c, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+        if (TP.on) { char l[64]; snprintf(l, sizeof(l), "mv%u %s %ux%u", c, sg_ggml_type_name(w->l.type), w->n_in, w->n_out); tp(l, (double)w->stride * ((T + c - 1) / c)); }
+        return;
+    }
+    const int p = T == 1 ? P_MV : T > 48 ? P_MM_L : T > 16 ? P_MM_M : P_MM_T;
     [E setComputePipelineState:P(p, w->l.type)];
     [E setBuffer:w->r.buf offset:w->r.off atIndex:0]; [E setBuffer:x offset:xo * 4 atIndex:1];
     [E setBuffer:y offset:yo * 4 atIndex:2]; [E setBytes:&a length:sizeof(a) atIndex:3];
     if (T == 1) [E dispatchThreadgroups:sz((w->n_out + 3) / 4, 1, 1) threadsPerThreadgroup:sz(32, 1, 1)];
     else if (p == P_MM_L) [E dispatchThreadgroups:sz((w->n_out + 63) / 64, (T + 63) / 64, 1) threadsPerThreadgroup:sz(128, 1, 1)];
     else if (p == P_MM_M) [E dispatchThreadgroups:sz((w->n_out + 31) / 32, (T + 63) / 64, 1) threadsPerThreadgroup:sz(64, 1, 1)];
-    else [E dispatchThreadgroups:sz((w->n_out + 63) / 64, (T + 15) / 16, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+    else [E dispatchThreadgroups:sz((w->n_out + 15) / 16, (T + 15) / 16, 1) threadsPerThreadgroup:sz(32, 1, 1)];
     if (TP.on) {   // tile: flops, one token: weight bytes
         char l[64];
         snprintf(l, sizeof(l), "%s %s %ux%u", T == 1 ? "mv" : "mm", sg_ggml_type_name(w->l.type), w->n_in, w->n_out);
@@ -949,6 +1041,7 @@ static void mm(const gx_w *w, id<MTLBuffer> x, NSUInteger xo, uint32_t xs, id<MT
     }
 }
 static void rmsw(id<MTLBuffer> x, gx_ref w, uint32_t wrows, id<MTLBuffer> y, uint32_t n, uint32_t ys, uint32_t rows) {
+    if (y == S.nrm) had_key = -1;
     const gx_rms_args a = { n, n, ys, w.buf != nil ? wrows : 0, M.eps };
     [E setComputePipelineState:P(P_RMS, 0)];
     [E setBuffer:x offset:0 atIndex:0]; [E setBuffer:w.buf ? w.buf : x offset:w.off atIndex:1];
@@ -998,6 +1091,7 @@ static void probe(const char *what, id<MTLBuffer> b, NSUInteger n) {
 static void addrms(gx_ref w, float scale, uint32_t T) {   // S.x += S.f; S.nrm = norm(S.x)
     const uint32_t n = M.n_embd;
     const gx_rms_args a = { n, n, nst(), 1, M.eps };
+    had_key = -1;
     [E setComputePipelineState:P(P_ADDRMS, 0)];
     [E setBuffer:S.x offset:0 atIndex:0]; [E setBuffer:w.buf offset:w.off atIndex:1]; [E setBuffer:S.nrm offset:0 atIndex:2];
     [E setBytes:&a length:sizeof(a) atIndex:3]; [E setBuffer:S.f offset:0 atIndex:4]; [E setBytes:&scale length:4 atIndex:5];
@@ -1292,6 +1386,7 @@ static id<MTLCommandBuffer> gx_encode(id<MTLBuffer> ids, uint32_t idx0, uint32_t
     [E setBuffer:S.x offset:0 atIndex:2]; [E setBytes:&ea length:sizeof(ea) atIndex:3]; [E setBytes:&M.embd_scale length:4 atIndex:4];
     grid(n / 16, T);
     tp("embed", 0);
+    if (M.had_embd) hadamard(S.x, 0, n, n, S.x, n, T, false, true);   // table rows are stored rotated
     probe("embed", S.x, (NSUInteger)T * n);
     rmsw(S.x, M.L[0].attn_norm, 1, S.nrm, n, nst(), T);
     uint64_t hostb = 0, pairs = 0;   // pairs: token-key pairs of the attention layers in this buffer

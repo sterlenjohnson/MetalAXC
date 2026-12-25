@@ -9,7 +9,7 @@ It reads prompts at about 600 tokens per second and writes about 30.
 
 The code and older notes also call it sengine, its name until 2026-12-25 (`build/sengine` still works).
 
-Status on 2026-12-23, branch `sengine-df-all`. The reasons and measurements
+Status on 2026-12-25, branch `sengine-tune`. The reasons and measurements
 behind it are in [`DESIGN.md`](DESIGN.md).
 
 ## Speed
@@ -209,8 +209,6 @@ was the same.
   placeholder reference tokens.
 - **Speculative decoding is off.** MTP is slower here. The DFlash 2 drafter ranged
   from 0.89x to 1.20x in its three-prompt test, and helps only with predictable text.
-- **Ornith 1.5 gives wrong output on this branch.** Its support is on
-  `sengine-bonsai2`, not merged yet.
 
 ## Tests
 

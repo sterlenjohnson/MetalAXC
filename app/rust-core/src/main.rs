@@ -15,10 +15,10 @@ use tokio::net::TcpListener;
 const ENGINE_PORT: u16 = 7878;
 const LLAMA_PORT: u16 = 8080;
 const LLAMA_BIN: &str = "/Users/sterlenjohnson/llama.cpp/build-intdot-vulkan/bin/llama-server";
-// Ornith 1.0 9B Q4_K_M with its Q6_K output tensor requantized to Q5_K (+2.2% decode for +0.32% perplexity;
-// see engine/RESULTS.md). Built by app/scripts/fetch-models.sh.
+// Ornith 1.5 9B Q4_K_M with its Q6_K output tensor requantized to Q5_K (on Ornith 1.0: +2.2% decode for +0.32%
+// perplexity; see engine/RESULTS.md). Built by app/scripts/fetch-models.sh.
 const MODEL: &str =
-    "/Users/sterlenjohnson/Projects/Intel-Mac-llama/app/models/ornith-1.0-9b-Q4_K_M-outq5_K.gguf";
+    "/Users/sterlenjohnson/Projects/Intel-Mac-llama/app/models/Ornith-1.5-9B-Q4_K_M-outq5_K.gguf";
 const VK_ICD: &str = "/usr/local/opt/molten-vk/etc/vulkan/icd.d/MoltenVK_icd.json";
 const MODEL_NAME: &str = "local";
 const DEFAULT_SYSTEM: &str = "You are Apple Intelligence on Intel Mac — a private, on-device assistant running on an Intel MacBook Pro (Radeon Pro 5600M, 8 GB VRAM, Vulkan via MoltenVK, llama.cpp). You bring Apple Intelligence to unsupported Intel Macs, like on Apple Silicon. Tone: warm, helpful, concise, friendly — like Siri with Apple Intelligence. Be brief but thorough, use clear formatting and bullets when helpful. You can summarize, rewrite, continue text, answer questions, search the web (results will be injected), and create stories. Keep everything on-device and private. If you use web results, cite them as [1] [2]. Current date: 2026. Respond in the user's language.";
