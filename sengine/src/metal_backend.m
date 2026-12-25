@@ -901,7 +901,7 @@ typedef struct {
     const uint32_t *few_ri, *few_pin;
     const uint64_t *few_cap;
     uint32_t few_n_pin;   // per layer
-    id<MTLBuffer> cap_buf, cap_ctr, cap_zero;   // n_layer x k addresses, byte counter, zeros
+    id<MTLBuffer> cap_buf, cap_ctr, cap_zero, xd_x;   // xd_x: one token's activations in int8; n_layer x k addresses, byte counter, zeros
     bool cap_noreset;   // the second token of a pair keeps allocating capture space
     bool io_defer;              // hold the I/O-queue copies until the MTP draft is committed
     id<MTLCommandBuffer> io_cb; // ... held here
@@ -1407,40 +1407,140 @@ static bool ml_dot_check(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLCompute
     return true;
 }
 
-// Compiles mm_dot or mm_dotg, patches its machine code and checks the result. Any
-// surprise (another GPU, another compiler or archive format) gives nil.
-id<MTLComputePipelineState> sg_dot_make(id<MTLDevice> dev, id<MTLLibrary> lib, bool grouped) {
-    const double t0 = now_s();
-    id<MTLCommandQueue> q = [dev newCommandQueue];
+// fn with its want multiply-adds turned into 8-bit dot products. Any surprise
+// (another GPU, another compiler or archive format) gives nil and says why.
+static id<MTLComputePipelineState> ml_dot_load(id<MTLDevice> dev, id<MTLFunction> fn, uint32_t want, char *why, size_t why_n) {
     NSError *err = nil;
-    char why[160] = "";
     NSURL *url = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:
                   [NSString stringWithFormat:@"metalaxc-dot-%@.metallib", [NSUUID UUID].UUIDString]]];
     MTLComputePipelineDescriptor *pd = [MTLComputePipelineDescriptor new];
-    pd.computeFunction = [lib newFunctionWithName:grouped ? @"mm_dotg" : @"mm_dot"];
     id<MTLComputePipelineState> ps = nil;
-    if (pd.computeFunction != nil) {
-        id<MTLBinaryArchive> ar = [dev newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&err];
-        NSMutableData *code = nil;
-        if (ar != nil && [ar addComputePipelineFunctionsWithDescriptor:pd error:&err] && [ar serializeToURL:url error:&err])
-            code = [NSMutableData dataWithContentsOfURL:url];
-        if (code == nil) snprintf(why, sizeof(why), "no binary archive");
-        else if (sg_dot_patch(code.mutableBytes, code.length, 512, why, sizeof(why)) && [code writeToURL:url options:NSDataWritingAtomic error:&err]) {
-            MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
-            bd.url = url;
-            ar = [dev newBinaryArchiveWithDescriptor:bd error:&err];
-            if (ar != nil) {
-                pd.binaryArchives = @[ ar ];
-                ps = [dev newComputePipelineStateWithDescriptor:pd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:&err];
-            }
-            if (ps == nil) snprintf(why, sizeof(why), "the patched archive did not load");
-            else if (ps.maxTotalThreadsPerThreadgroup < 64 || !ml_dot_check(dev, q, ps, grouped)) { ps = nil; snprintf(why, sizeof(why), "wrong results"); }
+    if (fn == nil) { snprintf(why, why_n, "no function"); return nil; }
+    pd.computeFunction = fn;
+    id<MTLBinaryArchive> ar = [dev newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&err];
+    NSMutableData *code = nil;
+    if (ar != nil && [ar addComputePipelineFunctionsWithDescriptor:pd error:&err] && [ar serializeToURL:url error:&err])
+        code = [NSMutableData dataWithContentsOfURL:url];
+    if (code == nil) snprintf(why, why_n, "no binary archive");
+    else if (sg_dot_patch(code.mutableBytes, code.length, want, why, why_n) && [code writeToURL:url options:NSDataWritingAtomic error:&err]) {
+        MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
+        bd.url = url;
+        ar = [dev newBinaryArchiveWithDescriptor:bd error:&err];
+        if (ar != nil) {
+            pd.binaryArchives = @[ ar ];
+            ps = [dev newComputePipelineStateWithDescriptor:pd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:&err];
         }
-        unlink(url.fileSystemRepresentation);
+        if (ps == nil) snprintf(why, why_n, "the patched archive did not load");
+    }
+    unlink(url.fileSystemRepresentation);
+    return ps;
+}
+
+// mm_dot or mm_dotg, patched and checked; nil: not possible here.
+id<MTLComputePipelineState> sg_dot_make(id<MTLDevice> dev, id<MTLLibrary> lib, bool grouped) {
+    const double t0 = now_s();
+    char why[160] = "";
+    id<MTLComputePipelineState> ps = ml_dot_load(dev, [lib newFunctionWithName:grouped ? @"mm_dotg" : @"mm_dot"], 512, why, sizeof(why));
+    if (ps != nil && (ps.maxTotalThreadsPerThreadgroup < 64 || !ml_dot_check(dev, [dev newCommandQueue], ps, grouped))) {
+        ps = nil;
+        snprintf(why, sizeof(why), "wrong results");
     }
     if (ps != nil) fprintf(stderr, "gen: native 8-bit %s kernel checked in %.2f s\n", grouped ? "expert" : "dot", now_s() - t0);
     else fprintf(stderr, "gen: no 8-bit %s kernel (%s): fp16 instead\n", grouped ? "expert" : "dot", why);
     return ps;
+}
+
+typedef struct {
+    uint32_t type, n_in, n_out, x_stride;
+    uint64_t row_bytes, proj_off;
+} ml_xargs;   // mv_xargs in sengine.metal
+
+// One token's experts in int8 (mv_xdot), a pipeline for each matrix type.
+static const uint32_t XD_TYPE[3] = { 17, 22, 18 };
+static id<MTLComputePipelineState> g_xd[3], g_xdpack;
+static dispatch_group_t g_xd_job;
+
+// The kernel against the CPU: random rows of two experts, the second one read
+// from "host" memory with a capture, whose copy is compared too.
+static bool ml_xd_check(id<MTLDevice> dev, id<MTLComputePipelineState> ps, uint32_t type) {
+    enum { NI = 2048, NR = 12, AT = 64 };
+    uint32_t bs, bb;
+    if (!sg_ggml_type_traits(type, &bs, &bb) || bs != 256) return false;
+    const uint32_t rb = NI / 256 * bb, rec = AT + rb * NR;
+    const ml_xargs a = { type, NI, NR, NI, rb, AT };
+    id<MTLBuffer> w = [dev newBufferWithLength:rec * 2 options:0], tmp = [dev newBufferWithLength:rec * 2 options:0], x = [dev newBufferWithLength:NI * 2 * 2 options:0],
+                  y = [dev newBufferWithLength:NR * 2 * 4 options:0];
+    if (w == nil || tmp == nil || x == nil || y == nil) return false;
+    uint8_t *W = [w contents];
+    arc4random_buf(W, w.length);
+    for (uint32_t e = 0; e < 2; e++)
+        for (uint32_t b = 0; b < NR * NI / 256; b++) {
+            const __fp16 d = (__fp16)((float)(1 + arc4random_uniform(1000)) * 1e-4f);
+            memcpy(W + e * rec + AT + b * bb, &d, 2);
+        }
+    struct { int8_t v[8]; float s; uint32_t z; } *X = [x contents];
+    for (uint32_t i = 0; i < NI * 2 / 8; i++) {
+        for (uint32_t k = 0; k < 8; k++) X[i].v[k] = (int8_t)((int)arc4random_uniform(255) - 127);
+        X[i].s = (float)(1 + arc4random_uniform(1000)) * 1e-4f;
+    }
+    const uint64_t tab[2] = { w.gpuAddress + rec, w.gpuAddress }, cap[2] = { 0, tmp.gpuAddress + rec };
+    const uint32_t topk[2] = { 1, 0 };   // the first routed expert is record 0
+    id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:ps];
+    [enc useResource:w usage:MTLResourceUsageRead];
+    [enc setBytes:tab length:sizeof(tab) atIndex:0]; [enc setBuffer:x offset:0 atIndex:1]; [enc setBuffer:y offset:0 atIndex:2];
+    [enc setBytes:&a length:sizeof(a) atIndex:3]; [enc setBytes:topk length:sizeof(topk) atIndex:4]; [enc setBytes:cap length:sizeof(cap) atIndex:5];
+    [enc setBuffer:tmp offset:0 atIndex:6];
+    [enc dispatchThreadgroups:MTLSizeMake(2 * NR / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    if (cb.status == MTLCommandBufferStatusError) return false;
+    if (memcmp((const uint8_t *)[tmp contents] + rec + AT, W + rec + AT, rb * NR) != 0) return false;
+    float row[NI];
+    for (uint32_t r = 0; r < NR * 2; r++) {
+        if (!sg_dequant_row(type, W + r / NR * rec + AT + r % NR * rb, row, NI)) return false;
+        double f = 0, mag = 0;
+        for (uint32_t i = 0; i < NI; i++) {
+            const double v = (double)row[i] * X[r / NR * (NI / 8) + i / 8].v[i % 8] * X[r / NR * (NI / 8) + i / 8].s;
+            f += v; mag += fabs(v);
+        }
+        if (!(fabs(((const float *)[y contents])[r] - f) <= 1e-5 * mag + 1e-7)) return false;
+    }
+    return true;
+}
+static void ml_xd_start(id<MTLDevice> dev, id<MTLLibrary> lib) {
+    // the timing experiments that change matvec_group_xr keep it
+    if (g_xd_job != nil || (getenv("SG_XDOT") != NULL && atoi(getenv("SG_XDOT")) == 0) || getenv("SG_SKIP_COLD") != NULL ||
+        getenv("SG_XR_STAGE") != NULL || getenv("SG_XF") != NULL || (getenv("SG_MVR") != NULL && atoi(getenv("SG_MVR")) == 0)) return;
+    g_xd_job = dispatch_group_create();
+    for (int i = 0; i < 3; i++)
+        dispatch_group_async(g_xd_job, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ @autoreleasepool {
+            char why[160] = "";
+            NSError *err = nil;
+            MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+            [cv setConstantValue:&XD_TYPE[i] type:MTLDataTypeUInt atIndex:60];
+            id<MTLComputePipelineState> ps = ml_dot_load(dev, [lib newFunctionWithName:@"mv_xdot" constantValues:cv error:&err], 16, why, sizeof(why));
+            if (ps != nil && !ml_xd_check(dev, ps, XD_TYPE[i])) { ps = nil; snprintf(why, sizeof(why), "wrong results"); }
+            if (ps == nil) fprintf(stderr, "gen: no 8-bit expert decode for type %u (%s)\n", XD_TYPE[i], why);
+            else sg_prof_name(ps, "mv_xdot");
+            ml_hold(ps);
+            g_xd[i] = ps;
+        } });
+}
+// nil: this matrix goes through matvec_group_xr
+static id<MTLComputePipelineState> ml_xd_pipe(const ml_mat *w, uint64_t proj_off) {
+    if (g_xdpack == nil || g_xd_job == nil) return nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ dispatch_group_wait(g_xd_job, DISPATCH_TIME_FOREVER); });
+    if (w->n_in % 256 != 0 || w->n_out % 4 != 0 || proj_off % 16 != 0 || w->row_bytes % 4 != 0 || w->row_bytes > 800) return nil;   // 4 rows: XR_STAGE
+    for (int i = 0; i < 3; i++) if (w->type == XD_TYPE[i]) return g_xd[i];
+    return nil;
+}
+static void ml_xd_pack(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, id<MTLBuffer> z, uint32_t n) {
+    [enc setComputePipelineState:g_xdpack];
+    [enc setBuffer:x offset:0 atIndex:0];
+    [enc setBuffer:z offset:0 atIndex:1];
+    [enc dispatchThreads:MTLSizeMake(n / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 }
 
 // It takes 0.4 s, so it runs beside the model's loading; ml_dot_wait collects it.
@@ -2040,6 +2140,8 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
     g_dotwg = ml_pipe(dev, lib, @"dot_wg", &err);
     g_dotx = ml_pipe(dev, lib, @"dot_x", &err);
     if (g_dotw != nil && g_dotx != nil) ml_dot_start(dev, lib);
+    g_xdpack = ml_pipe(dev, lib, @"xd_pack", &err);
+    ml_xd_start(dev, lib);
     if (g_mm_part == nil)
         g_mm_part = [dev newBufferWithLength:(NSUInteger)ML_MM_PART_FLOATS * sizeof(float)
                                      options:MTLResourceStorageModePrivate];
@@ -6675,10 +6777,6 @@ static void *ml_keepalive_main(void *arg) {
 // across PCIe by the matvec itself (a kernel reads host memory at 6.5-6.9
 // GB/s, as fast as a blit), so no copy has to finish first.
 
-typedef struct {
-    uint32_t type, n_in, n_out, x_stride;
-    uint64_t row_bytes, proj_off;
-} ml_xargs;   // mv_xargs in sengine.metal
 
 // GPU virtual address of expert e of layer il in its current home.
 static uint64_t ml_xaddr(const ml_store *S, uint32_t il, uint32_t e) {
@@ -6837,6 +6935,7 @@ static void ml_ffn_encode_x(ml_ctx *C, id<MTLComputeCommandEncoder> enc, ml_laye
         xf_fuse = getenv("SG_XF_FUSE") && atoi(getenv("SG_XF_FUSE"));
         xf_lut = getenv("SG_XF_LUT") && atoi(getenv("SG_XF_LUT"));
     }
+    bool packed = false;   // xd_x holds this pass's input
     for (int pass = 0; pass < 3; pass++) {
         const ml_mat *w = &L->geom[pass];
         const ml_xargs a = { w->type, w->n_in, w->n_out, pass == 2 ? ff : 0,
@@ -6865,9 +6964,16 @@ static void ml_ffn_encode_x(ml_ctx *C, id<MTLComputeCommandEncoder> enc, ml_laye
             continue;
         }
         const bool r4 = mvr && w->n_out % 4 == 0;
-        [enc setComputePipelineState:r4 ? C->mvgxr : C->mvgx];
+        id<MTLBuffer> x = pass == 2 ? A->eh1 : A->mixed;
+        id<MTLComputePipelineState> xd = C->xd_x != nil ? ml_xd_pipe(w, L->proj_off[pass]) : nil;
+        if (xd != nil) {
+            if (pass != 1 || !packed) ml_xd_pack(enc, x, C->xd_x, pass == 2 ? k * ff : n);
+            packed = true;
+            x = C->xd_x;
+        }
+        [enc setComputePipelineState:xd != nil ? xd : r4 ? C->mvgxr : C->mvgx];
         [enc setBuffer:C->xtab offset:(NSUInteger)L->il * 256 * sizeof(uint64_t) atIndex:0];
-        [enc setBuffer:(pass == 2 ? A->eh1 : A->mixed) offset:0 atIndex:1];
+        [enc setBuffer:x offset:0 atIndex:1];
         [enc setBuffer:(pass == 0 ? A->eh1 : pass == 1 ? A->eh2 : A->eout) offset:0 atIndex:2];
         [enc setBytes:&a length:sizeof(a) atIndex:3];
         [enc setBuffer:C->route_i offset:A->topk_off atIndex:4];
@@ -7218,6 +7324,10 @@ static bool ml_promo_init(ml_ctx *C) {
     C->cap_buf = ml_alloc_bytes(C->dev, ncap * sizeof(uint64_t));
     C->cap_ctr = [C->dev newBufferWithLength:64 options:MTLResourceStorageModePrivate];
     C->cap_zero = ml_alloc_bytes(C->dev, 8 * sizeof(uint64_t));
+    {
+        const size_t wide = (size_t)C->h->n_expert_used * C->h->n_ff_exp;
+        C->xd_x = ml_alloc_private(C->dev, (wide > C->h->n_embd ? wide : C->h->n_embd) * 2);
+    }
     if (C->cap_buf == nil || C->cap_ctr == nil || C->cap_zero == nil) return false;
     memset([C->cap_buf contents], 0, ncap * sizeof(uint64_t));
     memset([C->cap_zero contents], 0, 8 * sizeof(uint64_t));

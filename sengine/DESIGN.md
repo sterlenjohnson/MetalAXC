@@ -341,6 +341,14 @@ sequential. The record's MoE cache review is the prior art.
   3k prompt 6.6 -> 5.7 s. Loss on 1120 real tokens after a 2400-token prompt:
   fp32 1.8403, fp16 1.8449, int8 1.8441 (+-0.005); on 1023 after 11264 tokens:
   1.2241, 1.2238, 1.2190 (+-0.004). The top token matches fp32 on 97% (fp16 97%).
+- Writing uses the same instruction for the routed experts (`mv_xdot`,
+  `SG_XDOT=0`: off). The IQ grids are small integers, so those weights stay
+  exact; only the activations are rounded, with one scale per 8 values
+  (`xd_pack`). A step of one token multiplies 16 to 32 % faster, which is 4.8 % of
+  the whole step on identical text (200 tokens: 5.04 s against 5.29 s, two runs
+  each). Loss over 1120 real tokens written after 2400: 1.8468, float kernel
+  1.8475 (+-0.003). Each of the three types is checked against the CPU at
+  the start; a type that fails goes through `matvec_group_xr`.
 - Large dense products (at least 256 input columns and 512 output rows) and the experts run on packed-fp16 tiles (`mm_qp`, `mm_qgp32`,
   `mm_qgp16`): fp16 staging and products, sums moved to fp32 every 32 columns.
   Threadgroup rows carry one spare half4 to avoid bank conflicts.

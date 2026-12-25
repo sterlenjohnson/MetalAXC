@@ -28,7 +28,7 @@ as the machine heats up.
 
 | Writing | Tokens/s |
 |---|---:|
-| after a short question (400 tokens) | 37 |
+| after a short question (400 tokens) | 38 |
 | after 3,000 tokens (300 tokens) | 32 |
 | after 30,000 (300 tokens) | 28 |
 | after 129,000 (120 tokens) | 21 |

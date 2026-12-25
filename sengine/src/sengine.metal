@@ -4755,3 +4755,85 @@ kernel void few_x(device const ulong *xtab [[buffer(0)]], device const float *x 
     else if (n == 3) few_rows<3>(tb, x, y, a, slot, r0, lane);
     else             few_rows<4>(tb, x, y, a, slot, r0, lane);
 }
+
+// ---- the routed experts of one token in int8 (SG_XDOT=0: matvec_group_xr) ----
+// The IQ grids are small integers, so the weights stay exact; the activations are
+// rounded to int8 with one scale per 8 values. Patched by sg_dot_patch like
+// mm_dot, never run as compiled: its 16 fma() without a minus are dot products.
+constant uint xd_type [[function_constant(60)]];
+static inline uint rd16(device const uchar *p) { return *(device const ushort *)p; }
+static inline uint rd16(threadgroup const uchar *p) { return *(threadgroup const ushort *)p; }
+static inline uint neg4(uint g, uint s) {   // the 4 bytes of g, negated where s has a bit
+    const uint b = mul24(s, 0x204081u) & 0x01010101u;
+    return (g ^ ((b << 8) - b)) + b;
+}
+// weights lane * 8 .. + 7 of a block: int8 in w, their scale returned
+template <typename P> static inline float xd_w(P p, uint lane, thread float2 &w) {
+    const uint i = lane >> 2, l = lane & 3;
+    const float d = float(as_type<half>(ushort(rd16(p))));
+    uint2 g; uint s; float f;
+    if (xd_type == 17) {   // IQ2_XS
+        const uint q = rd16(p + 2 + lane * 2), sc = p[2 + 64 + i], s7 = q >> 9;
+        g = as_type<uint2>(iq2xs_grid[q & 511]);
+        s = s7 | ((popcount(s7) & 1u) << 7);
+        f = (0.5f + float(l < 2 ? sc & 15 : sc >> 4)) * 0.25f;
+    } else if (xd_type == 22) {   // IQ2_S
+        const uint sc = p[2 + 64 + 8 + i];
+        g = as_type<uint2>(iq2s_grid[uint(p[2 + lane]) | ((uint(p[2 + 64 + i]) << (8 - 2 * l)) & 0x300)]);
+        s = p[2 + 32 + lane];
+        f = (0.5f + float(l < 2 ? sc & 15 : sc >> 4)) * 0.25f;
+    } else {   // IQ3_XXS
+        const uint a = rd16(p + 2 + 64 + 4 * i) | (rd16(p + 4 + 64 + 4 * i) << 16), s7 = (a >> (7 * l)) & 127u;
+        g = uint2(iq3xxs_grid[p[2 + lane * 2]], iq3xxs_grid[p[3 + lane * 2]]);
+        s = s7 | ((popcount(s7) & 1u) << 7);
+        f = (0.5f + float(a >> 28)) * 0.5f;
+    }
+    w = as_type<float2>(uint2(neg4(g.x, s & 15), neg4(g.y, s >> 4)));
+    return d * f;
+}
+// acc: minus the sum
+template <typename P> static inline void xd_rows(P base, device const uint4 *x, constant mv_xargs &a, uint lane, thread float *acc) {
+    const uint nb = a.n_in / QK_K, bb = xd_type == 17 ? 74 : xd_type == 22 ? 82 : 98;
+    for (uint b = 0; b < nb; b++) {
+        const uint4 z = x[b * 32 + lane];
+        const float2 xv = as_type<float2>(z.xy);
+        const float sx = as_type<float>(z.z);
+        MM_UN for (uint r = 0; r < MVR; r++) {
+            float2 w;
+            const float sw = xd_w(base + r * (uint)a.row_bytes + b * bb, lane, w);
+            float h = fma(w.x, xv.x, 0.0f);
+            h = fma(w.y, xv.y, h);
+            acc[r] = fma(-(float(as_type<int>(h)) * sw), sx, acc[r]);
+        }
+    }
+}
+kernel void mv_xdot(device const ulong *xtab [[buffer(0)]], device const uint4 *x [[buffer(1)]], device float *y [[buffer(2)]],
+                    constant mv_xargs &a [[buffer(3)]], device const uint *topk [[buffer(4)]], device const ulong *cap [[buffer(5)]],
+                    device uchar *tmp [[buffer(6)]], uint tg [[threadgroup_position_in_grid]], uint lane [[thread_position_in_threadgroup]]) {
+    const uint rows_g = a.n_out / MVR, g = tg / rows_g, r0 = (tg % rows_g) * MVR;
+    const ulong off = a.proj_off + (ulong)r0 * a.row_bytes, ca = cap[g];
+    if (ca == 1) return;   // computed on the CPU
+    device const uchar *base = (device const uchar *)(xtab[topk[g]] + off);
+    device const uint4 *xg = x + (ulong)g * (a.x_stride / 8);
+    float acc[MVR];
+    MM_UN for (uint r = 0; r < MVR; r++) acc[r] = 0.0f;
+    if (ca == 0) xd_rows(base, xg, a, lane, acc);
+    else {   // from host memory: one burst into threadgroup memory and the capture, as matvec_group_xr
+        threadgroup uint4 wst[XR_STAGE / 16];
+        device const uint4 *s4 = (device const uint4 *)base;
+        device uint4 *d4 = (device uint4 *)(tmp + (ca - (ulong)tmp) + off);
+        for (uint i = lane; i < (uint)a.row_bytes / 4; i += 32) { const uint4 v = s4[i]; wst[i] = v; d4[i] = v; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        xd_rows((threadgroup const uchar *)wst, xg, a, lane, acc);
+    }
+    MM_UN for (uint r = 0; r < MVR; r++) {
+        const float s = simd_sum(acc[r]);
+        if (lane == 0) y[(ulong)g * a.n_out + r0 + r] = -s;
+    }
+}
+// 8 activations a thread: int8, and their scale
+kernel void xd_pack(device const float4 *x [[buffer(0)]], device uint4 *z [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+    const float4 v0 = x[i * 2], v1 = x[i * 2 + 1], m4 = max(fabs(v0), fabs(v1));
+    const float m = max(max(m4.x, m4.y), max(m4.z, m4.w)), inv = m > 0.0f ? 127.0f / m : 0.0f;
+    z[i] = uint4(as_type<uint>(char4(rint(v0 * inv))), as_type<uint>(char4(rint(v1 * inv))), as_type<uint>(m / 127.0f), 0);
+}
