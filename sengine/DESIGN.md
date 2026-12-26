@@ -879,6 +879,22 @@ LFM2.5 8B and OLMoE: 1 % or less.
 A warning from this comparison: the build used as "before" did not know Bonsai 2 yet
 and wrote noise at full speed. A speed counts only after the text has been read.
 
+### Models that barely fit
+
+Bonsai 2.5 27B as Q2_0 wrote 4.1 tok/s where llama.cpp wrote 7.4. The engine had 7.94 GiB
+in private buffers on the 8 GB card. Two changes, both in the loader:
+
+- **The word table goes to RAM** when the weights take more than 6.5 GiB and the file has
+  a separate head (`embd_host`; `GX_EMBD_HOST=0/1`). It is read one row per token.
+- **Repeated scales are stored once.** Q2_0 has a scale for every 64 weights, the ternary
+  models have one for 128, so all 401 matrices of the file hold each scale twice. The
+  loader checks every pair and turns such a matrix into PQ2_0 (`pair_scales`;
+  `GX_PAIR=0`): the same values in 34 bytes instead of 36.
+
+Short test (512 tokens read, 48 written, one run each): 3.3 tok/s before, 21.3 with the
+table in RAM, 24.1 with both. The written text is the same with and without the pairing,
+and the same as from the PTQ1_0 file.
+
 ## 10g. Drafted steps for Qwen4, and in the server (2026-12-25)
 
 `ml_draft_step` runs a token and up to 3 DFlash 2 drafts (`SG_DFLASH=FILE

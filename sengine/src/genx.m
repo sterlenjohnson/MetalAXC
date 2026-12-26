@@ -13,6 +13,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -88,7 +89,7 @@ typedef struct {
     float eps, embd_scale, softcap, mscale;
     bool single;                       // one op per layer: mixer or feed-forward, one residual add
     uint32_t m_inner, m_heads, m_groups;   // Mamba-2
-    uint64_t vram_limit, host; const char *hot; uint32_t n_hot, n_all; double hot_share;   // expert placement
+    uint64_t vram_limit, host; const char *hot; uint32_t n_hot, n_all, n_paired; double hot_share;   // expert placement
     bool legacy_q2, qk_full, v_norm, q_gate, softmax_norm_w, moe_sigmoid;
     float attn_scale;                  // 0: 1/sqrt(hd)
     int act;
@@ -306,14 +307,70 @@ static bool had_listed(const char *key, const char *name) {
     }
     return false;
 }
+// Q2_0 has a scale for every 64 weights, 18 bytes a block. Ternary models have one
+// for 128, so their files repeat each: if every pair of blocks in the matrix agrees,
+// its rows become PQ2_0, 34 bytes for 36, with the same values. GX_PAIR=0: as in the file.
+static bool pair_scales(gx_w *w, uint8_t *rows, uint64_t *rb, uint32_t *type) {
+    static int on = -1;
+    if (on < 0) on = getenv("GX_PAIR") == NULL || atoi(getenv("GX_PAIR")) != 0;
+    gx_layout l;
+    if (!on || *type != SG_GGML_TYPE_Q2_0 || w->l.type != SG_GGML_TYPE_Q2_0 || w->n_in % 128 != 0 || !gx_layout_of(SG_GGML_TYPE_PQ2_0, w->n_in, &l)) return false;
+    const uint64_t n = *rb * w->n_out / 36;
+    const size_t parts = 64;
+    __block atomic_bool same = true;
+    dispatch_apply(parts, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t k) {
+        for (uint64_t i = n * k / parts; i < n * (k + 1) / parts; i++) if (memcmp(rows + i * 36, rows + i * 36 + 18, 2) != 0) { atomic_store(&same, false); return; }
+    });
+    if (!atomic_load(&same)) return false;
+    for (uint64_t i = 0; i < n; i++) {   // front to back: never writes past what it has read
+        memmove(rows + i * 34, rows + i * 36, 18);
+        memmove(rows + i * 34 + 18, rows + i * 36 + 20, 16);
+    }
+    const uint64_t was = w->stride;
+    w->l = l; w->stride = (uint64_t)l.row_bytes * w->n_out;
+    U.left -= U.left < was - w->stride ? U.left : was - w->stride;   // the last slab gets that much smaller
+    *rb = (uint64_t)w->n_in / 128 * 34; *type = SG_GGML_TYPE_PQ2_0;
+    M.n_paired++;
+    return true;
+}
 static gx_w matrix(const char *name, bool must) {
     gx_w w = shape(name, must);
     if (!w.on) return w;
     uint64_t rb; uint32_t type;
     const uint8_t *src = weight_rows(&w, name, &rb, &type);
+    pair_scales(&w, U.rows, &rb, &type);
     w.r = place(w.stride);
     upload(w.r, &w.l, src, rb, w.n_out, type);
     w.had = had_listed("prism.hadamard.weight_names", name);
+    return w;
+}
+static uint64_t vram_bytes(const sg_gguf_tensor_info *t) {   // an upper bound of a tensor's size as the kernels read it
+    const bool pt = t->type == SG_GGML_TYPE_PTQ1_0;
+    return sg_gguf_tensor_nbytes(t) / (pt ? 28 : 34) * (pt ? 34 : 35) + 1024;
+}
+// The word table is read one row per token, so when the file is too big for VRAM
+// it goes to RAM and the matrices, read whole for every token, keep the VRAM.
+// GX_EMBD_HOST=0/1: never, always.
+#define GX_TIGHT (6656ull << 20)   // bytes of weights from which room is short
+static bool embd_host(void) {
+    if (tensor("output.weight", false) == NULL) return false;   // the table is the head too
+    if (getenv("GX_EMBD_HOST")) return atoi(getenv("GX_EMBD_HOST")) != 0;
+    uint64_t n = 0;
+    for (uint64_t i = 0; i < sg_gguf_n_tensors(M.g); i++) n += vram_bytes(sg_gguf_tensor_at(M.g, i));
+    return n > GX_TIGHT;
+}
+static gx_w table(const char *name) {
+    if (!embd_host()) return matrix(name, true);
+    gx_w w = shape(name, true);
+    uint64_t rb; uint32_t type;
+    const uint8_t *src = weight_rows(&w, name, &rb, &type);
+    id<MTLBuffer> b = [G_dev newBufferWithLength:w.stride options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+    if (b == nil) die(name, "out of memory");
+    [G_hold addObject:b];
+    repack(b.contents, &w.l, src, rb, w.n_out, type);
+    U.left -= U.left < w.stride ? U.left : w.stride;
+    M.host += w.stride;
+    w.r = (gx_ref){ b, 0 };
     return w;
 }
 // Experts are placed last, into what the VRAM limit leaves. With --hot the
@@ -668,7 +725,7 @@ static void gx_open(const char *path, uint32_t ctx, uint32_t tile) {
     for (uint64_t i = 0; i < sg_gguf_n_tensors(M.g); i++) {   // an upper bound of what place() will hand out
         const sg_gguf_tensor_info *t = sg_gguf_tensor_at(M.g, i);
         if (t->n_dims > 2 && t->dims[2] > 1) continue;   // experts get their own buffers
-        U.left += sg_gguf_tensor_nbytes(t) / (t->type == SG_GGML_TYPE_PTQ1_0 ? 28 : 34) * (t->type == SG_GGML_TYPE_PTQ1_0 ? 34 : 35) + 1024;
+        U.left += vram_bytes(t);
     }
 
     M.n_layer = (uint32_t)(kvn("block_count", 0) - kvn("nextn_predict_layers", 0));   // draft (MTP) blocks come last and are not run
@@ -703,7 +760,7 @@ static void gx_open(const char *path, uint32_t ctx, uint32_t tile) {
     if (qwen35) { M.s_head = (uint32_t)kvn("ssm.state_size", 0); M.s_nv = (uint32_t)kvn("ssm.time_step_rank", 0); M.s_nk = (uint32_t)kvn("ssm.group_count", 0); }
 
     had_open(path, qwen35);
-    M.embd = matrix("token_embd.weight", true);
+    M.embd = table("token_embd.weight");
     M.n_vocab = M.embd.n_out;
     M.head = matrix("output.weight", false);
     if (!M.head.on) M.head = M.embd;
@@ -2155,8 +2212,9 @@ int gx_main(int argc, char **argv) { @autoreleasepool {
     loaded();
     tp_init();
     printf("genx: %s, %u layers, %.2f GiB VRAM, %.2f GiB host, loaded in %.1f s\n", M.arch, M.n_layer, (double)M.vram / 1073741824.0, (double)M.host / 1073741824.0, now_s() - t0);
+    if (M.n_paired) printf("genx: %u matrices with one scale for 128 weights instead of two equal ones\n", M.n_paired);
     if (M.kv_bytes) printf("genx: KV cache %.3f GiB for %u tokens\n", (double)M.kv_bytes / 1073741824.0, M.n_ctx);
-    if (M.host) printf("genx: %u of %u experts in VRAM%s\n", M.n_hot, M.n_all, M.hot_share > 0 ? "" : ", no usage file");
+    if (M.n_all > M.n_hot) printf("genx: %u of %u experts in VRAM%s\n", M.n_hot, M.n_all, M.hot_share > 0 ? "" : ", no usage file");
     if (M.hot_share > 0 && M.host) printf("genx: they took %.1f%% of the recorded uses\n", 100 * M.hot_share);
     double a, b;
     uint32_t *sid = S.ids.contents, *oid = S.out_id.contents;
