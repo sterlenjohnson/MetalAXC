@@ -26,7 +26,7 @@ static float4 gelu_erf(float4 x) {   // erf by Abramowitz and Stegun 7.1.26, wit
 // group memory. The shape matters as in mm_fp (sengine.metal): rows past the end are clamped, a block is
 // loaded before it is stored, group rows are 9 half4 apart.
 #ifndef VI_HALF
-#define VI_HALF 1   // times 4 products are added in fp16 before they go to an fp32 sum; 2 and 4 are no faster and less exact
+#define VI_HALF 1   // times 4 products are added in fp16 before they go to an fp32 sum; 4 is 1.3 times as fast and half as exact
 #endif
 #define VI_UN _Pragma("clang loop unroll(full)")
 kernel void vi_mul(device const half4 *x [[buffer(0)]], device const half4 *w [[buffer(1)]], device half4 *yh [[buffer(2)]],
