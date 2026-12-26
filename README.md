@@ -349,9 +349,8 @@ was the same.
   timing anything.
 - `tools/ask.sh` always writes the number of tokens asked for and cuts the text at
   the end of the answer. The server stops where the model does.
-- `build/metalaxc metal-slabs` was built as a test command. It reports "mismatched vs CPU
-  FAIL" and exits with 1 even when all went well, because `ask.sh` passes
-  placeholder reference tokens.
+- `build/metalaxc metal-slabs` was built as a test command. Without `SG_FREE_RUN=1`, which
+  `ask.sh` sets, it first works out the answer on the CPU to compare with: that takes minutes.
 - **Qwen4 drafts only with DFlash 2.** Its own MTP head is slower here.
 - **Gemma 4 26B gains nothing from drafts.** Its DFlash and DFlash 2 drafters load with `run --draft`
   and the text stays right, but half its experts are in system memory and every drafted token reads
