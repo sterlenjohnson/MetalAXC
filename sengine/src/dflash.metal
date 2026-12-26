@@ -76,14 +76,16 @@ kernel void df_pack(device const float *x [[buffer(0)]], device const float *u [
 
 // Dynamic convolution over the block, 2 taps, one coefficient per 16 columns:
 // y[t] = (d[t][0] + b[0]) x[t] + (d[t][1] + b[1]) x[t - 1]. Side 0 packs its
-// output, side 1 adds it to the residual h.
+// output, side 1 adds it to the residual h. add: x itself.
 kernel void df_conv(device const float *x [[buffer(0)]], device const float *d [[buffer(1)]],
                     device const float *b [[buffer(2)]], device half4 *p [[buffer(3)]], device float *h [[buffer(4)]],
                     constant df_args &a [[buffer(5)]], uint2 g [[thread_position_in_grid]]) {
     const uint G = a.n / 16, i = g.x * 4;
     device const float *dr = d + (ulong)g.y * (4 * G) + a.side * 2 * G + g.x / 4;
     device const float4 *br = (device const float4 *)(b + a.side * 2 * a.n + i);
-    float4 v = (dr[0] + br[0]) * *(device const float4 *)(x + (ulong)g.y * a.xs + i);
+    device const float4 *xr = (device const float4 *)(x + (ulong)g.y * a.xs + i);
+    if (a.add) { *(device float4 *)(h + (ulong)g.y * a.n + i) += *xr; return; }   // DFlash: no convolution
+    float4 v = (dr[0] + br[0]) * *xr;
     if (g.y > 0) v += (dr[G] + br[a.n / 4]) * *(device const float4 *)(x + (ulong)(g.y - 1) * a.xs + i);
     if (a.side == 0) *df_slot(p, a.n, g.y, g.x) = half4(v);
     else *(device float4 *)(h + (ulong)g.y * a.n + i) += v;

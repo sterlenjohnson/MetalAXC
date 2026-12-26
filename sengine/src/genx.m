@@ -828,6 +828,7 @@ static void had_open(const char *path, bool known) {
     M.had_embd = had_listed("prism.hadamard.inverse_weight_names", "token_embd.weight");
 }
 // tile: tokens a block, 0 = what suits the model; no block is longer than the most tokens there will be
+static uint32_t G_big;   // tokens of the largest picture of the prompt: Gemma reads one in a single tile
 static void gx_open(const char *path, uint32_t ctx, uint32_t tile, uint32_t longest) {
     char err[256];
     M.g = sg_gguf_open(path, err, sizeof(err));
@@ -858,6 +859,7 @@ static void gx_open(const char *path, uint32_t ctx, uint32_t tile, uint32_t long
     M.n_embd = (uint32_t)kvn("embedding_length", 0);
     M.eps = (float)kvn("attention.layer_norm_rms_epsilon", 1e-5);
     if (tile == 0) tile = ink ? 1024 : kvn("expert_count", 0) || dory ? 2048 : 512;   // experts cross PCIe once a block, and Dory 2 unpacks its looped weights once a loop and block
+    if (tile < G_big) tile = G_big < 2048 ? (G_big + 31) / 32 * 32 : 2048;
     if (tile > longest) tile = longest;
     M.n_ctx = ctx; M.tile = M.slice = tile; M.mscale = 1; M.embd_scale = 1; M.act = EW_SILU_MUL;
     M.n_exp = (uint32_t)kvn("expert_count", 0); M.n_used = (uint32_t)kvn("expert_used_count", 0);
@@ -880,6 +882,7 @@ static void gx_open(const char *path, uint32_t ctx, uint32_t tile, uint32_t long
     if (M.n_exp && !ink && !dory) {
         const uint32_t most = getenv("GX_SLICE") ? (uint32_t)atoi(getenv("GX_SLICE")) : 512;
         if (most >= 32 && most < tile) M.slice = most;
+        if (M.slice < G_big) M.slice = tile;   // all of a picture's keys are there before its tokens look at them
     }
     M.qk_full = olmoe; M.softmax_norm_w |= lfm || q35moe || oss || gemma;   // gpt-oss: a softmax over the chosen experts only, which is the same
     if (oss) M.act = XA_OSS; M.q_gate = qwen35;
@@ -2409,7 +2412,7 @@ static void see_prompt(const uint32_t *id, uint32_t np, uint32_t *sid) {   // no
 }
 static uint32_t step(uint32_t pos, uint32_t T) {   // the next tile: T tokens, less where a picture of Gemma begins, or that picture
     T = sg_see_step(pos, T, &G_both);
-    if (T > M.tile) die("pictures", "a picture is larger than a tile (--tile)");
+    if (T > M.tile || (G_both && T > M.slice)) die("pictures", "a picture does not fit into a tile");
     return T;
 }
 static void see_rows(uint32_t pos0, uint32_t T) {   // picture rows over the word rows in S.x
@@ -3105,7 +3108,7 @@ int gx_serve(const char *path) { @autoreleasepool {
     const char *mmproj = getenv("SG_MMPROJ");
     if (mmproj != NULL && mmproj[0]) { sg_see_encoder(mmproj); M.vram_limit -= sg_see_bytes(); }
     gx_open(path, (ctx + 31) / 32 * 32, 0, ctx);
-    if (sg_see_on()) sg_see_model(M.g, M.arch, M.n_embd, M.tile);
+    if (sg_see_on()) sg_see_model(M.g, M.arch, M.n_embd, M.slice);
     if (getenv("SG_DRAFT") != NULL && getenv("SG_DRAFT")[0]) spec_open(getenv("SG_DRAFT"));
     scratch(false); dot_open(); mvd_open(); kv_open(true);
     place_experts();
@@ -3332,6 +3335,7 @@ int gx_main(int argc, char **argv) { @autoreleasepool {
             if (loud[i]) printf("genx: sound of %u tokens, %.0f ms\n", seen[i].n, (seen[i].prep_s + seen[i].encode_s) * 1e3);
             else printf("genx: picture of %u x %u tokens, pixels %.0f ms, encoder %.0f ms\n", seen[i].w, seen[i].h, seen[i].prep_s * 1e3, seen[i].encode_s * 1e3);
             n += seen[i].n - 1;
+            if (!loud[i] && seen[i].n > G_big) G_big = seen[i].n;
         }
         sg_see_close();
     }
@@ -3362,7 +3366,7 @@ int gx_main(int argc, char **argv) { @autoreleasepool {
         return 0;
     }
     if (n_see) {
-        sg_see_model(M.g, M.arch, M.n_embd, M.tile);
+        sg_see_model(M.g, M.arch, M.n_embd, M.slice);
         uint32_t *all = malloc((size_t)n * 4), from = 0, to = 0, k = 0, nt = n;
         for (uint32_t i = 0; i < n_see; i++) nt -= seen[i].n - 1;
         for (; from < nt; from++) {

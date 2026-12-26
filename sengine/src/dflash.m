@@ -1,4 +1,4 @@
-// DFlash 2 drafter, see dflash.h. Kernels: dflash.metal on top of genx.metal.
+// DFlash and DFlash 2 drafters, see dflash.h. Kernels: dflash.metal on top of genx.metal.
 #import <Foundation/Foundation.h>
 #include "dflash.h"
 #include "dequant.h"
@@ -23,9 +23,11 @@ static const char *K_NAME[K_N] = { "df_rms", "df_pack", "df_conv", "df_qk", "df_
 struct df_model {
     sg_gguf *g;
     uint32_t n, n_ff, n_layer, nh, nkv, W, block, mask, n_tap, tap[DF_MAX_TAPS], rank, top_k, n_vocab, first, next, tap_rows, qd, lim;   // qd: width of all query heads
-    bool causal, residual, in_vram, packed;   // residual: taps the input of a layer; in_vram: the block's rows are in h already; packed: z8 holds what p does
+    bool v1, residual, in_vram, packed;
+    uint32_t causal;   // bits: layers whose block rows see only the rows before them   // v1: DFlash, without convolutions and selector; residual: taps the input of a layer; in_vram: the block's rows are in h already; packed: z8 holds what p does
     uint64_t types;   // bits: weight formats in the file
     df_fast_mv fast; df_fast_pack fast_pack;
+    float cap;        // logits are squashed into (-cap, cap) before the selector's part is added; 0: not
     float eps, freq, rope[68];   // rope: what each rotary frequency is multiplied by, then the size of the result
     df_layer L[DF_LAYERS];
     df_w fc, gate;
@@ -72,6 +74,11 @@ static const sg_gguf_tensor_info *df_info(df_load *l, const char *name, uint64_t
     const sg_gguf_tensor_info *t = sg_gguf_find_tensor(l->d->g, name);
     if (t == NULL || t->dims[0] != n0 || sg_gguf_tensor_nelements(t) != n0 * n1) { l->ok = df_fail(name, "missing or of another shape"); return NULL; }
     return t;
+}
+// 0 in *v when the file does not have the key
+static void df_opt(const sg_gguf *g, const char *key, uint32_t *v) {
+    const sg_gguf_value *x = sg_gguf_find(g, key);
+    *v = x != NULL && (x->type == SG_GGUF_TYPE_UINT32 || x->type == SG_GGUF_TYPE_INT32) ? x->v.u32 : 0;
 }
 static NSUInteger df_put(df_load *l, uint64_t bytes, uint8_t **p) {
     const uint64_t at = l->used;
@@ -126,7 +133,7 @@ static void df_weights(df_load *l) {
 #define N(...) (snprintf(s, sizeof(s), __VA_ARGS__), s)
     l->used = 0;
     d->fc = df_matrix(l, "fc.weight", d->n * d->n_tap, d->n);
-    d->gate = df_matrix(l, "selector_hidden.weight", d->n, d->rank);
+    if (!d->v1) d->gate = df_matrix(l, "selector_hidden.weight", d->n, d->rank);
     d->enc_norm = df_vec(l, "enc.output_norm.weight", d->n);
     d->out_norm = df_vec(l, "output_norm.weight", d->n);
     for (uint32_t i = 0; i < d->n_layer; i++) {
@@ -136,10 +143,12 @@ static void df_weights(df_load *l) {
         L->ffn_norm = df_vec(l, N("blk.%u.ffn_norm.weight", i), n);
         L->q_norm = df_vec(l, N("blk.%u.attn_q_norm.weight", i), 128);
         L->k_norm = df_vec(l, N("blk.%u.attn_k_norm.weight", i), 128);
-        L->attn_conv = df_base(l, N("blk.%u.attn_conv_base", i), n);
-        L->ffn_conv = df_base(l, N("blk.%u.ffn_conv_base", i), n);
-        L->ap = df_matrix(l, N("blk.%u.attn_conv_proj.weight", i), n, nd);
-        L->fp = df_matrix(l, N("blk.%u.ffn_conv_proj.weight", i), n, nd);
+        if (!d->v1) {
+            L->attn_conv = df_base(l, N("blk.%u.attn_conv_base", i), n);
+            L->ffn_conv = df_base(l, N("blk.%u.ffn_conv_base", i), n);
+            L->ap = df_matrix(l, N("blk.%u.attn_conv_proj.weight", i), n, nd);
+            L->fp = df_matrix(l, N("blk.%u.ffn_conv_proj.weight", i), n, nd);
+        }
         L->q = df_matrix(l, N("blk.%u.attn_q.weight", i), n, d->nh * 128);
         L->k = df_matrix(l, N("blk.%u.attn_k.weight", i), n, kvd);
         L->v = df_matrix(l, N("blk.%u.attn_v.weight", i), n, kvd);
@@ -157,10 +166,16 @@ static bool df_params(df_model *d, uint32_t n_embd, uint32_t n_vocab) {
     if (!df_u32(g, "dflash.embedding_length", &d->n) || !df_u32(g, "dflash.feed_forward_length", &d->n_ff) ||
         !df_u32(g, "dflash.block_count", &d->n_layer) || !df_u32(g, "dflash.attention.head_count", &d->nh) ||
         !df_u32(g, "dflash.attention.head_count_kv", &d->nkv) || !df_u32(g, "dflash.attention.key_length", &hd) ||
-        !df_u32(g, "dflash.attention.sliding_window", &d->W) || !df_u32(g, "dflash.block_size", &d->block) ||
-        !df_u32(g, "dflash.conv_kernel_size", &ck) || !df_u32(g, "dflash.conv_group_size", &cg) ||
-        !df_u32(g, "dflash.selector_rank", &d->rank) || !df_u32(g, "dflash.selector_top_k", &d->top_k) ||
-        !df_u32(g, "tokenizer.ggml.mask_token_id", &d->mask)) return false;
+        !df_u32(g, "dflash.block_size", &d->block) || !df_u32(g, "tokenizer.ggml.mask_token_id", &d->mask)) return false;
+    df_opt(g, "dflash.attention.sliding_window", &d->W);
+    d->v1 = sg_gguf_find_tensor(g, "selector_hidden.weight") == NULL;
+    if (d->v1) {
+        if (sg_gguf_find_tensor(g, "markov_w1.weight") != NULL || sg_gguf_find(g, "dflash.hyper_connection.count") != NULL || sg_gguf_find_tensor(g, "blk.0.attn_conv_base") != NULL)
+            return df_fail("drafter", "neither DFlash nor DFlash 2");
+        d->top_k = 16; ck = 2; cg = 16;
+        if (d->W == 0) d->W = 2048;
+    } else if (!df_u32(g, "dflash.attention.sliding_window", &d->W) || !df_u32(g, "dflash.conv_kernel_size", &ck) || !df_u32(g, "dflash.conv_group_size", &cg) ||
+               !df_u32(g, "dflash.selector_rank", &d->rank) || !df_u32(g, "dflash.selector_top_k", &d->top_k)) return false;
     const sg_gguf_value *v = sg_gguf_find(g, "dflash.target_layers"), *c = sg_gguf_find(g, "dflash.attention.causal"),
                         *e = sg_gguf_find(g, "dflash.attention.layer_norm_rms_epsilon"), *r = sg_gguf_find(g, "dflash.rope.freq_base"),
                         *f = sg_gguf_find(g, "dflash.target_feature"), *f2 = sg_gguf_find(g, "dflash.target_feature_tap");
@@ -169,6 +184,9 @@ static bool df_params(df_model *d, uint32_t n_embd, uint32_t n_vocab) {
     d->n_tap = (uint32_t)v->v.arr.n;
     for (uint32_t i = 0; i < d->n_tap; i++) d->tap[i] = v->v.arr.items[i].v.u32;
     d->eps = e->v.f32;
+    const sg_gguf_value *sc = sg_gguf_find(g, "dflash.final_logit_softcapping"), *sa = sg_gguf_find(g, "dflash.selector_softcap_after_correction");
+    if (sc != NULL && sc->type == SG_GGUF_TYPE_FLOAT32) d->cap = sc->v.f32;
+    if (sa != NULL && sa->type == SG_GGUF_TYPE_BOOL && sa->v.b) return df_fail("softcap after the selector", "not supported");
     d->freq = r->v.f32;
 #define IS(x, s) ((x) != NULL && (x)->type == SG_GGUF_TYPE_STRING && (x)->v.str.len == strlen(s) && memcmp((x)->v.str.data, s, strlen(s)) == 0)
     d->residual = f == NULL && f2 == NULL;
@@ -197,13 +215,16 @@ static bool df_params(df_model *d, uint32_t n_embd, uint32_t n_vocab) {
         d->rope[64] = 0.1f * logf(sf->v.f32) + 1.0f;
     }
 #undef IS
-    d->causal = c != NULL && c->type == SG_GGUF_TYPE_BOOL && c->v.b;
+    if (c != NULL && c->type == SG_GGUF_TYPE_BOOL && c->v.b) d->causal = ~0u;
+    if (c != NULL && c->type == SG_GGUF_TYPE_ARRAY)   // one a layer
+        for (uint64_t i = 0; i < c->v.arr.n && i < DF_LAYERS; i++) if (c->v.arr.items[i].v.b) d->causal |= 1u << i;
     d->qd = d->nh * 128;
     // embeddings and an output matrix of its own (output.weight, d2t) are copies of the trunk's: not used
     // a layer without a sliding window is run with it: the same up to W tokens
     if (d->n != n_embd || d->n % 128 != 0 || hd != 128 || d->nkv == 0 || d->nh % d->nkv != 0 || ck != 2 || cg != 16 ||
         d->n_layer > DF_LAYERS || d->block < 2 || d->block > DF_MAX_BLOCK || d->top_k != 16 || d->W % 4 != 0)
         return df_fail("shape", "not one this engine runs");
+    if (d->v1) return true;
     d->prev = sg_gguf_find_tensor(g, "selector_predecessor.weight");
     d->succ = sg_gguf_find_tensor(g, "selector_successor.weight");
     if (d->prev == NULL || d->succ == NULL || d->prev->dims[0] != d->rank || d->succ->dims[0] != d->rank ||
@@ -269,7 +290,7 @@ df_model *df_open(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *path, ui
     d->part = df_buf(d, (uint64_t)d->nh * DF_SEGS * ((B + 7) / 8) * (8 * 32 + 4) * 4, false);
     d->logits = df_buf(d, (uint64_t)(B - 1) * n_vocab, false);
     d->cand = df_buf(d, (uint64_t)(B - 1) * ((n_vocab + 2047) / 2048) * 32, true);
-    d->gsel = df_buf(d, B * d->rank, true);
+    d->gsel = df_buf(d, B * (d->rank ? d->rank : 1), true);
     if (d->kr == nil || d->vr == nil || d->tapb == nil || d->ctx == nil || d->part == nil || d->logits == nil || d->cand == nil || d->gsel == nil) { df_fail("buffers", "out of memory"); return NULL; }
     id<MTLCommandBuffer> cb = [q commandBuffer];
     id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
@@ -351,6 +372,8 @@ static void e_rms(df_model *d, id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x
 static void e_conv(df_model *d, id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, NSUInteger base, uint32_t side, uint32_t T) {
     df_args a = args(d, T);
     a.side = side;
+    a.add = d->v1;   // the residual only; side 0 was packed by df_rms
+    if (d->v1 && side == 0) return;
     if (side == 0) d->packed = false;
     [enc setComputePipelineState:d->ps[K_CONV]];
     BUF(x, 0, 0); BUF(d->dyn, 0, 1); BUF(d->wt, base, 2); BUF(d->p, 0, 3); BUF(d->h, 0, 4); ARGS(a, 5);
@@ -425,7 +448,7 @@ void df_draft(df_model *d, id<MTLComputeCommandEncoder> enc, uint32_t pos, uint3
     for (uint32_t i = 0; i < d->n_layer; i++) {
         const df_layer *L = &d->L[i];
         e_rms(d, enc, d->h, 0, L->attn_norm, d->a, 0, d->p, 0, T);
-        e_mv(d, enc, &L->ap, d->p, d->dyn, L->ap.m.n_out, T);
+        if (!d->v1) e_mv(d, enc, &L->ap, d->p, d->dyn, L->ap.m.n_out, T);
         e_conv(d, enc, d->a, L->attn_conv, 0, T);
         e_mv(d, enc, &L->q, d->p, d->y, d->qd, T);
         e_qk(d, enc, d->y, 0, &L->q_norm, d->q, -1, 0, pos, T);
@@ -436,7 +459,7 @@ void df_draft(df_model *d, id<MTLComputeCommandEncoder> enc, uint32_t pos, uint3
         df_args a = args(d, T);
         a.pos0 = pos;
         a.n = d->qd;
-        a.add = !d->causal;
+        a.add = !(d->causal >> i & 1);
         a.nctx = have < d->W - 1 ? have : d->W - 1;
         // segments of about 64 keys, 4 .. DF_SEGS a head: a short window gains nothing from more
         a.side = (a.nctx + T) / 64;
@@ -450,7 +473,7 @@ void df_draft(df_model *d, id<MTLComputeCommandEncoder> enc, uint32_t pos, uint3
         e_mv(d, enc, &L->o, d->p, d->a, n, T);
         e_conv(d, enc, d->a, L->attn_conv, 1, T);
         e_rms(d, enc, d->h, 0, L->ffn_norm, d->a, 0, d->p, 0, T);
-        e_mv(d, enc, &L->fp, d->p, d->dyn, L->fp.m.n_out, T);
+        if (!d->v1) e_mv(d, enc, &L->fp, d->p, d->dyn, L->fp.m.n_out, T);
         e_conv(d, enc, d->a, L->ffn_conv, 0, T);
         e_mv(d, enc, &L->gate, d->p, d->y, d->n_ff, T);
         e_mv(d, enc, &L->up, d->p, d->z, d->n_ff, T);
@@ -464,7 +487,7 @@ void df_draft(df_model *d, id<MTLComputeCommandEncoder> enc, uint32_t pos, uint3
         e_conv(d, enc, d->a, L->ffn_conv, 1, T);
     }
     e_rms(d, enc, d->h, 0, d->out_norm, d->hid, 0, d->p, 0, T);
-    e_mv(d, enc, &d->gate, d->p, d->gsel, d->rank, T);
+    if (!d->v1) e_mv(d, enc, &d->gate, d->p, d->gsel, d->rank, T);
 }
 
 bool df_head(df_model *d, id<MTLComputeCommandEncoder> enc, id<MTLBuffer> w, NSUInteger off, uint32_t type, uint64_t row_bytes, uint32_t T) {
@@ -529,13 +552,13 @@ bool df_pick(df_model *d, uint32_t last, uint32_t T, uint32_t *out, float *prob)
             for (; j > 0 && top[j - 1].v < c.v; j--) top[j] = top[j - 1];
             top[j] = c;
         }
-        if (!df_row(d, d->prev, last, pr)) return false;
+        if (!d->v1 && !df_row(d, d->prev, last, pr)) return false;
         for (uint32_t r = 0; r < R; r++) pr[r] *= gate[(size_t)t * R + r];
         float s[16], z = 0.0f;
         uint32_t best = 0;
         for (uint32_t j = 0; j < m; j++) {
-            if (!df_row(d, d->succ, top[j].id, su)) return false;
-            s[j] = top[j].v;
+            if (!d->v1 && !df_row(d, d->succ, top[j].id, su)) return false;
+            s[j] = d->cap > 0.0f ? d->cap * tanhf(top[j].v / d->cap) : top[j].v;
             for (uint32_t r = 0; r < R; r++) s[j] += pr[r] * su[r];
             if (s[j] > s[best]) best = j;
         }

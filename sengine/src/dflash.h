@@ -1,6 +1,6 @@
 #ifndef SENGINE_DFLASH_H
 #define SENGINE_DFLASH_H
-// DFlash 2 drafter on Metal: proposes tokens in one pass over a block
+// DFlash and DFlash 2 drafters on Metal: propose tokens in one pass over a block
 // of [last token, mask, mask, ...]. It reads the trunk's activations at a few
 // layers (the "tap") through its own K/V cache, and borrows the trunk's token
 // embeddings and output matrix.
