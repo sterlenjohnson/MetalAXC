@@ -27,6 +27,10 @@ while line := inp.readline():
             out.flush()
             sys.exit(1)
         answer = {'loop': b'ab' * 2000, 'slow': b'x y z ' * 600}.get(do, b'ok ' + do.encode())
+        if do == 'marks':   # Inkling 2: thinks, writes, calls; every part a message (ids as in test_serve.py)
+            answer = [257, 262, *b'hm, ', 258, 257, 260, *b'Here: ', 258, 257, *b'read', 261, *b'{"name":"read","args":{"n":3}}', 258]
+        elif do == 'think':
+            answer = [259, *b'hm', 260, *b' Here']
         n, why = 0, 'stop'
         if do == 'long':   # goes on after what the prompt already has of it
             had = ids[len(ids) - ids[::-1].index(260):]

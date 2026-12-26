@@ -13,7 +13,8 @@ static struct {
     sg_vision *v;      // either this
     sg_unified *u;     // or this
     bool places;       // the model wants time, row and column
-    uint32_t pad, pad_sound, dim, n, room, clock;
+    bool both;         // the tokens of a picture see each other in both directions
+    uint32_t pad, pad_sound, tile, dim, n, room, clock;
     picture *p;
     uint32_t *id, np, id_room;    // the prompt
     bool on;
@@ -21,19 +22,20 @@ static struct {
 
 static void die(const char *why) { fprintf(stderr, "pictures: %s\n", why); exit(1); }
 
-void sg_see_model(const sg_gguf *g, const char *arch, uint32_t n_embd) {
+void sg_see_model(const sg_gguf *g, const char *arch, uint32_t n_embd, uint32_t tile) {
     static const int32_t want[3] = { 11, 11, 10 };
     const bool gemma = strcmp(arch, "gemma4") == 0;
-    const char *const name = gemma ? "<|image|>" : "<|image_pad|>";
+    const bool ink = strncmp(arch, "inkling2", 8) == 0;
+    const char *const name = gemma ? "<|image|>" : ink ? "<|unused_200054|>" : "<|image_pad|>";
     char key[128];
     snprintf(key, sizeof(key), "%s.rope.dimension_sections", arch);
     const sg_gguf_value *s = sg_gguf_find(g, key), *t = sg_gguf_find(g, "tokenizer.ggml.tokens");
-    if (!gemma && (s == NULL || s->type != SG_GGUF_TYPE_ARRAY || s->v.arr.n < 3)) die("this model reads text only");
-    for (int i = 0; i < 3 && !gemma; i++) if (s->v.arr.items[i].v.i32 != want[i]) die("unexpected position sections");
+    if (!gemma && !ink && (s == NULL || s->type != SG_GGUF_TYPE_ARRAY || s->v.arr.n < 3)) die("this model reads text only");
+    for (int i = 0; i < 3 && !gemma && !ink; i++) if (s->v.arr.items[i].v.i32 != want[i]) die("unexpected position sections");
     if (t != NULL && t->type == SG_GGUF_TYPE_ARRAY && t->v.arr.type == SG_GGUF_TYPE_STRING)
         for (uint64_t i = 0; i < t->v.arr.n; i++) { const sg_str *x = &t->v.arr.items[i].v.str; if (x->len == strlen(name) && memcmp(x->data, name, x->len) == 0) G.pad = (uint32_t)i; if (gemma && x->len == 9 && memcmp(x->data, "<|audio|>", 9) == 0) G.pad_sound = (uint32_t)i; }
     if (G.pad == UINT32_MAX) die("the vocabulary has no token for pictures");
-    G.dim = n_embd; G.places = !gemma;
+    G.dim = n_embd; G.places = !gemma && !ink; G.both = gemma; G.tile = tile;
 }
 void sg_see_encoder(const char *mmproj) { if ((G.u = sg_unified_open(mmproj)) == NULL) G.v = sg_vision_open(mmproj); }
 void sg_see_close(void) { sg_vision_close(G.v); sg_unified_close(G.u); G.v = NULL; G.u = NULL; }
@@ -41,6 +43,7 @@ bool sg_see_on(void) { return G.v != NULL || G.u != NULL; }
 uint64_t sg_see_bytes(void) { return G.v == NULL ? 0 : sg_vision_bytes(G.v); }
 uint32_t sg_see_pad(bool sound) { return sound ? G.pad_sound : G.pad; }
 bool sg_see_file(const char *path, bool sound, uint32_t most, sg_picture *out) {
+    if (G.both && most > G.tile) most = G.tile;
     return G.u != NULL ? sound ? sg_unified_sound(G.u, path, out) : sg_unified_image(G.u, path, most, out) : G.v != NULL && !sound && sg_vision_image(G.v, path, most, out);
 }
 
@@ -51,8 +54,9 @@ static picture *slot(void) {
 }
 static bool encode(picture *p) {
     sg_picture q;
-    if (p->pair ? G.v == NULL || !sg_vision_pair(G.v, p->file, p->most, p->pair - 1, &q) : !sg_see_file(p->file, p->sound, p->most, &q)) return false;
+    if (p->pair ? !(G.u != NULL ? sg_unified_frame(G.u, p->file, p->most, p->pair - 1, &q) : G.v != NULL && sg_vision_pair(G.v, p->file, p->most, p->pair - 1, &q)) : !sg_see_file(p->file, p->sound, p->most, &q)) return false;
     if (q.dim != G.dim) die("the projector file belongs to another model");
+    if (q.n > PLACE(UINT32_MAX)) { free(q.rows); return false; }
     if (p->w != 0 && (p->w != q.w || p->h != q.h)) { free(q.rows); return false; }   // not the picture it was
     p->w = q.w; p->h = q.h; p->rows = q.rows;
     if (p->sound) printf("sound of %u tokens, %.0f ms\n", q.n, (q.prep_s + q.encode_s) * 1e3);
@@ -72,7 +76,7 @@ void sg_see_request(char *line, FILE *out) {
         static double at[SG_VISION_FRAMES / 2];
         const uint32_t all = (uint32_t)strtoul(q, &q, 10);
         while (*q == ' ') q++;
-        const uint32_t n = G.v == NULL || all < 64 ? 0 : sg_vision_video(G.v, q, all, at, SG_VISION_FRAMES / 2);
+        const uint32_t n = all < 64 ? 0 : G.u != NULL ? sg_unified_video(G.u, q, all, at, SG_VISION_FRAMES / 2) : G.v != NULL ? sg_vision_video(G.v, q, all, at, SG_VISION_FRAMES / 2) : 0;
         fprintf(out, "M");
         for (uint32_t i = 0; i < n; i++) fprintf(out, " %.3f", at[i]);
         fputc('\n', out); fflush(out);
@@ -120,7 +124,7 @@ int sg_see_prompt(const uint32_t *id, uint32_t np, uint32_t *words, uint32_t (*p
 }
 uint32_t sg_see_step(uint32_t pos, uint32_t T, bool *both) {
     *both = false;
-    if (!G.on || G.places) return T;
+    if (!G.on || !G.both) return T;
 #define STILL(i) (G.id[i] >= SG_SEE && !G.p[NUMBER(G.id[i])].sound)
     if (STILL(pos)) {   // the whole rest of the picture, and nothing else
         uint32_t n = 1;

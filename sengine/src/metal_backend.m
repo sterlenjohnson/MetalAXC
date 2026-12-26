@@ -9719,7 +9719,7 @@ static int ml_serve(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST0, m
     const char *mmproj = getenv("SG_MMPROJ");
     if (mmproj != NULL && mmproj[0] != 0) {   // its layers pass through VRAM only while it reads a picture
         sg_see_encoder(mmproj);
-        sg_see_model(C->m->g, "qwen4exp", n);
+        sg_see_model(C->m->g, "qwen4exp", n, UINT32_MAX);
         if ((g_place = [C->dev newBufferWithLength:((NSUInteger)g_ctx + 64) * 16 options:MTLResourceStorageModeShared]) == nil) SV_FAIL("setup failed");
     }
     fprintf(out, "READY %u %u\n", g_ctx, h->n_vocab);

@@ -74,12 +74,10 @@ static float *times(const sg_unified *u, const char *name, const float *x, uint3
     free(w);
     return y;
 }
-bool sg_unified_image(sg_unified *u, const char *path, uint32_t most, sg_picture *out) {
-    const double t0 = now_s();
-    uint32_t W, H;
-    const uint32_t p = u->side, in = p * p * 3, n = u->wide;
-    uint8_t *px = sg_vision_pixels(path, p, LEAST, most < LEAST ? LEAST : most > MOST ? MOST : most, &W, &H);
+static bool from_pixels(sg_unified *u, uint8_t *px, uint32_t W, uint32_t H, double t0, sg_picture *out) {   // takes px
     if (px == NULL) return false;
+    const char *const path = "pictures";
+    const uint32_t p = u->side, in = p * p * 3, n = u->wide;
     const double t1 = now_s();
     const uint32_t w = W / p, h = H / p, T = w * h;
     if (w > u->grid || h > u->grid) { free(px); return false; }
@@ -110,6 +108,19 @@ bool sg_unified_image(sg_unified *u, const char *path, uint32_t most, sg_picture
     free(y);
     out->w = w; out->h = h; out->n = T; out->dim = u->dim; out->prep_s = t1 - t0; out->encode_s = now_s() - t1;
     return true;
+}
+bool sg_unified_image(sg_unified *u, const char *path, uint32_t most, sg_picture *out) {
+    const double t0 = now_s();
+    uint32_t W = 0, H = 0;
+    uint8_t *px = sg_vision_pixels(path, u->side, 0, most < LEAST ? LEAST : most > MOST ? MOST : most, &W, &H);
+    return from_pixels(u, px, W, H, t0, out);
+}
+uint32_t sg_unified_video(const sg_unified *u, const char *path, uint32_t most, double *at, uint32_t room) { return sg_film(path, most, u->side, true, at, room); }
+bool sg_unified_frame(sg_unified *u, const char *path, uint32_t most, uint32_t k, sg_picture *out) {
+    const double t0 = now_s();
+    uint32_t W = 0, H = 0;
+    uint8_t *px = sg_film_frame(path, most, u->side, true, k, &W, &H);
+    return from_pixels(u, px, W, H, t0, out);
 }
 bool sg_unified_sound(sg_unified *u, const char *path, sg_picture *out) {
     const double t0 = now_s();

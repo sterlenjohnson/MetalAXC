@@ -124,6 +124,22 @@ time.sleep(0.6)
 got = ask(port, '!two')
 check('after a GPU reset the engine is not started again', got[0] == 503 and 'reset the GPU' in got[1] and e.p.poll() is not None, got)
 
+serve.ID.clear()
+resets.clear()
+e, port = server()
+serve.SWITCH.update({259: 'reasoning', 260: 'text', 261: 'call', 262: 'text'})
+m = json.loads(ask(port, '!think')[1])['choices'][0]['message']
+check('thinking and text are kept apart', m['content'] == 'Here' and m.get('reasoning_content', m.get('reasoning')) == 'hm', m)
+serve.SWITCH.clear()
+serve.SWITCH.update({257: 'none', 258: 'none', 260: 'text', 262: 'reasoning', 261: 'call'})
+serve.ID['<|message_model|>'] = 257
+was, serve.CALL, serve.END_CALL = (serve.CALL, serve.END_CALL), 261, 258
+m = json.loads(ask(port, '!marks', tools=[{'type': 'function', 'function': {'name': 'read', 'parameters': {}}}])[1])['choices'][0]['message']
+f = (m.get('tool_calls') or [{'function': {}}])[0]['function']
+check('an answer of several messages', m['content'] == 'Here:' and m.get('reasoning_content', m.get('reasoning')) == 'hm,' and f.get('name') == 'read' and json.loads(f['arguments']) == {'n': 3}, m)
+serve.CALL, serve.END_CALL = was
+serve.ID.clear()
+
 calls = '<function=read>\n<parameter=path>\na.txt\n</parameter>\n<parameter=n>\n3\n</parameter>\n</function>'
 tools = [{'type': 'function', 'function': {'name': 'read', 'parameters': {'properties': {'path': {'type': 'string'}, 'n': {'type': 'integer'}}}}}]
 try:

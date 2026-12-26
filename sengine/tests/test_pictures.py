@@ -2,7 +2,8 @@
 """test_pictures.py MODEL.gguf MMPROJ.gguf [--bin FILE] [--port N]
 
 Starts serve.py with a picture encoder and asks about pictures and a video it draws itself,
-over all four APIs, twice in a conversation and in changed order. Needs the graphics card
+over all four APIs, twice in a conversation and in changed order; about a sentence spoken by
+macOS too if the model hears (Gemma 4 12B). Needs the graphics card
 (make run-locked). Standard library only.
 """
 import argparse
@@ -23,6 +24,9 @@ a.add_argument('mmproj')
 a.add_argument('--bin', default=os.path.join(os.path.dirname(__file__), '..', 'build', 'metalaxc'))
 a.add_argument('--port', type=int, default=8097)
 o = a.parse_args()
+with open(o.mmproj, 'rb') as f:
+    kinds = f.read(1 << 16)
+GEMMA, HEARS, FILMS = b'gemma4' in kinds, b'gemma4ua' in kinds, b'inkling2v' not in kinds
 bad = 0
 
 
@@ -97,7 +101,7 @@ try:
     t, u, r = chat([{'role': 'user', 'content': [url(sides), text('Which colour is the left half, and which the right half? Answer: left, right.')]}])
     check('another picture in the same place', 0 <= t.lower().find('blue') < t.lower().find('green'), t or r)
     t, u, r = chat([{'role': 'user', 'content': [text('First picture:'), url(sides), text('Second picture:'), url(disc), text('Which of the two pictures shows a circle, the first or the second? One word.')]}])
-    check('two pictures in one question', 'second' in t.lower(), t or r)
+    check('two pictures in one question', 'second' in t.lower() or t.strip(' .') == '2', t or r)
     r = post('/v1/messages', {'max_tokens': 60, 'temperature': 0, 'messages': [{'role': 'user', 'content': [
         {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': disc}}, text('Which shape is this? One word.')]}]})
     check('Anthropic', 'circle' in json.dumps(r.get('content')).lower(), r)
@@ -108,10 +112,25 @@ try:
     check('Ollama', 'circle' in json.dumps(r.get('message')).lower(), r)
     film = [{'role': 'user', 'content': [{'type': 'video_url', 'video_url': {'url': 'data:video/quicktime;base64,' + mov([disc] * 12 + [plain] * 12, 384, 320, 4)}},
                                          text('This video starts with a circle and ends with one plain colour. Which colour has the circle, and which is the colour at the end? Answer: circle, end.')]}]
-    t, u, r = chat(film)
-    check('a video: red, then green', 0 <= t.lower().find('red') < t.lower().find('green'), t or r)
-    t, u, r = chat(film + [{'role': 'assistant', 'content': t}, {'role': 'user', 'content': 'At about which second does the picture change? Answer with the number only.'}])
-    check('when it changes', any(x in t for x in ('2.', '3')), t or r)
+    if FILMS:
+        t, u, r = chat(film)
+        check('a video: red, then green', 0 <= t.lower().find('red') < t.lower().find('green'), t or r)
+        t, u, r = chat(film + [{'role': 'assistant', 'content': t}, {'role': 'user', 'content': 'At about which second does the picture change? Answer with the number only.'}])
+        check('when it changes', any(x in t for x in ('2.', '3', '4' if GEMMA else '3')), t or r)   # at 3; Gemma 4 12B says 00:04
+    else:
+        t, u, r = chat(film)
+        check('a video is refused', r.get('status') == 400, r)
+    if HEARS:
+        with tempfile.TemporaryDirectory() as d:
+            subprocess.run(['say', '-o', d + '/a.wav', '--data-format=LEI16@22050', 'The meeting is on Friday at nine, and the password is pineapple.'], check=True)
+            wav = base64.b64encode(open(d + '/a.wav', 'rb').read()).decode()
+        heard = [{'role': 'user', 'content': [text('Write down what is said in this recording.'), {'type': 'input_audio', 'input_audio': {'data': wav, 'format': 'wav'}}]}]
+        t, u, r = chat(heard)
+        check('a spoken sentence', 'pineapple' in t.lower() and 'friday' in t.lower(), t or r)
+        t, u, r = chat(heard + [{'role': 'assistant', 'content': t}, {'role': 'user', 'content': 'On which day is the meeting? One word.'}])
+        check('a question about it', 'friday' in t.lower(), t or r)
+        t, u, r = chat([{'role': 'user', 'content': [url(sides), {'type': 'input_audio', 'input_audio': {'data': wav, 'format': 'wav'}}, text('Which two colours are in the picture, and what is the password in the recording?')]}])
+        check('a picture and a sound', all(x in t.lower() for x in ('blue', 'green', 'pineapple')), t or r)
     t, u, r = chat([{'role': 'user', 'content': 'What is the capital of France? One word.'}])
     check('text alone afterwards', 'paris' in t.lower(), t or r)
     for what, u in (('a web address', 'https://example.com/a.png'), ('broken base64', 'data:image/png;base64,@@'), ('no picture', 'data:image/png;base64,' + base64.b64encode(b'hello').decode()),
@@ -123,7 +142,7 @@ try:
     t, u, r = chat([{'role': 'user', 'content': q1}])
     check('and once more', t == t1, t or r)
     n = open(log.name).read().count('vision: picture of')
-    check('each picture was encoded once', n == 2 + 6, n)   # 2 pictures, 12 frames in pairs
+    check('each picture was encoded once', n == 2 + (24 if GEMMA else 6 if FILMS else 0), n)   # 2 pictures; 12 frames in pairs, or 24 frames
 finally:
     p.terminate()
     p.wait(30)

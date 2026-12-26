@@ -12,7 +12,7 @@
 
 #define SG_SEE 0x40000000u
 
-void     sg_see_model(const sg_gguf *g, const char *arch, uint32_t n_embd);   // the language model; stops the program if it reads text only
+void     sg_see_model(const sg_gguf *g, const char *arch, uint32_t n_embd, uint32_t tile);   // tile: most tokens at once, which limits Gemma's pictures; the language model; stops the program if it reads text only
 void     sg_see_encoder(const char *mmproj);
 void     sg_see_close(void);                                 // the encoder goes, the rows stay
 bool     sg_see_on(void);                                    // there is an encoder

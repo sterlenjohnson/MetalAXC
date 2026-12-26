@@ -2475,9 +2475,9 @@ static id<MTLCommandBuffer> gx_encode(id<MTLBuffer> ids, uint32_t idx0, uint32_t
     if (G_early.on) for (int i = 0; i < 2; i++) { early_cut(i, -1); early_copy(0, i); }
     tp(NULL, 0);
     embed(ids, idx0, S.x, T);
-    if (G_rows) see_rows(pos0, T);
+    if (G_rows && !M.ink) see_rows(pos0, T);
     probe("embed", S.x, (NSUInteger)T * n);
-    if (M.ink) rms(S.x, M.tok_norm, S.x, n, T);
+    if (M.ink) { rms(S.x, M.tok_norm, S.x, n, T); if (G_rows) see_rows(pos0, T); }   // this norm is for words only
     else rmsw(S.x, M.L[0].attn_norm, 1, S.nrm, n, nst(), T);
     uint64_t hostb = 0, pairs = 0;   // pairs: token-key pairs of the attention layers in this buffer
     for (uint32_t il = 0; il < M.n_layer; il++) {
@@ -3105,7 +3105,7 @@ int gx_serve(const char *path) { @autoreleasepool {
     const char *mmproj = getenv("SG_MMPROJ");
     if (mmproj != NULL && mmproj[0]) { sg_see_encoder(mmproj); M.vram_limit -= sg_see_bytes(); }
     gx_open(path, (ctx + 31) / 32 * 32, 0, ctx);
-    if (sg_see_on()) sg_see_model(M.g, M.arch, M.n_embd);
+    if (sg_see_on()) sg_see_model(M.g, M.arch, M.n_embd, M.tile);
     if (getenv("SG_DRAFT") != NULL && getenv("SG_DRAFT")[0]) spec_open(getenv("SG_DRAFT"));
     scratch(false); dot_open(); mvd_open(); kv_open(true);
     place_experts();
@@ -3117,12 +3117,12 @@ int gx_serve(const char *path) { @autoreleasepool {
     sg_tokenizer *tk = sg_tokenizer_init(M.g, err, sizeof(err));
     if (tk == NULL) die("tokenizer", err);
     const sg_gguf_value *ev = sg_gguf_find(M.g, "tokenizer.ggml.eos_token_id");
-    uint32_t ends[3] = { (uint32_t)num(ev, UINT32_MAX), UINT32_MAX, UINT32_MAX };
+    static const char *const end[4] = { "<|im_end|>", "<|endoftext|>", "<turn|>", "<|tool_response>" };   // the last two are Gemma's
+    uint32_t ends[5] = { (uint32_t)num(ev, UINT32_MAX), UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX };
     for (uint32_t v = 0; v < M.n_vocab && v < sg_tokenizer_n_vocab(tk); v++) {
         size_t n;
         const char *t = sg_tokenizer_token_text(tk, v, &n);
-        if (n == 10 && !memcmp(t, "<|im_end|>", 10)) ends[1] = v;
-        if (n == 13 && !memcmp(t, "<|endoftext|>", 13)) ends[2] = v;
+        for (int i = 0; i < 4; i++) if (n == strlen(end[i]) && !memcmp(t, end[i], n) && (i < 2 || !strcmp(M.arch, "gemma4"))) ends[i + 1] = v;
     }
     gx_ckpt ck[GX_CKPTS] = { { 0, nil } };
     bool side_ok = M.n_ctx >= 4 * GX_SIDE;
@@ -3235,7 +3235,7 @@ int gx_serve(const char *path) { @autoreleasepool {
             if (++n_out % GX_MOVE == 0) follow(0.8f, 0);
             fprintf(out, "T %u\n", tok);
             fflush(out);
-            if (tok == ends[0] || tok == ends[1] || tok == ends[2]) { fin = true; reason = "stop"; }
+            if (tok == ends[0] || tok == ends[1] || tok == ends[2] || tok == ends[3] || tok == ends[4]) { fin = true; reason = "stop"; }
             else if (n_out >= max_new) fin = true;
             else if (sg_sv_cancelled(&I)) { fin = true; reason = "cancel"; }
             if (side && fin) break;
@@ -3362,7 +3362,7 @@ int gx_main(int argc, char **argv) { @autoreleasepool {
         return 0;
     }
     if (n_see) {
-        sg_see_model(M.g, M.arch, M.n_embd);
+        sg_see_model(M.g, M.arch, M.n_embd, M.tile);
         uint32_t *all = malloc((size_t)n * 4), from = 0, to = 0, k = 0, nt = n;
         for (uint32_t i = 0; i < n_see; i++) nt -= seen[i].n - 1;
         for (; from < nt; from++) {
