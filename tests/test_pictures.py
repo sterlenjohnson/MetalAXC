@@ -3,8 +3,8 @@
 
 Starts serve.py with a picture encoder and asks about pictures and a video it draws itself,
 over all four APIs, twice in a conversation and in changed order; about a sentence spoken by
-macOS too if the model hears (Gemma 4 12B). Needs the graphics card
-(make run-locked). Standard library only.
+macOS too if the model hears (Gemma 4 12B). Needs the graphics card.
+Standard library only.
 """
 import argparse
 import base64
