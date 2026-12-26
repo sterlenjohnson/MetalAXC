@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""serve.py MODEL.gguf [--port 8090] [--ctx 131072] [--slots N] [--loops N] [--log FILE]
+"""serve.py MODEL.gguf [--port 8090] [--ctx 131072] [--slots N] [--loops N] [--draft FILE] [--log FILE]
 
-Qwen4 or Nemotron Dory 2 on MetalAXC behind the APIs that apps already speak, on this machine only:
+Qwen4, Qwen3.5 and its relatives (Ornith 1.5, Bonsai 2) or Nemotron Dory 2 on MetalAXC behind the APIs that apps already speak, on this machine only:
 
   OpenAI chat        POST /v1/chat/completions     base URL http://127.0.0.1:8090/v1
   OpenAI Responses   POST /v1/responses            the same base URL
@@ -12,7 +12,8 @@ One engine process, one request at a time. --slots N keeps N conversations in
 VRAM (Qwen4), --ctx tokens each: a request that continues one of them only reads
 its new tokens, and requests of several agents take turns. After an error the
 engine is started again, at most 3 times an hour; after a GPU reset it is not.
-Any API key is accepted. Standard library only.
+--draft FILE: a DFlash 2 drafter made for the
+model (Qwen4, Qwen3.5 family); the same answers, sooner. Any API key is accepted. Standard library only.
 """
 import argparse
 import codecs
@@ -33,6 +34,7 @@ from urllib.parse import urlsplit
 
 MARKS = ('<|im_start|>', '<|im_end|>', '<|endoftext|>', '<think>', '</think>', '<tool_call>', '</tool_call>')
 IM_START = IM_END = END_TEXT = THINK = END_THINK = CALL = END_CALL = None   # their token ids: read_vocab
+KEEP_THINKING = False   # Qwen3.5 family: the model's template shows it the reasoning of all its turns (Ornith), not only after the last question
 
 
 class Bad(Exception):
@@ -42,8 +44,9 @@ class Bad(Exception):
 # ---- the model file: token texts ---------------------------------------------
 def read_vocab(path):
     """The architecture and the bytes of every token; sets the ids of the marks."""
-    global IM_START, IM_END, END_TEXT, THINK, END_THINK, CALL, END_CALL
-    arch = None
+    global IM_START, IM_END, END_TEXT, THINK, END_THINK, CALL, END_CALL, KEEP_THINKING
+    arch = items = None
+    template = b''
     size = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
     with open(path, 'rb') as f:
         def string():
@@ -56,18 +59,21 @@ def read_vocab(path):
                 v = string()
                 if key == b'general.architecture':
                     arch = v.decode()
+                elif key == b'tokenizer.chat_template':
+                    template = v
             elif kind == 9:
                 item, n = struct.unpack('<IQ', f.read(12))
                 if item == 8:
-                    items = [string().decode('utf8') for _ in range(n)]
+                    texts = [string() for _ in range(n)]
                     if key == b'tokenizer.ggml.tokens':
-                        break
+                        items = [t.decode('utf8') for t in texts]
                 else:
                     f.seek(size[item] * n, 1)
             else:
                 f.seek(size[kind], 1)
-        else:
-            raise SystemExit('no tokens in ' + path)
+    if items is None:
+        raise SystemExit('no tokens in ' + path)
+    KEEP_THINKING = b'<think>' in template and b'> ns.last_query_index' not in template
     plain = [*range(33, 127), *range(161, 173), *range(174, 256)]
     byte = {chr(b): b for b in plain}
     byte.update({chr(256 + i): b for i, b in enumerate(b for b in range(256) if b not in plain)})
@@ -390,6 +396,14 @@ def dory_tool(f):
     return out + '\n</parameters>' + extra_keys(f, ('type', 'name', 'description', 'parameters')) + '\n</function>'
 
 
+def call_rules(enc, text):
+    """text, then how to write a call; the marks in it are tokens of their own."""
+    a, b = DORY_CALLS.split('<tool_call>', 1)
+    b, c = b.split('</tool_call>', 1)
+    c, d = c.split('<tool_call></tool_call>', 1)
+    return enc(text + a) + [CALL] + enc(b) + [END_CALL] + enc(c) + [CALL, END_CALL] + enc(d)
+
+
 def render_dory2(engine, req, said):
     enc = engine.encode
     ms = order_tools(req['messages'])
@@ -400,11 +414,7 @@ def render_dory2(engine, req, said):
     text = 'system\n' + system
     if req['tools']:
         text += ('\n\n' if system else '') + '# Tools\n\nYou have access to the following functions:\n\n<tools>'
-        text += ''.join(dory_tool(t['function']) for t in req['tools']) + '\n</tools>'
-        a, b = DORY_CALLS.split('<tool_call>', 1)   # the marks are tokens of their own
-        b, c = b.split('</tool_call>', 1)
-        c, d = c.split('<tool_call></tool_call>', 1)
-        ids += enc(text + a) + [CALL] + enc(b) + [END_CALL] + enc(c) + [CALL, END_CALL] + enc(d)
+        ids += call_rules(enc, text + ''.join(dory_tool(t['function']) for t in req['tools']) + '\n</tools>')
     else:
         ids += enc(text)
     ids += [IM_END] + enc('\n')
@@ -438,9 +448,52 @@ def render_dory2(engine, req, said):
     return ids + [IM_START] + enc('assistant\n') + head, head
 
 
-# architecture -> its format, model name, name for Ollama, temperature, top_p, top_k
+def render_qwen35(engine, req, said):
+    enc = engine.encode
+    ms = order_tools(req['messages'])
+    system = []
+    while ms and ms[0]['role'] == 'system':
+        system.append(ms.pop(0)['content'].strip())
+    system = '\n'.join(t for t in system if t)
+    ids = []
+    if req['tools']:
+        text = 'system\n# Tools\n\nYou have access to the following functions:\n\n<tools>' + ''.join('\n' + dumps(t) for t in req['tools']) + '\n</tools>'
+        ids = [IM_START] + call_rules(enc, text) + (enc('\n\n' + system) if system else []) + [IM_END] + enc('\n')
+    elif system:
+        ids = [IM_START] + enc('system\n' + system) + [IM_END] + enc('\n')
+    last = max((i for i, m in enumerate(ms) if m['role'] == 'user'), default=-1)
+    for i, m in enumerate(ms):
+        if m['role'] == 'tool':
+            first, end = i == 0 or ms[i - 1]['role'] != 'tool', i + 1 == len(ms) or ms[i + 1]['role'] != 'tool'
+            ids += ([IM_START] + enc('user') if first else []) + enc('\n<tool_response>\n' + m['content'].strip() + '\n</tool_response>')
+            ids += [IM_END] + enc('\n') if end else []
+            continue
+        if m['role'] != 'assistant':
+            ids += [IM_START] + enc(m['role'] + '\n' + m['content'].strip()) + [IM_END] + enc('\n')
+            continue
+        ids += [IM_START] + enc('assistant\n')
+        reasoning, text, raw, whole = (m.get('reasoning') or '').strip(), m['content'].strip(), None, KEEP_THINKING or i > last
+        if whole:   # with its reasoning, and the very tokens the model wrote if it is an answer of ours
+            raw = said.get(turn_key(reasoning, m['content'], m['calls']))
+            if raw is None and not reasoning and (text or m['calls']):
+                raw = said.get(turn_key(None, m['content'], m['calls']))
+        if raw is not None:
+            ids += raw
+        else:
+            if whole:
+                ids += [THINK] + enc('\n' + reasoning + '\n') + [END_THINK] + enc('\n\n')
+            ids += enc(text) if text else []
+            for k, c in enumerate(m['calls']):
+                ids += (enc('\n' if k else '\n\n') if k or text else []) + [CALL] + enc(call_text(c['name'], c['args'])) + [END_CALL]
+        ids += [IM_END] + enc('\n')
+    head = [THINK] + enc('\n\n') + [END_THINK] + enc('\n\n') if req['effort'] == 'off' else [THINK] + enc('\n')
+    return ids + [IM_START] + enc('assistant\n') + head, head
+
+
+# architecture -> its format, model name (None: the file's), name for Ollama, temperature, top_p, top_k
 FORMATS = {
     'qwen4exp': (render_qwen4, 'qwen4-35b-a3b', '35B', 0.7, 0.95, 20),
+    'qwen35': (render_qwen35, None, '', 0.6, 0.95, 20),
     'dory2': (render_dory2, 'dory2-4b', '4B', 1.0, 0.95, 0),
 }
 
@@ -1126,15 +1179,20 @@ def main():
     a.add_argument('--slots', type=int, default=1, help='conversations kept at once (Qwen4), for several agents; slots x ctx <= 131072 fits in 8 GB')
     a.add_argument('--name', help='what the model is called in the APIs')
     a.add_argument('--loops', type=int, default=2, help='Dory 2: passes through the middle layers, 1 (fastest) to 4 (most accurate); 2 is what NVIDIA suggests to start with')
+    a.add_argument('--draft', help='Qwen4 and Qwen3.5 family: a DFlash 2 drafter (GGUF) made for this model')
     a.add_argument('--temp', type=float, help='temperature for apps that send none (default: what the model recommends)')
     a.add_argument('--bin', default=os.path.join(here, 'build', 'metalaxc'))
     a.add_argument('--log', help='one JSON line per request: tokens, seconds, tok/s')
     a.add_argument('--engine-log', default=os.path.join(here, 'build', 'serve.log'))
     o = a.parse_args()
     arch, vocab = read_vocab(o.model)
-    o.name = o.name or FORMATS[arch][1]
+    o.name = o.name or FORMATS[arch][1] or re.sub(r'(-\d{5}-of-\d{5})?\.gguf$', '', os.path.basename(o.model)).lower()
     if arch == 'dory2':
         os.environ['GX_LOOPS'] = str(o.loops)
+    if o.draft:
+        if arch not in ('qwen35', 'qwen4exp'):
+            a.error('--draft needs Qwen4 or a model of the Qwen3.5 family')
+        os.environ['SG_DRAFT' if arch == 'qwen35' else 'SG_DFLASH'] = o.draft
     if o.slots > 1 and arch != 'qwen4exp':
         a.error('--slots needs a Qwen4 model')
     engine = Engine(o.bin, o.model, o.ctx, o.engine_log, o.slots)

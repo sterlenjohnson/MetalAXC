@@ -24,6 +24,7 @@ a.add_argument('model')
 a.add_argument('--save', action='store_true')
 a.add_argument('--long', type=int, default=12000, help='tokens of the long prompt')
 a.add_argument('--bin', default=os.path.join(here, '..', 'build', 'metalaxc'))
+a.add_argument('--draft', help='a drafter, passed to serve.py')
 a.add_argument('--port', type=int, default=8097)
 o = a.parse_args()
 url, bad = f'http://127.0.0.1:{o.port}', 0
@@ -55,7 +56,7 @@ arch = serve.read_vocab(o.model)[0]
 two = arch == 'qwen4exp'
 log = os.path.join(here, '..', 'build', 'test_model.log')
 sv = subprocess.Popen([sys.executable, os.path.join(here, '..', 'tools', 'serve.py'), o.model, '--port', str(o.port), '--bin', o.bin,
-                       '--ctx', '65536', '--slots', '2' if two else '1', '--engine-log', log], stdout=subprocess.PIPE, text=True)
+                       '--ctx', '65536', '--slots', '2' if two else '1', '--engine-log', log] + (['--draft', o.draft] if o.draft else []), stdout=subprocess.PIPE, text=True)
 try:
     line = sv.stdout.readline()
     check('the model loads', line.startswith('ready'), line.strip())
@@ -74,13 +75,16 @@ try:
         check(f'{m!r} in the answer', m in g, '' if m in g else repr(g))
     path = os.path.join(here, 'answers.json')
     saved = json.load(open(path)) if os.path.exists(path) else {}
-    name = os.path.basename(o.model)
+    name = os.path.basename(o.model) + (' with drafts' if o.draft else '')   # its steps round differently
     if o.save:
         saved[name] = got
         json.dump(saved, open(path, 'w'), indent=1, ensure_ascii=False, sort_keys=True)
         print('saved')
     elif name in saved:
         same = sum(x == y for x, y in zip(got, saved[name]))
+        for x, y in zip(got, saved[name]):
+            if x != y:
+                print(f'      now {x!r}\n      saved {y!r}')
         check('the saved answers, word for word', same == len(got), f'{same} of {len(got)}')
 
     # ---- a tool call and its result
@@ -138,7 +142,13 @@ try:
     check('one engine process', len(pid) == 1, ' '.join(pid))
     if len(pid) == 1:
         os.kill(int(pid[0]), signal.SIGKILL)
-        time.sleep(1)
+        t = time.time()
+        while time.time() - t < 30:   # giving gigabytes of wired memory back takes seconds
+            time.sleep(0.2)
+            state = subprocess.run(['ps', '-o', 'stat=', '-p', pid[0]], capture_output=True, text=True).stdout.strip()
+            if not state or state.startswith('Z'):
+                break
+        print(f'      the killed engine took {time.time() - t:.1f} s to go')
         t = time.time()
         check('killed: it starts again', 'Paris' in text(post([user(asks[0])], 40)), f'{time.time() - t:.0f} s')
         if two:   # the second conversation alone, turn by turn: the first one must not have changed it

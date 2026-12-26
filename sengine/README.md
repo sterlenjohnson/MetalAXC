@@ -53,6 +53,30 @@ tokens of `llama-bench`.
 llama.cpp needed a small local patch to run this model here (a missing barrier in
 its `top_k_mask` shader under MoltenVK).
 
+### Other models against llama.cpp
+
+A 2,048-token prompt, then 128 tokens written; tokens per second, 2026-12-25, two or
+three runs each from a cool machine. llama.cpp `ce04536` (Dory 2: PR 32766) on MoltenVK with
+flash attention off (two to three times faster here than on).
+
+<!-- models -->
+| Model | reads | llama.cpp | writes | llama.cpp |
+|---|---:|---:|---:|---:|
+| Qwen4 35B | 608 | 151 | 34.8 | 7.6 |
+| Cascade 3 30B | 404 | 223 | 50.0 | 19.0 |
+| Bonsai 2.5 27B, Q2_0 (7.7 GB) | 115 | 56 (one run) | 4.1 | 7.4 |
+| Bonsai 2.5 27B, PTQ1_0 (6.0 GB) | 115 | cannot run it | 21.3 | |
+| LFM2.5 24B | 551 | 397 | 72.8 | 47.4 |
+| Gemma 4 12B | 263 | 92 | 24.8 | 3.4 to 9.4, short of memory |
+| Ornith 1.5 9B | 461 | 220 | 45.8 | 24.2 |
+| Bonsai 2 9B | 440 | 250 | 63.2 | 28.8 |
+| LFM2.5 8B | 880 | 767 | 136.3 | 70.4 |
+| OLMoE 7B | 1,230 | 763 | 85.0 | 56.3 |
+| Qwen3.5 4B | 815 | 393 | 69.3 | 37.5 |
+| Dory 2 4B (2 loops) | 598 | 107 | 46.7 | 10.5 |
+
+Use the PTQ1_0 file of Bonsai 2.5 27B: the Q2_0 file misses fitting in VRAM by a little.
+
 ### Accuracy
 
 Loss on 1,023 tokens of real text after an 11,264-token prompt, lower is better:
@@ -103,8 +127,8 @@ python3 tools/serve.py MODEL.gguf     # http://127.0.0.1:8090, 131072 tokens of 
 | Anthropic Messages | `http://127.0.0.1:8090` |
 | Ollama | `http://127.0.0.1:8090` |
 
-The model name is `qwen4-35b-a3b` or `dory2-4b`, depending on the file, and any
-API key works. Add `-nothink` to the name for answers without thinking, for
+The model name is `qwen4-35b-a3b`, `dory2-4b` or, for the Qwen3.5 family, the
+file's name in small letters without `.gguf`. Any API key works. Add `-nothink` to the name for answers without thinking, for
 example as the small model that writes titles in OpenCode. Only this Mac can
 connect. One request runs at a time, and a chat that continues reuses what was
 already read. Tool calls work in the OpenAI and Anthropic APIs; with Ollama they
@@ -163,6 +187,34 @@ likely token is the same at 153 of 153 positions.
 A short request that has nothing to do with a long conversation runs beside it,
 so the conversation is not read again.
 
+### Drafting: Qwen4 and the Qwen3.5 family
+
+```bash
+python3 tools/serve.py Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf --draft Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf
+python3 tools/serve.py Ornith-1.5-9B-Q4_K_M.gguf --ctx 32768 --draft ornith-1.5-9b-dflash2-Q4_K_M.gguf
+```
+
+Qwen3.5 4B, Ornith 1.5 9B and Bonsai 2 9B run entirely in VRAM. `--draft` takes a
+DFlash 2 drafter made for the same model: a small network that guesses the next
+seven tokens (three for Qwen4), which the model then checks in one step. Writing 128 or
+160 tokens after three short questions (2026-12-25), next to llama.cpp once it is warm:
+
+| Model | plain | with drafts | llama.cpp plain | with drafts |
+|---|---:|---:|---:|---:|
+| Qwen4 35B | 38 tok/s | 57 | 6.1 | 3.0 |
+| Qwen3.5 4B | 73 | 117 | 45.9 | 18.3 |
+| Ornith 1.5 9B | 45 | 79 | 26.9 | 15.8 |
+| Bonsai 2 9B (ternary) | 67 | 102 | 33.8 | 11.1 |
+
+In a chat the gain is smaller: 59 to 84 tok/s for Qwen3.5 4B, 37 to 45 for Qwen4, where
+stories gain nothing and lists and rewrites the most. MTP, the other kind of drafter,
+gave llama.cpp about 6 to 9 % on Ornith 1.5 and Qwen4, and made Gemma 4 slower.
+
+A guess counts only if it is the token the model itself picks, so drafts do not
+make answers worse. The text can still differ from an undrafted run, because the
+rounding differs slightly. Without a server: `metalaxc run MODEL.gguf --draft FILE`.
+The server was tested with Qwen4 and Qwen3.5 4B.
+
 ## Where the model lives
 
 | Part | Size | Place |
@@ -197,8 +249,9 @@ was the same.
 - **One GPU.** Only the Radeon Pro 5600M (8 GB) in a Mac with 16 GB of RAM is
   tested. Without a discrete AMD GPU it stops with a message; on another one it
   warns.
-- **Models:** Qwen4-35B-A3B is the main one. Dory 2 is experimental. The server
-  has no chat format for the other models of the general backend.
+- **Models:** Qwen4-35B-A3B is the main one. Dory 2 and the Qwen3.5
+  family are experimental. The server has no chat format for the other models of the
+  general backend.
 - **Heat.** Full speed lasts 30 to 40 seconds from a cool start. In long agent
   work expect about a third to a half of the speeds above, and let it cool before
   timing anything.
@@ -207,8 +260,7 @@ was the same.
 - `metalaxc metal-slabs` was built as a test command. It reports "mismatched vs CPU
   FAIL" and exits with 1 even when all went well, because `ask.sh` passes
   placeholder reference tokens.
-- **Speculative decoding is off.** MTP is slower here. The DFlash 2 drafter ranged
-  from 0.89x to 1.20x in its three-prompt test, and helps only with predictable text.
+- **Qwen4 drafts only with DFlash 2.** Its own MTP head is slower here.
 
 ## Tests
 

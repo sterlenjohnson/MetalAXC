@@ -255,6 +255,122 @@ kernel void NAME(device const uchar *wt [[buffer(0)]], device const float *x [[b
 GX_MVC(gx_mv2, 2)
 GX_MVC(gx_mv4, 4)
 
+// ---- y = W x, one token, 8-bit (GX_MVD=0: gx_mv, gx_mvx) --------------------
+// The packed weights are small whole numbers already, so they stay exact; the
+// activations become int8 with one scale per 16. A chunk of x is 3 words: 32
+// int8, then for each half its scale and minus its sum (for the formats with an
+// offset). Patched by sg_dot_patch, never run as compiled: the fma() without a
+// minus, 8 a row, are the dot products, every other fma() carries one.
+static inline void gx_i8(thread const float4 *v, thread uint4 *z) {   // 32 values
+    float4 p = 0.0f;
+    GX_UNROLL for (uint hf = 0; hf < 2; hf++) {
+        float4 m4 = 0.0f, t = 0.0f;
+        GX_UNROLL for (uint i = 0; i < 4; i++) m4 = max(m4, fabs(v[hf * 4 + i]));
+        const float m = max(max(m4.x, m4.y), max(m4.z, m4.w)), inv = m > 0.0f ? 127.0f / m : 0.0f;
+        GX_UNROLL for (uint i = 0; i < 4; i++) { const float4 q = rint(v[hf * 4 + i] * inv); z[hf][i] = as_type<uint>(char4(q)); t += q; }
+        // the sum of the rounded values: with the exact one the offset would multiply the rounding errors
+        p[hf] = m / 127.0f; p[2 + hf] = -(t.x + t.y + t.z + t.w) * (m / 127.0f);
+    }
+    z[2] = as_type<uint4>(p);
+}
+kernel void gx_mvd_x(device const float4 *x [[buffer(0)]], device uint4 *z [[buffer(1)]], constant uint2 &a [[buffer(2)]],
+                     uint2 g [[thread_position_in_grid]]) {   // a: floats, chunks from one row to the next
+    float4 v[8]; uint4 o[3];
+    GX_UNROLL for (uint i = 0; i < 8; i++) v[i] = x[(ulong)g.y * (a.x / 4) + g.x * 8 + i];
+    gx_i8(v, o);
+    GX_UNROLL for (uint i = 0; i < 3; i++) z[((ulong)g.y * a.y + g.x) * 3 + i] = o[i];
+}
+// The same from fp16 rows that lie side by side in fours (gx_packx, df_slot in dflash.metal).
+kernel void gx_mvd_xp(device const half4 *x [[buffer(0)]], device uint4 *z [[buffer(1)]], constant uint2 &a [[buffer(2)]],
+                      uint2 g [[thread_position_in_grid]]) {
+    float4 v[8]; uint4 o[3];
+    GX_UNROLL for (uint i = 0; i < 8; i++) v[i] = float4(x[(ulong)(g.y / 4) * a.x + (g.x * 8 + i) * 4 + g.y % 4]);
+    gx_i8(v, o);
+    GX_UNROLL for (uint i = 0; i < 3; i++) z[((ulong)g.y * a.y + g.x) * 3 + i] = o[i];
+}
+static inline uint gx_nlb(uint v) {
+    const uchar4 i = as_type<uchar4>(v);
+    return as_type<uint>(char4(char(kvalues_iq4nl[i.x]), char(kvalues_iq4nl[i.y]), char(kvalues_iq4nl[i.z]), char(kvalues_iq4nl[i.w])));
+}
+static inline uint gx_neg4(uint g, uint s) {   // the 4 bytes of g, negated where s has a bit
+    const uint b = mul24(s, 0x204081u) & 0x01010101u;
+    return (g ^ ((b << 8) - b)) + b;
+}
+static inline uint2 gx_grid8b(ulong g, uint s) { return uint2(gx_neg4(uint(g), s & 15), gx_neg4(uint(g >> 32), (s >> 4) & 15)); }
+// gx_q16 as bytes
+static inline uint4 gx_b16(thread const gx_raw &r, uint hf) {
+    if (GX_NIB) {
+        const uint4 n = (hf ? r.a >> 4 : r.a) & 0x0F0F0F0Fu;
+        if (GXT == 20 || GXT == 23) return uint4(gx_nlb(n.x), gx_nlb(n.y), gx_nlb(n.z), gx_nlb(n.w));
+        if (GXT == 13) return n | (((uint4(r.h.x) >> (4 * hf + uint4(0, 1, 2, 3))) & 0x01010101u) << 4);
+        if (GXT == 14) return n | (((uint4(hf ? r.h.y : r.h.x) >> uint4(0, 2, 4, 6)) & 0x03030303u) << 4);
+        return n;
+    }
+    if (GXT == 8) return hf ? r.b : r.a;
+    if (GXT == 41) return (uint4(r.h.x) >> (4 * hf + uint4(0, 1, 2, 3))) & 0x01010101u;
+    if (GXT == 42 || GXT == 142) return (uint4(hf ? r.h.y : r.h.x) >> uint4(0, 2, 4, 6)) & 0x03030303u;
+    uint4 o = 0;
+    GX_UNROLL for (uint i = 0; i < 2; i++) {
+        const uint l = 2 * hf + i;
+        uint2 q = 0;
+        if (GXT == 16) q = gx_grid8b(iq2xxs_grid[(r.a.x >> (8 * l)) & 255], gx_par7((r.h.x >> (7 * l)) & 127));
+        else if (GXT == 17) {
+            const uint v = ((hf ? r.a.y : r.a.x) >> (16 * i)) & 0xFFFF;
+            q = gx_grid8b(iq2xs_grid[v & 511], gx_par7(v >> 9));
+        } else if (GXT == 18) {
+            const uint g = (hf ? r.a.y : r.a.x) >> (16 * i), sg = gx_par7((r.h.x >> (7 * l)) & 127);
+            q = uint2(gx_neg4(iq3xxs_grid[g & 255], sg & 15), gx_neg4(iq3xxs_grid[(g >> 8) & 255], (sg >> 4) & 15));
+        } else if (GXT == 22) q = gx_grid8b(iq2s_grid[((r.a.x >> (8 * l)) & 255) | ((r.a.y << (8 - 2 * l)) & 0x300)], (r.h.x >> (8 * l)) & 255);
+        if (i == 0) o.xy = q; else o.zw = q;
+    }
+    return o;
+}
+// C tokens share each read of the weights: 4 rows x C tokens a group.
+template <uint C>
+static inline void gx_mvd_rows(device const uchar *wt, device const uint4 *x, device float *y, constant gx_mat &w, uint r0, uint t0, uint lane) {
+    float acc[4][C];   // minus the sums
+    GX_UNROLL for (uint r = 0; r < 4; r++) GX_UNROLL for (uint j = 0; j < C; j++) acc[r][j] = 0.0f;
+    const uint nc = w.n_in / 32;
+    for (uint c = lane; c < nc; c += 32) {
+        uint4 z[C][2];
+        float4 p[C];
+        GX_UNROLL for (uint j = 0; j < C; j++) {
+            device const uint4 *xr = x + (C == 1 ? 0 : (ulong)min(t0 + j, w.T - 1) * nc * 3) + c * 3;
+            z[j][0] = xr[0]; z[j][1] = xr[1]; p[j] = as_type<float4>(xr[2]);
+        }
+        GX_UNROLL for (uint r = 0; r < 4; r++) {
+            const gx_raw rw = gx_load(wt + (ulong)min(r0 + r, w.n_out - 1) * w.row_bytes, c, w);
+            GX_UNROLL for (uint hf = 0; hf < 2; hf++) {
+                const float4 q = as_type<float4>(gx_b16(rw, hf));
+                GX_UNROLL for (uint j = 0; j < C; j++) {
+                    const float4 v = as_type<float4>(z[j][hf]);
+                    const float2 pc = p[j].zw * (GXT == 2 ? 8.0f : 32.0f);
+                    float h = fma(q.x, v.x, 0.0f);
+                    h = fma(q.y, v.y, h); h = fma(q.z, v.z, h); h = fma(q.w, v.w, h);
+                    acc[r][j] = fma(-(float(as_type<int>(h)) * (hf ? rw.s1 : rw.s0)), p[j][hf], acc[r][j]);
+                    if (GXT == 14 || GXT == 2) acc[r][j] = fma(-(hf ? rw.s1 : rw.s0), pc[hf], acc[r][j]);   // m = 32 s, 8 s: -m would be compiled without its minus
+                    else if (GX_MIN) acc[r][j] = fma(-(hf ? rw.m1 : rw.m0), p[j][2 + hf], acc[r][j]);
+                }
+            }
+        }
+    }
+    GX_UNROLL for (uint r = 0; r < 4; r++) GX_UNROLL for (uint j = 0; j < C; j++) {
+        const float v = simd_sum(acc[r][j]);
+        if (lane == 0 && r0 + r < w.n_out && (C == 1 || t0 + j < w.T)) y[(ulong)(t0 + j) * w.ys + r0 + r] = -v;
+    }
+}
+#define GX_MVD(NAME, C) \
+kernel void NAME(device const uchar *wt [[buffer(0)]], device const uint4 *x [[buffer(1)]], \
+                 device float *y [[buffer(2)]], constant gx_mat &w [[buffer(3)]], \
+                 uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) { \
+    gx_mvd_rows<C>(wt, x, y, w, tg.x * 4, tg.y * C, lane); \
+}
+GX_MVD(gx_mvd, 1)
+GX_MVD(gx_mvd2, 2)
+GX_MVD(gx_mvd4, 4)
+GX_MVD(gx_mvd6, 6)
+GX_MVD(gx_mvd8, 8)
+
 // Few tokens: the inputs of C tokens are first packed side by side in fp16,
 // out[group][col / 4][token], so that one read serves all of them, and R rows
 // share each read. R = 12 is the best for C = 4 (8: +5 %, 16: +33 %, registers).
@@ -1013,6 +1129,12 @@ kernel void gx_mvx(device const uchar *wt [[buffer(0)]], device const float *x [
                    uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     gx_mv_rows<4>(gx_expert(wt, hp, at, ids[tg.y], stride), w.flags & 1 ? x : x + tg.y * w.xs, y + tg.y * w.ys, w, tg.x * 4, lane);
 }
+kernel void gx_mvxd(device const uchar *wt [[buffer(0)]], device const uint4 *x [[buffer(1)]],
+                    device float *y [[buffer(2)]], constant gx_mat &w [[buffer(3)]], device const uint *ids [[buffer(4)]],
+                    constant ulong &stride [[buffer(6)]], device const uchar *hp [[buffer(7)]], device const uint *at [[buffer(8)]],
+                    uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    gx_mvd_rows<1>(gx_expert(wt, hp, at, ids[tg.y], stride), w.flags & 1 ? x : x + tg.y * (w.n_in / 32 * 3), y + tg.y * w.ys, w, tg.x * 4, 0, lane);
+}
 kernel void gx_moe_comb(device const float *e [[buffer(0)]], device const uint *slot [[buffer(1)]],
                         device const float *wts [[buffer(2)]], device float *y [[buffer(3)]], constant gx_moe_args &a [[buffer(4)]],
                         uint2 g [[thread_position_in_grid]]) {
@@ -1208,4 +1330,60 @@ kernel void gx_gdp_rows(device float *state [[buffer(0)]], device const float *x
     }
     #pragma clang loop unroll(full)
     for (uint i = 0; i < 8; i++) Sr[i * 32] = S[i];
+}
+
+// ---- steps that may be taken back (speculative decoding) -------------------
+// The recurrent state stays at the last token known to be right. A step keeps
+// its inputs, and the next one first replays the `keep` of them that were
+// accepted, writes that state, then runs its own T tokens without writing.
+struct gx_redo_args { uint head, n_k, n_v, T, keep, xs, gs, ys; float scale; };   // xs: q | k | v rows, gs: gate rows
+// Gated DeltaNet, head 128; 4 state rows a simdgroup, 4 columns a lane.
+kernel void gx_gdn_redo(device float4 *S [[buffer(0)]], device const float *c [[buffer(1)]], device const float *g [[buffer(2)]],
+                        device const float *c0 [[buffer(3)]], device const float *g0 [[buffer(4)]], device float *out [[buffer(5)]],
+                        constant gx_redo_args &a [[buffer(6)]], uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint hh = tg / 32, j = (tg % 32) * 4, kh = hh % a.n_k, kd = a.n_k * 128;
+    const ulong at = ((ulong)hh * 128 + j) * 32 + lane;
+    float4 m[4];
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 4; i++) m[i] = S[at + i * 32];
+    for (uint t = 0; t < a.keep + a.T; t++) {
+        const bool old = t < a.keep;
+        const uint row = old ? t : t - a.keep;
+        device const float *cr = (old ? c0 : c) + (ulong)row * a.xs, *gr = (old ? g0 : g) + (ulong)row * a.gs + hh;
+        const float4 kv = ((device const float4 *)(cr + kd + kh * 128))[lane];
+        const float4 vv = *(device const float4 *)(cr + 2 * kd + hh * 128 + j);
+        const float bt = gr[0], dcy = gr[a.n_v];
+        float4 p;
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 4; i++) { m[i] *= dcy; p[i] = dot(m[i], kv); }
+        const float4 dj = (vv - simd_sum(p)) * bt;
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 4; i++) m[i] += dj[i] * kv;
+        if (t + 1 == a.keep) {
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 4; i++) S[at + i * 32] = m[i];
+        }
+        if (old) continue;
+        const float4 qv = ((device const float4 *)(cr + kh * 128))[lane];
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 4; i++) p[i] = dot(m[i], qv);
+        const float4 o = simd_sum(p) * a.scale;
+        if (lane == 0) *(device float4 *)(out + (ulong)row * a.ys + hh * 128 + j) = o;
+    }
+}
+// Causal convolution of width 4 per channel; hist holds the 3 inputs before the replayed ones.
+kernel void gx_conv_redo(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]], device float *hist [[buffer(2)]],
+                         device const float *x0 [[buffer(3)]], device float *y [[buffer(4)]], constant gx_redo_args &a [[buffer(5)]],
+                         uint c [[thread_position_in_grid]]) {
+    if (c >= a.xs) return;
+    const float4 wr = *(device const packed_float4 *)(w + (ulong)c * 4);
+    device float *hc = hist + (ulong)c * 3;
+    float3 h = float3(hc[0], hc[1], hc[2]);
+    for (uint t = 0; t < a.keep; t++) h = float3(h.yz, x0[(ulong)t * a.xs + c]);
+    if (a.keep > 0) { hc[0] = h.x; hc[1] = h.y; hc[2] = h.z; }
+    for (uint t = 0; t < a.T; t++) {
+        const float v = x[(ulong)t * a.xs + c];
+        y[(ulong)t * a.xs + c] = dot(wr, float4(h, v));
+        h = float3(h.yz, v);
+    }
 }

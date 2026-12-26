@@ -826,6 +826,83 @@ Measured and not built or left off:
 - **A smaller file**: about 12 MB of experts per token still cross PCIe, some
   2 ms of 28, and prompt copies overlap the GPU's work. Estimated, not tested.
 
+## 10e. Drafting in the general backend (2026-12-25)
+
+`metalaxc run MODEL --draft FILE`, or `SG_DRAFT=FILE` for the server, with a DFlash 2
+drafter. A step runs the last token and up to 7 drafts as one tile.
+
+- **Taking drafts back.** Attention rows of refused tokens are overwritten by the next
+  step. Recurrent layers (gated DeltaNet) cannot be rewound, so their state stays one
+  step behind: a step keeps its inputs, and the next one first replays the accepted
+  ones into the state, then runs its own tokens without storing them. Nothing is
+  copied per token. `spec_flush` catches up before anything but another step.
+- **What a step costs**, next to one of 4 tokens: 2 tokens 0.77, 6 tokens 1.28, 8 tokens
+  1.62. On Qwen3.5 4B: 16.7, 21.5, 28.9 and 35.6 ms for 2, 4, 6 and 8.
+- **How many drafts.** The number with the most expected tokens a second, from the
+  drafter's own odds, corrected by how often it was right lately, and measured times.
+- **What made it pay** (Qwen3.5 4B, one prompt, 160 tokens; plain 73 tok/s): first
+  version 92; the drafter's matrices in 8 bits and its output cut to the first 98,304
+  token ids 110 (each alone is worth about 7); kernels for 6 tokens and the corrected
+  odds 113.
+- **Blocks of 8** also for drafters made for 16: Ornith 1.5 72 against 68 tok/s,
+  Bonsai 2 9B 97 against 89.
+- **Same text?** Greedy: identical for Qwen3.5 4B and Bonsai 2 9B on the prompts
+  tried. Ornith left the plain text after 58 tokens, at a tie (22.41 against 22.36);
+  float kernels without drafts leave it at the same place. Sampled with a fixed seed:
+  steps of 1 and of up to 8 tokens gave the same text for 8 of 8 seeds, but 7 of 8
+  differ from plain sooner or later, as do 8 of 8 with float kernels and no drafts.
+
+| Switch | |
+|---|---|
+| `GX_SPEC_T=n` | always n tokens a step |
+| `GX_SPEC_TRACE=1` | one line per step: drafts, odds, times |
+| `GX_DRAFT_B=n` | rows of a drafter block (8) |
+| `GX_DRAFT_V=n` | token ids the drafter can choose from (98304) |
+| `GX_DRAFT8=0` | the drafter's matrices in float |
+
+Works for attention and gated DeltaNet with heads of 128. Not for Mamba-2, short
+convolutions and looped layers yet.
+
+## 10f. 8-bit writing in the general backend (2026-12-25)
+
+One token through a matrix (`gx_mvd`), up to 8 tokens of a drafted step (`gx_mvd2` to
+`gx_mvd8`) and the experts (`gx_mvxd`) run in the native 8-bit dot, for 14 weight types.
+The token's values are rounded to int8; the weights already are small whole numbers and
+stay exact. Every kernel is compared with the CPU at start (0.2 s) and left out if a
+result is wrong. `GX_MVD=0`: the float kernels.
+
+Written tokens per second after a 2,048-token prompt, float to 8-bit: Qwen3.5 4B 60.8
+to 69.3, Ornith 1.5 9B 37.6 to 45.8, Bonsai 2 9B 44.3 to 63.2, Bonsai 2.5 27B (PTQ1_0)
+13.5 to 21.3, Gemma 4 12B 22.1 to 24.8, LFM2.5 24B 66.5 to 72.8, Dory 2 4B 42.4 to 46.7.
+LFM2.5 8B and OLMoE: 1 % or less.
+
+A warning from this comparison: the build used as "before" did not know Bonsai 2 yet
+and wrote noise at full speed. A speed counts only after the text has been read.
+
+## 10g. Drafted steps for Qwen4, and in the server (2026-12-25)
+
+`ml_draft_step` runs a token and up to 3 DFlash 2 drafts (`SG_DFLASH=FILE
+SG_DFLASH_SPEC=1`, or `--draft` for the server).
+
+- **Its own small tile.** Drafted steps need a tile's buffers, so the prompt's could not
+  be lent to host chunks as in plain decode. The server then mapped 5.8 GiB (32k
+  context) or 6.5 GiB (131k) of host memory, past what the driver keeps mapped, and a
+  step took 94 or 200 ms at 47 ms of GPU time: 22 and 10 tok/s against 37 and 36
+  without drafts. With a tile of 4 rows (`ml_drafts.B`) the prompt's VRAM is lent again:
+  44.9 and 42.5 tok/s.
+- **Short turns.** Up to 24 new prompt tokens go through the same steps, nothing
+  drafted (`ml_draft_feed`); no buffers change hands.
+- **Same text?** Steps of 1 and of up to 4 tokens: identical text in 12 of 12 turns with
+  one slot, and identical logit gaps at 254 of 254 positions. With two slots 1 of 12
+  sampled turns differs, always the same one: the batched attention changes kernels at
+  `pos0 >= 256`, so a step that crosses position 256 rounds differently there. State
+  hashes at every checkpoint before that point are equal. Two chats taking turns and one
+  after the other: identical. Against plain decode the text can differ, as the two use
+  different kernels; the two places looked at had gaps of 0.16 and 0.20.
+- **What it gains.** Command line, three prompts: 37.6 to 57.2 tok/s. A chat in the
+  server gains less: stories are hard to guess (1.6 tokens a step, about even), lists and
+  rewrites give 2.5 to 3 tokens a step.
+
 ## 11. Milestones
 
 | # | Deliverable | Acceptance |

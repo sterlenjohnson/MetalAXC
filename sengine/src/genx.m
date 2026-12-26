@@ -24,6 +24,7 @@
 #include "dequant.h"
 #include "genx.h"
 #include "gguf.h"
+#include "dflash.h"
 #include "gx_format.h"
 #include "dotmake.h"
 #include "stream.h"
@@ -115,11 +116,11 @@ static double now_s(void) { struct timeval t; gettimeofday(&t, NULL); return (do
 static void die(const char *what, const char *why) { fprintf(stderr, "genx: %s: %s\n", what, why ? why : "failed"); exit(1); }
 
 // ---- pipelines --------------------------------------------------------------
-enum { P_MV, P_MV2, P_MV4, P_PACKX, P_MVP, P_MM_L, P_MM_M, P_MM_S, P_MM_T, P_MMX, P_MVX, P_EMBED, P_RMS, P_ADDRMS, P_QK, P_AT64, P_AT128, P_AT256, P_AT512, P_PA64, P_PA128, P_PA256, P_PA512, P_BLK, P_MERGE, P_EW, P_ARGMAX, P_HAD,
-       P_ROUTE, P_COUNT, P_TILES, P_SLOTS, P_COMB, P_MAMBA, P_SHGATE, P_FETCH, P_CNORM, P_LOOP, P_GDP, P_GDPR, P_GDPG, P_DOTW, P_GDN, P_GDNR, P_CONV, P_GATES, P_L2N, P_DOTX, P_N };
-static const char *P_NAME[P_N] = { "gx_mv", "gx_mv2", "gx_mv4", "gx_packx", "gx_mvp", "gx_mm_l", "gx_mm_m", "gx_mm_s", "gx_mm_t", "gx_mmx", "gx_mvx", "gx_embed", "gx_rms", "gx_addrms", "gx_qk",
+enum { P_MV, P_MV2, P_MV4, P_PACKX, P_MVDX, P_MVDXP, P_MVP, P_MM_L, P_MM_M, P_MM_S, P_MM_T, P_MMX, P_MVX, P_EMBED, P_RMS, P_ADDRMS, P_QK, P_AT64, P_AT128, P_AT256, P_AT512, P_PA64, P_PA128, P_PA256, P_PA512, P_BLK, P_MERGE, P_EW, P_ARGMAX, P_HAD,
+       P_ROUTE, P_COUNT, P_TILES, P_SLOTS, P_COMB, P_MAMBA, P_SHGATE, P_FETCH, P_CNORM, P_LOOP, P_GDP, P_GDPR, P_GDPG, P_DOTW, P_GDNX, P_CONVX, P_GDN, P_GDNR, P_CONV, P_GATES, P_L2N, P_DOTX, P_N };
+static const char *P_NAME[P_N] = { "gx_mv", "gx_mv2", "gx_mv4", "gx_packx", "gx_mvd_x", "gx_mvd_xp", "gx_mvp", "gx_mm_l", "gx_mm_m", "gx_mm_s", "gx_mm_t", "gx_mmx", "gx_mvx", "gx_embed", "gx_rms", "gx_addrms", "gx_qk",
     "gx_attn_64", "gx_attn_128", "gx_attn_256", "gx_attn_512", "gx_pair_64", "gx_pair_128", "gx_pair_256", "gx_pair_512", "gx_block_128", "gx_attn_merge", "gx_ew", "gx_argmax", "gx_hadamard", "gx_route", "gx_moe_count", "gx_moe_tiles",
-    "gx_moe_slots", "gx_moe_comb", "gx_mamba2", "gx_shgate", "gx_fetch", "gx_cnorm", "gx_loop", "gx_gdp", "gx_gdp_rows", "gx_gdp_gates", "gx_dot_w", "gdn_seq", "gdn_seq_rows", "conv1d_seq", "t_ssm_gates", "t_l2norm", "dot_x" };
+    "gx_moe_slots", "gx_moe_comb", "gx_mamba2", "gx_shgate", "gx_fetch", "gx_cnorm", "gx_loop", "gx_gdp", "gx_gdp_rows", "gx_gdp_gates", "gx_dot_w", "gx_gdn_redo", "gx_conv_redo", "gdn_seq", "gdn_seq_rows", "conv1d_seq", "t_ssm_gates", "t_l2norm", "dot_x" };
 
 static id<MTLLibrary> compile(const char *src) {
     MTLCompileOptions *o = [MTLCompileOptions new];
@@ -860,6 +861,19 @@ static uint32_t pad(void) {
     return (uint32_t)v;
 }
 static uint32_t nst(void) { return M.n_embd + pad(); }   // row stride of S.nrm
+// Drafts checked by the model (--draft FILE, dflash.h). A step runs the last
+// token and up to GX_SPEC - 1 drafts; K/V rows of refused ones are overwritten,
+// recurrent layers replay the accepted ones (gx_gdn_redo).
+#define GX_SPEC 8u
+typedef struct { uint32_t head, n_k, n_v, T, keep, xs, gs, ys; float scale; } gx_redo_args;
+static struct {
+    df_model *d;
+    bool step, off, rows;            // the tile being encoded is such a step; nothing goes to the drafter; a step's logits go to S.last
+    uint32_t cur, keep;              // which half of the kept inputs is written next; rows of the other half that are accepted, not yet in the state
+    uint32_t nd, B;                  // most drafts a step, rows of a block
+    double unit, dcost, hoped, came; // running means: seconds of a 4-token step and of a draft; drafts hoped for (by the drafter's odds) and kept
+    id<MTLBuffer> x[GX_MAXL][2], c[GX_MAXL][2], g[GX_MAXL][2], ids, top;
+} G_sp;
 static void scratch(bool all_logits) {
     const NSUInteger T = M.tile, n = M.n_embd;
     NSUInteger wide = n * 3, ff = 0;   // widest row of a..d
@@ -890,7 +904,7 @@ static void scratch(bool all_logits) {
     S.part = vram((pn ? pn : 1) * GX_SEGS * 4);
     S.e = vram(T * 4096); S.f = vram(T * n * 4);
     if (M.loops) { S.st = vram(T * n * 4); S.h = vram(T * n * 4); S.in = vram(T * n * 4); }
-    S.logits = vram((all_logits ? T : 1) * M.n_vocab * 4);
+    S.logits = vram((all_logits ? T : G_sp.d ? GX_SPEC : 1) * M.n_vocab * 4);
     S.ids = [G_dev newBufferWithLength:(M.n_ctx + 8) * 4 options:MTLResourceStorageModeShared];
     S.out_id = [G_dev newBufferWithLength:(M.n_ctx + 8) * 4 options:MTLResourceStorageModeShared];
     if (all_logits) S.dump = [G_dev newBufferWithLength:T * M.n_vocab * 4 options:MTLResourceStorageModeShared];
@@ -935,6 +949,117 @@ static void dot_open(void) {
     if (G_dot == nil) return;
     const gx_dot_args d = dot_args((uint32_t)wide, 0);
     S.dw = vram(GX_DW_BYTES); S.dx = vram((NSUInteger)M.tile * (d.row + (NSUInteger)d.srow * 4));
+}
+// One token in int8 (gx_mvd, for experts gx_mvxd), a pipeline for each weight type.
+static const uint32_t MVD_TYPE[] = { 2, 8, 12, 13, 14, 16, 17, 18, 20, 22, 23, 41, 42, 142 };
+#define MVD_N (sizeof(MVD_TYPE) / sizeof(MVD_TYPE[0]))
+enum { MVD_1, MVD_2, MVD_4, MVD_6, MVD_8, MVD_X, MVD_K };   // 1, 2, 4, 6, 8 tokens a group; experts
+static const uint32_t MVD_C[MVD_K] = { 1, 2, 4, 6, 8, 1 };
+static id<MTLComputePipelineState> G_mvd[MVD_K][MVD_N];   // nil: the fp32 kernels
+static struct { void *x; NSUInteger xo; uint32_t n_in, rows; } G_px;   // what S.pack holds
+static id<MTLComputePipelineState> mvd_of(uint32_t type, int kind) {
+    for (size_t i = 0; i < MVD_N; i++) if (MVD_TYPE[i] == type) return G_mvd[kind][i];
+    return nil;
+}
+static int mvd_kind(uint32_t T) { return T == 1 ? MVD_1 : T == 2 ? MVD_2 : T <= 4 ? MVD_4 : T <= 6 ? MVD_6 : MVD_8; }
+static void mvd_x(id<MTLComputeCommandEncoder> e, id<MTLBuffer> x, NSUInteger xo, uint32_t xs, id<MTLBuffer> z, uint32_t n_in, uint32_t rows) {
+    const uint32_t a[2] = { xs, n_in / 32 };
+    [e setComputePipelineState:P(P_MVDX, 0)];
+    [e setBuffer:x offset:xo * 4 atIndex:0]; [e setBuffer:z offset:0 atIndex:1]; [e setBytes:a length:sizeof(a) atIndex:2];
+    [e dispatchThreads:sz(n_in / 32, rows, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+}
+// rows of x in S.pack, unless they are there already; false: they do not fit
+static bool mvd_pack(id<MTLBuffer> x, NSUInteger xo, uint32_t xs, uint32_t n_in, uint32_t rows, bool same) {
+    if ((NSUInteger)n_in / 32 * 48 * rows > S.pack.length || xs % 4) return false;
+    if (same && G_px.x == (__bridge void *)x && G_px.xo == xo && G_px.n_in == n_in && G_px.rows == rows) return true;
+    mvd_x(E, x, xo, xs, S.pack, n_in, rows);
+    G_px.x = (__bridge void *)x; G_px.xo = xo; G_px.n_in = n_in; G_px.rows = rows;
+    tp("mvd x", 0);
+    return true;
+}
+// Against gx_mv (gx_mvx) on random weights and activations that int8 holds
+// exactly, so the two may differ only by rounding of the sums.
+static bool mvd_check(id<MTLComputePipelineState> ps, uint32_t type, int kind) {
+    enum { NI = 2048, NR = 10, NX = 3 };   // the last group is not full; NX tokens or experts
+    gx_layout l;
+    if (!gx_layout_of(type, NI, &l)) return false;
+    const bool expert = kind == MVD_X;
+    const uint32_t nx = kind == MVD_1 ? 1 : NX, ids[NX] = { 1, 2, 0 }, at[NX] = { 0, 1, 2 }, C = MVD_C[kind];
+    const uint64_t stride = (uint64_t)l.row_bytes * NR;
+    id<MTLBuffer> w = [G_dev newBufferWithLength:stride * nx options:0], x = [G_dev newBufferWithLength:NI * 4 * nx options:0],
+                  z = [G_dev newBufferWithLength:NI / 32 * 48 * nx options:0], y = [G_dev newBufferWithLength:NR * 8 * nx options:0];
+    if (w == nil || x == nil || z == nil || y == nil) return false;
+    uint8_t *W = w.contents; float *X = x.contents;
+    arc4random_buf(W, w.length);
+    for (uint32_t r = 0; r < NR * nx; r++)
+        for (uint32_t o = l.off_d; o + 2 <= l.row_bytes; o += 2) {
+            const __fp16 d = (__fp16)((float)(1 + arc4random_uniform(1000)) * 1e-4f);
+            memcpy(W + r * l.row_bytes + o, &d, 2);
+        }
+    for (uint32_t i = 0; i < NI * nx; i += 16) {
+        const float sc = (float)(1 + arc4random_uniform(1000)) / 1024.0f;
+        for (uint32_t k = 0; k < 16; k++) X[i + k] = (float)(k == 0 ? 127 : (int)arc4random_uniform(255) - 127) * sc;
+    }
+    const gx_mat_args a = { NI, NR, expert ? 1 : nx, NI, NR, l.row_bytes, l.off_b, l.off_s, l.off_d, 0 };
+    id<MTLCommandBuffer> cb = [G_q commandBuffer];
+    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    mvd_x(e, x, 0, NI, z, NI, nx);
+    for (int k = 0; k < 2; k++) {
+        [e setComputePipelineState:k ? ps : P(expert ? P_MVX : P_MV, type)];
+        [e setBuffer:w offset:0 atIndex:0]; [e setBuffer:k ? z : x offset:0 atIndex:1]; [e setBuffer:y offset:(NSUInteger)k * NR * nx * 4 atIndex:2];
+        [e setBytes:&a length:sizeof(a) atIndex:3];
+        if (expert) {
+            [e setBytes:ids length:sizeof(ids) atIndex:4]; [e setBytes:&stride length:8 atIndex:6];
+            [e setBuffer:w offset:0 atIndex:7]; [e setBytes:at length:sizeof(at) atIndex:8];
+        }
+        if (k || expert) [e dispatchThreadgroups:sz((NR + 3) / 4, (nx + C - 1) / C, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+        else for (uint32_t t = 0; t < nx; t++) {   // gx_mv is one token
+            [e setBufferOffset:(NSUInteger)t * NI * 4 atIndex:1]; [e setBufferOffset:(NSUInteger)t * NR * 4 atIndex:2];
+            [e dispatchThreadgroups:sz((NR + 3) / 4, 1, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+        }
+    }
+    [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    if (cb.status == MTLCommandBufferStatusError) return false;
+    const float *Y = y.contents;
+    float big = 0;
+    for (uint32_t r = 0; r < NR * nx; r++) big = fmaxf(big, fabsf(Y[r]));
+    for (uint32_t r = 0; r < NR * nx; r++) if (!(fabsf(Y[r] - Y[NR * nx + r]) <= 1e-4f * big)) return false;
+    return big > 0;
+}
+static void mvd_open(void) {
+    if (getenv("GX_MVD") != NULL && atoi(getenv("GX_MVD")) == 0) return;
+    const double t0 = now_s();
+    uint32_t have[2] = { 0, 0 };
+    for (uint32_t i = 0; i < M.n_layer; i++) {
+        const gx_layer *L = &M.L[i];
+        const gx_w *ws[] = { &L->q, &L->k, &L->v, &L->o, &L->up, &L->gate, &L->down, &L->qkv, &L->z, &L->in_proj, &L->sh_up, &L->sh_gate, &L->sh_down, &L->alpha, &L->beta, &L->route, &L->ad_down, &L->ad_up, &M.head };
+        for (size_t k = 0; k < sizeof(ws) / sizeof(ws[0]); k++)
+            for (size_t j = 0; j < MVD_N; j++) if (ws[k]->on && ws[k]->l.type == MVD_TYPE[j]) have[ws[k]->at != nil] |= 1u << j;
+    }
+    if (G_sp.d != NULL) {
+        const uint64_t t = df_types(G_sp.d);
+        for (size_t j = 0; j < MVD_N; j++) if (MVD_TYPE[j] < 64 && (t >> MVD_TYPE[j] & 1)) have[0] |= 1u << j;
+    }
+    const uint64_t hv = have[0] | (uint64_t)have[1] << MVD_N;
+    dispatch_apply(MVD_K * MVD_N, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t q) { @autoreleasepool {
+        const size_t k = q / MVD_N, j = q % MVD_N;
+        if (!(hv >> (k == MVD_X ? MVD_N + j : j) & 1)) return;
+        const uint32_t type = MVD_TYPE[j];
+        char why[160] = "";
+        NSError *err = nil;
+        MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+        [cv setConstantValue:&type type:MTLDataTypeUInt atIndex:0];
+        G_mvd[k][j] = sg_dot_load(G_dev, [G_lib newFunctionWithName:@[ @"gx_mvd", @"gx_mvd2", @"gx_mvd4", @"gx_mvd6", @"gx_mvd8", @"gx_mvxd" ][k] constantValues:cv error:&err], 32 * MVD_C[k], why, sizeof(why));
+        if (G_mvd[k][j] == nil) fprintf(stderr, "genx: no 8-bit writing for %s, kind %zu (%s)\n", sg_ggml_type_name(type), k, why);
+    } });
+    uint32_t ok = 0;
+    for (size_t k = 0; k < MVD_K; k++) for (size_t j = 0; j < MVD_N; j++) {
+        if (G_mvd[k][j] == nil) continue;
+        if (mvd_check(G_mvd[k][j], MVD_TYPE[j], (int)k)) { ok++; continue; }
+        fprintf(stderr, "genx: no 8-bit writing for %s, kind %zu (wrong results)\n", sg_ggml_type_name(MVD_TYPE[j]), k);
+        G_mvd[k][j] = nil;
+    }
+    if (ok) fprintf(stderr, "genx: %u 8-bit writing kernels checked in %.2f s\n", ok, now_s() - t0);
 }
 // false: not a product for this path, nothing was encoded
 static bool mm_dot(const gx_w *w, id<MTLBuffer> x, NSUInteger xo, uint32_t xs, id<MTLBuffer> y, NSUInteger yo, uint32_t ys, uint32_t T) {
@@ -998,11 +1123,27 @@ static void mm(const gx_w *w, id<MTLBuffer> x, NSUInteger xo, uint32_t xs, id<MT
         had_key = x == S.nrm ? (NSInteger)xo : -1;
         x = S.had; xo = 0; xs = hs;
     }
+    const bool same = x_same;
+    if (!same) G_px.x = NULL;   // a new x
     if (mm_dot(w, x, xo, xs, y, yo, ys, T)) return;
     const gx_mat_args a = margs(w, T, xs, ys, 0);
+    static uint32_t mvd_t = 0;   // GX_MVDT: longest tile for the one-token kernels in int8
+    if (mvd_t == 0) mvd_t = getenv("GX_MVDT") ? (uint32_t)atoi(getenv("GX_MVDT")) : 8;
+    const int kind = mvd_kind(T);
+    id<MTLComputePipelineState> dot = T <= mvd_t ? mvd_of(w->l.type, kind) : nil;
+    if (dot != nil && mvd_pack(x, xo, xs, w->n_in, T, same)) {
+        const uint32_t c = MVD_C[kind];
+        [E setComputePipelineState:dot];
+        [E setBuffer:w->r.buf offset:w->r.off atIndex:0]; [E setBuffer:S.pack offset:0 atIndex:1];
+        [E setBuffer:y offset:yo * 4 atIndex:2]; [E setBytes:&a length:sizeof(a) atIndex:3];
+        [E dispatchThreadgroups:sz((w->n_out + 3) / 4, (T + c - 1) / c, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+        if (TP.on) { char l[64]; snprintf(l, sizeof(l), "mvd%u %s %ux%u", c, sg_ggml_type_name(w->l.type), w->n_in, w->n_out); tp(l, (double)w->stride * ((T + c - 1) / c)); }
+        return;
+    }
     static int most = -1;   // GX_MVC: longest tile that goes through the few-token kernels
     if (most < 0) { most = getenv("GX_MVC") ? atoi(getenv("GX_MVC")) : 12; if (most > 16) most = 16; }
     if (T > 2 && T <= (uint32_t)most && w->l.type != SG_GGML_TYPE_F32) {
+        G_px.x = NULL;   // S.pack is written here
         const uint32_t slots = (T + 3) / 4 * 4;
         if ((NSUInteger)slots * w->n_in * 2 > S.pack.length) die("matrix", "input wider than the packing buffer");
         const struct { uint32_t n, T, xs, C; } pa = { w->n_in, T, xs, 4 };
@@ -1164,7 +1305,60 @@ static void mix_conv(const gx_layer *L, uint32_t T) {   // in_proj -> b, c, x; o
     ew(EW_MUL, S.a, n, 3 * n, S.c, 0, n, S.b, n, n, T, 0);
     mm(&L->o, S.b, 0, n, S.f, 0, n, T);
 }
+// the two recurrent kernels of a step; with T = 0 they only take in the accepted rows of the last one
+static void conv_redo(const gx_layer *L, uint32_t T) {
+    const uint32_t cd = L->qkv.n_out, head = M.s_head, nv = M.s_nv, il = (uint32_t)(L - M.L), u = G_sp.cur;
+    const gx_redo_args a = { head, M.s_nk, nv, T, G_sp.keep, cd, 2 * nv, nv * head, 1.0f / sqrtf((float)head) };
+    id<MTLBuffer> c = G_sp.c[il][u];
+    id<MTLBuffer> x = G_sp.x[il][u];
+    [E setComputePipelineState:P(P_CONVX, 0)];
+    [E setBuffer:x offset:0 atIndex:0]; [E setBuffer:L->conv_w.buf offset:L->conv_w.off atIndex:1]; [E setBuffer:L->conv_state.buf offset:0 atIndex:2];
+    [E setBuffer:G_sp.x[il][u ^ 1] offset:0 atIndex:3]; [E setBuffer:c offset:0 atIndex:4]; [E setBytes:&a length:sizeof(a) atIndex:5];
+    grid(cd, 1);
+    tp("conv", 0);
+}
+static void scan_redo(const gx_layer *L, uint32_t T) {
+    const uint32_t cd = L->qkv.n_out, head = M.s_head, nv = M.s_nv, il = (uint32_t)(L - M.L), u = G_sp.cur;
+    const gx_redo_args a = { head, M.s_nk, nv, T, G_sp.keep, cd, 2 * nv, nv * head, 1.0f / sqrtf((float)head) };
+    id<MTLBuffer> c = G_sp.c[il][u];
+    id<MTLBuffer> g = G_sp.g[il][u];
+    [E setComputePipelineState:P(P_GDNX, 0)];
+    [E setBuffer:L->ssm_state.buf offset:0 atIndex:0]; [E setBuffer:c offset:0 atIndex:1]; [E setBuffer:g offset:0 atIndex:2];
+    [E setBuffer:G_sp.c[il][u ^ 1] offset:0 atIndex:3]; [E setBuffer:G_sp.g[il][u ^ 1] offset:0 atIndex:4];
+    [E setBuffer:S.a offset:0 atIndex:5]; [E setBytes:&a length:sizeof(a) atIndex:6];
+    [E dispatchThreadgroups:sz(nv * 32, 1, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+    tp("gdn", 0);
+}
+static void gdn_redo(const gx_layer *L, uint32_t T) { conv_redo(L, T); scan_redo(L, T); }
+// mix_gdn for a step that may be taken back
+static void mix_gdn_step(const gx_layer *L, uint32_t T) {
+    const uint32_t n = M.n_embd, cd = L->qkv.n_out, head = M.s_head, nv = M.s_nv, nk = M.s_nk, vd = nv * head, il = (uint32_t)(L - M.L), u = G_sp.cur;
+    id<MTLBuffer> x = G_sp.x[il][u], c = G_sp.c[il][u], g = G_sp.g[il][u];
+    mm(&L->qkv, S.nrm, 0, nst(), x, 0, cd, T);
+    SAME; mm(&L->z, S.nrm, 0, nst(), S.b, 0, vd, T);
+    SAME; mm(&L->beta, S.nrm, 0, nst(), S.d, 0, 2 * nv, T);
+    SAME; mm(&L->alpha, S.nrm, 0, nst(), S.d, nv, 2 * nv, T);
+    for (uint32_t t = 0; t < T; t++) {   // rows [beta | decay]
+        [E setComputePipelineState:P(P_GATES, 0)];
+        [E setBuffer:S.d offset:(NSUInteger)t * 2 * nv * 4 atIndex:0]; [E setBuffer:L->dt.buf offset:L->dt.off atIndex:1];
+        [E setBuffer:L->a.buf offset:L->a.off atIndex:2]; [E setBuffer:g offset:(NSUInteger)(2 * t + 1) * nv * 4 atIndex:3];
+        [E setBuffer:g offset:(NSUInteger)2 * t * nv * 4 atIndex:4]; [E setBytes:&nv length:4 atIndex:5];
+        grid(nv, 1);
+    }
+    tp("gdn gates", 0);
+    conv_redo(L, T);
+    ew(EW_SILU, c, 0, cd, c, 0, cd, c, cd, cd, T, 0);
+    [E setComputePipelineState:P(P_L2N, 0)];
+    [E setBuffer:c offset:0 atIndex:0]; [E setBytes:&head length:4 atIndex:1];
+    [E setBytes:&M.eps length:4 atIndex:2]; [E setBytes:&cd length:4 atIndex:3];
+    [E dispatchThreadgroups:sz(2 * nk, T, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+    scan_redo(L, T);
+    rms(S.a, L->ssm_norm, S.a, head, T * nv);
+    ew(EW_SILU_MUL, S.b, 0, vd, S.a, 0, vd, S.a, vd, vd, T, 0);
+    mm(&L->o, S.a, 0, vd, S.f, 0, n, T);
+}
 static void mix_gdn(const gx_layer *L, uint32_t T) {
+    if (G_sp.step) { mix_gdn_step(L, T); return; }
     const uint32_t n = M.n_embd, cd = L->qkv.n_out, head = M.s_head, nv = M.s_nv, nk = M.s_nk, kd = nk * head, vd = nv * head;
     const NSUInteger beta = 0, decay = (NSUInteger)M.tile * nv * 4;
     mm(&L->qkv, S.nrm, 0, nst(), S.a, 0, cd, T);
@@ -1291,8 +1485,13 @@ static void ffn_dense(const gx_layer *L, uint32_t T) {
 }
 static void xmul(const gx_w *w, id<MTLBuffer> x, id<MTLBuffer> y, uint32_t T, bool gather, NSUInteger ind) {
     const gx_mat_args a = margs(w, T, gather ? nst() : w->n_in, w->n_out, gather);   // gathered rows are S.nrm's
-    [E setComputePipelineState:P(T == 1 ? P_MVX : P_MMX, w->l.type)];
-    [E setBuffer:w->r.buf offset:w->r.off atIndex:0]; [E setBuffer:x offset:0 atIndex:1]; [E setBuffer:y offset:0 atIndex:2];
+    const bool same = x_same;
+    x_same = false;
+    if (!same) G_px.x = NULL;
+    id<MTLComputePipelineState> dot = T == 1 ? mvd_of(w->l.type, MVD_X) : nil;
+    if (dot != nil && !mvd_pack(x, 0, w->n_in, w->n_in, gather ? 1 : M.n_used, same)) dot = nil;
+    [E setComputePipelineState:dot ? dot : P(T == 1 ? P_MVX : P_MMX, w->l.type)];
+    [E setBuffer:w->r.buf offset:w->r.off atIndex:0]; [E setBuffer:dot ? S.pack : x offset:0 atIndex:1]; [E setBuffer:y offset:0 atIndex:2];
     [E setBytes:&a length:sizeof(a) atIndex:3]; [E setBytes:&w->stride length:8 atIndex:6];
     if (w->host && T > 1) [E setBuffer:S.stage offset:w->stage atIndex:7];
     else [E setBuffer:w->host ? w->host : w->r.buf offset:0 atIndex:7]; [E setBuffer:w->at offset:0 atIndex:8];
@@ -1305,7 +1504,7 @@ static void xmul(const gx_w *w, id<MTLBuffer> x, id<MTLBuffer> y, uint32_t T, bo
     }
     if (TP.on) {
         char l[64];
-        snprintf(l, sizeof(l), "%s %s %ux%u", T == 1 ? "mvx" : "mmx", sg_ggml_type_name(w->l.type), w->n_in, w->n_out);
+        snprintf(l, sizeof(l), "%s %s %ux%u", dot ? "mvxd" : T == 1 ? "mvx" : "mmx", sg_ggml_type_name(w->l.type), w->n_in, w->n_out);
         tp(l, T == 1 ? (double)w->stride * M.n_used : 2.0 * w->n_in * w->n_out * T * M.n_used);
     }
 }
@@ -1340,8 +1539,8 @@ static void ffn_moe(const gx_layer *L, uint32_t T) {
         grid(T * M.n_used, 1);
     }
     tp("route + lists", 0);
-    if (L->gate.on) xmul(&L->gate, S.nrm, S.a, T, true, 0);
-    xmul(&L->up, S.nrm, S.b, T, true, 0);
+    if (L->gate.on) SAME, xmul(&L->gate, S.nrm, S.a, T, true, 0);   // the router's x
+    SAME; xmul(&L->up, S.nrm, S.b, T, true, 0);
     ew(M.act, L->gate.on ? S.a : S.b, 0, ff, S.b, 0, ff, S.a, ff, ff, T * M.n_used, 0);
     xmul(&L->down, S.a, S.c, T, false, 12);
     [E setComputePipelineState:P(P_COMB, 0)];
@@ -1370,6 +1569,23 @@ static void submit(id<MTLCommandBuffer> cb) {   // a split tile is only waited f
     [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { if (c.error != nil) die("GPU command buffer", c.error.localizedDescription.UTF8String); }];
     [cb commit];
 }
+static void embed(id<MTLBuffer> ids, uint32_t idx0, id<MTLBuffer> y, uint32_t T) {
+    const uint32_t n = M.n_embd;
+    gx_mat_args ea = margs(&M.embd, T, 0, n, 0);
+    [E setComputePipelineState:P(P_EMBED, M.embd.l.type)];
+    [E setBuffer:M.embd.r.buf offset:M.embd.r.off atIndex:0]; [E setBuffer:ids offset:(NSUInteger)idx0 * 4 atIndex:1];
+    [E setBuffer:y offset:0 atIndex:2]; [E setBytes:&ea length:sizeof(ea) atIndex:3]; [E setBytes:&M.embd_scale length:4 atIndex:4];
+    grid(n / 16, T);
+    tp("embed", 0);
+    if (M.had_embd) hadamard(y, 0, n, n, y, n, T, false, true);   // table rows are stored rotated
+}
+static void argmax(NSUInteger row, id<MTLBuffer> out, NSUInteger at) {
+    [E setComputePipelineState:P(P_ARGMAX, 0)];
+    [E setBuffer:S.logits offset:row * M.n_vocab * 4 atIndex:0];
+    [E setBuffer:out offset:at * 4 atIndex:1]; [E setBytes:&M.n_vocab length:4 atIndex:2];
+    [E setThreadgroupMemoryLength:256 * 8 atIndex:0];
+    [E dispatchThreadgroups:sz(1, 1, 1) threadsPerThreadgroup:sz(256, 1, 1)];
+}
 // Encode T tokens at pos0. ids[idx0..] hold them; the greedy next token goes to
 // out[out_idx]. all: logits of every position into S.dump.
 static id<MTLCommandBuffer> gx_encode(id<MTLBuffer> ids, uint32_t idx0, uint32_t pos0, uint32_t T, uint32_t out_idx, bool all, bool want) {
@@ -1380,13 +1596,7 @@ static id<MTLCommandBuffer> gx_encode(id<MTLBuffer> ids, uint32_t idx0, uint32_t
     // a barrier after every dispatch, and the same graph is exact when serial.
     E = [G_cb computeCommandEncoder];
     tp(NULL, 0);
-    gx_mat_args ea = margs(&M.embd, T, 0, n, 0);
-    [E setComputePipelineState:P(P_EMBED, M.embd.l.type)];
-    [E setBuffer:M.embd.r.buf offset:M.embd.r.off atIndex:0]; [E setBuffer:ids offset:(NSUInteger)idx0 * 4 atIndex:1];
-    [E setBuffer:S.x offset:0 atIndex:2]; [E setBytes:&ea length:sizeof(ea) atIndex:3]; [E setBytes:&M.embd_scale length:4 atIndex:4];
-    grid(n / 16, T);
-    tp("embed", 0);
-    if (M.had_embd) hadamard(S.x, 0, n, n, S.x, n, T, false, true);   // table rows are stored rotated
+    embed(ids, idx0, S.x, T);
     probe("embed", S.x, (NSUInteger)T * n);
     rmsw(S.x, M.L[0].attn_norm, 1, S.nrm, n, nst(), T);
     uint64_t hostb = 0, pairs = 0;   // pairs: token-key pairs of the attention layers in this buffer
@@ -1397,6 +1607,8 @@ static id<MTLCommandBuffer> gx_encode(id<MTLBuffer> ids, uint32_t idx0, uint32_t
         const uint64_t pr = L->mix == MIX_ATTN ? (uint64_t)T * pos0 : 0;
         if (hostb + L->host_bytes > GX_HOST_CB || (pairs > 0 && pairs + pr > 64ull << 20)) { [E endEncoding]; submit(G_cb); G_cb = [G_q commandBuffer]; E = [G_cb computeCommandEncoder]; hostb = pairs = 0; }
         hostb += L->host_bytes; pairs += pr;
+        const int tap = G_sp.d != NULL && !G_sp.off ? df_tap(G_sp.d, il) : -1;
+        if (tap >= 0) df_tap_rows(G_sp.d, E, tap, S.x, n, T);
         if (M.loops) {
             const uint32_t past = M.n_in + M.n_rec * M.loops, next = il + 1;
             if (L->mix == MIX_ATTN) mix_attn(L, pos0, T);
@@ -1435,16 +1647,14 @@ static id<MTLCommandBuffer> gx_encode(id<MTLBuffer> ids, uint32_t idx0, uint32_t
         addrms(il + 1 < M.n_layer ? M.L[il + 1].attn_norm : M.out_norm, L->out_scale, T);
     }
     // S.nrm now holds the output-normed rows
-    if (all) mm(&M.head, S.nrm, 0, nst(), S.logits, 0, M.n_vocab, T);
+    if (all || G_sp.step) mm(&M.head, S.nrm, 0, nst(), S.logits, 0, M.n_vocab, T);
     else if (want) mm(&M.head, S.nrm, (NSUInteger)(T - 1) * nst(), nst(), S.logits, 0, M.n_vocab, 1);
     if (all || want) {
-        [E setComputePipelineState:P(P_ARGMAX, 0)];
-        [E setBuffer:S.logits offset:all ? (NSUInteger)(T - 1) * M.n_vocab * 4 : 0 atIndex:0];
-        [E setBuffer:S.out_id offset:(NSUInteger)out_idx * 4 atIndex:1]; [E setBytes:&M.n_vocab length:4 atIndex:2];
-        [E setThreadgroupMemoryLength:256 * 8 atIndex:0];
-        [E dispatchThreadgroups:sz(1, 1, 1) threadsPerThreadgroup:sz(256, 1, 1)];
+        if (G_sp.step) for (uint32_t t = 0; t < T; t++) argmax(t, G_sp.top, t);
+        else argmax(all ? T - 1 : 0, S.out_id, out_idx);
         tp("argmax", 0);
     }
+    if (G_sp.d != NULL && !G_sp.step && !G_sp.off) { df_inject(G_sp.d, E, 0, pos0, T); tp("drafter context", 0); }
     [E endEncoding]; E = nil;
     id<MTLCommandBuffer> cb = G_cb;
     G_cb = nil;
@@ -1452,9 +1662,9 @@ static id<MTLCommandBuffer> gx_encode(id<MTLBuffer> ids, uint32_t idx0, uint32_t
         id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
         [bl copyFromBuffer:S.logits sourceOffset:0 toBuffer:S.dump destinationOffset:0 size:(NSUInteger)T * M.n_vocab * 4];
         [bl endEncoding];
-    } else if (want && S.last != nil) {
+    } else if (want && S.last != nil && (!G_sp.step || G_sp.rows)) {
         id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-        [bl copyFromBuffer:S.logits sourceOffset:0 toBuffer:S.last destinationOffset:0 size:(NSUInteger)M.n_vocab * 4];
+        [bl copyFromBuffer:S.logits sourceOffset:0 toBuffer:S.last destinationOffset:0 size:(NSUInteger)(G_sp.step ? T : 1) * M.n_vocab * 4];
         [bl endEncoding];
     }
     submit(cb);
@@ -1497,6 +1707,145 @@ static void gx_run(uint32_t np, uint32_t ng, FILE *dump, double *tp, double *tg)
     }
     for (int i = 0; i < GX_AHEAD; i++) if (fly[i] != nil) done(fly[i]);
     *tg = now_s() - t0;
+}
+
+// ---- drafts ------------------------------------------------------------------
+// the drafter's matrices through the 8-bit kernels (df_fast)
+static id<MTLComputePipelineState> spec_mv(uint32_t type, uint32_t T, uint32_t *C) {
+    const int k = mvd_kind(T);
+    *C = MVD_C[k];
+    return mvd_of(type, k);
+}
+static void spec_pack(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> p, id<MTLBuffer> z, uint32_t n_in, uint32_t rows) {
+    const uint32_t a[2] = { n_in, n_in / 32 };
+    [enc setComputePipelineState:P(P_MVDXP, 0)];
+    [enc setBuffer:p offset:0 atIndex:0]; [enc setBuffer:z offset:0 atIndex:1]; [enc setBytes:a length:8 atIndex:2];
+    [enc dispatchThreads:sz(n_in / 32, rows, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+}
+static struct { uint32_t steps, tried, kept; double t_draft, t_step; } G_sp_n;
+static gx_w G_draft_head;   // the output matrix, only the first rows: token ids are sorted by how common they are
+static void spec_open(const char *path) {
+    G_sp.d = df_open(G_dev, G_q, path, M.n_embd, M.n_vocab, M.tile);
+    if (G_sp.d == NULL) die(path, "cannot be used as a drafter");
+    if (!df_residual(G_sp.d)) die(path, "reads the attention input, which this model's path does not keep");
+    if (M.loops) die(path, "drafts are not supported for looped layers");
+    for (uint32_t il = 0; il < M.n_layer; il++) {
+        const gx_layer *L = &M.L[il];
+        if (L->mix != MIX_ATTN && L->mix != MIX_NONE && !(L->mix == MIX_GDN && M.s_head == 128)) die(path, "drafts are not supported for this kind of layer");
+        if (L->mix == MIX_GDN) for (int u = 0; u < 2; u++) {
+            G_sp.x[il][u] = vram((NSUInteger)GX_SPEC * L->qkv.n_out * 4); G_sp.c[il][u] = vram((NSUInteger)GX_SPEC * L->qkv.n_out * 4);
+            G_sp.g[il][u] = vram((NSUInteger)GX_SPEC * M.s_nv * 8);
+        }
+    }
+    if (getenv("GX_DRAFT8") == NULL || atoi(getenv("GX_DRAFT8")) != 0) df_fast(G_sp.d, spec_mv, spec_pack);
+    G_draft_head = M.head;
+    const uint32_t lim = getenv("GX_DRAFT_V") ? (uint32_t)atoi(getenv("GX_DRAFT_V")) : 98304;
+    if (lim >= 2048 && lim < M.n_vocab) { G_draft_head.n_out = lim; df_limit(G_sp.d, lim); }
+    G_sp.B = getenv("GX_DRAFT_B") ? (uint32_t)atoi(getenv("GX_DRAFT_B")) : 8;   // drafters made for blocks of 16 lose little with 8
+    if (G_sp.B < 2 || G_sp.B > df_block(G_sp.d)) G_sp.B = df_block(G_sp.d);
+    G_sp.nd = (G_sp.B < GX_SPEC ? G_sp.B : GX_SPEC) - 1;
+    G_sp.unit = 0.025; G_sp.dcost = 0.01; G_sp.hoped = G_sp.came = 4;
+    G_sp.ids = [G_dev newBufferWithLength:(GX_SPEC + DF_MAX_BLOCK) * 4 options:MTLResourceStorageModeShared];
+    G_sp.top = [G_dev newBufferWithLength:GX_SPEC * 4 options:MTLResourceStorageModeShared];
+}
+// The accepted rows of the last step go into the recurrent state and the drafter's
+// context; needed before anything but another step.
+static void spec_context(uint32_t pos) { if (G_sp.keep > 0) df_inject(G_sp.d, E, 0, pos - G_sp.keep, G_sp.keep); }
+static void spec_flush(uint32_t pos) {
+    if (G_sp.keep == 0) return;
+    G_cb = [G_q commandBuffer]; E = [G_cb computeCommandEncoder];
+    spec_context(pos);
+    for (uint32_t il = 0; il < M.n_layer; il++) if (M.L[il].mix == MIX_GDN) gdn_redo(&M.L[il], 0);
+    [E endEncoding]; E = nil;
+    id<MTLCommandBuffer> cb = G_cb;
+    G_cb = nil;
+    submit(cb); done(cb);
+    G_sp.keep = 0;
+}
+typedef uint32_t (*spec_pick)(uint32_t row, void *u);   // the token after a row of a step, asked for in order
+// One step: token `last` at pos and the drafts after it, at most `most` rows.
+// out: the tokens that follow, returned: how many. All but the last one have been
+// run. A draft is kept when it is the token pick gives, so drafting does not
+// change what is written or how likely it is. GX_SPEC_T: fixed length; else the
+// one expected to give the most tokens a second.
+static uint32_t spec_step(uint32_t last, uint32_t pos, uint32_t most, spec_pick pick, void *u, uint32_t *out) {
+    static const double shape[GX_SPEC + 1] = { 0, 0.68, 0.77, 0.96, 1, 1.25, 1.28, 1.58, 1.62 };   // a step of T tokens next to one of 4
+    static int fix = -1, trace;
+    if (fix < 0) { fix = getenv("GX_SPEC_T") ? atoi(getenv("GX_SPEC_T")) : 0; trace = getenv("GX_SPEC_TRACE") != NULL; }
+    uint32_t *ids = G_sp.ids.contents, *blk = ids + GX_SPEC, draft[DF_MAX_BLOCK];
+    const uint32_t *top = G_sp.top.contents, nd = G_sp.nd < most ? G_sp.nd : most - 1;
+    float pr[DF_MAX_BLOCK];
+    const double ta = now_s();
+    if (nd > 0) {
+        G_cb = [G_q commandBuffer]; E = [G_cb computeCommandEncoder];
+        tp(NULL, 0);
+        spec_context(pos);
+        blk[0] = last;
+        for (uint32_t i = 1; i < G_sp.B; i++) blk[i] = df_mask(G_sp.d);
+        embed(G_sp.ids, GX_SPEC, df_rows(G_sp.d), G_sp.B);
+        df_draft(G_sp.d, E, pos, G_sp.B);
+        tp("draft layers", 0);
+        G_px.x = NULL;
+        mm(&G_draft_head, df_hidden(G_sp.d), M.n_embd, M.n_embd, df_logits(G_sp.d), 0, M.n_vocab, nd);
+        df_top(G_sp.d, E, nd + 1);
+        tp("draft head", 0);
+        [E endEncoding]; E = nil;
+        id<MTLCommandBuffer> cb = G_cb;
+        G_cb = nil;
+        submit(cb); done(cb);
+        if (!df_pick(G_sp.d, last, nd + 1, draft, pr)) die("drafter", "no choice");
+    } else spec_flush(pos);
+    const double tb = now_s();
+    uint32_t T = 1;
+    double sum = 1, p = 1, best = 0;
+    for (uint32_t t = 1; t <= nd + 1; t++) {   // t - 1 drafts
+        if (t > 1) sum += p *= pr[t - 2] * fmin(1, G_sp.came / G_sp.hoped);
+        const double v = sum / (G_sp.dcost + G_sp.unit * shape[t]);
+        if (v > best) { best = v; T = t; }
+    }
+    if (fix) T = (uint32_t)fix < nd + 1 ? (uint32_t)fix : nd + 1;
+    ids[0] = last;
+    memcpy(ids + 1, draft, (T - 1) * 4ul);
+    G_sp.step = true;
+    id<MTLCommandBuffer> cb = gx_encode(G_sp.ids, 0, pos, T, 0, false, true);
+    G_sp.step = false; G_sp.cur ^= 1;
+    done(cb);
+    const double tc = now_s();
+    uint32_t a = 0;
+    for (;; a++) {
+        out[a] = pick ? pick(a, u) : top[a];
+        if (a + 1 == T || out[a] != draft[a]) break;
+    }
+    G_sp.keep = a + 1;
+    if (trace) {
+        fprintf(stderr, "spec: at %u T %u kept %u draft %.1f ms step %.1f ms  p", pos, T, a, 1e3 * (tb - ta), 1e3 * (tc - tb));
+        for (uint32_t i = 0; i < nd; i++) fprintf(stderr, " %.2f%s", pr[i], i < a ? "+" : i + 1 < T ? "-" : "");
+        fprintf(stderr, "\n");
+    }
+    for (uint32_t i = 0; i <= a && i + 1 < T; i++) { G_sp.hoped = 0.97 * G_sp.hoped + pr[i]; G_sp.came = 0.97 * G_sp.came + (i < a); }
+    if (nd > 0) { G_sp.unit += 0.2 * ((tc - tb) / shape[T] - G_sp.unit); G_sp.dcost += 0.2 * (tb - ta - G_sp.dcost); }
+    G_sp_n.steps++; G_sp_n.tried += T - 1; G_sp_n.kept += a; G_sp_n.t_draft += tb - ta; G_sp_n.t_step += tc - tb;
+    return a + 1;
+}
+static void spec_report(void) {
+    const double n = fmax(G_sp_n.steps, 1);
+    printf("genx: drafts: %u steps, %.2f tokens a step, %u of %u drafts kept, draft %.1f ms, step %.1f ms\n",
+           G_sp_n.steps, 1 + G_sp_n.kept / n, G_sp_n.kept, G_sp_n.tried, 1e3 * G_sp_n.t_draft / n, 1e3 * G_sp_n.t_step / n);
+    memset(&G_sp_n, 0, sizeof(G_sp_n));
+}
+// Greedy decode of ng tokens with drafts, after gx_run(np, 0).
+static void gx_run_spec(uint32_t np, uint32_t ng, double *tg) {
+    uint32_t *oid = S.out_id.contents, pos = np, got = 0;
+    const double t0 = now_s();
+    while (got < ng) @autoreleasepool {
+        uint32_t out[GX_SPEC];
+        const uint32_t n = spec_step(oid[got], pos, GX_SPEC, NULL, NULL, out);
+        pos += n;
+        for (uint32_t i = 0; i < n && got < ng; i++) oid[++got] = out[i];
+    }
+    spec_flush(pos);
+    *tg = now_s() - t0;
+    spec_report();
 }
 
 // recurrent state and usage counts back to zero; KV rows are overwritten in place
@@ -1575,6 +1924,13 @@ static void side_rows(bool on) {
         L->kc.off = L->vc.off = on ? (M.n_ctx - GX_SIDE) * row : 0;
     }
 }
+typedef struct { double temp, top_p; uint32_t top_k; uint64_t *rng; } sv_pick;
+static uint32_t sv_token(uint32_t row, void *u) {
+    const sv_pick *k = u;
+    float *lg = (float *)S.last.contents + (size_t)row * M.n_vocab;
+    if (M.softcap > 0) for (uint32_t i = 0; i < M.n_vocab; i++) lg[i] = M.softcap * tanhf(lg[i] / M.softcap);
+    return sg_sv_sample(lg, M.n_vocab, k->temp, k->top_p, k->top_k, k->rng);
+}
 int gx_serve(const char *path) { @autoreleasepool {
     fflush(stdout);
     const int fd = dup(1);
@@ -1585,10 +1941,11 @@ int gx_serve(const char *path) { @autoreleasepool {
     M.vram_limit = (uint64_t)((getenv("GX_VRAM_GIB") ? atof(getenv("GX_VRAM_GIB")) : 7.4) * 1073741824.0);
     if (getenv("GX_LOOPS")) M.loops = (uint32_t)atoi(getenv("GX_LOOPS"));
     gx_open(path, (ctx + 31) / 32 * 32, 512);
-    scratch(false); dot_open();
+    if (getenv("SG_DRAFT") != NULL && getenv("SG_DRAFT")[0]) spec_open(getenv("SG_DRAFT"));
+    scratch(false); dot_open(); mvd_open();
     place_experts();
     loaded();
-    S.last = [G_dev newBufferWithLength:(NSUInteger)M.n_vocab * 4 options:MTLResourceStorageModeShared];
+    S.last = [G_dev newBufferWithLength:(NSUInteger)(G_sp.d ? GX_SPEC : 1) * M.n_vocab * 4 options:MTLResourceStorageModeShared];
     printf("genx: %s, %u layers, %.2f GiB VRAM, %.2f GiB host, KV cache %.2f GiB for %u tokens\n", M.arch, M.n_layer, (double)M.vram / 1073741824.0,
            (double)M.host / 1073741824.0, (double)M.kv_bytes / 1073741824.0, M.n_ctx);
     char err[256];
@@ -1612,6 +1969,11 @@ int gx_serve(const char *path) { @autoreleasepool {
     if (toks == NULL || prompt == NULL) die("serve", "out of memory");
     for (uint32_t i = 0; i < 40; i++) sid[i] = i;
     done(gx_encode(S.ids, 0, 0, 32, 0, false, true)); done(gx_encode(S.ids, 0, 32, 1, 0, false, true));   // pipelines
+    if (G_sp.d != NULL) {
+        uint32_t o[GX_SPEC];
+        for (uint32_t i = 0, p = 33; i < 4; i++) p += spec_step(1, p, 9 - 2 * i, NULL, NULL, o);
+        G_sp.keep = 0; memset(&G_sp_n, 0, sizeof(G_sp_n)); df_reset(G_sp.d);
+    }
     reset_state();
     sg_sv_in I = { 0 };
     fprintf(out, "READY %u %u\n", M.n_ctx, M.n_vocab);
@@ -1660,6 +2022,8 @@ int gx_serve(const char *path) { @autoreleasepool {
         }
         if (best >= 0) { pos = ck[best].pos; state_copy(&ck[best], false); }
         else reset_state();
+        if (G_sp.d != NULL && !side) df_rewind(G_sp.d, pos);
+        G_sp.off = side;
         if (side) side_rows(true);
         else {
             if (best < 0) high = 0;
@@ -1691,10 +2055,14 @@ int gx_serve(const char *path) { @autoreleasepool {
         const double t_pre = now_s() - t0, t1 = now_s();
         const char *reason = cancel ? "cancel" : "length";
         uint32_t n_out = 0;
+        const bool drafts = G_sp.d != NULL && !side;
+        sv_pick how = { temp, top_p, top_k, &rng };
+        G_sp.rows = temp > 0;
+        uint32_t next[GX_SPEC], have = 0, at = 0;   // tokens of a step: next[at, have) are still to be written; all but the last one have been run
         for (bool fin = cancel; !fin;) @autoreleasepool {
-            float *lg = S.last.contents;
-            if (M.softcap > 0) for (uint32_t i = 0; i < M.n_vocab; i++) lg[i] = M.softcap * tanhf(lg[i] / M.softcap);
-            const uint32_t tok = sg_sv_sample(lg, M.n_vocab, temp, top_p, top_k, &rng);
+            const bool ran = at + 1 < have;
+            const uint32_t tok = at < have ? next[at] : sv_token(0, &how);
+            at++;
             n_out++;
             fprintf(out, "T %u\n", tok);
             fflush(out);
@@ -1702,11 +2070,29 @@ int gx_serve(const char *path) { @autoreleasepool {
             else if (n_out >= max_new) fin = true;
             else if (sg_sv_cancelled(&I)) { fin = true; reason = "cancel"; }
             if (side && fin) break;
+            if (ran) {
+                if (fin) { G_sp.keep -= have - 1 - at; pos -= have - 1 - at; }   // what the step ran after it is dropped
+                continue;
+            }
+            if (drafts && !fin && pos + GX_SPEC < M.n_ctx) {
+                have = spec_step(tok, pos, GX_SPEC, temp > 0 ? sv_token : NULL, &how, next);
+                at = 0;
+                toks[pos] = tok;
+                memcpy(toks + pos + 1, next, (have - 1) * 4ul);
+                pos += have;
+                if (pos > high) high = pos;
+                continue;
+            }
+            if (drafts) spec_flush(pos);
+            have = 0;
             sid[pos] = tok;   // the last one is run too: the next turn continues after it
             if (!side) toks[pos] = tok;
             done(gx_encode(S.ids, pos, pos, 1, 0, false, !fin));
             if (++pos > high && !side) high = pos;
         }
+        if (drafts) spec_flush(pos);
+        if (drafts && G_sp_n.steps) spec_report();
+        G_sp.off = false;
         if (side) side_rows(false);
         else { if (!cancel) ckpt(&ck[3], pos); live = pos; }
         fprintf(out, "D %s %u %u %.3f %.3f\n", reason, pos, n_out, t_pre, cancel ? 0.0 : now_s() - t1);
@@ -1717,11 +2103,11 @@ int gx_serve(const char *path) { @autoreleasepool {
 
 int gx_main(int argc, char **argv) { @autoreleasepool {
     if (argc < 1) {
-        fprintf(stderr, "usage: metalaxc run MODEL (--prompt-ids \"...\" | --ids-file F) [--gen N] [--dump F [--dump-from POS]] [--tile N] [--hot F] [--warm] [--loops N]\n"
+        fprintf(stderr, "usage: metalaxc run MODEL (--prompt-ids \"...\" | --ids-file F) [--gen N] [--dump F [--dump-from POS]] [--tile N] [--hot F] [--warm] [--loops N] [--draft F]\n"
                         "       metalaxc run MODEL --bench PP TG [REPS]\n");
         return 2;
     }
-    const char *path = argv[0], *ids = NULL, *dumpf = NULL, *idf = NULL, *hot = NULL;
+    const char *path = argv[0], *ids = NULL, *dumpf = NULL, *idf = NULL, *hot = NULL, *drafter = NULL;
     uint32_t gen = 0, tile = 512, pp = 0, tg = 0, reps = 2;
     bool warm = false;
     for (int i = 1; i < argc; i++) {
@@ -1734,6 +2120,7 @@ int gx_main(int argc, char **argv) { @autoreleasepool {
         else if (!strcmp(argv[i], "--warm")) warm = true;
         else if (!strcmp(argv[i], "--loops") && more) M.loops = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--hot") && more) hot = argv[++i];
+        else if (!strcmp(argv[i], "--draft") && more) drafter = argv[++i];
         else if (!strcmp(argv[i], "--tile") && more) tile = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--bench") && i + 2 < argc) {
             pp = (uint32_t)atoi(argv[++i]); tg = (uint32_t)atoi(argv[++i]);
@@ -1761,8 +2148,9 @@ int gx_main(int argc, char **argv) { @autoreleasepool {
     M.vram_limit = (uint64_t)((getenv("GX_VRAM_GIB") ? atof(getenv("GX_VRAM_GIB")) : 7.4) * 1073741824.0);
     M.hot = hot;
     if ((uint32_t)tile > n) tile = n;   // a longer tile only takes memory
-    gx_open(path, (n + gen + tg + 31) / 32 * 32, tile);
-    scratch(dumpf != NULL); dot_open();
+    gx_open(path, (n + gen + tg + (drafter ? GX_SPEC : 0) + 31) / 32 * 32, tile);
+    if (drafter) { if (pp || dumpf) die("--draft", "not together with --bench or --dump"); spec_open(drafter); }
+    scratch(dumpf != NULL); dot_open(); mvd_open();
     place_experts();
     loaded();
     tp_init();
@@ -1788,8 +2176,13 @@ int gx_main(int argc, char **argv) { @autoreleasepool {
     for (uint32_t i = 0; i < n; i++) { if (tok[i] >= M.n_vocab) die("run", "token id out of range"); sid[i] = tok[i]; }
     FILE *df = dumpf ? fopen(dumpf, "wb") : NULL;
     if (dumpf && df == NULL) die(dumpf, "cannot write");
-    if (warm) { gx_run(n < 32 ? n : 32, 3, NULL, &a, &b); reset_state(); }   // pipelines and first touch, outside the timing
-    gx_run(n, gen, df, &a, &b);
+    if (warm) {
+        gx_run(n < 32 ? n : 32, drafter ? 0 : 3, NULL, &a, &b);
+        if (drafter) { gx_run_spec(n < 32 ? n : 32, 12, &b); df_reset(G_sp.d); }
+        reset_state();
+    }   // pipelines and first touch, outside the timing
+    gx_run(n, drafter ? 0 : gen, df, &a, &b);
+    if (drafter) { tp_report("prompt"); gx_run_spec(n, gen, &b); }
     tp_report("decode");
     if (df) fclose(df);
     if (hot && M.n_exp) save_use(hot);

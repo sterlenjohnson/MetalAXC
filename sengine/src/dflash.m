@@ -22,8 +22,11 @@ static const char *K_NAME[K_N] = { "df_rms", "df_pack", "df_conv", "df_qk", "df_
 
 struct df_model {
     sg_gguf *g;
-    uint32_t n, n_ff, n_layer, nh, nkv, W, block, mask, n_tap, tap[DF_MAX_TAPS], rank, top_k, n_vocab, first, next, tap_rows;
-    float eps, freq;
+    uint32_t n, n_ff, n_layer, nh, nkv, W, block, mask, n_tap, tap[DF_MAX_TAPS], rank, top_k, n_vocab, first, next, tap_rows, qd, lim;   // qd: width of all query heads
+    bool causal, residual, in_vram, packed;   // residual: taps the input of a layer; in_vram: the block's rows are in h already; packed: z8 holds what p does
+    uint64_t types;   // bits: weight formats in the file
+    df_fast_mv fast; df_fast_pack fast_pack;
+    float eps, freq, rope[68];   // rope: what each rotary frequency is multiplied by, then the size of the result
     df_layer L[DF_LAYERS];
     df_w fc, gate;
     NSUInteger enc_norm, out_norm;
@@ -32,7 +35,7 @@ struct df_model {
     __strong id<MTLLibrary> lib;
     __strong id<MTLDevice> dev;
     __strong id<MTLComputePipelineState> ps[K_N], mv[64], mv1[64], mv3[64], mm[64];
-    __strong id<MTLBuffer> wt, kr, vr, tapb, embd, h, a, p, x, y, z, q, dyn, hid, logits, cand, gsel, ctx, part;
+    __strong id<MTLBuffer> wt, kr, vr, tapb, embd, h, a, p, x, y, z, q, dyn, hid, logits, cand, gsel, ctx, part, z8;
 };
 
 static bool df_fail(const char *what, const char *why) { fprintf(stderr, "dflash: %s: %s\n", what, why ? why : "failed"); return false; }
@@ -103,6 +106,7 @@ static df_w df_matrix(df_load *l, const char *name, uint32_t n_in, uint32_t n_ou
     if (t == NULL) return w;
     if (t->type >= 64 || !gx_layout_of(t->type, n_in, &lay)) { l->ok = df_fail(name, "weight format not supported"); return w; }
     w.type = t->type;
+    l->d->types |= 1ull << t->type;
     w.m = (df_mat){ n_in, n_out, 0, 0, 0, lay.row_bytes, lay.off_b, lay.off_s, lay.off_d, 0 };
     uint8_t *p;
     w.off = df_put(l, (uint64_t)lay.row_bytes * n_out, &p);
@@ -167,10 +171,37 @@ static bool df_params(df_model *d, uint32_t n_embd, uint32_t n_vocab) {
     d->eps = e->v.f32;
     d->freq = r->v.f32;
 #define IS(x, s) ((x) != NULL && (x)->type == SG_GGUF_TYPE_STRING && (x)->v.str.len == strlen(s) && memcmp((x)->v.str.data, s, strlen(s)) == 0)
-    if (!IS(f, "hc_mixed") && !IS(f2, "attn_input")) return df_fail("target feature", "only the attention input (hc_mixed) is supported");
+    d->residual = f == NULL && f2 == NULL;
+    if (!d->residual && !IS(f, "hc_mixed") && !IS(f2, "attn_input")) return df_fail("target feature", "only a layer's input or its attention input (hc_mixed) is supported");
+    const sg_gguf_value *ys = sg_gguf_find(g, "dflash.rope.scaling.type");
+    for (int i = 0; i < 64; i++) d->rope[i] = 1.0f;
+    d->rope[64] = 1.0f;
+    if (ys != NULL && !IS(ys, "none")) {   // YaRN: slow dims turn slower, all grow by one factor
+        const sg_gguf_value *sf = sg_gguf_find(g, "dflash.rope.scaling.factor");
+        uint32_t orig = 0;
+        if (!IS(ys, "yarn") || sf == NULL || sf->type != SG_GGUF_TYPE_FLOAT32 || !(sf->v.f32 >= 1.0f)) return df_fail("dflash.rope.scaling", "only YaRN is supported");
+        if (!df_u32(g, "dflash.rope.scaling.original_context_length", &orig)) return false;
+        const char *other[] = { "attn_factor", "yarn_log_multiplier", "yarn_ext_factor", "yarn_attn_factor", "yarn_beta_fast", "yarn_beta_slow" };
+        for (size_t i = 0; i < sizeof(other) / sizeof(other[0]); i++) {
+            char key[80];
+            snprintf(key, sizeof(key), "dflash.rope.scaling.%s", other[i]);
+            if (sg_gguf_find(g, key) != NULL) return df_fail(key, "not supported");
+        }
+#define CORR(turns) (128.0f * logf((float)orig / ((turns) * 2.0f * (float)M_PI)) / (2.0f * logf(d->freq)))
+        const float lo = fmaxf(0.0f, floorf(CORR(32.0f))), hi = fminf(127.0f, ceilf(CORR(1.0f)));
+#undef CORR
+        for (int i = 0; i < 64; i++) {
+            const float keep = 1.0f - fminf(1.0f, fmaxf(0.0f, ((float)i - lo) / fmaxf(0.001f, hi - lo)));
+            d->rope[i] = (1.0f - keep) / sf->v.f32 + keep;
+        }
+        d->rope[64] = 0.1f * logf(sf->v.f32) + 1.0f;
+    }
 #undef IS
-    if (c == NULL || c->type != SG_GGUF_TYPE_BOOL || !c->v.b) return df_fail("dflash.attention.causal", "only causal blocks are supported");
-    if (d->n != n_embd || d->nh * 128 != d->n || hd != 128 || d->nkv == 0 || d->nh % d->nkv != 0 || ck != 2 || cg != 16 ||
+    d->causal = c != NULL && c->type == SG_GGUF_TYPE_BOOL && c->v.b;
+    d->qd = d->nh * 128;
+    // embeddings and an output matrix of its own (output.weight, d2t) are copies of the trunk's: not used
+    // a layer without a sliding window is run with it: the same up to W tokens
+    if (d->n != n_embd || d->n % 128 != 0 || hd != 128 || d->nkv == 0 || d->nh % d->nkv != 0 || ck != 2 || cg != 16 ||
         d->n_layer > DF_LAYERS || d->block < 2 || d->block > DF_MAX_BLOCK || d->top_k != 16 || d->W % 4 != 0)
         return df_fail("shape", "not one this engine runs");
     d->prev = sg_gguf_find_tensor(g, "selector_predecessor.weight");
@@ -203,7 +234,7 @@ df_model *df_open(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *path, ui
     df_model *d = (df_model *)calloc(1, sizeof(*d));
     if (d == NULL) return NULL;
     d->dev = dev;
-    d->n_vocab = n_vocab;
+    d->n_vocab = d->lim = n_vocab;
     d->tap_rows = tap_rows;
     d->g = sg_gguf_open(path, err, sizeof(err));
     if (d->g == NULL) { df_fail(path, err); return NULL; }
@@ -227,15 +258,15 @@ df_model *df_open(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *path, ui
     l.base = (uint8_t *)st.contents;
     df_weights(&l);
     if (!l.ok) return NULL;
-    const uint32_t n = d->n, B = DF_MAX_BLOCK, C = 256;   // C: context rows a pass
+    const uint32_t n = d->n, B = d->block > DF_FEW ? d->block : DF_FEW, C = 256;   // C: context rows a pass
     const uint64_t ring = (uint64_t)(d->W + B) * d->nkv * 64 * d->n_layer;   // fp16, in floats
     d->kr = df_buf(d, ring, false); d->vr = df_buf(d, ring, false);
     d->tapb = df_buf(d, (uint64_t)tap_rows * d->n_tap * n, true);
     d->embd = df_buf(d, B * n, true); d->h = df_buf(d, B * n, false); d->hid = df_buf(d, B * n, false);
-    d->a = df_buf(d, B * n, false); d->p = df_buf(d, (uint64_t)B * n * d->n_tap, false); d->x = df_buf(d, B * d->n_ff, false);
-    d->y = df_buf(d, B * d->n_ff, false); d->z = df_buf(d, B * d->n_ff, false); d->q = df_buf(d, B * n, false);
+    d->a = df_buf(d, B * n, false); d->p = df_buf(d, (uint64_t)B * (n * d->n_tap > d->n_ff ? n * d->n_tap : d->n_ff), false); d->x = df_buf(d, B * d->n_ff, false);
+    d->y = df_buf(d, B * d->n_ff, false); d->z = df_buf(d, B * d->n_ff, false); d->q = df_buf(d, B * d->qd, false);
     d->dyn = df_buf(d, B * n, false); d->ctx = df_buf(d, 3ull * C * n, false);
-    d->part = df_buf(d, (uint64_t)d->nh * DF_SEGS * (B * 32 + B / 2) * 4, false);
+    d->part = df_buf(d, (uint64_t)d->nh * DF_SEGS * ((B + 7) / 8) * (8 * 32 + 4) * 4, false);
     d->logits = df_buf(d, (uint64_t)(B - 1) * n_vocab, false);
     d->cand = df_buf(d, (uint64_t)(B - 1) * ((n_vocab + 2047) / 2048) * 32, true);
     d->gsel = df_buf(d, B * d->rank, true);
@@ -254,6 +285,21 @@ uint32_t df_window(const df_model *d) { return d->W; }
 uint64_t df_vram(const df_model *d) { return d->vram; }
 id<MTLBuffer> df_hidden(const df_model *d) { return d->hid; }
 id<MTLBuffer> df_logits(const df_model *d) { return d->logits; }
+uint64_t df_types(const df_model *d) { return d->types; }
+void df_limit(df_model *d, uint32_t n) { d->lim = n < d->n_vocab ? n : d->n_vocab; }
+void df_fast(df_model *d, df_fast_mv mv, df_fast_pack pack) {
+    const uint32_t w = d->n * d->n_tap > d->n_ff ? d->n * d->n_tap : d->n_ff;
+    d->z8 = df_buf(d, (uint64_t)(w > d->qd ? w : d->qd) / 32 * 12 * (d->block > DF_FEW ? d->block : DF_FEW), false);
+    d->fast = d->z8 != nil ? mv : NULL; d->fast_pack = pack;
+}
+void df_rewind(df_model *d, uint32_t pos) {   // rows go up to next; the ring still holds the W before it
+    if (pos >= d->next) return;
+    if (d->next - d->first > d->W) d->first = d->next - d->W;
+    if (d->first > pos) d->first = pos;
+    d->next = pos;
+}
+bool df_residual(const df_model *d) { return d->residual; }
+id<MTLBuffer> df_rows(df_model *d) { d->in_vram = true; return d->h; }
 float *df_embd(df_model *d) { return (float *)d->embd.contents; }
 void df_reset(df_model *d) { d->first = d->next = 0; }
 df_mark df_get(const df_model *d) { return (df_mark){ d->first, d->next }; }
@@ -269,6 +315,16 @@ int df_tap(const df_model *d, uint32_t il) {
 static void e_mvb(df_model *d, id<MTLComputeCommandEncoder> enc, const df_w *w, id<MTLBuffer> wt, id<MTLBuffer> p, id<MTLBuffer> y, uint32_t ys, uint32_t T) {
     df_mat m = w->m;
     m.T = T; m.ys = ys;
+    uint32_t C = 0;
+    id<MTLComputePipelineState> fast = d->fast != NULL && T <= DF_MAX_BLOCK && m.n_in % 32 == 0 ? d->fast(w->type, T, &C) : nil;
+    if (fast != nil) {
+        if (!d->packed) d->fast_pack(enc, p, d->z8, m.n_in, T);
+        d->packed = true;
+        [enc setComputePipelineState:fast];
+        BUF(wt, w->off, 0); BUF(d->z8, 0, 1); BUF(y, 0, 2); ARGS(m, 3);
+        [enc dispatchThreadgroups:sz((m.n_out + 3) / 4, (T + C - 1) / C, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+        return;
+    }
     [enc setComputePipelineState:T == 1 ? d->mv1[w->type] : T <= 3 ? d->mv3[w->type] : d->mv[w->type]];
     BUF(wt, w->off, 0); BUF(p, 0, 1); BUF(y, 0, 2); ARGS(m, 3);
     [enc dispatchThreadgroups:sz((m.n_out + 11) / 12, (T + 3) / 4, 1) threadsPerThreadgroup:sz(32, 1, 1)];
@@ -288,18 +344,19 @@ static df_args args(const df_model *d, uint32_t T) {
 }
 static void e_rms(df_model *d, id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, NSUInteger xo, NSUInteger w, id<MTLBuffer> y, NSUInteger yo, id<MTLBuffer> p, NSUInteger po, uint32_t T) {
     const df_args a = args(d, T);
-    [enc setComputePipelineState:d->ps[K_RMS]];
+    d->packed = false; [enc setComputePipelineState:d->ps[K_RMS]];
     BUF(x, xo, 0); BUF(d->wt, w, 1); BUF(y, yo, 2); BUF(p, po, 3); ARGS(a, 4);
     [enc dispatchThreadgroups:sz(T, 1, 1) threadsPerThreadgroup:sz(128, 1, 1)];
 }
 static void e_conv(df_model *d, id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, NSUInteger base, uint32_t side, uint32_t T) {
     df_args a = args(d, T);
     a.side = side;
+    if (side == 0) d->packed = false;
     [enc setComputePipelineState:d->ps[K_CONV]];
     BUF(x, 0, 0); BUF(d->dyn, 0, 1); BUF(d->wt, base, 2); BUF(d->p, 0, 3); BUF(d->h, 0, 4); ARGS(a, 5);
     [enc dispatchThreads:sz(d->n / 4, T, 1) threadsPerThreadgroup:sz(64, 1, 1)];
 }
-static NSUInteger ring_bytes(const df_model *d) { return (NSUInteger)(d->W + DF_MAX_BLOCK) * d->nkv * 256; }
+static NSUInteger ring_bytes(const df_model *d) { return (NSUInteger)(d->W + (d->block > DF_FEW ? d->block : DF_FEW)) * d->nkv * 256; }
 // heads of rows: norm + rope (w set) or a copy into a ring; at: ring row of the first one, 0: pos % W
 static void e_qk(df_model *d, id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, NSUInteger xo, const NSUInteger *w, id<MTLBuffer> y, int layer, uint32_t at, uint32_t pos, uint32_t T) {
     // layer: whose part of the ring, -1: y is a plain buffer
@@ -309,7 +366,7 @@ static void e_qk(df_model *d, id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x,
     a.xs = a.nh * 128;
     a.ys = at; a.pos0 = pos; a.half_out = ring; a.add = w == NULL;
     [enc setComputePipelineState:d->ps[K_QK]];
-    BUF(x, xo, 0); BUF(d->wt, w != NULL ? *w : 0, 1); BUF(y, ring ? layer * ring_bytes(d) : 0, 2); ARGS(a, 3);
+    BUF(x, xo, 0); BUF(d->wt, w != NULL ? *w : 0, 1); BUF(y, ring ? layer * ring_bytes(d) : 0, 2); ARGS(a, 3); ARGS(d->rope, 4);
     [enc dispatchThreadgroups:sz(a.nh, T, 1) threadsPerThreadgroup:sz(32, 1, 1)];
 }
 
@@ -327,10 +384,10 @@ void df_inject(df_model *d, id<MTLComputeCommandEncoder> enc, uint32_t row, uint
     if (T > d->W) { row += T - d->W; pos += T - d->W; T = d->W; d->first = pos; }
     const uint32_t n = d->n, kvd = d->nkv * 128;
     const NSUInteger rb = (NSUInteger)d->n_tap * n * 4, C = 256;
-    if (T <= DF_MAX_BLOCK) {
+    if (T <= DF_FEW) {
         df_args a = args(d, T);
         a.n = a.xs = d->n_tap * n;
-        [enc setComputePipelineState:d->ps[K_PACK]];
+        d->packed = false; [enc setComputePipelineState:d->ps[K_PACK]];
         BUF(d->tapb, row * rb, 0); BUF(d->tapb, 0, 1); BUF(d->p, 0, 2); ARGS(a, 3);
         [enc dispatchThreads:sz(a.n / 4, T, 1) threadsPerThreadgroup:sz(64, 1, 1)];
         e_mv(d, enc, &d->fc, d->p, d->y, n, T);
@@ -359,16 +416,18 @@ void df_inject(df_model *d, id<MTLComputeCommandEncoder> enc, uint32_t row, uint
 
 void df_draft(df_model *d, id<MTLComputeCommandEncoder> enc, uint32_t pos, uint32_t T) {
     const uint32_t n = d->n, kvd = d->nkv * 128, have = d->next == pos ? pos - d->first : 0;
-    if (T > DF_MAX_BLOCK) T = DF_MAX_BLOCK;
-    [enc setComputePipelineState:d->ps[K_COPY]];   // embeddings into VRAM
-    BUF(d->embd, 0, 0); BUF(d->h, 0, 1);
-    [enc dispatchThreads:sz((NSUInteger)n / 4 * T, 1, 1) threadsPerThreadgroup:sz(256, 1, 1)];
+    if (T > d->block) T = d->block;
+    if (!d->in_vram) {
+        [enc setComputePipelineState:d->ps[K_COPY]];   // embeddings into VRAM
+        BUF(d->embd, 0, 0); BUF(d->h, 0, 1);
+        [enc dispatchThreads:sz((NSUInteger)n / 4 * T, 1, 1) threadsPerThreadgroup:sz(256, 1, 1)];
+    }
     for (uint32_t i = 0; i < d->n_layer; i++) {
         const df_layer *L = &d->L[i];
         e_rms(d, enc, d->h, 0, L->attn_norm, d->a, 0, d->p, 0, T);
         e_mv(d, enc, &L->ap, d->p, d->dyn, L->ap.m.n_out, T);
         e_conv(d, enc, d->a, L->attn_conv, 0, T);
-        e_mv(d, enc, &L->q, d->p, d->y, n, T);
+        e_mv(d, enc, &L->q, d->p, d->y, d->qd, T);
         e_qk(d, enc, d->y, 0, &L->q_norm, d->q, -1, 0, pos, T);
         e_mv(d, enc, &L->k, d->p, d->y, kvd, T);
         e_qk(d, enc, d->y, 0, &L->k_norm, d->kr, (int)i, d->W, pos, T);
@@ -376,16 +435,18 @@ void df_draft(df_model *d, id<MTLComputeCommandEncoder> enc, uint32_t pos, uint3
         e_qk(d, enc, d->y, 0, NULL, d->vr, (int)i, d->W, pos, T);
         df_args a = args(d, T);
         a.pos0 = pos;
+        a.n = d->qd;
+        a.add = !d->causal;
         a.nctx = have < d->W - 1 ? have : d->W - 1;
         // segments of about 64 keys, 4 .. DF_SEGS a head: a short window gains nothing from more
         a.side = (a.nctx + T) / 64;
         a.side = a.side < 4 ? 4 : a.side > DF_SEGS ? DF_SEGS : a.side;
         [enc setComputePipelineState:d->ps[T <= 4 ? K_ATTN4 : K_ATTN8]];
         BUF(d->q, 0, 0); BUF(d->kr, i * ring_bytes(d), 1); BUF(d->vr, i * ring_bytes(d), 2); BUF(d->part, 0, 3); ARGS(a, 4);
-        [enc dispatchThreadgroups:sz(d->nh, a.side, 1) threadsPerThreadgroup:sz(32, 1, 1)];
-        [enc setComputePipelineState:d->ps[T <= 4 ? K_MERGE4 : K_MERGE8]];
+        [enc dispatchThreadgroups:sz(d->nh, a.side, (T + 7) / 8) threadsPerThreadgroup:sz(32, 1, 1)];
+        d->packed = false; [enc setComputePipelineState:d->ps[T <= 4 ? K_MERGE4 : K_MERGE8]];
         BUF(d->part, 0, 0); BUF(d->p, 0, 1); ARGS(a, 2);
-        [enc dispatchThreadgroups:sz(d->nh, 1, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+        [enc dispatchThreadgroups:sz(d->nh, (T + 7) / 8, 1) threadsPerThreadgroup:sz(32, 1, 1)];
         e_mv(d, enc, &L->o, d->p, d->a, n, T);
         e_conv(d, enc, d->a, L->attn_conv, 1, T);
         e_rms(d, enc, d->h, 0, L->ffn_norm, d->a, 0, d->p, 0, T);
@@ -396,7 +457,7 @@ void df_draft(df_model *d, id<MTLComputeCommandEncoder> enc, uint32_t pos, uint3
         a = args(d, T);
         a.n = a.xs = d->n_ff;
         a.side = 1;
-        [enc setComputePipelineState:d->ps[K_PACK]];
+        d->packed = false; [enc setComputePipelineState:d->ps[K_PACK]];
         BUF(d->y, 0, 0); BUF(d->z, 0, 1); BUF(d->p, 0, 2); ARGS(a, 3);
         [enc dispatchThreads:sz(d->n_ff / 4, T, 1) threadsPerThreadgroup:sz(64, 1, 1)];
         e_mv(d, enc, &L->down, d->p, d->a, n, T);
@@ -411,7 +472,7 @@ bool df_head(df_model *d, id<MTLComputeCommandEncoder> enc, id<MTLBuffer> w, NSU
     gx_layout l;
     if (type < 200 || t0 >= 64 || !gx_layout_of(t0, d->n, &l) || l.row_bytes != row_bytes || (d->mv[t0] == nil && !df_mv_ps(d, t0))) return false;
     df_args a = args(d, T - 1);
-    [enc setComputePipelineState:d->ps[K_PACK]];
+    d->packed = false; [enc setComputePipelineState:d->ps[K_PACK]];
     BUF(d->hid, (NSUInteger)d->n * 4, 0); BUF(d->hid, 0, 1); BUF(d->p, 0, 2); ARGS(a, 3);
     [enc dispatchThreads:sz(d->n / 4, T - 1, 1) threadsPerThreadgroup:sz(64, 1, 1)];
     const df_w h = { t0, off, { d->n, d->n_vocab, 0, 0, 0, l.row_bytes, l.off_b, l.off_s, l.off_d, 0 } };
@@ -420,10 +481,10 @@ bool df_head(df_model *d, id<MTLComputeCommandEncoder> enc, id<MTLBuffer> w, NSU
 }
 
 void df_top(df_model *d, id<MTLComputeCommandEncoder> enc, uint32_t T) {
-    const uint32_t a[2] = { d->n_vocab, d->n_vocab };
+    const uint32_t a[2] = { d->lim, d->n_vocab };
     [enc setComputePipelineState:d->ps[K_TOP]];
     BUF(d->logits, 0, 0); BUF(d->cand, 0, 1); ARGS(a, 2);
-    [enc dispatchThreadgroups:sz((d->n_vocab + 2047) / 2048, T - 1, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+    [enc dispatchThreadgroups:sz((d->lim + 2047) / 2048, T - 1, 1) threadsPerThreadgroup:sz(32, 1, 1)];
 }
 
 typedef struct { float v, v2; uint32_t id, pad; } df_two;
@@ -453,7 +514,7 @@ static bool df_row(const df_model *d, const sg_gguf_tensor_info *t, uint32_t id,
     return p != NULL && id < d->n_vocab && sg_dequant_row(t->type, p + (uint64_t)id * (sg_gguf_tensor_nbytes(t) / d->n_vocab), out, d->rank);
 }
 bool df_pick(df_model *d, uint32_t last, uint32_t T, uint32_t *out, float *prob) {
-    const uint32_t nb = (d->n_vocab + 2047) / 2048, K = d->top_k, R = d->rank;
+    const uint32_t nb = (d->lim + 2047) / 2048, K = d->top_k, R = d->rank;
     const df_cand *all = (const df_cand *)d->cand.contents;
     const float *gate = (const float *)d->gsel.contents;
     float pr[1024], su[1024];
