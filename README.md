@@ -1,0 +1,372 @@
+# MetalAXC: local AI on an Intel MacBook Pro
+
+## Why I built this
+
+I created this engine because Ollama only uses the CPU on an Intel Mac, and LM Studio
+for Mac only supports the M series. Running T2 Linux showed me there was more potential in this
+graphics card and this laptop. Yes, heat is the issue. But even though the Golden Gate
+has closed on Intel Macs (yes, I know it's a bridge), there is still untapped potential
+here, without having to go to Linux just yet.
+
+## The details
+
+MetalAXC is an inference engine written from scratch in C and Metal (the name: Metal,
+AMD, x86, C). It is built for one machine: the 16-inch 2019 MacBook Pro with an Intel
+i9-9880H, 16 GB of RAM and a Radeon Pro 5600M with 8 GB.
+
+- **It runs models larger than this Mac's memory.** The main one, Qwen4-35B-A3B, is a
+  22.8 GiB file. It reads prompts at about 600 tokens per second and writes about 30.
+- **It is faster than llama.cpp here** on all 17 models compared, at a 2,048-token prompt.
+- **It works with your apps** through the OpenAI, Anthropic and Ollama APIs. Tool calls
+  were tested with the first two.
+- **It reads pictures**, and with some models video and sound.
+- **It drafts ahead** with DFlash and DFlash 2, which makes writing about 1.5 times as fast
+  on the models that have a drafter.
+- **Heat is the limit.** Full speed lasts 30 to 40 seconds from a cool start; see [Limits](#limits).
+
+The code also calls it sengine, its working name. This page describes 2026-12-26. The reasons and measurements are in
+[`DESIGN.md`](DESIGN.md).
+
+## Speed
+
+Qwen4-35B-A3B, file `UD-IQ2_XS`. One or two runs each from a cool start; long runs get slower
+as the machine heats up.
+
+| Prompt | Time to read | Tokens/s |
+|---:|---:|---:|
+| 2,048 tokens | 3.3 s | 620 |
+| 4,096 | 6.7 s | 611 |
+| 12,288 | 21.7 s | 567 |
+| 30,000 | 53 s | 562 |
+| 75,000 | 178 s | 422 |
+| 131,000 | 336 s | 390 |
+
+| Writing | Tokens/s |
+|---|---:|
+| after a short question (400 tokens) | 38 |
+| after 3,000 tokens (300 tokens) | 32 |
+| after 30,000 (300 tokens) | 28 |
+| after 129,000 (120 tokens) | 21 |
+
+The 4,096-token prompt and the short question were timed on the current build, the
+other rows shortly before the latest prompt speedup (about 2%).
+
+### Against llama.cpp
+
+Same file and machine, llama.cpp `ce04536` with Vulkan (MoltenVK) and the best
+settings of those tried. One run each. MetalAXC read real text, llama.cpp the
+tokens of `llama-bench`.
+
+| | MetalAXC | llama.cpp | |
+|---|---:|---:|---:|
+| 2k prompt | 620 tok/s | 166 | 3.7x |
+| 4k prompt | 611 | 176 | 3.5x |
+| 12k prompt | 567 | 121 | 4.7x |
+| 30k prompt | 562 | GPU error (tried once) | |
+| writing | about 30 | 7-8 | about 4x |
+
+llama.cpp needed a small local patch to run this model here (a missing barrier in
+its `top_k_mask` shader under MoltenVK).
+
+### Other models against llama.cpp
+
+A 2,048-token prompt, then 128 tokens written; tokens per second, 2026-12-26, two or
+three runs each from a cool machine. llama.cpp `ce04536` (Dory 2: PR 32766) on MoltenVK with
+flash attention off (two to three times faster here than on).
+
+<!-- models -->
+| Model | reads | llama.cpp | writes | llama.cpp |
+|---|---:|---:|---:|---:|
+| Qwen4 35B | 554 (626 once its SSD rows are cached) | 151 | 34.6 | 7.6 |
+| Gemma 4 26B | 736 | 38 | 23.7 | 9.3 |
+| gpt-oss 20B | 786 | 74 | 26.7 | 9.3 |
+| Qwen3.6 35B | 773 | 70 | 45.3 | 9.2 |
+| Cascade 3 30B | 799 | 223 | 73.8 | 19.0 |
+| Inkling 2 Mini 26B | 351 | 73 (one run) | 33.4 | 7.4 |
+| LFM2.5 24B | 1,063 | 397 | 109.7 | 47.4 |
+| LFM2.5 8B | 1,811 | 767 | 157.1 | 70.4 |
+| OLMoE 7B | 2,175 | 763 | 192.2 | 56.3 |
+| Bonsai 2.5 27B, Q2_0 (7.7 GB) | 128 | 56 (one run) | 22.3 | 7.4 |
+| Bonsai 2.5 27B, PTQ1_0 (6.0 GB) | 123 | cannot run it | 22.4 | |
+| Gemma 4 12B | 284 | 92 | 36.0 | 3.4 to 9.4, short of memory |
+| Ornith 1.5 9B | 455 | 220 | 50.7 | 24.2 |
+| Bonsai 2 9B | 456 | 250 | 85.1 | 28.8 |
+| Bonsai 8B, ternary | 457 | 200 | 92.6 | 30.5 |
+| Bonsai 8B, 1-bit | 453 | 202 | 113.6 | 31.9 |
+| Qwen3.5 4B | 830 | 393 | 83.3 | 37.5 |
+| Qwen3.5 2B | 2,124 | 980 | 168.5 | 58.6 |
+| Dory 2 4B, 2 loops | 647 | 107 | 63.8 | 10.5 |
+| Dory 2 4B, 3 loops | 486 | 78 | 48.5 | 7.5 |
+| Dory 2 4B, 4 loops | 391 | 63 | 39.3 | 6.0 |
+
+Long prompts, 16,384 tokens, 64 written, one run each after the same three minutes of rest.
+
+| Model | reads | writes |
+|---|---:|---:|
+| OLMoE 7B | 1,265 | 87.7 |
+| Qwen3.5 2B | 1,638 | 144.2 |
+| LFM2.5 8B | 1,453 | 136.6 |
+| LFM2.5 24B | 877 | 86.9 |
+| Cascade 3 30B | 649 | 53.0 |
+| Qwen3.5 4B | 589 | 50.2 |
+| Qwen3.6 35B | 583 | 28.2 |
+| Qwen4 35B | 568 | 29.2 |
+| gpt-oss 20B | 521 | 29.0 |
+| Dory 2 4B, 2 loops | 500 | 44.0 |
+| Gemma 4 26B | 485 | 14.6 |
+| Ornith 1.5 9B | 354 | 31.7 |
+| Inkling 2 Mini 26B | 299 | 26.5 |
+| Bonsai 8B, 1-bit * | 223 | 26.6 |
+| Bonsai 2 9B * | 210 | 22.6 |
+| Bonsai 8B, ternary * | 141 | 22.0 |
+| Gemma 4 12B * | 112 | 13.8 |
+| Bonsai 2.5 27B, PTQ1_0 * | 63 | 3.2 |
+
+\* These runs were long enough for macOS to slow the Mac down before they ended, so they show heat as much as the engine.
+
+Both files of Bonsai 2.5 27B write the same text; the PTQ1_0 file leaves more room for a long
+context. Models too big for the card ran in llama.cpp with the experts of some layers on the CPU
+(Inkling 9, Gemma 26B 17, gpt-oss 12). The prompt is plain text, which chat models are not
+made for: Gemma 4 and gpt-oss ramble on it in both programs, and answer properly in their chat format.
+
+### Accuracy
+
+Loss on 1,023 tokens of real text after an 11,264-token prompt, lower is better:
+**1.219** with the 8-bit kernels in use, 1.224 with full 32-bit math. The
+difference is within the error of the test (0.005). Both pick the same next token
+96% of the time.
+
+## Try it
+
+You need Xcode's command line tools and both parts of the model file in one folder.
+
+```sh
+make
+M=~/models/qwen4-raw/UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf
+tools/ask.sh $M 'Explain in three sentences why the sky is blue.' 400
+```
+
+The last number is how many tokens it writes. The model thinks first, so leave it
+a few hundred. The answer appears when all of them are done.
+
+Settings go in front:
+
+```sh
+SG_CTX=32768 SG_SESSION=chat.sess tools/ask.sh $M 'your question' 400
+```
+
+| Setting | What it does |
+|---|---|
+| `SG_CTX=n` | Longest conversation, up to 262144. Default: just enough for the prompt and answer. The longest prompt tested is 131,000 tokens. More context leaves less VRAM for experts. |
+| `SG_SESSION=file` | Saves the conversation state, so a long prompt that begins the same way is not read again in full. No gain on short prompts. |
+| `SG_VRAM_GIB=n` | VRAM to use. `ask.sh` sets 7.0. |
+| `SG_KV_TYPE=q8\|q4\|f32` | Precision of the attention memory. Default: q8, and q4 past 64k tokens. |
+| `SG_USAGE=file` | Remembers which experts were used and loads those first next time. |
+| `SG_RAM_KEEP=1` | Never gives RAM back to other apps. |
+| `SG_PACE=1` | No pauses when the machine is hot. |
+
+Close other GPU-heavy apps first, and run one model at a time.
+
+## Use it from other programs
+
+```bash
+python3 tools/serve.py MODEL.gguf     # http://127.0.0.1:8090, 131072 tokens of context
+```
+
+| API | Address to enter |
+|---|---|
+| OpenAI chat and Responses | `http://127.0.0.1:8090/v1` |
+| Anthropic Messages | `http://127.0.0.1:8090` |
+| Ollama | `http://127.0.0.1:8090` |
+
+The model name is `qwen4-35b-a3b`, `dory2-4b` or, for the others, the
+file's name in small letters without `.gguf`. Any API key works. Add `-nothink` to the name for answers without thinking, for
+example as the small model that writes titles in OpenCode. Only this Mac can
+connect. One request runs at a time, and a chat that continues reuses what was
+already read. Tool calls work in the OpenAI and Anthropic APIs; with Ollama they
+are untested. Pictures need the model's encoder file, see below.
+
+One request runs at a time; others wait, and a waiting stream gets a keep-alive
+line every 10 seconds. OpenCode by default writes a summary of a long
+conversation in the background, at about 54,000 tokens of a 131,072-token
+context. That is a second long request, and the conversation has to be read
+again after it. Turn it off in `opencode.json`:
+
+```json
+"compaction": { "background": false }
+```
+
+**Several agents.** `--slots 2 --ctx 65536` keeps two Qwen4 conversations in VRAM,
+65,536 tokens each, for the space of one with 131,072. Requests still run one
+after the other, but neither agent has to read its conversation again after the
+other's turn. Ready-made settings for Pi and OpenCode are in [`examples/`](examples).
+
+**In the background:** `python3 tools/service.py start MODEL.gguf --slots 2 --ctx 65536`,
+then `status` and `stop`. It does not start at login.
+
+**When something fails**, the agent gets an error that says so, and the next
+request starts the engine again, at most 3 times an hour. After a GPU reset the
+engine stays off, because loading it on a GPU that hangs can take the Mac down:
+restart the Mac first. `GET /health` tells the state. `python3 tools/doctor.py
+MODEL.gguf` checks the Mac and the model file before a start.
+
+The server keeps its 6.5 GiB of experts in RAM. `SG_RAM_KEEP=0` lets it give
+some back when other programs need memory: that passed one short chat after a
+fix, at roughly half the speed on a hot machine, so it is off.
+
+### Nemotron Dory 2 4B (experimental)
+
+```bash
+python3 tools/serve.py NVIDIA-Nemotron-Labs-Dory2.0-4B-Q4_K_M.gguf --loops 2
+```
+
+This model runs its 24 middle layers in a loop. `--loops` goes from 1 (fastest)
+to 4 (most accurate); 2 is the default. It takes 5.3 GiB of VRAM with 131072
+tokens of context at 2 loops, and nothing stays in RAM. Its tool calls are less
+reliable than Qwen4's: once it wrote made-up call syntax and then repeated one
+word, which the server now cuts off. `--temp 0.6` helped (9 of 9 calls right).
+
+Reading at 2 loops, 2026-12-23: a 4,096-token prompt at 438 tok/s and a
+16,384-token prompt at about 370-410, both from a cool start; 211-223 on a hot
+machine. In agent use on a hot machine it slows down with length: 351 tok/s at
+9,000 tokens, 126 at 54,000 and 68 at 111,000, and it writes 23 to 12 tok/s.
+
+Before the 8-bit kernels it read 2,048 tokens at 370, 249 and 143 tok/s with 1, 2
+and 4 loops; llama.cpp (PR 32766, Vulkan) read at 39 and wrote at 5.3 tok/s with 4
+loops. Checked against llama.cpp in fp32 (also before the 8-bit kernels): the most
+likely token is the same at 153 of 153 positions.
+
+A short request that has nothing to do with a long conversation runs beside it,
+so the conversation is not read again.
+
+### Pictures, video and sound
+
+```bash
+python3 tools/serve.py Qwen3.5-4B-Q4_K_M.gguf --mmproj mmproj-F16.gguf
+metalaxc run gemma-4-12b-it.gguf --mmproj mmproj-F16.gguf --image page.png ...
+```
+
+`--mmproj` takes the encoder file that is published next to the model. What a model
+can take depends on how it was trained:
+
+| Model | pictures | video | sound |
+|---|---|---|---|
+| Qwen4 35B, Qwen3.6 35B, Qwen3.5, Ornith 1.5, Bonsai 2 | yes | yes | no |
+| Bonsai 2.5 27B, Inkling 2 Mini | yes | no | no |
+| Gemma 4 12B | yes | yes | yes |
+| Gemma 4 26B | yes | yes | no |
+| gpt-oss, OLMoE, LFM2.5, Cascade 3, Bonsai 8B, Dory 2 | no | no | no |
+
+The encoder runs on the graphics card, takes about 0.35 GB of VRAM while it reads
+and none afterwards. A picture is also sent by OpenAI, Anthropic and Ollama clients
+in the usual way.
+
+### Drafting: Qwen4 and the Qwen3.5 family
+
+```bash
+python3 tools/serve.py Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf --draft Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf
+python3 tools/serve.py Ornith-1.5-9B-Q4_K_M.gguf --ctx 32768 --draft ornith-1.5-9b-dflash2-Q4_K_M.gguf
+```
+
+Qwen3.5 4B, Ornith 1.5 9B and Bonsai 2 9B run entirely in VRAM. `--draft` takes a
+DFlash or DFlash 2 drafter made for the same model (Qwen4: DFlash 2 only): a small network that guesses the next
+seven tokens (three for Qwen4), which the model then checks in one step. Writing 128 or
+160 tokens after three short questions (2026-12-25), next to llama.cpp once it is warm:
+
+| Model | plain | with drafts | llama.cpp plain | with drafts |
+|---|---:|---:|---:|---:|
+| Qwen4 35B | 38 tok/s | 57 | 6.1 | 3.0 |
+| Qwen3.5 4B | 73 | 117 | 45.9 | 18.3 |
+| Ornith 1.5 9B | 45 | 79 | 26.9 | 15.8 |
+| Bonsai 2 9B (ternary) | 67 | 102 | 33.8 | 11.1 |
+
+In a chat the gain is smaller: 59 to 84 tok/s for Qwen3.5 4B, 37 to 45 for Qwen4, where
+stories gain nothing and lists and rewrites the most. MTP, the other kind of drafter,
+gave llama.cpp about 6 to 9 % on Ornith 1.5 and Qwen4, and made Gemma 4 slower.
+
+A guess counts only if it is the token the model itself picks, so drafts do not
+make answers worse. The text can still differ from an undrafted run, because the
+rounding differs slightly. Without a server: `metalaxc run MODEL.gguf --draft FILE`.
+The server was tested with Qwen4, Qwen3.6, Qwen3.5 4B and Bonsai 2.5 27B.
+
+## Where the model lives
+
+| Part | Size | Place |
+|---|---:|---|
+| Experts | 9.9 GiB | VRAM and RAM, each expert in one of them |
+| Word-group table (PLE) | 10.8 GiB | SSD, about 1 KiB read per token |
+| Everything else | 2 GiB | VRAM |
+
+At 128k tokens it used 7.6 GiB of VRAM and at most 7.3 GiB of RAM.
+
+**When other apps need memory** (less than 28% free), MetalAXC gives RAM back in
+256 MiB pieces and reads those experts from the SSD until there is room again.
+In a test where another program took 4 GB during a 900-token answer, swap did not
+grow (631 MB without this) and the answer took 32.5 s instead of 27.3. The text
+was the same.
+
+## What makes it fast
+
+- **Prompts go through in blocks of 2,048 tokens** (512 for dense models), so each weight is
+  unpacked once for many tokens.
+- **Experts load while the GPU computes.** During a layer's attention a second queue brings that
+  layer's experts from RAM.
+- **8-bit dot products.** The GPU has an instruction for them that Metal never
+  uses. MetalAXC patches it into its own compiled kernels, checks the result
+  against the CPU at every start, and falls back to 16-bit math if anything is off.
+- **Experts are placed by use.** The prompt shows which ones the answer will
+  need, and those move to VRAM: 96-97% of the next 64 tokens' experts are found there
+  on Qwen4. The other mixture-of-experts models move theirs again every 16 tokens.
+- **One GPU submission per written token**, with the next prepared meanwhile.
+- **Kernels shaped for this GPU**: few registers per thread, no memory rows exactly
+  32 KB apart.
+
+## Limits
+
+- **One GPU.** Only the Radeon Pro 5600M (8 GB) in a Mac with 16 GB of RAM is
+  tested. Without a discrete AMD GPU it stops with a message; on another one it
+  warns.
+- **Models:** Qwen4-35B-A3B is the main one. The server also has chat formats
+  for the Qwen3.5 and Qwen3.6 family, Gemma 4, Inkling 2 Mini and Dory 2, which are newer and
+  less tested. gpt-oss, OLMoE, LFM2.5, Cascade 3 and Bonsai 8B run from the command line only.
+- **Heat.** Full speed lasts 30 to 40 seconds from a cool start. In long agent
+  work expect about a third to a half of the speeds above, and let it cool before
+  timing anything.
+- `tools/ask.sh` always writes the number of tokens asked for and cuts the text at
+  the end of the answer. The server stops where the model does.
+- `metalaxc metal-slabs` was built as a test command. It reports "mismatched vs CPU
+  FAIL" and exits with 1 even when all went well, because `ask.sh` passes
+  placeholder reference tokens.
+- **Qwen4 drafts only with DFlash 2.** Its own MTP head is slower here.
+
+## Tests
+
+```sh
+make test            # n-gram cache, and the server against a stand-in engine; no GPU or model
+make test-model MODEL=file.gguf   # a real model: saved answers, tools, two conversations, restart
+make test-kvq        # 8-bit and 4-bit attention memory
+make bench-attn      # attention kernels
+make bench-select    # block selection for long contexts, checked against a CPU sort
+make test-dequant    # weight formats against ggml (needs a llama.cpp build)
+```
+
+## Files
+
+```
+src/metal_backend.m   Qwen4 on the GPU: memory, prompt blocks, decode
+src/sengine.metal     its kernels
+src/dotpatch.c        the 8-bit dot product patch
+src/ple_cache.c       n-gram table reads from the SSD
+src/stream.c          expert reads from the SSD
+src/dflash.*          the DFlash and DFlash 2 drafters
+src/see.c, vision.*, unified.c   pictures, video and sound
+src/genx.*            the backend for other models (`metalaxc run MODEL.gguf`, `metalaxc serve`)
+src/cpu.c, forward.c  slow CPU reference used to check the GPU
+src/gguf.c, model.c, tokenizer.c   model file, parameters, tokenizer
+tools/ask.sh          one question, one answer
+tools/serve.py        the HTTP server; service.py runs it in the background, doctor.py checks the Mac
+examples/             settings for Pi and OpenCode
+DESIGN.md             design, measurements, what did not work
+```
+
+MIT license, see [`LICENSE`](LICENSE).
