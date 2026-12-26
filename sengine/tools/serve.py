@@ -1569,7 +1569,7 @@ def main():
     a.add_argument('--slots', type=int, default=1, help='conversations kept at once (Qwen4), for several agents; slots x ctx <= 131072 fits in 8 GB')
     a.add_argument('--name', help='what the model is called in the APIs')
     a.add_argument('--loops', type=int, default=2, help='Dory 2: passes through the middle layers, 1 (fastest) to 4 (most accurate); 2 is what NVIDIA suggests to start with')
-    a.add_argument('--draft', help='Qwen4 and Qwen3.5 family: a DFlash 2 drafter (GGUF) made for this model')
+    a.add_argument('--draft', help='Qwen4 and Qwen3.5 family: a DFlash 2 drafter (GGUF) made for this model, or a DFlash one except for Qwen4')
     a.add_argument('--mmproj', help='Qwen4, the Qwen3.5 family, Gemma 4 and Inkling 2: the model\'s encoder for pictures, and for sound if it has one (GGUF, "mmproj"); it takes about 0.35 GB of VRAM while it reads a picture')
     a.add_argument('--image-tokens', type=int, help='most tokens a picture is read with, 64 to 2304 (Gemma 4: 70 to 512); one is 32 x 32 pixels (Gemma 4: 48 x 48)')
     a.add_argument('--video-tokens', type=int, default=4096, help='most tokens a video is read with, 128 to 24576; two frames take at least 64 (Gemma 4: 32 frames of 70)')

@@ -1097,6 +1097,38 @@ What the measurements say about RDNA1 behind Metal:
   same row padding, fast math off, the same threads per group, bursts of 30 ms and more. Each of
   these has misled us once.
 
+## 10l. Pictures, video and sound (2026-12-26)
+
+`src/see.c` keeps the pictures of a prompt for both backends. `src/vision.m` runs three
+encoders on the card (qwen3vl_merger, gemma4v, inkling2v); Gemma 4 12B has none, only
+projections, done on the CPU in `src/unified.c`. `tools/serve.py` turns the APIs' pictures,
+videos and sounds into tokens.
+
+- **Sizes.** Google's processor enlarges a small picture until it fills the budget of 280
+  tokens; llama.cpp does not (640 x 488: 266 tokens against 130). We follow Google.
+- **Video.** Gemma: 32 single frames of 70 tokens, each after its time. Qwen: 2 frames a second,
+  joined in pairs.
+- **Both ways.** Gemma's picture tokens see each other in both directions, so a picture goes
+  through in one tile, and the tile and the mixer's slice grow with it.
+- **Inkling:** picture rows skip the norm that word rows go through.
+- **Memory.** Encoder matrices are streamed two layers at a time.
+- **The matrix kernel** adds a few products in fp16 before each fp32 sum. Against the encoder in
+  exact fp32 numpy (Qwen3.5 4B, 266 tokens; relative error, worst cosine of a row):
+
+  | products added in fp16 | error | worst row |
+  |---:|---:|---:|
+  | 4 (`VI_HALF 1`, used) | 0.024 | 0.964 |
+  | 8 | 0.031 | 0.979 |
+  | 16 | 0.053 | 0.807 |
+  | 32 | 0.059 | |
+
+  Holding 32 products in registers and adding them in fours is as exact, but spills: three times slower.
+
+**First-generation DFlash** files load too (`v1` in `src/dflash.m`): the same layers without
+convolutions and selector, and causal or not per layer. On two models it keeps as many
+drafts as DFlash 2 on the prompt tried: 3.73 and 3.73 tokens a step on Qwen3.5 4B, 3.57 and
+3.38 on Ornith 1.5.
+
 ## 11. Milestones
 
 | # | Deliverable | Acceptance |

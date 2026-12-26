@@ -160,7 +160,7 @@ file's name in small letters without `.gguf`. Any API key works. Add `-nothink` 
 example as the small model that writes titles in OpenCode. Only this Mac can
 connect. One request runs at a time, and a chat that continues reuses what was
 already read. Tool calls work in the OpenAI and Anthropic APIs; with Ollama they
-are untested. Images are refused.
+are untested. Pictures need the model's encoder file, see below.
 
 One request runs at a time; others wait, and a waiting stream gets a keep-alive
 line every 10 seconds. OpenCode by default writes a summary of a long
@@ -215,6 +215,28 @@ likely token is the same at 153 of 153 positions.
 A short request that has nothing to do with a long conversation runs beside it,
 so the conversation is not read again.
 
+### Pictures, video and sound
+
+```bash
+python3 tools/serve.py Qwen3.5-4B-Q4_K_M.gguf --mmproj mmproj-F16.gguf
+metalaxc run gemma-4-12b-it.gguf --mmproj mmproj-F16.gguf --image page.png ...
+```
+
+`--mmproj` takes the encoder file that is published next to the model. What a model
+can take depends on how it was trained:
+
+| Model | pictures | video | sound |
+|---|---|---|---|
+| Qwen4 35B, Qwen3.6 35B, Qwen3.5, Ornith 1.5, Bonsai 2 | yes | yes | no |
+| Bonsai 2.5 27B, Inkling 2 Mini | yes | no | no |
+| Gemma 4 12B | yes | yes | yes |
+| Gemma 4 26B | yes | yes | no |
+| gpt-oss, OLMoE, LFM2.5, Cascade 3, Bonsai 8B, Dory 2 | no | no | no |
+
+The encoder runs on the graphics card, takes about 0.35 GB of VRAM while it reads
+and none afterwards. A picture is also sent by OpenAI, Anthropic and Ollama clients
+in the usual way.
+
 ### Drafting: Qwen4 and the Qwen3.5 family
 
 ```bash
@@ -223,7 +245,7 @@ python3 tools/serve.py Ornith-1.5-9B-Q4_K_M.gguf --ctx 32768 --draft ornith-1.5-
 ```
 
 Qwen3.5 4B, Ornith 1.5 9B and Bonsai 2 9B run entirely in VRAM. `--draft` takes a
-DFlash 2 drafter made for the same model: a small network that guesses the next
+DFlash or DFlash 2 drafter made for the same model (Qwen4: DFlash 2 only): a small network that guesses the next
 seven tokens (three for Qwen4), which the model then checks in one step. Writing 128 or
 160 tokens after three short questions (2026-12-25), next to llama.cpp once it is warm:
 
@@ -312,7 +334,8 @@ src/sengine.metal     its kernels
 src/dotpatch.c        the 8-bit dot product patch
 src/ple_cache.c       n-gram table reads from the SSD
 src/stream.c          expert reads from the SSD
-src/dflash.*          the DFlash 2 drafter
+src/dflash.*          the DFlash and DFlash 2 drafters
+src/see.c, vision.*, unified.c   pictures, video and sound
 src/genx.*            the backend for other models (`metalaxc run MODEL.gguf`, `metalaxc serve`)
 src/cpu.c, forward.c  slow CPU reference used to check the GPU
 src/gguf.c, model.c, tokenizer.c   model file, parameters, tokenizer
