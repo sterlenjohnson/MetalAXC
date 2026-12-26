@@ -88,8 +88,10 @@ static void probe_shared(id<MTLDevice> dev) {
 
 static void probe_wired(id<MTLDevice> dev) {
     uint64_t locked = 0;
-    void *last = NULL;
-    while (locked < MAX_PROBE_BYTES) {
+    enum { MAX_CHUNKS = MAX_PROBE_BYTES / CHUNK };
+    void *chunks[MAX_CHUNKS] = {0};
+    size_t n_chunks = 0;
+    while (locked < MAX_PROBE_BYTES && n_chunks < MAX_CHUNKS) {
         void *p = NULL;
         if (posix_memalign(&p, 4096, CHUNK) != 0 || p == NULL) {
             break;
@@ -99,19 +101,23 @@ static void probe_wired(id<MTLDevice> dev) {
             free(p);
             break;
         }
-        last = p;
+        chunks[n_chunks++] = p;
         locked += CHUNK;
     }
     printf("mlock (wired) ceiling:           %.2f GiB%s\n",
            (double)locked / (1024.0 * MB), locked >= MAX_PROBE_BYTES ? " (capped by probe)" : "");
 
-    if (last != NULL) {
-        id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:last length:CHUNK
+    if (n_chunks > 0) {
+        id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:chunks[n_chunks - 1] length:CHUNK
                                                options:MTLResourceStorageModeShared
                                            deallocator:nil];
         printf("newBufferWithBytesNoCopy over wired memory: %s\n", b ? "ok" : "failed");
+        b = nil;
     }
-    (void)dev;
+    for (size_t i = 0; i < n_chunks; i++) {
+        munlock(chunks[i], CHUNK);
+        free(chunks[i]);
+    }
 }
 
 int sg_metal_probe(void) {

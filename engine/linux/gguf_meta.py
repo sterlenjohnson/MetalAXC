@@ -9,8 +9,33 @@ seeks past the arrays instead of reading them.
 import struct
 import sys
 
-SZ = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 4, 11: 8, 12: 8}
-FMT = {0: "b", 1: "B", 2: "h", 3: "H", 4: "i", 5: "I", 6: "f", 7: "?", 10: "d", 11: "q", 12: "Q"}
+SZ = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+FMT = {0: "b", 1: "B", 2: "h", 3: "H", 4: "i", 5: "I", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
+
+
+def read_val(f, vt, inline=64):
+    """Read one GGUF value. Big arrays are skipped, never materialised."""
+    if vt == 8:                                       # string
+        ln, = struct.unpack("<Q", f.read(8))
+        raw = f.read(ln)                              # always consume the bytes
+        return raw.decode("utf-8", "replace") if ln < 4096 else f"<{ln} bytes>"
+    if vt == 9:                                       # array (10 is uint64, not array)
+        et, = struct.unpack("<I", f.read(4))         # the ELEMENT type
+        ln, = struct.unpack("<Q", f.read(8))
+        if et == 8:                                   # a string array (the tokenizer)
+            for _ in range(ln):
+                sl, = struct.unpack("<Q", f.read(8))
+                f.read(sl)
+            return f"<{ln} strings>"
+        if et == 9:                                   # nested arrays: walk them
+            for _ in range(ln):
+                read_val(f, et, inline=0)
+        elif ln <= inline:
+            return struct.unpack(f"<{ln}{FMT[et]}", f.read(ln * SZ[et]))
+        else:
+            f.seek(ln * SZ[et], 1)                    # scalar elements: seek past
+        return f"<{ln} x type {et}>"
+    return struct.unpack("<" + FMT[vt], f.read(SZ[vt]))[0]
 
 
 def read_meta(path):
@@ -23,33 +48,7 @@ def read_meta(path):
         klen, = struct.unpack("<Q", f.read(8))
         k = f.read(klen).decode("utf-8", "replace")
         vt, = struct.unpack("<I", f.read(4))
-        if vt == 8:                                   # string
-            ln, = struct.unpack("<Q", f.read(8))
-            raw = f.read(ln)                          # always consume the bytes
-            v = raw.decode("utf-8", "replace") if ln < 4096 else f"<{ln} bytes>"
-        elif vt in (9, 10):                            # array
-            et, = struct.unpack("<I", f.read(4))     # the ELEMENT type: any scalar
-            ln, = struct.unpack("<Q", f.read(8))
-            if et == 8:                               # a string array (the tokenizer)
-                n = 0
-                for _ in range(ln):
-                    sl, = struct.unpack("<Q", f.read(8))
-                    f.read(sl)
-                    n += 1
-                v = f"<{n} strings>"
-            else:
-                esz = SZ.get(et, 4)
-                if ln <= 64:
-                    v = struct.unpack(f"<{ln}{FMT.get(et, 'b')}", f.read(ln * esz))
-                    if et == 9:
-                        v = tuple(v)
-                else:
-                    v = f"<{ln} x type {et}>"
-                    f.seek(ln * esz, 1)
-        else:
-            n = SZ.get(vt, 4)
-            v = struct.unpack("<" + FMT.get(vt, "b"), f.read(n))[0]
-        kv[k] = v
+        kv[k] = read_val(f, vt)
 
     tensors = []
     for _ in range(n_tensors):

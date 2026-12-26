@@ -1,0 +1,54 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 3817ed6..dfe7bbc 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -771,11 +771,44 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
+     }
+ #endif
+ 
+-    try {
+-        pipeline->pipeline = device->device.createComputePipeline(VK_NULL_HANDLE, compute_pipeline_create_info).value;
+-    } catch (const vk::SystemError& e) {
+-        std::cerr << "ggml_vulkan: compute pipeline creation failed for " << pipeline->name << ": " << e.what() << std::endl;
+-        throw;
++    // Pipeline compilation can fail transiently on some drivers - notably
++    // MoltenVK, where a Metal compiler hiccup or a device that is busy (or
++    // already holds the model's VRAM) can make vkCreateComputePipeline fail
++    // outright. That used to abort the whole decode on the first hiccup, so
++    // let the device go idle and retry a few times before giving up.
++    const char * retries_env = getenv("GGML_VK_PIPELINE_RETRIES");
++    const int max_attempts = retries_env ? std::max(1, atoi(retries_env)) : 3;
++    // Test hook: force a failure for pipelines whose name contains the value,
++    // so the retry path can be exercised without waiting for a flaky driver.
++    const char * fail_filter = getenv("GGML_VK_FAIL_PIPELINE");
++    const bool inject_failure = fail_filter && *fail_filter &&
++        pipeline->name.find(fail_filter) != std::string::npos;
++
++    for (int attempt = 1; ; ++attempt) {
++        try {
++            if (inject_failure) {
++                throw vk::InitializationFailedError("forced by GGML_VK_FAIL_PIPELINE: " + pipeline->name);
++            }
++            pipeline->pipeline = device->device.createComputePipeline(VK_NULL_HANDLE, compute_pipeline_create_info).value;
++            break;
++        } catch (const vk::SystemError& e) {
++            if (attempt >= max_attempts) {
++                std::cerr << "ggml_vulkan: compute pipeline creation failed for " << pipeline->name
++                          << " after " << max_attempts << " attempts: " << e.what() << std::endl;
++                throw;
++            }
++            std::cerr << "ggml_vulkan: compute pipeline creation failed for " << pipeline->name
++                      << " (attempt " << attempt << "/" << max_attempts << "): " << e.what()
++                      << "; waiting for idle and retrying" << std::endl;
++        }
++        // A busy or memory-pressured device is the usual reason for a
++        // transient failure, so let everything in flight finish first.
++        try {
++            device->device.waitIdle();
++        } catch (const vk::SystemError &) {
++            // the device may already be lost; the next attempt reports it
++        }
++        std::this_thread::sleep_for(std::chrono::milliseconds(200 * attempt));
+     }
+ 
+     if (vk_instance.debug_utils_support) {

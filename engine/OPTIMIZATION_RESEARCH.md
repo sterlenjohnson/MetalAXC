@@ -215,6 +215,22 @@ Speculative decoding was **~44% slower** than just running the 8B model alone, d
 
 **Overall conclusion: speculative decoding is not a viable optimization on this hardware with the models currently in this repo.** One pairing is blocked by a target-model architecture bug; the other works correctly but is a net slowdown due to the GPU's lack of batch-verification acceleration. Do not pursue this further without first confirming batched-verify throughput scales sub-linearly on this device (it currently doesn't, per the batching-matrix numbers elsewhere in this file).
 
+## Intermittent MoltenVK pipeline-creation failure (2026-10-29)
+
+The 35B MoE model once died mid-generation with `compute pipeline creation failed for
+matmul_id_subgroup_iq2_s_f32_f16acc_aligned_0: ErrorInitializationFailed`, which aborted
+`decode()` outright. This tree compiles Vulkan pipelines lazily at first use, so a single
+transient `vkCreateComputePipeline` failure kills the request instead of retrying it.
+
+The failure is intermittent: the exact command decoded normally on two later reruns, a
+standalone IQ2_S `MUL_MAT_ID` repro of the same shapes never failed (including with 6.6 GiB
+of VRAM deliberately held), and neither argument-buffer setting reproduces it. Mitigated
+with a retry (`GGML_VK_PIPELINE_RETRIES`, default 3, device idle + backoff between attempts)
+in `engine/macos-moltenvk-pipeline-retry.patch`. Full write-up:
+`engine/MOLTENVK_PIPELINE_FAILURE.md`. The unaligned-variant fallback was implemented and
+works under a forced-failure test, but was rejected because the real failure cannot be
+reproduced on demand to validate it.
+
 ## Next bounded experiments
 
 Run one-variable, cooled tests rather than changing several flags at once:
@@ -227,6 +243,13 @@ Run one-variable, cooled tests rather than changing several flags at once:
 6. ~~Rerun Ternary Bonsai 27B Q2_0 and Bonsai 8B Q1_0~~ — **done 2026-09-08**: 27B reached 2.66 prompt / 6.28 generation tok/s at depth 4096 (consistent with the earlier 3.78/6.09 baseline); Bonsai 8B Q1_0 reached 11.76 / 26.07. See RESULTS.md.
 7. ~~Isolate the cost of the `topk_argsort_f32` MoE-routing fallback on GPT-OSS~~ — **not pursued 2026-09-08**: would require the same widened-subgroup-gate approach that item 5 just showed is unsafe without per-shape verification; not worth the correctness risk until/unless someone identifies why Llama/Gemma break while Bonsai doesn't.
 8. Characterize `MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0` further (see the new section above): more repetitions, more models (especially Llama 3 8B and Gemma 12B), and confirmation of whether the observed cold-start cost is paid once per process or recurs — this is the most promising untried lever from this session.
+9. Soak the 35B (`-ncmoe 26 -ub 512`) for a few consecutive runs with the pipeline-retry patch to see whether the pipeline failure recurs at all, and whether any retry line appears in the log. Capture the full log; the failure has so far appeared exactly once.
+10. **Residency gate before every row** (Linux Events 2, 31): make `run_benchmark.sh` read `ioreg IOAccelerator` VRAM-used and refuse to record a row if the model is not resident on the dGPU. Assert the device index too. A plausible-looking number from the wrong memory (Linux: 20x slow) is not evidence.
+11. **35B thread sweep** (Linux Event 13): the app's `-t 2` came from the GPU-resident 9B heat test, which does not apply to a CPU-expert model. Interleaved, cooled, >=3 reps of `-t 2,4,8` on the 35B at `--n-cpu-moe 20`; treat <20% as unresolved.
+12. **35B depth ladder** (Linux Events 24, 63): 2k / 32k / 64k prefill and decode with one prompt, cooled and interleaved, recording the exit code (134 = VRAM abort, 137 = host OOM kill). macOS currently has only the `-c 4096` number (3.38 tok/s).
+13. **Re-run the cache-versus-edge conclusion with q4_0 KV** (Linux Events 7, 14, 16, 65): the "cache regresses 12x at `--n-cpu-moe 20`" result used f16/q8 KV and `-ub 512`. Linux frees VRAM with `-fa 1 -ctk q4_0 -ctv q4_0` and a 16k context (KV reserve ~180 MiB), then sizes the arena one step below the wall. Test `--n-cpu-moe 22-26` with a 512-768 MiB arena. Quantized KV requires flash attention (Event 65), and the q4_0 perplexity gate is unmeasured even on Linux, so gate it.
+14. **Device-lost soak against `-ub`** (Linux Events 44, 71): Linux's first-submit device-lost sits at the VRAM/ubatch wall and `-ub 256` cures the ring timeout. Compare `-ub 256` with `512` in the item-9 soak and log VRAM headroom at the moment of any pipeline failure.
+15. **Lower priority:** WindowServer's VRAM tax on the dGPU (Event 4); upload/compute overlap in prefill (Events 37, 41, +13% on Linux); the built-in MTP head (Events 30, 62), only after item 10; Gemma 4 12B at depth (Events 29, 48); a perplexity gate for the IQ2_S/IQ3_S int-dot kernels (Event 20); a junction watchdog at 100 C plus `CPU_Speed_Limit` logging per run.
 
 ## References
 
