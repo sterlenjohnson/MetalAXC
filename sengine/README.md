@@ -84,27 +84,22 @@ flash attention off (two to three times faster here than on).
 | Dory 2 4B, 3 loops | 486 | 78 | 48.5 | 7.5 |
 | Dory 2 4B, 4 loops | 391 | 63 | 39.3 | 6.0 |
 
-Long prompts, 16,384 tokens (one run each, 64 tokens written). "Before" is the build of
-2026-12-25. The laptop is hot by the end, so these are speeds you would see in real use.
+Long prompts, 16,384 tokens, 64 written, one run each. "Before" is the build of 2026-12-25.
+Each run came after the same three minutes of rest, the older build first.
 
 | Model | reads | before | writes | before |
 |---|---:|---:|---:|---:|
-| Qwen4 35B | 474 | | 20.0 | |
-| Gemma 4 26B | 445 | | 15.4 | |
-| gpt-oss 20B | 478 | | 22.9 | |
-| Qwen3.6 35B | 502 | 142 | 24.0 | 17.1 |
-| Cascade 3 30B | 649 | 235 | 53.3 | 25.2 |
-| Inkling 2 Mini 26B | 182 | | 18.9 | |
-| LFM2.5 24B | 857 | 243 | 86.9 | 28.9 |
-| LFM2.5 8B | 1,480 | 534 | 139.1 | 59.1 |
-| Gemma 4 12B | 129 | | 16.0 | |
-| Ornith 1.5 9B | 207 | 193 | 18.5 | 12.8 |
-| Bonsai 2 9B | 265 | 210 | 26.9 | 18.2 |
-| Bonsai 8B, ternary | 165 | 148 | 21.8 | 15.1 |
-| Qwen3.5 4B | 598 | 347 | 39.9 | 18.9 |
-| Dory 2 4B, 2 loops | 476 | 385 | 27.9 | 16.3 |
+| Qwen3.6 35B | 583 | 211 | 28.2 | 18.5 |
+| LFM2.5 24B | 877 | 372 | 86.9 | 54.6 |
+| Ornith 1.5 9B | 354 | 318 | 31.7 | 25.2 |
+| Inkling 2 Mini 26B | 299 | | 26.5 | |
 
-Bonsai 2.5 27B also takes 16,384 tokens, but reads the hot part at about 50 per second.
+The others ran one after another on a card still hot from the last model, so rested they should be
+faster (reads / writes): Qwen4 474 / 20.0, Gemma 4 26B 445 / 15.4, gpt-oss 478 / 22.9,
+Cascade 3 649 / 53.3, LFM2.5 8B 1,480 / 139, Gemma 4 12B 129 / 16.0, Bonsai 2 9B 265 / 26.9,
+Bonsai 8B ternary 165 / 21.8, Qwen3.5 4B 598 / 39.9, Dory 2 with 2 loops 476 / 27.9. Bonsai 2.5 27B
+read 58, and 50 once hot.
+
 Both files of Bonsai 2.5 27B write the same text; the PTQ1_0 file leaves more room for a long
 context. Models too big for the card ran in llama.cpp with the experts of some layers on the CPU
 (Inkling 9, Gemma 26B 17, gpt-oss 12). The prompt is plain text, which chat models are not
