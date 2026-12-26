@@ -11,6 +11,7 @@
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
+#import <os/lock.h>
 
 #include "metal_prof.h"
 
@@ -22,7 +23,9 @@
 #define PROF_MAX_KEYS    256u
 
 static bool g_on;
+static bool g_swizzled;
 static bool g_window;
+static os_unfair_lock g_lock = OS_UNFAIR_LOCK_INIT;
 static id<MTLCounterSampleBuffer> g_buf;
 static uint32_t g_next;                       // next free sample index
 static NSMapTable *g_names;                   // pipeline -> function name
@@ -56,30 +59,41 @@ static uint32_t key_for(const char *name, uint32_t tgs) {
 
 static void hook_set(id self, SEL sel, id<MTLComputePipelineState> ps) {
     ((void (*)(id, SEL, id))g_orig_set)(self, sel, ps);
+    os_unfair_lock_lock(&g_lock);
     if (g_window) [g_cur setObject:ps forKey:self];
+    os_unfair_lock_unlock(&g_lock);
 }
 
 static void hook_dispatch(id self, SEL sel, MTLSize tg, MTLSize tpt) {
+    os_unfair_lock_lock(&g_lock);
     if (!g_window || g_next + 2 > PROF_MAX_SAMPLES) {
         if (g_window) g_dropped++;
+        os_unfair_lock_unlock(&g_lock);
         ((void (*)(id, SEL, MTLSize, MTLSize))g_orig_dispatch)(self, sel, tg, tpt);
         return;
     }
     const uint32_t i = g_next;
     g_next += 2;
-    id<MTLComputeCommandEncoder> enc = self;
-    [enc sampleCountersInBuffer:g_buf atSampleIndex:i withBarrier:YES];
-    ((void (*)(id, SEL, MTLSize, MTLSize))g_orig_dispatch)(self, sel, tg, tpt);
-    [enc sampleCountersInBuffer:g_buf atSampleIndex:i + 1 withBarrier:YES];
     id ps = [g_cur objectForKey:self];
     NSString *nm = ps ? [g_names objectForKey:ps] : nil;
     g_lab_key[i / 2] = key_for(g_tag[0] ? g_tag : nm ? nm.UTF8String : "?",
                                (uint32_t)(tg.width * tg.height * tg.depth));
     g_tag[0] = 0;
+    os_unfair_lock_unlock(&g_lock);
+    id<MTLComputeCommandEncoder> enc = self;
+    [enc sampleCountersInBuffer:g_buf atSampleIndex:i withBarrier:YES];
+    ((void (*)(id, SEL, MTLSize, MTLSize))g_orig_dispatch)(self, sel, tg, tpt);
+    [enc sampleCountersInBuffer:g_buf atSampleIndex:i + 1 withBarrier:YES];
 }
 
 bool sg_prof_init(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     if (getenv("SG_PROF_DISPATCH") == NULL) return false;
+    os_unfair_lock_lock(&g_lock);
+    if (g_on) {
+        os_unfair_lock_unlock(&g_lock);
+        return true;
+    }
+    os_unfair_lock_unlock(&g_lock);
     if (![dev supportsCounterSampling:MTLCounterSamplingPointAtDispatchBoundary]) {
         fprintf(stderr, "prof: no dispatch-boundary counter sampling on this device\n");
         return false;
@@ -110,33 +124,47 @@ bool sg_prof_init(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     Class cls = [enc class];
     [enc endEncoding];
-    Method ms = class_getInstanceMethod(cls, @selector(setComputePipelineState:));
-    Method md = class_getInstanceMethod(cls, @selector(dispatchThreadgroups:threadsPerThreadgroup:));
-    if (ms == NULL || md == NULL) return false;
-    g_orig_set = method_setImplementation(ms, (IMP)hook_set);
-    g_orig_dispatch = method_setImplementation(md, (IMP)hook_dispatch);
+    os_unfair_lock_lock(&g_lock);
+    if (!g_swizzled) {
+        Method ms = class_getInstanceMethod(cls, @selector(setComputePipelineState:));
+        Method md = class_getInstanceMethod(cls, @selector(dispatchThreadgroups:threadsPerThreadgroup:));
+        if (ms == NULL || md == NULL) {
+            os_unfair_lock_unlock(&g_lock);
+            return false;
+        }
+        g_orig_set = method_setImplementation(ms, (IMP)hook_set);
+        g_orig_dispatch = method_setImplementation(md, (IMP)hook_dispatch);
+        g_swizzled = true;
+    }
     g_on = true;
+    os_unfair_lock_unlock(&g_lock);
     fprintf(stderr, "prof: dispatch profiler on (%s)\n", class_getName(cls));
     return true;
 }
 
 void sg_prof_name(id<MTLComputePipelineState> ps, const char *name) {
+    os_unfair_lock_lock(&g_lock);
     if (g_on && ps != nil) [g_names setObject:@(name) forKey:ps];
+    os_unfair_lock_unlock(&g_lock);
 }
 
 bool sg_prof_on(void) { return g_on && g_window; }
 
 void sg_prof_tag(const char *tag) {
+    os_unfair_lock_lock(&g_lock);
     if (g_on) snprintf(g_tag, sizeof(g_tag), "%s", tag);
+    os_unfair_lock_unlock(&g_lock);
 }
 
 void sg_prof_begin(void) {
-    if (!g_on) return;
+    os_unfair_lock_lock(&g_lock);
+    if (!g_on) { os_unfair_lock_unlock(&g_lock); return; }
     g_next = 0;
     g_n_keys = 0;
     g_dropped = 0;
     memset(g_keys, 0, sizeof(g_keys));
     g_window = true;
+    os_unfair_lock_unlock(&g_lock);
 }
 
 static int cmp_us(const void *a, const void *b) {
@@ -146,10 +174,14 @@ static int cmp_us(const void *a, const void *b) {
 
 // Call after every command buffer of the window has completed.
 void sg_prof_end(id<MTLDevice> dev, uint32_t n_positions) {
-    if (!g_on || !g_window) return;
+    os_unfair_lock_lock(&g_lock);
+    if (!g_on || !g_window) { os_unfair_lock_unlock(&g_lock); return; }
     g_window = false;
-    if (g_next == 0) return;
-    NSData *data = [g_buf resolveCounterRange:NSMakeRange(0, g_next)];
+    const uint32_t next = g_next;
+    const uint32_t dropped = g_dropped;
+    os_unfair_lock_unlock(&g_lock);
+    if (next == 0) return;
+    NSData *data = [g_buf resolveCounterRange:NSMakeRange(0, next)];
     if (data == nil) { fprintf(stderr, "prof: resolve failed\n"); return; }
     const MTLCounterResultTimestamp *t = data.bytes;
     // GPU ticks -> ns, from two CPU/GPU timestamp pairs taken now
@@ -160,7 +192,7 @@ void sg_prof_end(id<MTLDevice> dev, uint32_t n_positions) {
     const double ns_per_tick = g1 > g0 ? (double)(c1 - c0) / (double)(g1 - g0) : 1.0;
     double total = 0.0;
     uint32_t n_disp = 0, bad = 0;
-    for (uint32_t i = 0; i + 1 < g_next; i += 2) {
+    for (uint32_t i = 0; i + 1 < next; i += 2) {
         if (t[i].timestamp == MTLCounterErrorValue || t[i + 1].timestamp == MTLCounterErrorValue ||
             t[i + 1].timestamp < t[i].timestamp) {
             bad++;
@@ -176,7 +208,7 @@ void sg_prof_end(id<MTLDevice> dev, uint32_t n_positions) {
     const double per = n_positions ? (double)n_positions : 1.0;
     fprintf(stderr, "prof: %u dispatches, %.2f ms GPU inside dispatches per position "
                     "(%u bad samples, %u not sampled, %.3f ns/tick)\n",
-            n_disp, total / 1e3 / per, bad, g_dropped, ns_per_tick);
+            n_disp, total / 1e3 / per, bad, dropped, ns_per_tick);
     fprintf(stderr, "prof: %-34s %8s %8s %10s %8s %6s\n", "kernel", "groups", "calls/pos",
             "us/pos", "us/call", "share");
     for (uint32_t i = 0; i < g_n_keys && i < 40; i++) {

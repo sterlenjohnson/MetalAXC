@@ -48,28 +48,102 @@ bool sg_sv_cancelled(sg_sv_in *I) {
     return true;
 }
 
+typedef struct {
+    float    val;
+    uint32_t id;
+} sv_cand;
+
+static int sv_cand_desc(const void *a, const void *b) {
+    const float x = ((const sv_cand *)a)->val;
+    const float y = ((const sv_cand *)b)->val;
+    if (x > y) return -1;
+    if (x < y) return 1;
+    return 0;
+}
+
+static double sv_rand01(uint64_t *rng) {
+    if (*rng == 0) *rng = 1;
+    *rng ^= *rng << 13;
+    *rng ^= *rng >> 7;
+    *rng ^= *rng << 17;
+    return (double)(*rng >> 11) / 9007199254740992.0;
+}
+
+// Draws from m weights p, largest first: the shortest head that holds top_p of them.
+static uint32_t sv_draw(const double *p, uint32_t m, double top_p, uint64_t *rng) {
+    double sum = 0, cum = 0;
+    for (uint32_t i = 0; i < m; i++) sum += p[i];
+    uint32_t keep = 0;
+    while (keep < m && (keep == 0 || cum < top_p * sum)) cum += p[keep++];
+    double r = sv_rand01(rng) * cum;
+    for (uint32_t i = 0; i < keep; i++) if ((r -= p[i]) < 0) return i;
+    return keep - 1;
+}
+
 // Temperature, top-k, top-p; temp <= 0: the most likely token.
 uint32_t sg_sv_sample(const float *lg, uint32_t n, double temp, double top_p, uint32_t top_k, uint64_t *rng) {
+    if (n == 0) return 0;
     if (temp <= 0) {
         uint32_t b = 0;
         for (uint32_t v = 1; v < n; v++) if (lg[v] > lg[b]) b = v;
         return b;
     }
     enum { KMAX = 64 };
-    const uint32_t k = top_k == 0 || top_k > KMAX ? KMAX : top_k;
-    uint32_t id[KMAX], m = 0;
-    for (uint32_t v = 0; v < n; v++) {   // id[] stays sorted, best first
-        if (m == k && lg[v] <= lg[id[m - 1]]) continue;
-        uint32_t j = m < k ? m++ : m - 1;
-        for (; j > 0 && lg[id[j - 1]] < lg[v]; j--) id[j] = id[j - 1];
-        id[j] = v;
+    if (top_k > 0 && top_k <= KMAX) {
+        const uint32_t k = top_k;
+        uint32_t id[KMAX], m = 0;
+        for (uint32_t v = 0; v < n; v++) {   // id[] stays sorted, best first
+            if (m == k && lg[v] <= lg[id[m - 1]]) continue;
+            uint32_t j = m < k ? m++ : m - 1;
+            for (; j > 0 && lg[id[j - 1]] < lg[v]; j--) id[j] = id[j - 1];
+            id[j] = v;
+        }
+        double p[KMAX];
+        for (uint32_t i = 0; i < m; i++) p[i] = exp((lg[id[i]] - lg[id[0]]) / temp);
+        return id[sv_draw(p, m, top_p, rng)];
     }
-    double p[KMAX], sum = 0, cum = 0;
-    for (uint32_t i = 0; i < m; i++) sum += p[i] = exp((lg[id[i]] - lg[id[0]]) / temp);
-    uint32_t keep = 0;
-    while (keep < m && (keep == 0 || cum < top_p * sum)) cum += p[keep++];
-    *rng ^= *rng << 13; *rng ^= *rng >> 7; *rng ^= *rng << 17;
-    double r = (double)(*rng >> 11) / 9007199254740992.0 * cum;
-    for (uint32_t i = 0; i < keep; i++) if ((r -= p[i]) < 0) return id[i];
-    return id[keep - 1];
+
+    // Arbitrary top_k (> KMAX) or full-vocab sampling (top_k == 0).
+    // Anything more than 30 * temp below the max contributes < 1e-13 to softmax.
+    float max_l = lg[0];
+    for (uint32_t v = 1; v < n; v++) if (lg[v] > max_l) max_l = lg[v];
+    const double cutoff = (double)max_l - 30.0 * temp;
+    uint32_t cand_n = 0;
+    for (uint32_t v = 0; v < n; v++) {
+        if ((double)lg[v] >= cutoff) cand_n++;
+    }
+    if (cand_n == 0) cand_n = 1;
+    // Growable scratch avoided across threads: stack for small sets, heap otherwise.
+    sv_cand stack_c[256];
+    double  stack_p[256];
+    sv_cand *cands = cand_n <= 256 ? stack_c : malloc((size_t)cand_n * sizeof(sv_cand));
+    double  *probs = cand_n <= 256 ? stack_p : malloc((size_t)cand_n * sizeof(double));
+    if (cands == NULL || probs == NULL) {
+        if (cands != stack_c) free(cands);
+        if (probs != stack_p) free(probs);
+        uint32_t b = 0;
+        for (uint32_t v = 1; v < n; v++) if (lg[v] > lg[b]) b = v;
+        return b;
+    }
+    uint32_t w = 0;
+    for (uint32_t v = 0; v < n && w < cand_n; v++) {
+        if ((double)lg[v] >= cutoff) {
+            cands[w].val = lg[v];
+            cands[w].id  = v;
+            w++;
+        }
+    }
+    if (w == 0) {
+        cands[0].val = max_l;
+        cands[0].id  = 0;
+        for (uint32_t v = 1; v < n; v++) if (lg[v] == max_l) { cands[0].id = v; break; }
+        w = 1;
+    }
+    qsort(cands, w, sizeof(sv_cand), sv_cand_desc);
+    const uint32_t m = (top_k > 0 && top_k < w) ? top_k : w;
+    for (uint32_t i = 0; i < m; i++) probs[i] = exp(((double)cands[i].val - (double)max_l) / temp);
+    const uint32_t chosen = cands[sv_draw(probs, m, top_p, rng)].id;
+    if (cands != stack_c) free(cands);
+    if (probs != stack_p) free(probs);
+    return chosen;
 }

@@ -859,8 +859,9 @@ drafter. A step runs the last token and up to 7 drafts as one tile.
 | `GX_DRAFT_V=n` | token ids the drafter can choose from (98304) |
 | `GX_DRAFT8=0` | the drafter's matrices in float |
 
-Works for attention and gated DeltaNet with heads of 128. Not for Mamba-2, short
-convolutions and looped layers yet.
+Works for attention, gated DeltaNet with heads of 128, and Inkling 2 with its short
+convolutions and repeated blocks. Not for Mamba-2, the short convolutions of LFM2 and the
+looped layers of Dory 2 yet.
 
 ## 10f. 8-bit writing in the general backend (2026-12-25)
 

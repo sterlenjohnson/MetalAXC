@@ -69,9 +69,10 @@ bool sg_dot_patch(uint8_t *b, size_t n, uint32_t want, uint32_t perms, char *why
         uint32_t got = 0, moved = 0;
         bool ended = false;
         for (size_t o = start; !ended; ) {
-            if (o + 12 > off + len) BAD("no end of program");
-            const uint32_t w = rd(b, o), w2 = rd(b, o + 4), l = op_len(w, w2);
+            if (o + 4 > off + len) BAD("no end of program");
+            const uint32_t w = rd(b, o), w2 = o + 8 <= off + len ? rd(b, o + 4) : 0, l = op_len(w, w2);
             if (l == 0) BAD("unknown instruction %08x", w);
+            if (l > off + len - o) BAD("truncated instruction");
             if (w >> 25 == 0x2b) {   // v_fmac_f32 -> v_dot4c_i32_i8
                 if (l != 4) BAD("multiply-add with a literal or lane shuffle");
                 if (pass) wr(b, o, (w & 0x01ffffff) | 0x0du << 25);

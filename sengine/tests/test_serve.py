@@ -3,6 +3,7 @@
 import http.client
 import json
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -31,6 +32,9 @@ serve.gpu_resets = lambda: set(resets)
 log = os.path.join(tmp, 'log')
 
 
+servers = []
+
+
 def server():
     e = serve.Engine(os.path.join(here, 'fake_engine.py'), 'none', 4096, os.path.join(tmp, 'err'), 2)
     sv = serve.Server(e, 'qwen4exp', vocab, log, 'fake')
@@ -38,6 +42,7 @@ def server():
     h.daemon_threads = True
     threading.Thread(target=h.serve_forever, daemon=True).start()
     e.start()
+    servers.append((e, h))
     return e, h.server_address[1]
 
 
@@ -148,5 +153,137 @@ try:
 except Exception as x:
     check('a tool call is read', False, repr(x))
 check('text is no loop', not serve.looping(list(range(300))) and serve.looping([1, 2, 3] * 100))
+
+# ---- regressions & new API checks ----
+# 1. Ollama -nothink disables thinking
+ol = serve.from_ollama({'model': 'fake-nothink', 'messages': [{'role': 'user', 'content': 'hi'}], 'options': {}}, True)
+check('ollama -nothink disables thinking', ol['effort'] == 'off', ol['effort'])
+
+# 2. Gemma 4 explicit thinking enable
+was_eff = serve.EFFORT
+serve.EFFORT = 'off'
+check('gemma4 anthropic thinking enabled', serve.from_anthropic({'messages': [{'role': 'user', 'content': 'hi'}], 'thinking': {'type': 'enabled'}})['effort'] == 'high')
+check('gemma4 ollama think true', serve.from_ollama({'messages': [{'role': 'user', 'content': 'hi'}], 'think': True}, True)['effort'] == 'high')
+check('gemma4 openai enable_thinking true', serve.from_openai({'messages': [{'role': 'user', 'content': 'hi'}], 'chat_template_kwargs': {'enable_thinking': True}})['effort'] == 'high')
+serve.EFFORT = was_eff
+
+# 3. gemma_tool without parameters.type and gemma_args with whitespace after :
+serve.ID.update({'<|tool>': 300, '<tool|>': 301, '<|"|>': 302})
+gt = ''.join(x for x in serve.gemma_tool({'name': 'f', 'description': 'd', 'parameters': {'properties': {'x': {'type': 'string'}}}}) if isinstance(x, str))
+check('gemma_tool closes braces without parameters.type', gt.count('{') == gt.count('}'), gt)
+ga = serve.gemma_args('a: <|"|>hi<|"|>, b: [1, 2]}')
+check('gemma_args parses whitespace after colon', ga == {'a': 'hi', 'b': [1, 2]}, ga)
+
+# 4. Pictures sentinel injection sanitized & non-WebP RIFF rejected
+check('sentinel mark sanitized from user text', serve.Pictures.MARK not in serve.text_of('hi ' + serve.Pictures.MARK + 'a' * 64 + serve.Pictures.MARK))
+tmp_pics = serve.Pictures(256, 256)
+try:
+    tmp_pics.add(b'RIFF\x00\x00\x00\x00AVI LIST')
+    check('non-WebP RIFF rejected', False)
+except serve.Bad:
+    check('non-WebP RIFF rejected', True)
+tmp_pics.dir.cleanup()
+
+# 5. HTTP Content-Length validation, chunked -> 411, malformed Host -> 403
+c = http.client.HTTPConnection('127.0.0.1', port)
+c.putrequest('POST', '/v1/chat/completions')
+c.putheader('Content-Length', '-5')
+c.endheaders()
+check('negative Content-Length refused', c.getresponse().status == 400)
+c.close()
+
+c = http.client.HTTPConnection('127.0.0.1', port)
+c.putrequest('POST', '/v1/chat/completions')
+c.putheader('Transfer-Encoding', 'chunked')
+c.endheaders()
+check('chunked without Content-Length returns 411', c.getresponse().status == 411)
+c.close()
+
+c = http.client.HTTPConnection('127.0.0.1', port)
+c.putrequest('POST', '/v1/chat/completions')
+c.putheader('Content-Length', str(70 * 1024 * 1024))
+c.endheaders()
+check('oversized Content-Length returns 413', c.getresponse().status == 413)
+c.close()
+
+c = http.client.HTTPConnection('127.0.0.1', port)
+c.request('GET', '/health', headers={'Host': '[bad'})
+check('malformed Host refused with 403', c.getresponse().status == 403)
+c.close()
+
+# 6. Sampling parameter validation
+for bad_body in ({'temperature': -1}, {'top_p': 0}, {'top_p': 1.5}, {'top_k': -1}, {'temperature': float('nan')}):
+    try:
+        serve.request([serve.msg('user', 'hi')], bad_body, 'off', 10)
+        check(f'reject invalid {bad_body}', False)
+    except serve.Bad:
+        check(f'reject invalid {bad_body}', True)
+
+# 7. Responses API deep-copy isolation
+class DummySv:
+    def __init__(self):
+        self.responses = {'r1': [serve.msg('user', 'hi'), serve.msg('assistant', 'yo', calls=[])]}
+        self.resp_lock = threading.Lock()
+ds = DummySv()
+req_r, hist_r = serve.from_responses({'previous_response_id': 'r1', 'input': [{'type': 'function_call', 'call_id': 'c1', 'name': 'f', 'arguments': '{}'}]}, ds)
+check('responses previous_response_id isolated', ds.responses['r1'][1]['calls'] == [], ds.responses['r1'])
+
+# 8. FORMATS includes qwen3, inkling2, nemotron_h, nemotron_h_moe
+for arch in ('qwen3', 'inkling2', 'nemotron_h', 'nemotron_h_moe'):
+    check(f'FORMATS has {arch}', arch in serve.FORMATS)
+
+# 8b. serve.py allows --draft for inkling2 and inkling2_loop
+with open(os.path.join(here, '..', 'tools', 'serve.py')) as _sf:
+    _serve_src = _sf.read()
+check('serve.py accepts --draft for inkling2 and inkling2_loop',
+      "'inkling2'" in _serve_src and "'inkling2_loop'" in _serve_src and
+      "if arch not in ('qwen35', 'qwen35moe', 'qwen4exp', 'inkling2', 'inkling2_loop'):" in _serve_src)
+
+# 9. streams, event by event
+serve.ID.clear()
+serve.SWITCH.clear()
+serve.SWITCH.update({259: 'reasoning', 260: 'text', 261: 'call', 262: 'text'})
+
+
+def lines_of(path, body):
+    c = http.client.HTTPConnection('127.0.0.1', port, timeout=60)
+    c.request('POST', path, json.dumps(dict(body, stream=True)))
+    out = c.getresponse().read().decode().split('\n')
+    c.close()
+    return out
+
+
+def anthropic(**more):
+    """The data of every event, by its type; the text put together."""
+    got = [json.loads(x[6:]) for x in lines_of('/v1/messages', dict({'messages': [{'role': 'user', 'content': '!one'}], 'max_tokens': 100}, **more))
+           if x.startswith('data: ')]
+    return {x['type']: x for x in got}, ''.join(x['delta'].get('text', '') for x in got if x['type'] == 'content_block_delta')
+
+
+ev, text = anthropic()
+check('anthropic message_start has the input tokens', ev['message_start']['message']['usage']['input_tokens'] > 0, ev)
+check('anthropic: no stop sequence, end_turn', text == 'ok one' and ev['message_delta']['delta'] == {'stop_reason': 'end_turn', 'stop_sequence': None}, (text, ev))
+ev, text = anthropic(stop_sequences=['zzz', 'one'])
+check('anthropic: ended by a stop sequence, which is named', text.strip() == 'ok' and ev['message_delta']['delta'] == {'stop_reason': 'stop_sequence', 'stop_sequence': 'one'}, (text, ev))
+
+# 10. Ollama streams say something while they wait
+for path, body, piece in (('/api/chat', {'messages': [{'role': 'user', 'content': '!one'}]}, lambda x: x['message']['content']),
+                          ('/api/generate', {'prompt': '!one'}, lambda x: x['response'])):
+    rows = [json.loads(x) for x in lines_of(path, dict(body, think=False)) if x]
+    check(f'{path}: an empty piece while the prompt is read', piece(rows[0]) == '' and rows[0]['done'] is False, rows[:2])
+    check(f'{path}: the pieces are the answer, the last is done', ''.join(map(piece, rows)) == 'ok one' and [x['done'] for x in rows] == [False] * (len(rows) - 1) + [True], rows)
+rows = list(serve.out_ollama(iter([('wait', 0, 0)]), {}, 'fake', True))
+check('also in the queue', [(k, x['done']) for k, x in rows] == [(None, False)], rows)
+mark = serve.Pictures.MARK
+got = serve.from_responses({'instructions': 'a' + mark, 'input': 'b' + mark}, ds)[0]
+check('no picture mark from instructions or input', mark not in str([m['content'] for m in got['messages']]), got)
+
+# Clean up test servers and temp directory
+for eng, srv in servers:
+    srv.shutdown()
+    srv.server_close()
+    eng.stop()
+shutil.rmtree(tmp, ignore_errors=True)
+
 print(f'{bad} failed' if bad else 'all passed')
 sys.exit(bad > 0)

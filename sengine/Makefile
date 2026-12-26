@@ -79,17 +79,25 @@ build/test_dequant: tests/test_dequant.c src/dequant.c src/dequant.h | build
 test-dequant: build/test_dequant
 	./build/test_dequant
 
-PLE_TEST_SRCS := src/ple_cache.c src/model.c src/gguf.c src/dequant.c src/cpu.c
-build/test_ple_cache: tests/test_ple_cache.c $(PLE_TEST_SRCS) src/ple_cache.h | build
-	$(CC) $(CFLAGS) -Isrc -o $@ tests/test_ple_cache.c $(PLE_TEST_SRCS)
+# Tests are linked from one object a source: a command with several sources
+# writes the headers of only the last one into its .d file.
+build/test_%.o: tests/test_%.c | build
+	$(CC) $(CFLAGS) -Isrc -c -o $@ $<
+
+build/test_%.o: tests/test_%.m | build
+	$(CC) $(CFLAGS) -Isrc -fobjc-arc -Wno-deprecated-declarations -c -o $@ $<
+
+PLE_TEST_OBJS := $(addprefix build/,test_ple_cache.o ple_cache.o model.o gguf.o dequant.o cpu.o)
+build/test_ple_cache: $(PLE_TEST_OBJS)
+	$(CC) -o $@ $(PLE_TEST_OBJS) $(LDFLAGS)
 
 test-ple-cache: build/test_ple_cache
 	./build/test_ple_cache
 
-# The reader, tokenizer, slab and dequantizer: no model file, no GPU.
-CORE_TEST_SRCS := src/slab.c src/cpu.c src/dequant.c src/gguf.c src/tokenizer.c
-build/test_core: tests/test_core.c $(CORE_TEST_SRCS) | build
-	$(CC) $(CFLAGS) -Isrc -o $@ tests/test_core.c $(CORE_TEST_SRCS)
+# The reader, tokenizer, slab, dequantizer and sampler: no model file, no GPU.
+CORE_TEST_OBJS := $(addprefix build/,test_core.o slab.o cpu.o dequant.o gguf.o tokenizer.o serve_io.o)
+build/test_core: $(CORE_TEST_OBJS)
+	$(CC) -o $@ $(CORE_TEST_OBJS) $(LDFLAGS)
 
 test-core: build/test_core
 	./build/test_core
@@ -132,6 +140,23 @@ bench-genx: build/bench_genx build/genx_inlined.metal
 test-serve:
 	python3 tests/test_serve.py
 
+# DSpark drafters against the CPU, alone (test_dspark) and as the Qwen4 backend calls them
+# (test_draft_backend, which includes metal_backend.m). GPU, small files made by the tests;
+# LFM8 DSpark too if it is there. Exit status 77: no discrete GPU, nothing was tested.
+DSPARK_TEST_OBJS := $(addprefix build/,test_dspark.o dflash.o gx_format.o dequant.o gguf.o cpu.o)
+build/test_dspark: $(DSPARK_TEST_OBJS)
+	$(CC) -o $@ $(DSPARK_TEST_OBJS) $(LDFLAGS) $(FRAMEWORKS)
+
+DRAFT_TEST_OBJS := build/test_draft_backend.o $(filter-out build/main.o build/metal_backend.o,$(OBJS))
+build/test_draft_backend.o: build/msl_source.h
+build/test_draft_backend.o: CFLAGS += -w   # metal_backend.o shows them
+build/test_draft_backend: $(DRAFT_TEST_OBJS)
+	$(CC) -o $@ $(DRAFT_TEST_OBJS) $(LDFLAGS) $(FRAMEWORKS)
+
+test-dspark: build/test_dspark build/test_draft_backend
+	lockf /private/tmp/sengine-gpu.lock ./build/test_dspark
+	lockf /private/tmp/sengine-gpu.lock ./build/test_draft_backend
+
 # Host-only tests: no model file, no GPU.
 test: test-ple-cache test-core test-serve
 
@@ -144,4 +169,4 @@ clean:
 
 -include $(wildcard build/*.d)
 
-.PHONY: all clean test test-serve test-model test-dequant test-ple-cache test-core test-kvq bench-attn bench-select bench-genx
+.PHONY: all clean test test-serve test-model test-dequant test-ple-cache test-core test-dspark test-kvq bench-attn bench-select bench-genx

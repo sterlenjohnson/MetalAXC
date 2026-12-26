@@ -326,6 +326,9 @@ kernel void router_topk_rank(device const float *logits   [[buffer(0)]],
                              threadgroup float  *lg       [[threadgroup(0)]],
                              threadgroup float  *sel      [[threadgroup(1)]],
                              uint e [[thread_position_in_threadgroup]]) {
+    // the same selection with one thread per expert (n_expert <= 256): a thread
+    // counts the experts that rank before its own, by the same tie-break, so no
+    // reduction rounds are needed. Same bits out.
     const float me = logits[e];
     lg[e] = me;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -339,6 +342,7 @@ kernel void router_topk_rank(device const float *logits   [[buffer(0)]],
     const uint rank = before.x + before.y + before.z + before.w;
     if (rank < n_used) { sel[rank] = me; idx_out[rank] = e; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (isnan(me)) idx_out[0] = 0xFFFFFFFFu;
     if (rank < n_used) {
         const float mx = sel[0];
         float sum = 0.0f;
@@ -1196,7 +1200,7 @@ static inline float mv_acc(uint type, device const uchar *p, device const float 
     } else if (type == 0 || type == 1 || type == 30) {
         for (uint b = b0 * 32; b < n_in; b += 32 * bstep) {
             const uint e = b + lane;
-            acc += elem_val(type, p, e) * x[e];
+            if (e < n_in) acc += elem_val(type, p, e) * x[e];
         }
     } else if (type == 8) {
         const uint nb = n_in / QK8_0;
@@ -1338,8 +1342,10 @@ kernel void matvec_multi(device const uchar *w   [[buffer(0)]],
 
     if (type == 0 || type == 1 || type == 30) {
         for (uint b = 0; b < n_in; b += 32) {
-            const float v = elem_val(type, p, b + lane);
-            for (uint t = 0; t < T; t++) acc[t] += v * x[t * n_in + b + lane];
+            if (b + lane < n_in) {
+                const float v = elem_val(type, p, b + lane);
+                for (uint t = 0; t < T; t++) acc[t] += v * x[t * n_in + b + lane];
+            }
         }
     } else if (type == 8) {
         const uint nb = n_in / QK8_0;
@@ -2617,8 +2623,8 @@ kernel void mm_few(device const uchar *w       [[buffer(0)]],
         if (lane == 0) red[sg * R + r] = q;
     }
     if (nsg > 1) threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg != 0 || lane >= R || r0 + lane >= a.n_out) return;
     if (nsg == 1) simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0 || lane >= R || r0 + lane >= a.n_out) return;
     float4 q = 0.0f;
     for (uint g = 0; g < nsg; g++) q += red[g * R + lane];
 #pragma clang loop unroll(full)
@@ -4114,7 +4120,7 @@ kernel void t_idx_select_few(device const uint *score [[buffer(0)]], device uint
                              uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                              uint warp [[simdgroup_index_in_threadgroup]], uint nw [[simdgroups_per_threadgroup]]) {
     threadgroup uint red[8], cnt[256], val[SEL_KEEP];
-    threadgroup ushort idx[SEL_KEEP];
+    threadgroup uint idx[SEL_KEEP];
     if (nw != 8) return;
     const uint n_pool = (a.pos0 + t) / a.ratio, n_top = min(a.n_top, n_pool);
     device const uint *sc = score + (ulong)t * a.stride;
@@ -4131,10 +4137,13 @@ kernel void t_idx_select_few(device const uint *score [[buffer(0)]], device uint
     const uint run = (n_pool + 1023) / 1024 * 4;
     const uint p0 = min(tid * run, n_pool), p1 = min(p0 + run, n_pool);
     uint c = 0;
-    for (uint p = p0; p < p1; p += 4) {
+    for (uint p = p0; p + 4 <= p1; p += 4) {
         const uint4 v = *(device const packed_uint4 *)(sc + p);
-        const uint4 on = select(uint4(0), uint4(1), v >= cut && p + uint4(0, 1, 2, 3) < p1);
+        const uint4 on = select(uint4(0), uint4(1), v >= cut);
         c += on.x + on.y + on.z + on.w;
+    }
+    for (uint p = p0 + ((p1 - p0) & ~3u); p < p1; p++) {
+        c += sc[p] >= cut ? 1 : 0;
     }
     cnt[tid] = c;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4146,7 +4155,7 @@ kernel void t_idx_select_few(device const uint *score [[buffer(0)]], device uint
     if (few) {
         for (uint p = p0; p < p1 && c > 0; p++) {
             const uint v = sc[p];
-            if (v >= cut) { val[o] = v; idx[o] = (ushort)p; o++; c--; }
+            if (v >= cut) { val[o] = v; idx[o] = p; o++; c--; }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         lo = sel_rank(val, n, n_top, red, tid, lane, warp);
@@ -4187,7 +4196,7 @@ kernel void t_idx_select_few(device const uint *score [[buffer(0)]], device uint
     o = 0;
     for (uint i = 0; i < tid; i++) o += cnt[i];
     for (uint q = q0; q < q1; q++) {
-        const uint v = few ? val[q] : sc[q], p = few ? (uint)idx[q] : q;
+        const uint v = few ? val[q] : sc[q], p = few ? idx[q] : q;
         if (v > lo) bt[o++] = p;
         else if (v == lo && take > 0) { bt[o++] = p; take--; }
     }

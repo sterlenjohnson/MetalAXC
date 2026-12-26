@@ -90,6 +90,18 @@ int main(void) {
           (unsigned long long)hit0, (unsigned long long)st.hit,
           (unsigned long long)read0, (unsigned long long)st.read);
 
+    // 3b. a read that fails: the file loses pages after the cache saw them
+    const uint64_t r_lost = 6 * rows_per_page + 1;   // page 6
+    CHECK(ftruncate(fd, 2 * PAGE) == 0, "shrink");
+    CHECK(sg_ple_cache_fetch_rows(pc, &r_lost, 1) && !sg_ple_wait(pc, rows), "a failed read must be reported");
+    fseek(f, 2 * PAGE, SEEK_SET);
+    write_rows(f, 2 * rows_per_page, 6 * rows_per_page);
+    sg_ple_cache_stats(pc, &st);
+    const uint64_t hit1 = st.hit, read1 = st.read;
+    CHECK(sg_ple_cache_fetch_rows(pc, &r_lost, 1) && sg_ple_wait(pc, rows) && row_matches(rows[0], r_lost), "read again after a failed read");
+    sg_ple_cache_stats(pc, &st);
+    CHECK(st.hit == hit1 && st.read == read1 + 1, "the failed page must not be a hit");
+
     // 4. a row straddling a page boundary is stitched together
     const uint64_t r_split_off = 3 * PAGE - ROW / 2;   // half in page 2, half in page 3
     sg_ple_cache_free(pc);
@@ -112,6 +124,48 @@ int main(void) {
 
     sg_ple_cache_free(pc);
     fclose(f);
+
+    // 5. partial final page (< 4096 bytes): whole rows read cleanly, a cut one fails
+    {
+        char p2[] = "/tmp/sengine_ple_part_XXXXXX";
+        const int pfd = mkstemp(p2);
+        if (pfd < 0) { perror("mkstemp"); return 1; }
+        FILE *pf = fdopen(pfd, "w+b");
+        const uint64_t n_rows = rows_per_page + 3; // 1 full page + 3 rows in partial page
+        write_rows(pf, 0, n_rows);
+        fflush(pf);
+        sg_ple_cache *ppc = sg_ple_cache_init(p2, 0, ROW, 0, 128, err, sizeof(err));
+        if (ppc == NULL) { fprintf(stderr, "init partial: %s\n", err); return 1; }
+        const uint64_t rlast = n_rows - 1;
+        CHECK(sg_ple_cache_fetch_rows(ppc, &rlast, 1) && sg_ple_wait(ppc, rows), "partial final page fetch");
+        CHECK(row_matches(rows[0], rlast), "partial final page bytes");
+
+        // repeated 100% cache hit must not trigger additional preadv calls
+        sg_ple_stats s0, s1;
+        sg_ple_cache_stats(ppc, &s0);
+        CHECK(sg_ple_cache_fetch_rows(ppc, &rlast, 1) && sg_ple_wait(ppc, rows), "repeat hit fetch");
+        sg_ple_cache_stats(ppc, &s1);
+        CHECK(s1.calls == s0.calls && s1.read == s0.read && s1.hit == s0.hit + 1,
+              "zero-read fast path skips I/O: calls %llu->%llu hit %llu->%llu",
+              (unsigned long long)s0.calls, (unsigned long long)s1.calls,
+              (unsigned long long)s0.hit, (unsigned long long)s1.hit);
+
+        // half a row at the end of the file, on the page that is cached now: an
+        // error, not its bytes and zeros; and right once the file has all of it
+        uint8_t cut[ROW];
+        fill_row(cut, n_rows);
+        fwrite(cut, 1, ROW / 2, pf);
+        fflush(pf);
+        CHECK(sg_ple_cache_fetch_rows(ppc, &n_rows, 1) && !sg_ple_wait(ppc, rows), "a row cut by the end of the file must fail");
+        fwrite(cut + ROW / 2, 1, ROW / 2, pf);
+        fflush(pf);
+        CHECK(sg_ple_cache_fetch_rows(ppc, &n_rows, 1) && sg_ple_wait(ppc, rows) && row_matches(rows[0], n_rows), "the whole row after the file grew");
+        CHECK(sg_ple_cache_fetch_rows(ppc, &rlast, 1) && sg_ple_wait(ppc, rows) && row_matches(rows[0], rlast), "its neighbour after the file grew");
+        sg_ple_cache_free(ppc);
+        fclose(pf);
+        unlink(p2);
+    }
+
     unlink(path);
     if (failures == 0) printf("test_ple_cache: OK\n");
     return failures == 0 ? 0 : 1;

@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <mach/mach_time.h>
 #include <immintrin.h>
+#include <stdatomic.h>
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
 
@@ -4639,6 +4640,9 @@ typedef struct {
 // the buffer depends on that token: ml_df_embed writes its row before the commit.
 static uint32_t g_df_n = 3;
 static double g_df_gpu;   // GPU time of the last call
+// How many of the block's rows df_head, df_top and df_pick take for g_df_n drafts:
+// some drafters write one after the token itself too, the others start at the first mask.
+static uint32_t ml_df_rows(void) { return df_sample_from_anchor(g_df) ? g_df_n : g_df_n + 1; }
 static id<MTLCommandBuffer> ml_df_encode(ml_ctx *C, const ml_out_head *H, uint32_t T, uint32_t pos) {
     const sg_hparams *h = C->h;
     const uint32_t n = h->n_embd, nb = g_df_n + 1;
@@ -4648,14 +4652,15 @@ static id<MTLCommandBuffer> ml_df_encode(ml_ctx *C, const ml_out_head *H, uint32
     if (H != NULL) {
         df_draft(g_df, enc, pos + T, nb);
         const ml_mat *lm = &H->lm_head;
-        if (getenv("SG_DFLASH_MM") != NULL || !df_head(g_df, enc, lm->buf, lm->off, lm->type & 0xff, lm->row_bytes, nb))
-            ml_mm(enc, C->mmq, lm, df_hidden(g_df), (NSUInteger)n * 4, n, df_logits(g_df), 0, h->n_vocab, nb - 1, nil, 0);
-        df_top(g_df, enc, nb);
+        if (getenv("SG_DFLASH_MM") != NULL || !df_head(g_df, enc, lm->buf, lm->off, lm->type & 0xff, lm->row_bytes, ml_df_rows()))
+            ml_mm(enc, C->mmq, lm, df_hidden(g_df), df_sample_from_anchor(g_df) ? 0 : (NSUInteger)n * 4, n, df_logits(g_df), 0, h->n_vocab, g_df_n, nil, 0);
+        df_top(g_df, enc, ml_df_rows());
     }
     [enc endEncoding];
     return cb;
 }
 // The block's embeddings: the token, then mask tokens, whose rows stay as they are.
+// Also where the draft's chain of tokens starts, so call it before every commit of a draft.
 static bool ml_df_embed(ml_ctx *C, uint32_t token) {
     static bool masks;
     const uint32_t n = C->h->n_embd;
@@ -4666,6 +4671,7 @@ static bool ml_df_embed(ml_ctx *C, uint32_t token) {
     for (uint32_t t = 0; t < (masks ? 1 : g_df_n + 1); t++)
         if (!sg_dequant_row(te->type, tab + (t == 0 ? token : df_mask(g_df)) * rb, e + (size_t)t * n, n)) return false;
     masks = true;
+    df_anchor(g_df, token);
     return true;
 }
 static bool ml_df_wait(id<MTLCommandBuffer> cb) {
@@ -4681,7 +4687,7 @@ static bool ml_df_run(ml_ctx *C, const ml_out_head *H, uint32_t token, uint32_t 
     id<MTLCommandBuffer> cb = ml_df_encode(C, H, T, pos);
     if (H != NULL && !ml_df_embed(C, token)) return false;
     [cb commit];
-    return ml_df_wait(cb) && (H == NULL || df_pick(g_df, token, g_df_n + 1, out, prob));
+    return ml_df_wait(cb) && (H == NULL || df_pick(g_df, token, ml_df_rows(), out, prob));
 }
 
 static id<MTLBuffer> ml_alloc0(id<MTLDevice> dev, size_t n_floats) {
@@ -5515,8 +5521,13 @@ static void ml_t_attn(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, 
     id<MTLBuffer> ipool = g_kv_dev ? A->pool_dev : B->ipool;
     if (sel || (g_kv_dev && ratio > 0)) {
         // the blocks this tile finishes; the earlier ones are in pool_dev, or
-        // come from the host
+        // come from the host. A plain-token -> drafted-step transition may not
+        // yet have copied the block that ended at pos0.
         const uint32_t b0 = pos0 / ratio, nb = (pos0 + T) / ratio - b0;
+        if (g_kv_dev && ratio > 0 && pos0 > 0 && pos0 % ratio == 0) {
+            ml_vcopy(enc, C->vcopy, A->idx_pool, (NSUInteger)(b0 - 1) * idx_dim * sizeof(float),
+                     ipool, (NSUInteger)(b0 - 1) * idx_dim * sizeof(float), idx_dim);
+        }
         if (!g_kv_dev && b0 > 0) ml_vcopy(enc, C->vcopy, A->idx_pool, 0, ipool, 0, b0 * idx_dim);
         if (nb > 0) {
             id<MTLBuffer> prev = [C->dev newBufferWithBytes:A->idx_raw_h   // the rows of block b0 before pos0
@@ -5652,16 +5663,16 @@ static bool ml_t_ple_gather(ml_ctx *C, ml_layer *L, ml_tile *B, const uint32_t *
         }
     }
     float *dst = (float *)[B->ple_sh contents];
-    __block bool ok = true;
+    __block _Atomic bool ok = true;
     const size_t nr = (size_t)T * nhd;
     dispatch_apply(64, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t w) {
         for (size_t i = w; i < nr; i += 64) {
             if (!sg_dequant_row(L->ple_type, L->ple_tab + (size_t)rows[i] * L->ple_row_bytes, dst + i * hd, hd))
-                ok = false;
+                atomic_store_explicit(&ok, false, memory_order_relaxed);
         }
     });
     free(rows);
-    return ok;
+    return atomic_load(&ok);
 }
 
 // PLE for the tile (writes into B->res), before the layer's SSM mixer.
@@ -7382,6 +7393,7 @@ static bool ml_cpu_layer(ml_ctx *C, ml_store *S, const ml_layer *L, const float 
     const uint64_t alo = S->arena.gpuAddress, ahi = alo + S->arena.length;
     const uint64_t tlo = C->promo_temp.gpuAddress, thi = tlo + C->promo_temp.length;
     for (uint32_t j = 0; j < k; j++) {
+        if (ri[j] >= h->n_expert) return false;
         const ml_loc *l = &S->loc[(size_t)il * 256 + ri[j]];
         const uint64_t a = tab[ri[j]];
         if ((a >= alo && a < ahi) || (a >= tlo && a < thi)) continue;
@@ -7760,13 +7772,14 @@ static uint32_t ml_argmax(const float *x, uint32_t n) {
 #define ML_PRE_CBS 8
 typedef struct ml_prebuilt {
     bool valid;
+    bool has_fill;
+    uint32_t fill_j;
     uint32_t pos, n;
     id<MTLCommandBuffer> cb[ML_PRE_CBS];
 } ml_prebuilt;
 
 static bool ml_ram_keep_init(ml_ctx *C, ml_layer_state *ST) {
     const sg_hparams *h = C->h;
-    if (g_ram.res != nil) return true;
     for (uint32_t il = 0; il < h->n_layer; il++) {
         ml_layer_state *t = &ST[il];
         if (!h->is_recr[il] || t->conv_bak != nil) continue;
@@ -7775,7 +7788,9 @@ static bool ml_ram_keep_init(ml_ctx *C, ml_layer_state *ST) {
         if (t->ple_hist != nil) t->ple_bak = ml_alloc_state(C, t->ple_hist.length / 4);
         if (t->conv_bak == nil || t->ssm_bak == nil || (t->ple_hist != nil && t->ple_bak == nil)) return false;
     }
-    g_ram.res = ml_alloc_private(C->dev, (size_t)h->n_layer * h->n_hc * h->n_embd * 4);
+    if (g_ram.res == nil) {
+        g_ram.res = ml_alloc_private(C->dev, (size_t)h->n_layer * h->n_hc * h->n_embd * 4);
+    }
     return g_ram.res != nil;
 }
 
@@ -7806,6 +7821,8 @@ static bool ml_onecb_build(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
     id<MTLBuffer> ti = A->topk_i, tp = A->topk_p;
     const uint64_t seq = C->dma_seq + ahead;   // plans committed when this token starts
     P->valid = false;
+    P->has_fill = false;
+    P->fill_j = 0;
     P->n = 0;
     P->pos = pos;
     const bool keep = g_ram.n_gone > 0;
@@ -7830,7 +7847,15 @@ static bool ml_onecb_build(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
                 if (mask & (1u << c)) [enc useResource:S->host_chunks[c] usage:MTLResourceUsageRead];
             [enc useResource:C->promo_temp usage:MTLResourceUsageRead | MTLResourceUsageWrite];
             P->cb[P->n++] = cb;
-            if (il == from && seq >= 2) ml_promo_fill_encode(C, S, enc, seq - 2);
+            if (il == from && seq >= 2) {
+                const uint32_t j = (uint32_t)((seq - 2) & 1), n3 = C->n3[j];
+                if (n3 > 0) {
+                    ml_promo_fill_encode(C, S, enc, seq - 2);
+                    C->n3[j] = n3;   // cleared only once P->cb is actually committed
+                    P->has_fill = true;
+                    P->fill_j = j;
+                }
+            }
         }
         ml_layer *L = &LS[il];
         if (keep) ml_ram_keep(enc, C, &ST[il], A, il, again, again && il == from);
@@ -8097,6 +8122,10 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
             [P->cb[i] commit];
             P->cb[i] = nil;
         }
+        if (P->has_fill) {
+            C->n3[P->fill_j] = 0;
+            P->has_fill = false;
+        }
         P->valid = false;
         cb = cbs[n_cbs - 1];
         t1 = now_s();
@@ -8300,6 +8329,10 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
                 t_commit[n_cbs] = mt_s();
                 [R.cb[n_cbs] commit];
                 R.cb[n_cbs] = nil;
+            }
+            if (R.has_fill) {
+                C->n3[R.fill_j] = 0;
+                R.has_fill = false;
             }
             cb = cbs[n_cbs - 1];
             [cb waitUntilCompleted];
@@ -9610,7 +9643,7 @@ static uint32_t ml_draft_step(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_sta
         uint32_t dr[DF_MAX_BLOCK];
         ok = ml_df_wait(draft) && ok;
         const double a1 = now_s();
-        ok = ok && df_pick(g_df, tok0, g_df_n + 1, dr, pr);
+        ok = ok && df_pick(g_df, tok0, ml_df_rows(), dr, pr);
         for (uint32_t i = 1; i < most && ok; i++) tok[i] = dr[i - 1];
         D->t_pick += now_s() - a1;
         D->t_gpu += g_df_gpu;
@@ -9770,16 +9803,18 @@ static int ml_serve(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST0, m
     }
     fprintf(out, "READY %u %u\n", g_ctx, h->n_vocab);
     fflush(out);
-    for (char *line; (line = sg_sv_line(&I)) != NULL; free(line)) {
+    for (char *line; (line = sg_sv_line(&I)) != NULL; free(line)) @autoreleasepool {
         if (line[0] == 'X' || line[0] == 0) continue;   // a stop that came after the end
-        if (line[0] == 'V' || line[0] == 'M' || line[0] == 'A') { @autoreleasepool { sg_see_request(line, out); } continue; }
+        if (line[0] == 'V' || line[0] == 'M' || line[0] == 'A') { sg_see_request(line, out); continue; }
         if (line[0] == 'E') {
-            const size_t len = strtoull(line + 1, NULL, 10);
+            const uint64_t len = strtoull(line + 1, NULL, 10);
+            if (len > (64ull << 20)) SV_FAIL("encode request too large");
             while (I.n < len && sg_sv_fill(&I, true)) {}
             if (I.n < len) { free(line); break; }
             size_t nt = 0;
-            uint32_t *ids = sg_tokenizer_encode(tk, I.buf, len, false, &nt);
-            sg_sv_drop(&I, len);
+            uint32_t *ids = sg_tokenizer_encode(tk, I.buf, (size_t)len, false, &nt);
+            sg_sv_drop(&I, (size_t)len);
+            if (ids == NULL) SV_FAIL("encode failed");
             fprintf(out, "I %zu", nt);
             for (size_t i = 0; i < nt; i++) fprintf(out, " %u", ids[i]);
             fputc('\n', out);
@@ -9796,7 +9831,7 @@ static int ml_serve(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST0, m
         if (rng == 0) rng = 1;
         const uint32_t n_prompt = (uint32_t)strtoul(q, &q, 10);
         // one position for the stop token, two that decode may write ahead
-        if (n_prompt == 0 || n_prompt + 4 > g_ctx) {
+        if (n_prompt == 0 || g_ctx < 4 || n_prompt > g_ctx - 4) {
             fprintf(out, "D too_long 0 0 0 0\n");
             fflush(out);
             continue;
@@ -10595,6 +10630,9 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
     if (C->onecb && g_kv_dev && use_tile && failures == 0 && n_gen > 1 && !pre_onecb && ml_decode_gpu_sel(h) &&
         (getenv("SG_LEND") == NULL || atoi(getenv("SG_LEND")) != 0) &&
         (getenv("SG_PROMO_ASYNC") == NULL || atoi(getenv("SG_PROMO_ASYNC")) != 0) &&
+        (getenv("SG_CPU_PAR") == NULL || atoi(getenv("SG_CPU_PAR")) == 0) &&
+        (getenv("SG_CAPTURE_CHECK") == NULL || atoi(getenv("SG_CAPTURE_CHECK")) == 0) &&
+        (getenv("SG_ONECB_VERIFY") == NULL || atoi(getenv("SG_ONECB_VERIFY")) == 0) &&
         (getenv("SG_SELFTEST") == NULL || atoi(getenv("SG_SELFTEST")) == 0) && !ml_tile_lend(C, S, &TB)) failures++;
     if (C->onecb) {
         idx_last = ml_alloc(C->dev, (size_t)h->n_layer * h->indexer_head_size);
@@ -11016,22 +11054,23 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
         }
         const uint32_t best = C->best_ok ? C->best : ml_argmax(logits, h->n_vocab);
         C->best_ok = false;
-        const uint32_t expect = oracle[i];
+        const bool has_oracle = oracle != NULL;
+        const uint32_t expect = has_oracle ? oracle[i] : best;
         ml_tok_out(best);
         if (MT.on && i > 0) {
             MT.drafts++;
             if (best == mtp_draft) MT.accepted++;
         }
-        printf(" %u%s", best, best == expect ? "" : "*");
+        printf(" %u%s", best, !has_oracle || best == expect ? "" : "*");
         fflush(stdout);
-        if (best != expect) mism++;
+        if (has_oracle && best != expect) mism++;
         if (i + 1 < n_gen) {
             // SG_FREE_RUN=1 feeds back the GPU's own token instead of the
             // oracle's: long decodes then follow natural routing, and runs are
             // compared to each other rather than to the oracle ids
             static int free_run = -1;
             if (free_run < 0) free_run = getenv("SG_FREE_RUN") != NULL;
-            const uint32_t next = free_run ? best : expect;
+            const uint32_t next = (free_run || !has_oracle) ? best : expect;
             // the drafter runs beside the decode: its drafts are only compared
             // with the tokens that follow
             if (g_df != NULL) {
@@ -11220,8 +11259,13 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
     const uint64_t ssd_reads = S->sync_ssd_expert_reads - ssd0;
     const bool io_ok = ssd_reads == 0;
     if (!io_ok) failures++;
-    printf("gen: %u positions, %u/%u generated tokens mismatched vs CPU %s\n",
-           pos, mism, n_gen, mism == 0 && failures == 0 ? "OK" : "FAIL");
+    if (oracle != NULL) {
+        printf("gen: %u positions, %u/%u generated tokens mismatched vs CPU %s\n",
+               pos, mism, n_gen, mism == 0 && failures == 0 ? "OK" : "FAIL");
+    } else {
+        printf("gen: %u positions, %u generated tokens (free run) %s\n",
+               pos, n_gen, failures == 0 ? "OK" : "FAIL");
+    }
     sg_ple_stats ps;
     sg_ple_cache_stats(pc, &ps);
     const double dec_mix = C->prof_mix - pre_mix, dec_ffn = C->prof_ffn - pre_ffn;
@@ -11326,6 +11370,7 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
         // it here drags the whole model mapping through the page cache right
         // before the store wants that memory).
         static uint32_t oracle[ML_CTX_MAX];
+        bool has_oracle = false;
         if (gen) {
             // + 2: speculative pairs and MTP write past the last position
             const uint64_t need = (uint64_t)n_prompt + n_gen + 2;
@@ -11349,14 +11394,21 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
             ml_tile_size_for(g_serve != NULL ? g_ctx : n_prompt);
             g_kv_dev = ml_kv_dev_mode(h);
             printf("context: %u positions\n", g_ctx);
+            const bool free_run = getenv("SG_FREE_RUN") != NULL && atoi(getenv("SG_FREE_RUN")) != 0;
             if (oracle_in != NULL) {
                 memcpy(oracle, oracle_in, n_gen * sizeof(uint32_t));
-            } else if (!ml_cpu_oracle(m, prompt, n_prompt, n_gen, oracle)) {
-                return 1;
+                has_oracle = true;
+            } else if (!free_run) {
+                if (!ml_cpu_oracle(m, prompt, n_prompt, n_gen, oracle)) {
+                    return 1;
+                }
+                has_oracle = true;
             }
-            printf("oracle:");
-            for (uint32_t i = 0; i < n_gen; i++) printf(" %u", oracle[i]);
-            printf("\n");
+            if (has_oracle) {
+                printf("oracle:");
+                for (uint32_t i = 0; i < n_gen; i++) printf(" %u", oracle[i]);
+                printf("\n");
+            }
         }
 
         // ---- budgets: the 6.5 GiB wall includes scratch and driver headroom
@@ -11923,7 +11975,7 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
                 printf("gen: pipeline init failed\n");
                 return 1;
             }
-            n_bad += (uint32_t)ml_gen(&C, &S, prompt, n_prompt, n_gen, oracle, ub);
+            n_bad += (uint32_t)ml_gen(&C, &S, prompt, n_prompt, n_gen, has_oracle ? oracle : NULL, ub);
         }
         return n_bad + n_sample_bad == 0 ? 0 : 1;
     }

@@ -779,7 +779,7 @@ static inline void gx_qk_body(device const float *x, device const float *w, devi
         s = 0.0f;
         for (uint i = R.tid; i < a.hd; i += R.nt) { const float v = a.norm == 4 ? xr[i] * w[tg.x * a.hd + i] : xr[i]; s += v * v; }
         s = gx_total(s, R, part);
-        s = a.norm > 2 ? min(1.0f, a.clip / sqrt(s)) : 1.0f / sqrt(s / float(a.hd) + a.eps);
+        s = a.norm > 2 ? (s > 0.0f ? min(1.0f, a.clip / sqrt(s)) : 1.0f) : 1.0f / sqrt(s / float(a.hd) + a.eps);
     }
     s *= gx_tau(a.pos0 + tg.y, a.la, a.lf);
     // dims [0, rope) are rotated in pairs (i, i + rope/2), the rest pass through
@@ -2014,6 +2014,7 @@ kernel void gx_ctl1_up(device const float *x [[buffer(0)]], device const float *
 }
 kernel void gx_sconv(device const float *x [[buffer(0)]], device const float4 *w [[buffer(1)]], device float *hist [[buffer(2)]],
                      device float *y [[buffer(3)]], constant gx_sconv_args &a [[buffer(4)]], device const float *dyn [[buffer(5)]],
+                     device float *save [[buffer(6)]],
                      uint2 g [[thread_position_in_grid]]) {
     if (g.x * 4 >= a.n || g.y >= a.T) return;
     float4 v[4];
@@ -2028,8 +2029,9 @@ kernel void gx_sconv(device const float *x [[buffer(0)]], device const float4 *w
         r += d.x * v[3] + d.y * v[2] + d.z * v[1] + d.w * v[0];
     }
     device float4 *o = (device float4 *)(y + (ulong)g.y * a.ys) + g.x;
-    *o = a.add ? *o + r * a.s : r * a.s;
-    if (a.T == 1) for (uint i = 0; i < 3; i++) ((device float4 *)(hist + i * a.n))[g.x] = v[i + 1];
+    *o = (a.add & 1u) ? *o + r * a.s : r * a.s;
+    if (a.add & 2u) ((device float4 *)(save + (ulong)g.y * a.n))[g.x] = v[3];
+    else if (a.T == 1) for (uint i = 0; i < 3; i++) ((device float4 *)(hist + i * a.n))[g.x] = v[i + 1];
 }
 // the last 3 rows of a tile, for the next one
 kernel void gx_sconv_keep(device const float *x [[buffer(0)]], device float *hist [[buffer(2)]], constant gx_sconv_args &a [[buffer(4)]],
@@ -2052,7 +2054,7 @@ kernel void gx_rel(device const float *x [[buffer(0)]], device const float4 *w [
     float4 r[4];
     float s = 0.0f;
     for (uint i = 0; i < 4; i++) { r[i] = xr[i] * w[tg.x * 4 + i]; s += dot(r[i], r[i]); }
-    s = min(1.0f, a.clip / sqrt(s)) * gx_tau(a.pos0 + tg.y, a.la, a.lf);
+    s = (s > 0.0f ? min(1.0f, a.clip / sqrt(s)) : 1.0f) * gx_tau(a.pos0 + tg.y, a.la, a.lf);
     float4 o = 0.0f;
     for (uint j = 0; j < 4; j++) for (uint i = 0; i < 4; i++) o[j] += dot(tab[(tid * 4 + j) * 4 + i], r[i]);
     y[((ulong)tg.y * a.nh + tg.x) * (GX_FAR / 4) + tid] = half4(o * s);

@@ -88,7 +88,9 @@ bool sg_stream_tensor(sg_stream *s, const sg_gguf_tensor_info *t,
 }
 
 bool sg_stream_read(const sg_stream *s, const sg_gguf_tensor_info *t, uint64_t off, uint8_t *dst, size_t n) {
-    if (off > sg_gguf_tensor_nbytes(t) || n > sg_gguf_tensor_nbytes(t) - off || sg_gguf_tensor_data(s->g, t) == NULL) return false;
+    if (t == NULL || t->shard >= s->n_fd || sg_gguf_tensor_data(s->g, t) == NULL) return false;
+    const uint64_t nb = sg_gguf_tensor_nbytes(t);
+    if (off > nb || n > nb - off) return false;
     return read_at(s->fd[t->shard], dst, n, n, sg_gguf_tensor_file_offset(s->g, t) + off);
 }
 
