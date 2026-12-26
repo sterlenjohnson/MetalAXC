@@ -745,6 +745,8 @@ constant bool GX_KQ8 = (GXT & 1) != 0;
 // value of zero. Rel: scores get a bias read from a table, per token, head and distance.
 constant bool GX_SINK = (GXT & 2) != 0;
 constant bool GX_REL = (GXT & 4) != 0;
+// gx_qk only: pictures in the prompt. A row's place is then three numbers from a table (time, row, column), taken in turn by the pairs.
+constant bool GX_P3 = (GXT & 2) != 0;
 #define GX_FAR 1024u   // distances in that table, no bias from there on
 #define GX_KQ8_BLOCK 36
 static inline half4 gx_kv4(device const half *c, ulong row, uint kvd, uint i) {   // i: index of a half4 in the row
@@ -768,7 +770,7 @@ struct gx_qk_args { uint hd, xh, xs, yh, ys, pos0, norm, rope, half_out; float e
 // la > 0: times 1 + la * log(max(1, (pos + 1) / lf))
 static inline float gx_tau(uint pos, float la, float lf) { return la > 0.0f ? 1.0f + la * log(max(1.0f, float(pos + 1) / lf)) : 1.0f; }
 static inline void gx_qk_body(device const float *x, device const float *w, device const float *inv, device float *y,
-                              constant gx_qk_args &a, uint2 tg, gx_row R, threadgroup float2 *part) {
+                              constant gx_qk_args &a, uint2 tg, gx_row R, threadgroup float2 *part, device const uint4 *p3) {
     device const float *xr = x + (ulong)tg.y * a.xs + tg.x * a.xh;
     const ulong oy = (ulong)(a.rows ? (a.pos0 + tg.y) % a.rows : tg.y) * a.ys + tg.x * a.yh;
     device half *yhf = (device half *)y;
@@ -785,7 +787,7 @@ static inline void gx_qk_body(device const float *x, device const float *w, devi
     for (uint i = R.tid; i < h2; i += R.nt) {
         float p = xr[i] * s, q = xr[i + h2] * s;
         if (a.norm == 1) { p *= w[i]; q *= w[i + h2]; }
-        const float th = float(a.pos0 + tg.y) * inv[i], c = cos(th) * a.mscale, sn = sin(th) * a.mscale;
+        const float th = float(GX_P3 ? p3[a.pos0 + tg.y][i % 3] : a.pos0 + tg.y) * inv[i], c = cos(th) * a.mscale, sn = sin(th) * a.mscale;
         const float p1 = p * c - q * sn;
         q = p * sn + q * c; p = p1;
         if (a.half_out) { gx_kv_put(yhf, oy + i, R.lane, p); gx_kv_put(yhf, oy + i + h2, R.lane, q); }
@@ -798,23 +800,23 @@ static inline void gx_qk_body(device const float *x, device const float *w, devi
 }
 kernel void gx_qk(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
                   device const float *inv [[buffer(2)]], device float *y [[buffer(3)]],
-                  constant gx_qk_args &a [[buffer(4)]],
+                  constant gx_qk_args &a [[buffer(4)]], device const uint4 *p3 [[buffer(5), function_constant(GX_P3)]],
                   uint2 tg [[threadgroup_position_in_grid]], GX_ROW_ARGS2) {
     const uint nt_ = nt2_.x;
     GX_ROW;
-    gx_qk_body(x, w, inv, y, a, tg, R, part);
+    gx_qk_body(x, w, inv, y, a, tg, R, part, p3);
 }
 // Q, K and V in one step: groups (nh + 2 nkv, T)
 kernel void gx_qk3(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]],
                    device const float *wq [[buffer(3)]], device const float *wk [[buffer(4)]], device const float *inv [[buffer(5)]],
                    device float *yq [[buffer(6)]], device float *yk [[buffer(7)]], device float *yv [[buffer(8)]],
-                   constant gx_qk_args *a [[buffer(9)]], constant uint2 &heads [[buffer(10)]],
+                   constant gx_qk_args *a [[buffer(9)]], constant uint2 &heads [[buffer(10)]], device const uint4 *p3 [[buffer(11), function_constant(GX_P3)]],
                    uint2 tg [[threadgroup_position_in_grid]], GX_ROW_ARGS2) {
     const uint nt_ = nt2_.x;
     GX_ROW;
-    if (tg.x < heads.x) gx_qk_body(q, wq, inv, yq, a[0], tg, R, part);
-    else if (tg.x < heads.x + heads.y) gx_qk_body(k, wk, inv, yk, a[1], uint2(tg.x - heads.x, tg.y), R, part);
-    else gx_qk_body(v, wk, inv, yv, a[2], uint2(tg.x - heads.x - heads.y, tg.y), R, part);
+    if (tg.x < heads.x) gx_qk_body(q, wq, inv, yq, a[0], tg, R, part, p3);
+    else if (tg.x < heads.x + heads.y) gx_qk_body(k, wk, inv, yk, a[1], uint2(tg.x - heads.x, tg.y), R, part, p3);
+    else gx_qk_body(v, wk, inv, yv, a[2], uint2(tg.x - heads.x - heads.y, tg.y), R, part, p3);
 }
 
 // Causal attention with an online softmax. One threadgroup per (KV head,

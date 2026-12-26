@@ -10,6 +10,7 @@
 #include "metal_probe.h"
 #include "metal_backend.h"
 #include "cpu_expert.h"
+#include "vision.h"
 
 #include <inttypes.h>
 #include <math.h>
@@ -834,6 +835,7 @@ int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "run") == 0) {
         return gx_main(argc - 2, argv + 2);
     }
+    if (strcmp(argv[1], "see") == 0) return sg_vision_main(argc - 2, argv + 2);
     if (argc >= 2 && strcmp(argv[1], "metal-bw") == 0) {
         return cmd_metal_bw(argc - 2, argv + 2);
     }

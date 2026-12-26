@@ -19,7 +19,7 @@ MLIB   := build/metalaxc.metallib
 SRCS   := $(wildcard src/*.c)
 OBJS   := $(SRCS:src/%.c=build/%.o)
 OBJS   += $(patsubst src/%.m,build/%.o,$(wildcard src/*.m))
-FRAMEWORKS := -framework Metal -framework Foundation
+FRAMEWORKS := -framework Metal -framework Foundation -framework ImageIO -framework CoreGraphics -framework Accelerate
 
 all: $(TARGET)
 
@@ -49,6 +49,11 @@ build/dflash_source.h: src/genx.metal src/dflash.metal src/quant_tables.h tools/
 	python3 tools/embed.py build/dflash_all.metal src/quant_tables.h DF_MSL_SOURCE > $@
 
 build/dflash.o: build/dflash_source.h
+
+build/vision_source.h: src/vision.metal tools/embed.py | build
+	python3 tools/embed.py src/vision.metal /dev/null VI_MSL_SOURCE > $@
+
+build/vision.o: build/vision_source.h
 
 # AVX2 + FMA + F16C only in the CPU expert kernels (Haswell and later)
 build/cpu_expert.o: CFLAGS += -mavx2 -mfma -mf16c -O3
