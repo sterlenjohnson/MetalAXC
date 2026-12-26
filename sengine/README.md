@@ -1,5 +1,9 @@
 # MetalAXC: local AI on an Intel MacBook Pro
 
+MetalAXC is a local LLM inference engine for the 16-inch 2019 Intel MacBook Pro. It runs
+GGUF models on the AMD Radeon Pro 5600M under macOS, is written in C and Metal, and works
+with apps through OpenAI, Anthropic and Ollama compatible APIs.
+
 ## Why I built this
 
 I created this engine because Ollama only uses the CPU on an Intel Mac, and LM Studio
@@ -10,7 +14,7 @@ here, without having to go to Linux just yet.
 
 ## The details
 
-MetalAXC is an inference engine written from scratch in C and Metal (the name: Metal,
+MetalAXC is an LLM inference engine written from scratch in C and Metal (the name: Metal,
 AMD, x86, C). It is built for one machine: the 16-inch 2019 MacBook Pro with an Intel
 i9-9880H, 16 GB of RAM and a Radeon Pro 5600M with 8 GB.
 
@@ -138,10 +142,21 @@ difference is within the error of the test (0.005). Both pick the same next toke
 
 ## Try it
 
-You need Xcode's command line tools and both parts of the model file in one folder.
+You need:
+
+- A 16-inch 2019 MacBook Pro with a Radeon Pro 5600M (8 GB) and 16 GB of RAM (the only tested setup)
+- macOS 26 (the version it is tested on)
+- Xcode's command line tools (`xcode-select --install`)
+- Both parts of the model file in one folder
+
+Get the model from Hugging Face: both files in the
+[`UD-IQ2_XS` folder of `unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ2_XS).
 
 ```sh
-make
+git clone https://github.com/sterlenjohnson/MetalAXC.git
+cd MetalAXC
+make                           # builds build/metalaxc
+python3 tools/doctor.py        # checks that this Mac can run it
 M=~/models/qwen4-raw/UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf
 tools/ask.sh $M 'Explain in three sentences why the sky is blue.' 400
 ```
@@ -243,7 +258,7 @@ so the conversation is not read again.
 
 ```bash
 python3 tools/serve.py Qwen3.5-4B-Q4_K_M.gguf --mmproj mmproj-F16.gguf
-metalaxc run gemma-4-12b-it.gguf --mmproj mmproj-F16.gguf --image page.png ...
+build/metalaxc run gemma-4-12b-it.gguf --mmproj mmproj-F16.gguf --image page.png ...
 ```
 
 `--mmproj` takes the encoder file that is published next to the model. What a model
@@ -286,7 +301,7 @@ gave llama.cpp about 6 to 9 % on Ornith 1.5 and Qwen4, and made Gemma 4 slower.
 
 A guess counts only if it is the token the model itself picks, so drafts do not
 make answers worse. The text can still differ from an undrafted run, because the
-rounding differs slightly. Without a server: `metalaxc run MODEL.gguf --draft FILE`.
+rounding differs slightly. Without a server: `build/metalaxc run MODEL.gguf --draft FILE`.
 The server was tested with Qwen4, Qwen3.6, Qwen3.5 4B and Bonsai 2.5 27B.
 
 ## Where the model lives
@@ -334,9 +349,8 @@ was the same.
   timing anything.
 - `tools/ask.sh` always writes the number of tokens asked for and cuts the text at
   the end of the answer. The server stops where the model does.
-- `metalaxc metal-slabs` was built as a test command. It reports "mismatched vs CPU
-  FAIL" and exits with 1 even when all went well, because `ask.sh` passes
-  placeholder reference tokens.
+- `build/metalaxc metal-slabs` was built as a test command. Without `SG_FREE_RUN=1`, which
+  `ask.sh` sets, it first works out the answer on the CPU to compare with: that takes minutes.
 - **Qwen4 drafts only with DFlash 2.** Its own MTP head is slower here.
 - **Gemma 4 26B gains nothing from drafts.** Its DFlash and DFlash 2 drafters load with `run --draft`
   and the text stays right, but half its experts are in system memory and every drafted token reads
@@ -364,7 +378,7 @@ src/ple_cache.c       n-gram table reads from the SSD
 src/stream.c          expert reads from the SSD
 src/dflash.*          the DFlash and DFlash 2 drafters
 src/see.c, vision.*, unified.c   pictures, video and sound
-src/genx.*            the backend for other models (`metalaxc run MODEL.gguf`, `metalaxc serve`)
+src/genx.*            the backend for other models (`build/metalaxc run`, `build/metalaxc serve`)
 src/cpu.c, forward.c  slow CPU reference used to check the GPU
 src/gguf.c, model.c, tokenizer.c   model file, parameters, tokenizer
 tools/ask.sh          one question, one answer
@@ -373,4 +387,5 @@ examples/             settings for Pi and OpenCode
 DESIGN.md             design, measurements, what did not work
 ```
 
-MIT license, see [`LICENSE`](LICENSE).
+MIT license, see [`LICENSE`](LICENSE). Parts follow or copy code from ggml (llama.cpp), see
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
