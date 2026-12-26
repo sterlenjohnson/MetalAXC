@@ -76,6 +76,22 @@ assert "METAL_DEVICE override is honoured" '[[ "$BC_DEVICE" == "CustomM" ]]'
 backend_config bogus; rc=$?
 assert "unknown backend returns 2" '[[ $rc -eq 2 ]]'
 
+# --- vulkan leg disables MoltenVK argument buffers by default --------------
+unset MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS
+MVK_ARG_BUFFERS=0 backend_ensure_env vulkan
+assert "vulkan disables Metal argument buffers by default" \
+    '[[ "${MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS:-unset}" == "0" ]]'
+
+MVK_ARG_BUFFERS=1 backend_ensure_env vulkan
+assert "MVK_ARG_BUFFERS=1 leaves argument buffers at the MoltenVK default" \
+    '[[ "${MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS:-unset}" == "unset" ]]'
+
+# The cpu leg must not touch the MoltenVK setting at all.
+unset MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS
+MVK_ARG_BUFFERS=0 backend_ensure_env cpu
+assert "cpu leg does not set the MoltenVK argument-buffer variable" \
+    '[[ "${MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS:-unset}" == "unset" ]]'
+
 # --- metal skip when ALLOW_METAL is unset ----------------------------------
 ALLOW_METAL=0
 out=$(run_backend metal)

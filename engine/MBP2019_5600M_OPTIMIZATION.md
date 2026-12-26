@@ -82,7 +82,7 @@ Net effect at the chosen setting: **~9x** faster cold prompt processing (12.3 �
   1. This repo's A/B (`RESULTS.md`, `OPTIMIZATION_RESEARCH.md`): on Llama 3 8B, FA off = 18.37 gen tok/s vs FA on = 15.71; Gemma 4 12B FA off = 19.25 vs FA on = 9.41 — FA **halves** generation here. Even at depth 4096/8192/16384 on Bonsai 1.7B, FA-off was 12–100% faster (`RESULTS.md` "Flash Attention at real context depth").
   2. Issue #13450: Flash Attention literally **fails to build** on macOS/Vulkan — "Compute pipeline creation failed for flash_attn_f32_f16_D128_aligned_f32accf16 ... ErrorInitializationFailed" on an AMD GPU via MoltenVK. So FA on Vulkan/AMD is both slower *and* historically broken.
   3. Issue #19431: on macOS Metal/Intel-AMD, enabling FA collapses token generation (tg128 43.76→11.53 tok/s) while prompt is unaffected — confirming FA's decode penalty on this class of machine.
-- **Trade-off / when FA is acceptable:** FA is **model/shape dependent** — the 2026-08-10 recheck (`RESULTS.md`) found FA-on ~22% *faster* for Ternary Bonsai 27B Q2_0 and ~60% *slower* for Bonsai 8B Q1_0. Also, **quantized V-cache (Q8 K/V) requires `-fa on`** in this Prism build (`q8_0/q8_0 -fa off` aborts). Use FA only when (a) you need KV-memory reduction via Q8 cache, or (b) a specific model's A/B shows a gain — and always smoke-test. The real Vulkan FA path also needs the opt-in `GGML_VK_ALLOW_AMD_MOLTENVK_SUBGROUPS=1` (see P9); without it the graph silently falls back and FA rows are meaningless (`OPTIMIZATION_RESEARCH.md`).
+- **Trade-off / when FA is acceptable:** FA is **model/shape dependent** — the 2026-08-10 recheck (`RESULTS.md`) found FA-on ~22% *faster* for Ternary Bonsai 27B Q2_0 and ~60% *slower* for Bonsai 8B Q1_0. Also, **quantized V-cache (Q8 K/V) requires `-fa on`** in this Prism build (`q8_0/q8_0 -fa off` aborts). Use FA only when (a) you need KV-memory reduction via Q8 cache, or (b) a specific model's A/B shows a gain — and always smoke-test. The real Vulkan FA path also needs the opt-in `GGML_VK_ALLOW_AMD_MOLTENVK_SUBGROUPS=1` (see P10); without it the graph silently falls back and FA rows are meaningless (`OPTIMIZATION_RESEARCH.md`).
 
 ### P5 — Context size vs VRAM; KV cache format
 - **Set:** start at `CONTEXT=2048` (or 4096), **F16/F16 KV cache** by default.
@@ -104,12 +104,32 @@ Net effect at the chosen setting: **~9x** faster cold prompt processing (12.3 �
 - **Evidence:** This repo's thermal logs (`RESULTS.md`, `README.md`): during an aggressive sweep `CPU_Speed_Limit` reached 29 and `gpu_thermal_level` reached 96, recovering to normal after ~60 s idle; an Ornith run saw `gpu_thermal_level` climb 50→100 with only modest within-request slowdown (22.91→22.37 tok/s). External thermal refs in `README.md`: Notebookcheck measured CPU cores briefly ~99 °C settling ~77 °C and ~82 °C GPU on this chassis; AppleInsider measured ~96 °C sustained CPU; Bare Feats found the 5600M config "ran hottest and loudest" in its comparison (<https://barefeats.com/16-inch-macbook-pro-5600M-heat-noise-test.html>). The cross-model sweep (`RESULTS.md`, 2026-08-19) ended with `CPU_Speed_Limit=20` and was declared invalid due to throttling.
 - **Trade-off:** sustained GPU load throttles; repeated back-to-back runs invalidate comparisons. Always cool down, snapshot thermals (`run_benchmark.sh` already records `pmset`/`ioreg`), and discard throttled runs.
 
-### P9 — Experimental Vulkan env toggles (opt-in only)
+### P9 — MoltenVK argument buffers: `MVK_ARG_BUFFERS=0` (default, ON by measurement)
+- MoltenVK enables Metal **argument buffers** by default (since MoltenVK 1.2.11). On this discrete AMD GPU they are a measured regression for llama.cpp's batch-GEMM prompt path.
+- Disabling them (`MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0`) measured **+63-80% prompt processing** across Bonsai 8B Q2_0, Llama 3 8B Q4_K_M and Gemma 4 12B QAT at `-ub 128`, with generation unchanged to +13% and **byte-identical** deterministic output in both arms (`RESULTS.md`, 2026-09-12).
+- The cost is **one slower sample per process** (Metal builds its binding tables differently on first use), not per request — irrelevant for a long-lived `llama-server`, and visible only as a cold first repetition in `llama-bench`.
+- The harness applies this automatically on the vulkan leg. `MVK_ARG_BUFFERS=1` restores MoltenVK's default if you need to reproduce the slower path.
+- **Caveat:** the win comes from the batch GEMM, so it mostly vanishes at `-ub 32` (the ternary microbatch peak in P3), where the gain instead shows up as ~+6% generation. Both directions are net-positive, so the default stands either way.
+
+### P10 — Experimental Vulkan env toggles (opt-in only)
 - `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1` — **leave unset**; the repo measured it *slower* (10.64→9.42 pp, 17.76→15.07 gen on Gemma, `RESULTS.md`). Default host-visible video memory is beneficial here.
 - `GGML_VK_ALLOW_AMD_MOLTENVK_SUBGROUPS=1` — enables the *real* Vulkan FA kernels on this AMD/MoltenVK device (otherwise FA silently falls back). Opt-in; keep FA off in the default profile regardless. (`OPTIMIZATION_RESEARCH.md`, `RESULTS.md`)
 - `GGML_VK_AMD_MOLTENVK_SINGLE_SUBMIT=1` — opt-in single-submit decode; ~+2.4% generation in a 5-repeat A/B on Bonsai 1.7B (`RESULTS.md`). Not a default.
 - `GGML_VK_FA_DECODE_SPLIT_K`, `GGML_VK_FA_SPLIT_K_NARROW_BARRIER`, `GGML_VK_FA_DISABLE_SUBGROUPS` — no repeatable gain in repo tests; leave default.
 - Do **not** disable graph optimization / fusion / F16 / async, and do not force MMVQ or a graphics queue without a model-specific benchmark (`OPTIMIZATION_RESEARCH.md`).
+- `GGML_VK_SHADER_CORE_COUNT` / `GGML_VK_FORCE_ARCHITECTURE` (local patch, [`VULKAN_DEVICE_OVERRIDES.patch`](VULKAN_DEVICE_OVERRIDES.patch)) — **tested, no benefit; leave unset.** MoltenVK reports no CU count and a subgroup range that makes this GPU detect as `OTHER` rather than RDNA1, but correcting either changes nothing measurable here (2026-09-12).
+- `GGML_VK_MAX_NODES_PER_SUBMIT` (upstream tree only) — the maintained replacement for the lost `GGML_VK_AMD_MOLTENVK_SINGLE_SUBMIT` patch. No measured gain on Bonsai 8B; available without patching.
+
+### P11 — Diagnostics: `GGML_VK_PERF_LOGGER=1`
+
+Per-op GPU timings, invocation counts and GFLOPS for the whole graph — the replacement for the lost `GGML_VK_FA_TIMING` patch, and the right first tool for any Vulkan performance question on this machine:
+
+```bash
+GGML_VK_PERF_LOGGER=1 llama-bench -m "$MODEL" -p 32 -n 4 -r 1 \
+  --device Vulkan0 -ngl 99 -sm none -mg 0 -fa off --no-warmup
+```
+
+It is how the `m=256` f16 batched-attention matmul cliff (~22-25% of the prompt graph on Bonsai 8B and Gemma 12B) was found; see `OPTIMIZATION_RESEARCH.md`. Requires the upstream build (`~/Projects/llama.cpp`), not the prism tree.
 
 ---
 
@@ -138,6 +158,7 @@ export UBATCH=128
 export FLASH_ATTN=0                   # FA off: faster decode; FA needs opt-in + Q8-KV to be useful
 export CONTEXT=2048                   # raise to 4096 only if needed; mind 8 GB VRAM
 export COOLDOWN_SECONDS=15
+export MVK_ARG_BUFFERS=0              # default; disables MoltenVK Metal argument buffers (+63-80% pp)
 export RUN_SMOKE=1                    # REQUIRED: catches Metal-style/AMD corruption
 # Select the Homebrew MoltenVK ICD (harness auto-detects if present)
 # export VULKAN_ICD=/usr/local/opt/molten-vk/etc/vulkan/icd.d/MoltenVK_icd.json

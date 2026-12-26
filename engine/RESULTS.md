@@ -468,6 +468,196 @@ The full `llama-bench` run for Ternary Bonsai 27B took about 27 minutes wall-clo
 
 Raw JSON is in `results/bonsai27b-20260908T173019Z.json` and `results/bonsai8b-q1-20260908T175903Z.json`.
 
+## MoltenVK Metal argument buffers disabled by default (2026-09-12)
+
+Validation of the `MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0` lead recorded in `OPTIMIZATION_RESEARCH.md` (previously "promising, needs more validation" — a single model, `r3`, one session). This pass ran the three models that lead asked for, `r5`, **one model at a time**, each preceded by a cooldown to `machdep.xcpm.gpu_thermal_level <= 50`, on AC power at full charge. Settings match the cross-model sweeps elsewhere in this file:
+
+```text
+llama-bench -m MODEL -p 128 -n 32 -r 5 -t 8 -b 128 -ub 128 \
+  -ctk f16 -ctv f16 --device Vulkan0 -ngl 99 -sm none -mg 0 -fa off --no-host 0 \
+  -ot token_embd.weight=Vulkan0 --no-warmup -o json
+```
+
+Because the first sample after process start is a known one-time outlier (see below), the table reports **steady state** = the mean of samples 2-5, with all five samples shown.
+
+| Model | Arg buffers | Prompt tok/s (steady) | Prompt samples | Gen tok/s (steady) | Gen samples |
+|---|---|---:|---|---:|---|
+| Ternary Bonsai 8B Q2_0 | on (default) | 15.65 | 15.58, 16.02, 16.00, 15.89, 14.74 | 36.82 | 36.22, 36.87, 37.08, 36.95, 36.99 |
+| Ternary Bonsai 8B Q2_0 | **off** | **28.25 (+80%)** | 9.30, 28.37, 28.32, 28.31, 28.00 | 38.25 (+3.9%) | 18.12, 39.08, 38.52, 38.46, 36.93 |
+| Llama 3 8B Q4_K_M | on (default) | 17.08 | 15.18, 17.09, 17.05, 17.08, 17.11 | 28.12 | 28.47, 28.44, 28.14, 27.87, 27.69 |
+| Llama 3 8B Q4_K_M | **off** | **29.06 (+70%)** | 21.81, 29.27, 29.12, 29.04, 28.81 | 28.15 (+0.1%) | 28.44, 28.48, 28.21, 27.83, 27.77 |
+| Gemma 4 12B QAT | on (default) | 10.56 | 10.40, 10.56, 10.59, 10.58, 10.37 | 12.16 | 12.94, 11.95, 11.93, 11.99, 12.01 |
+| Gemma 4 12B QAT | **off** | **17.20 (+63%)** | 11.91, 17.31, 17.12, 16.20, 14.19 | 13.79 (+13%) | 13.98, 14.44, 13.90, 13.42, 13.20 |
+
+The prompt-processing win reproduces across all three models and across three different quant formats (TQ2_0 ternary, Q4_K_M, Q4_K_XL QAT), at 63-80%. Generation is unchanged to modestly better — never worse. Wall-clock for the whole `llama-bench` invocation also dropped in every case despite the cold first sample (Bonsai 51s->39s, Llama 58s->34s, Gemma 110s->85s). The Gemma prompt samples decay across the run (17.31 -> 14.19) as the GPU heats toward thermal level 117-120; that is thermal, not the setting.
+
+### The cold-start cost is once per process
+
+This was the open question from the original lead. With `r5` it is unambiguous: **only sample 1 is slow**, and samples 2-5 hold steady. The penalty is paid once when the process first builds its Metal pipeline-state/binding-table objects without argument buffers, not per benchmark repetition and not per request. For a long-lived `llama-server` this is absorbed entirely by the startup warm-up, which is why the app can take the setting unconditionally.
+
+### Correctness: bit-identical, not merely "looks fine"
+
+The earlier lead only had one short completion behind it. This pass ran a deterministic completion (`--temp 0 -s 42 -n 120`, fixed prompt, `-fa off`) under both settings for each model and **diffed the two outputs byte-for-byte**:
+
+| Model | Output diff, arg buffers on vs off |
+|---|---|
+| Ternary Bonsai 8B Q2_0 | Identical |
+| Llama 3 8B Q4_K_M | Identical |
+| Gemma 4 12B QAT | Identical |
+
+Identical output under a fixed seed is much stronger evidence than "the sentence reads correctly": the setting is not perturbing numerics at all, it only changes how MoltenVK binds resources to Metal. Note that Gemma 4 12B QAT emits degenerate text for this raw-completion prompt (`$ \text \text ... 0000`) — but it does so **identically in both arms**, so it is a pre-existing model/prompt interaction unrelated to this change.
+
+### App configuration (`-ub 32`) behaves differently, as expected
+
+The assistant runs Bonsai TQ2_0 at `-b 512 -ub 32` (the P3 ternary microbatch peak), which deliberately avoids ggml-vulkan's batch-GEMM path. Since the batch GEMM is exactly what argument buffers penalize, the prompt win largely disappears there and the gain moves to decode. Measured on the app's own model and binary (`Projects/llama.cpp/build`, `Ternary-Bonsai-8B-Q2_0_g64.gguf`, `r5`):
+
+| Config | Prompt tok/s (steady) | Gen tok/s (steady) |
+|---|---:|---:|
+| `-b 512 -ub 32`, arg buffers on | 122.18 | 37.83 |
+| `-b 512 -ub 32`, arg buffers **off** | 124.27 (+1.7%, noise) | **39.99 (+5.7%)** |
+
+The argument-buffers-off run started *hotter* (gpu_thermal_level 50 vs 36) and still won on generation, so the decode gain is real rather than a thermal artifact. Raw JSON for every run above is in the session scratch, summarized here.
+
+### Applied as the default
+
+`run_benchmark.sh` now exports `MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0` on the vulkan leg, controlled by a new `MVK_ARG_BUFFERS` env var (default `0`; set `MVK_ARG_BUFFERS=1` to restore MoltenVK's default and reproduce the slower path). `app/rust-core` sets the same variable when it spawns `llama-server`. End-to-end verification through the patched harness: Bonsai 8B `BACKEND=vulkan REPS=3` reported 28.51 prompt / 39.84 generation tok/s, matching the standalone measurement, and the Llama 3 8B smoke test passes with the setting active.
+
+## Qwen3.6-28B-REAP20-A3B IQ3_XXS partial-offload (2026-09-12)
+
+`barozp/Qwen3.6-28B-REAP20-A3B-GGUF`, `Qwen3.6-28B-REAP20-A3B-IQ3_XXS.gguf` (10.0 GiB file, GGUF reports `qwen35moe 35B.A3B IQ3_XXS`, 28.2B params, 3.06 bpw, 40 blocks, 205 experts/layer with 8 active, 2048 embedding, 262K native ctx). Mainline `Projects/llama.cpp/build` (`67672dc`), `p128/n32/r3`, `t8/b128/ub128`, `-fa off`, `--device Vulkan0 -ngl 99 -sm none -mg 0`, `c2048`:
+
+| Config | Prompt tok/s | Generation tok/s | Result |
+|---|---:|---:|---|
+| `--n-cpu-moe 20` (20 layers' experts on GPU) | — | — | **Crash**: `matmul_id_subgroup_iq3_xxs_*` compute-pipeline creation fails (`ErrorInitializationFailed`, SIGABRT) — the IQ3_XXS MoE-expert subgroup kernel does not compile on MoltenVK/AMD. Same failure class as #13450. `--n-cpu-moe 12` re-verified 2026-09-12: identical abort in ~39s, so *any* GPU-resident expert count below 40 is fatal, not just 20. |
+| `--n-cpu-moe 40` (all experts CPU) | 12.80 | 4.04 | Pass; smoke coherent on both mainline and Prism trees |
+| `--n-cpu-moe 40` + default op-offload, `p128` | — | — | **Crash**: with op-offload on (default), 128-row prompt batches migrate CPU expert ops back to Vulkan and hit the same broken kernel. Small prompts/decode (≤13 rows) stay CPU-side and survive. |
+
+Two mandatory flags for this model, both non-obvious: `--n-cpu-moe 40` (any GPU-resident expert aborts) **and** `--no-op-offload 1` (otherwise long prompts re-trigger the crash even with all experts CPU-placed). The Prism tree predates `--no-op-offload` and runs the model fine at small prompts. Thermals stayed clean (`CPU_Speed_Limit=100`, no warnings). At 4.04 gen tok/s it trails Ternary 27B Q2_0 (10.58, full GPU) and GPT-OSS 20B Q4 partial (13.65) — the all-CPU-expert placement plus mainline's unpatched hybrid-attention path cost real speed. It is a reasoning-quality option, not a speed pick.
+
+Raw logs: `results/qwen36-iq3xxs-n20-smoke-*.log` (crash), `results/qwen36-iq3xxs-cpumoe-smoke-*.log` (pass), `results/qwen36-iq3xxs-ncmoe40-nopo-bench-*.log` (numbers), `results/qwen36-iq3xxs-prism-probe*.log`.
+
+## Flash attention timing instrumentation rewritten (2026-09-13)
+
+`GGML_VK_FA_TIMING`, lost with the working tree on 2026-09-08, has been re-implemented from the
+behavioral description in the 2026-08-15 section above and is now committed as
+[`VULKAN_GPU_TIMING.patch`](VULKAN_GPU_TIMING.patch) rather than left as an uncommitted edit.
+Applies to the prism tree (`~/llama.cpp`, `9ca265a57`), not the upstream tree.
+
+It records a GPU timestamp pair around each flash attention dispatch — the main kernel and, when
+`split_k > 1`, the `split_k_reduce` pass — in **its own query pool**, so the `GGML_VK_PERF_LOGGER`
+query indices are untouched and both can be enabled in the same run. Output matches the original
+format:
+
+```text
+Vulkan FA timing: flash_attn main split_k=4 KV=4352 N=2: 6.78 us
+Vulkan FA timing: flash_attn split_k_reduce split_k=4 KV=4352 N=2: 2.62 us
+```
+
+### One required change beyond the original description
+
+The restored `GGML_VK_ALLOW_AMD_MOLTENVK_SUBGROUPS` opt-in was **incomplete**: it covered the FA
+tuning-params path but not `ggml_backend_vk_supports_op`, which gates `GGML_OP_FLASH_ATTN_EXT` on
+the *global* `device->subgroup_shuffle`. The device-init blanket AMD/MoltenVK disable sets that
+false, so FA was rejected before any tuning-params opt-in could run and the Vulkan graph contained
+no FA op at all — reproducing the "first timing runs emitted no FA records" symptom from
+2026-08-15 exactly. The patch routes that gate through `ggml_vk_fa_subgroup_shuffle_enabled()` as
+well. Behavior with the env var unset is unchanged, which was verified directly (see below).
+
+### Verification (Ternary Bonsai 1.7B Q2_0, Vulkan0, `-ngl 99 -sm none -mg 0`, cooled, `gpu_thermal_level` 39)
+
+| Check | Result |
+|---|---|
+| `GGML_VK_FA_TIMING=1` + subgroups opt-in, `-fa 1 -p 32 -n 4` | 252 records, `split_k=1 KV=256 N=32` |
+| Same at `-d 4096 -n 2` (split_k path) | both labels emit, `split_k=4 KV=4352 N=2`, main ~6.8 us / reduce ~2.5 us |
+| No env vars, `-fa 0` | 0 records |
+| `GGML_VK_FA_TIMING=1` alone, no subgroups opt-in | 0 records, clean exit (FA correctly unsupported) |
+| `GGML_VK_PERF_LOGGER=1` + `GGML_VK_FA_TIMING=1` together | both print; perf-logger table intact incl. its own `FLASH_ATTN_EXT` row |
+| `llama-completion`, seed 1234, FA on + instrumented vs FA off baseline | **byte-identical output** |
+
+The shape recorded at depth 4096 (`split_k=4 KV=4352 N=2`) matches the 2026-08-15 log exactly, and
+the reduce/main ratio is the same order, so this is the original tool's behavior rather than a
+lookalike.
+
+### Caveat on what the numbers mean
+
+Timestamps use `eAllCommands`, so like the perf logger each pair measures "everything submitted so
+far has drained" rather than an isolated dispatch; under concurrent dispatch the leading edge can
+absorb prior overlapping work. Treat the values as relative, within one run.
+
+The correctness smoke here covers **Bonsai only**. `GGML_VK_ALLOW_AMD_MOLTENVK_SUBGROUPS=1` remains
+Llama/Gemma-unsafe per the 2026-09-08 rejection, and this patch does not change that — it only makes
+the existing opt-in reach the gate that was blocking it.
+
+## The `m=256` matmul cliff is a measurement artifact (2026-09-13)
+
+The "top lead" in [OPTIMIZATION_RESEARCH.md](OPTIMIZATION_RESEARCH.md) — a suspected
+workgroup-tile/alignment cliff at `m=256` in the batched f16 attention matmul, claimed to be worth
+22-25% of the prompt graph — was chased and **does not exist**. The recommended fix (force a
+different tile) would have optimized a phantom.
+
+Two temporary diagnostics were added to the prism tree for this, both in
+[`VULKAN_GPU_TIMING.patch`](VULKAN_GPU_TIMING.patch): `GGML_VK_MM_TRACE=1` prints the pipeline and
+conversion flags chosen for every matmul, and `GGML_VK_MM_TIMING` extends the FA timestamp-pair
+mechanism to the matmul path (`=1` brackets each sub-dispatch, `=node` brackets the whole node).
+
+### Step 1: both members select the same tile
+
+```text
+slow  MM f16 m=256 n=32 k=128 batch=32 | pipeline=matmul_f16_aligned_s          wg_denoms=32x32 align=32 aligned=1 split_k=1 x_non_contig=1 y_non_contig=1 qx_deq=1 qy_deq=1
+fast  MM f16 m=128 n=32 k=256 batch=32 | pipeline=matmul_f16_f32_f16acc_aligned_s wg_denoms=32x32 align=32 aligned=1 split_k=1 x_non_contig=0 y_non_contig=0 qx_deq=0 qy_deq=0
+```
+
+Same tile, same alignment, same `split_k`. There is no cliff to force around. In the non-coopmat2
+branch of `ggml_vk_guess_matmul_pipeline` the selection is driven by `n <= 32`, which is true for
+both, so `m` never enters the decision. The only real difference is operand contiguity: the QK^T
+member reads a strided KV-cache view and a permuted Q, so both operands get copied to contiguous
+f16 first.
+
+### Step 2: the copies are not the cost either
+
+Bonsai 8B Q2_0, `p32`, Vulkan0, `-ngl 99 -sm none -mg 0 -fa 0`, cooled (`gpu_thermal_level` 36),
+`GGML_VK_MM_TIMING=1`, per-sub-dispatch brackets on the `m=256` node:
+
+| Region | total | mean | share of node |
+|---|---:|---:|---:|
+| **pre** (node entry → first dispatch) | **62,510.6 us** | 1736.41 us | **96%** |
+| x_copy (strided K → contiguous f16) | 611.0 us | 16.97 us | 0.9% |
+| y_copy (permuted Q → contiguous f16) | 955.7 us | 26.55 us | 1.5% |
+| matmul | 1,182.5 us | 32.85 us | 1.8% |
+
+The matmul this lead proposed to re-tile is **1.8% of the node it was blamed for**.
+
+### Step 3: the node total is real, so the perf logger was not wrong — its attribution was
+
+`GGML_VK_MM_TIMING=node` brackets the whole function, and in the same process it agrees with the
+perf logger to within 0.1%: 62,228.9 us (bracket) vs 62,281.8 us (perf logger). So the node really
+does cost ~62 ms; that cost simply isn't in any of its three dispatches. Running with
+`GGML_VK_DISABLE_ASYNC=1` did not move it (75,166.7 us), so it is not async overlap.
+
+The `pre` region contains the `prealloc_x`/`prealloc_y` scratch-buffer checks,
+`ggml_pipeline_request_descriptor_sets`, and the `prealloc_*_need_sync` barriers. The QK^T node is
+the **only** node in the graph that needs both scratch buffers (both operands non-contiguous), so it
+is the node that waits on them. Every other shape shows the same `pre` region at smaller size
+(`m=12288`: 19,379.6 us; `m=4096 k=12288`: 15,256.0 us), which is what a general per-node
+serialization point looks like rather than anything specific to `m=256`.
+
+### What this means for earlier numbers
+
+Per-op GFLOPS figures from `GGML_VK_PERF_LOGGER` on this MoltenVK device are **not** per-op costs —
+they include whatever the node stalls on. The impossible entry in the original table is the tell:
+Gemma's "fast" member was reported at 74,198 GFLOPS/s, roughly 7x this GPU's f16 peak. Treat the
+perf logger as a node-level attribution tool, not an op-level one, and confirm anything surprising
+with dispatch-level brackets.
+
+### Replacement lead (not yet attempted)
+
+The shared `prealloc_x`/`prealloc_y` scratch buffers are reused by every layer, so each layer's
+attention node must wait for the previous layer's users of those buffers — a WAR hazard that
+serializes at exactly one point per layer. Whether any of that ~62 ms is *recoverable* is the open
+question: a drain is only waste if the work being drained could have overlapped with something.
+Double-buffering the scratch allocations, or giving each layer a distinct offset, would test it.
+That should be measured before being believed, given what this section just found.
+
 ## Strata's GPU expert-cache logic, Qwen3.6-35B-A3B, and a Vulkan kernel port (2026-10-14)
 
 Starting point: can [Niko1221/Strata](https://github.com/Niko1221/Strata) (or its fork

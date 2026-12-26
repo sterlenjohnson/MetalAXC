@@ -93,6 +93,14 @@ async fn start_server(state: &EngineState) {
     };
     let child = Command::new(LLAMA_BIN)
         .env("VK_ICD_FILENAMES", VK_ICD)
+        // MoltenVK enables Metal argument buffers by default (since 1.2.11);
+        // on this discrete AMD GPU they are a measured regression. At this
+        // model's -ub 32 setting the win is generation-side (~+6%), while the
+        // ub-128 batch-GEMM path elsewhere gains 63-80% on prompt processing.
+        // Output is bit-identical either way. The one slower first sample per
+        // process is absorbed by the startup warm-up below.
+        // See engine/RESULTS.md "MoltenVK Metal argument buffers".
+        .env("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "0")
         .args([
             "-m",
             MODEL,

@@ -40,6 +40,10 @@ assert "default METAL_SAFE is 1"       '[[ "$METAL_SAFE" == "1" ]]'
 assert "default COOLDOWN_SECONDS is 15" '[[ "$COOLDOWN_SECONDS" == "15" ]]'
 assert "default RESULTS_DIR under SCRIPT_DIR" '[[ "$RESULTS_DIR" == "$SCRIPT_DIR/results" ]]'
 assert "FLASH_ATTN_SMOKE off by default" '[[ "$FLASH_ATTN_SMOKE" == "off" ]]'
+assert "MVK_ARG_BUFFERS defaults to 0" '[[ "$MVK_ARG_BUFFERS" == "0" ]]'
+assert "default COOLDOWN_TEMP_C is 70" '[[ "$COOLDOWN_TEMP_C" == "70" ]]'
+assert "default COOLDOWN_MAX_SECONDS is 180" '[[ "$COOLDOWN_MAX_SECONDS" == "180" ]]'
+assert "POWER_PROFILE is unset by default (the harness only reads)" '[[ -z "$POWER_PROFILE" ]]'
 assert "LLAMA_BENCH discovered on PATH" '[[ "$LLAMA_BENCH" == "$STUB_DIR/llama-bench" ]]'
 assert "LLAMA_COMPLETION discovered on PATH" '[[ "$LLAMA_COMPLETION" == "$STUB_DIR/llama-cli" ]]'
 
@@ -57,6 +61,9 @@ assert "non-integer COOLDOWN rejected" '[[ $rc -eq 2 ]]'
 
 FLASH_ATTN=2 load_config; rc=$?
 assert "invalid FLASH_ATTN rejected"   '[[ $rc -eq 2 ]]'
+
+MVK_ARG_BUFFERS=2 load_config; rc=$?
+assert "invalid MVK_ARG_BUFFERS rejected" '[[ $rc -eq 2 ]]'
 
 # --- missing llama-bench rejected (must unset so the discovery fallback runs)
 unset LLAMA_BENCH LLAMA_COMPLETION

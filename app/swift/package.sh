@@ -17,6 +17,7 @@ mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources"
 cp "$SWIFT_BIN" "$OUT/Contents/MacOS/Assistant"
 cp "$RUST_BIN" "$OUT/Contents/MacOS/assistant-core"
 cp "$SWIFT_DIR/Info.plist" "$OUT/Contents/Info.plist"
+cp "$SWIFT_DIR/Resources/AppIcon.icns" "$OUT/Contents/Resources/AppIcon.icns"
 
 DEFAULT_IDENTITY="Apple Intel Assistant Dev Signing"
 if [ -n "${CODESIGN_IDENTITY:-}" ]; then

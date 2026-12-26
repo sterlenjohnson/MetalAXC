@@ -3,9 +3,12 @@ import Cocoa
 import Carbon.HIToolbox
 import ServiceManagement
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var engineProcess: Process?
+    /// Updated in place rather than by rebuilding the menu, so the reading can
+    /// land while the menu is already open.
+    private var thermalsItem: NSMenuItem?
     private let palette = PaletteController()
     private let chat = ChatController()
 
@@ -41,7 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setupStatusBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let btn = statusItem.button {
-            if let img = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "Assistant") {
+            if let img = NSImage(systemSymbolName: "cpu", accessibilityDescription: "Assistant") {
                 img.isTemplate = true
                 btn.image = img
             }
@@ -62,9 +65,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let loginItem = NSMenuItem(title: "Start at Login", action: #selector(toggleLoginItem), keyEquivalent: "")
         loginItem.state = loginEnabled ? .on : .off
         menu.addItem(loginItem)
+        // Thermal items appear only where PowerGovernor is installed: the app
+        // shows what the machine reports and never invents a reading.
+        if PowerGovernor.shared.isAvailable {
+            menu.addItem(.separator())
+            let thermals = NSMenuItem(title: "Thermals…", action: nil, keyEquivalent: "")
+            thermals.isEnabled = false
+            menu.addItem(thermals)
+            thermalsItem = thermals
+            let keepCool = NSMenuItem(title: "Keep Cool While Engine Runs", action: #selector(toggleKeepCool), keyEquivalent: "")
+            keepCool.state = UserDefaults.standard.bool(forKey: PowerGovernor.keepCoolDefaultsKey) ? .on : .off
+            menu.addItem(keepCool)
+        } else {
+            thermalsItem = nil
+        }
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit", action: #selector(quit), keyEquivalent: "q")
+        menu.delegate = self
         statusItem.menu = menu
+    }
+
+    /// Thermals are read when the menu opens rather than on a timer: a poll
+    /// would spawn a PowerGovernor process every few seconds for a line nobody
+    /// is looking at.
+    func menuWillOpen(_ menu: NSMenu) {
+        guard let item = thermalsItem else { return }
+        PowerGovernor.shared.readThermals { [weak self] thermals in
+            guard self != nil else { return }
+            item.title = thermals?.menuText ?? "Thermals unavailable"
+        }
+    }
+
+    /// The only switch in the app that changes a system setting. Turning it on
+    /// takes effect for the engine already running; turning it off hands the
+    /// previous profile back immediately rather than waiting for a quit.
+    @objc private func toggleKeepCool() {
+        let defaults = UserDefaults.standard
+        let enabled = !defaults.bool(forKey: PowerGovernor.keepCoolDefaultsKey)
+        defaults.set(enabled, forKey: PowerGovernor.keepCoolDefaultsKey)
+        if enabled {
+            PowerGovernor.shared.holdCoolProfile { [weak self] message in self?.log(message) }
+        } else {
+            PowerGovernor.shared.releaseProfile { log($0) }
+        }
+        updateMenu()
     }
 
     @objc private func statusClicked() {
@@ -123,6 +167,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         do {
             try proc.run()
             engineProcess = proc
+            // A loaded model is this laptop's longest sustained load; ask for a
+            // cooler power profile for as long as it is up (opt-in, restored in
+            // stopEngine).
+            PowerGovernor.shared.holdCoolProfile { [weak self] message in self?.log(message) }
             EngineClient.shared.waitUntilReady { ready in
                 NSLog("[assistant] model ready: \(ready)")
             }
@@ -132,6 +180,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func stopEngine() {
+        PowerGovernor.shared.releaseProfile { log($0) }
         if let proc = engineProcess, proc.isRunning {
             proc.terminate()
         }

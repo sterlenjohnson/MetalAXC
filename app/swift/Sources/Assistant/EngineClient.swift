@@ -33,32 +33,24 @@ final class EngineClient {
         poll()
     }
 
-    /// Streams a chat completion. If the message looks like it needs live data
-    /// (weather, current facts, "search for", "what is the", etc.), it automatically
-    /// runs the native search pipeline (local SearXNG → Open-Meteo → DuckDuckGo)
-    /// and injects results into the prompt before streaming.
+    /// Streams a chat completion. If the message asks for live data (see
+    /// `needsWebSearch`), it first runs the native search pipeline
+    /// (local SearXNG → public instance → DuckDuckGo, or Open-Meteo for weather)
+    /// and injects the results into the prompt before streaming.
+    /// - Parameter allowSearch: when false, the message is sent to the model as-is
+    ///   and the search heuristic is skipped. The search pipeline re-enters this
+    ///   method with the retrieved context folded into the prompt, and that prompt
+    ///   still quotes the user's query — so leaving this on would re-trigger the
+    ///   same heuristic and search forever. Every call from the search path must
+    ///   pass false.
     func streamChat(message: String,
                     system: String? = nil,
                     maxTokens: Int = 400,
                     history: [[String: String]] = [],
+                    allowSearch: Bool = true,
                     onToken: @escaping (String) -> Void,
                     onDone: @escaping (String) -> Void) {
-        // Auto-detect search intent
-        let lower = message.lowercased()
-        let needsSearch = lower.contains("weather")
-            || lower.contains("search for")
-            || lower.hasPrefix("what is the ")
-            || lower.hasPrefix("who is ")
-            || lower.hasPrefix("when is ")
-            || lower.hasPrefix("how many ")
-            || lower.hasPrefix("what are ")
-            || lower.hasPrefix("latest ")
-            || lower.hasPrefix("current ")
-            || lower.contains("price of ")
-            || lower.contains("stock ")
-            || lower.contains("news ")
-            || lower.contains("score ")
-        if needsSearch {
+        if allowSearch && Self.needsWebSearch(message) {
             searchAndChat(query: message, onToken: onToken, onDone: onDone)
             return
         }
@@ -81,6 +73,24 @@ final class EngineClient {
         delegate.session = session
         let task = session.dataTask(with: req)
         task.resume()
+    }
+
+    // MARK: - Search intent
+    // Deliberately narrow. This app's premise is on-device and private, so a
+    // false positive here ships the user's prompt to a third-party search engine.
+    // Only two things justify that: an explicit request to search, or a question
+    // about the live present that a static local model cannot answer. Generic
+    // openers ("what is the ...", "who is ...") are NOT triggers — they match
+    // ordinary offline questions far more often than live ones.
+    static func needsWebSearch(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        // Explicit user request to go online.
+        let explicit = ["search for ", "search the web", "look up ", "google ", "web search"]
+        if explicit.contains(where: { lower.contains($0) }) { return true }
+        // Live/perishable data a local model genuinely cannot know.
+        let live = ["weather", "forecast", "price of ", "stock price", "exchange rate",
+                    "latest news", "today's news", "who won ", "score of "]
+        return live.contains(where: { lower.contains($0) })
     }
 
     // MARK: - Native Search (no Docker required)
@@ -129,7 +139,7 @@ final class EngineClient {
                 }
                 if !ctx.trimmingCharacters(in: .whitespaces).isEmpty {
                     let msg = "Web search results for \"\(query)\":\n\(ctx)\n\nUsing the results above, answer: \(query). Be concise, cite sources as [1] [2] when useful."
-                    DispatchQueue.main.async { self?.streamChat(message: msg, maxTokens: 700, onToken: onToken, onDone: onDone) }
+                    DispatchQueue.main.async { self?.streamChat(message: msg, maxTokens: 700, allowSearch: false, onToken: onToken, onDone: onDone) }
                 } else {
                     // empty — try next endpoint
                     self?.trySearXNG(query: query, attempt: attempt + 1, onToken: onToken, onDone: onDone)
@@ -144,7 +154,7 @@ final class EngineClient {
     private func fetchDuckHTML(query: String, onToken: @escaping (String) -> Void, onDone: @escaping (String) -> Void) {
         let q = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
         guard let url = URL(string: "https://html.duckduckgo.com/html/?q=\(q)") else {
-            DispatchQueue.main.async { self.streamChat(message: query, maxTokens: 600, onToken: onToken, onDone: onDone) }; return
+            DispatchQueue.main.async { self.streamChat(message: query, maxTokens: 600, allowSearch: false, onToken: onToken, onDone: onDone) }; return
         }
         var req = URLRequest(url: url, timeoutInterval: 7)
         req.setValue("text/html", forHTTPHeaderField: "Accept")
@@ -165,7 +175,7 @@ final class EngineClient {
             let msg: String
             if ctx.isEmpty { msg = query }
             else { msg = "Web results for \"\(query)\":\n\(ctx)\n\nAnswer: \(query). Be concise, cite as [1] [2] when useful." }
-            DispatchQueue.main.async { self?.streamChat(message: msg, maxTokens: 700, onToken: onToken, onDone: onDone) }
+            DispatchQueue.main.async { self?.streamChat(message: msg, maxTokens: 700, allowSearch: false, onToken: onToken, onDone: onDone) }
         }.resume()
     }
 
@@ -174,7 +184,7 @@ final class EngineClient {
         let qLoc = loc.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? loc
         let geoURL = "https://geocoding-api.open-meteo.com/v1/search?name=\(qLoc)&count=1&language=en&format=json"
         guard let url = URL(string: geoURL) else {
-            DispatchQueue.main.async { self.streamChat(message: query, maxTokens: 600, onToken: onToken, onDone: onDone) }; return
+            DispatchQueue.main.async { self.streamChat(message: query, maxTokens: 600, allowSearch: false, onToken: onToken, onDone: onDone) }; return
         }
         URLSession.shared.dataTask(with: URLRequest(url: url, timeoutInterval: 6)) { [weak self] data, _, _ in
             guard let self else { return }
@@ -193,7 +203,7 @@ final class EngineClient {
             }
             let fURLStr = "https://api.open-meteo.com/v1/forecast?latitude=\(la)&longitude=\(lo)&current_weather=true&daily=temperature_2m_max,temperature_2m_min,precipitation_sum&timezone=auto&forecast_days=3"
             guard let fURL = URL(string: fURLStr) else {
-                DispatchQueue.main.async { self.streamChat(message: query, maxTokens: 600, onToken: onToken, onDone: onDone) }; return
+                DispatchQueue.main.async { self.streamChat(message: query, maxTokens: 600, allowSearch: false, onToken: onToken, onDone: onDone) }; return
             }
             URLSession.shared.dataTask(with: URLRequest(url: fURL, timeoutInterval: 6)) { [weak self] fdata, _, _ in
                 var weatherCtx = "Location: \(place ?? loc) (\(la), \(lo))\n"
@@ -216,8 +226,8 @@ final class EngineClient {
                 } else {
                     weatherCtx += "(forecast unavailable)\n"
                 }
-                let msg = "Live weather data for \"\(loc)\":\n\(weatherCtx)\n\nUser asks: \(query)\nAnswer concisely using the data above. Mention temperature and conditions. This is live on-device Apple Intelligence weather."
-                DispatchQueue.main.async { self?.streamChat(message: msg, maxTokens: 700, onToken: onToken, onDone: onDone) }
+                let msg = "Live weather data for \"\(loc)\":\n\(weatherCtx)\n\nUser asks: \(query)\nAnswer concisely using the data above. Mention temperature and conditions. This is live on-device weather data."
+                DispatchQueue.main.async { self?.streamChat(message: msg, maxTokens: 700, allowSearch: false, onToken: onToken, onDone: onDone) }
             }.resume()
         }.resume()
     }

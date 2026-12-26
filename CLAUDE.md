@@ -35,6 +35,7 @@ bash test_config.sh       # load_config env-contract tests
 bash test_backend.sh      # backend registry / metal-skip / vulkan-presence gate
 bash test_logging.sh
 bash test_completion.sh
+bash test_power.sh        # power governor seam: thermal gate, bounded calls, profile hold
 
 # Actual benchmark/smoke test against a real model (requires a Vulkan llama.cpp build)
 ./run_benchmark.sh "$MODEL"                              # CPU only (safe default)
@@ -47,9 +48,10 @@ BACKEND=metal ALLOW_METAL=1 METAL_SAFE=1 RUN_SMOKE=1 ./run_benchmark.sh "$MODEL"
 ```
 
 There is no test framework — each `test_*.sh` sources `run_benchmark.sh` for its function
-definitions (without invoking `main`), stubs `llama-bench`/`llama-cli` on `PATH`, and
+definitions (without invoking `main`), stubs `llama-bench`/`llama-cli` on `PATH` (and, for
+`test_power.sh`, a `PowerGovernor` that fakes temperatures, hangs, and stale builds), and
 asserts behavior with a local `assert()` helper. When changing `run_benchmark.sh`, run all
-four `test_*.sh` scripts.
+five `test_*.sh` scripts.
 
 The engine expects the llama.cpp binary at
 `/Users/sterlenjohnson/Projects/llama.cpp/build/bin/llama-server` (see build flags in
@@ -99,11 +101,22 @@ directly), `run_bench`, and `main`. Key invariants encoded here and in `CONTEXT.
 - **Redaction**: saved/displayed output strips `$HOME`/username so logs in
   `engine/results/` (gitignored) stay portable and shareable.
 - **Thermal awareness**: `BACKEND=all` pauses (`COOLDOWN_SECONDS`) between backends
-  because sustained laptop thermals measurably skew results.
+  because sustained laptop thermals measurably skew results. Where the **power governor**
+  (the separate PowerGovernor/`ChargeGuard` app) is installed, that pause is followed by a
+  **thermal gate** — waiting until the CPU is actually at or below `COOLDOWN_TEMP_C` — and
+  snapshots record fans/temps/watts. All of it is read-only unless `POWER_PROFILE` is set,
+  and every call to PowerGovernor is time-bounded: a build older than its control surface
+  launches the menu-bar app instead of rejecting an unknown verb. See `CONTEXT.md` and
+  `engine/README.md` "Thermal control with PowerGovernor".
 
 ### App: native Swift + Rust-engine architecture
 
 `app/swift/Sources/Assistant/`:
+- `PowerGovernor.swift` — the assistant's half of the **power governor** integration: reads
+  fans/temps for the status menu (on menu open, not on a timer) and, when "Keep Cool While
+  Engine Runs" is on, holds the `cool` profile for as long as the model is loaded and hands
+  the previous one back in `stopEngine`. Same two rules as the harness: read-only unless the
+  user opts in, and every call time-bounded.
 - `main.swift` / `AppDelegate.swift` — entry point, status-bar menu, engine process
   lifecycle, macOS Services (Summarize/Rewrite/Complete/Ask via `NSServices` in
   `Info.plist`), and the "Start at Login" toggle (`SMAppService`).

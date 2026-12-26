@@ -170,7 +170,7 @@ The same source build with `-DGGML_METAL=ON -DGGML_VULKAN=OFF` can be used for e
 
 ```bash
 cd /Users/sterlenjohnson/Projects/Intel-Mac-llama
-MODEL="$HOME/Library/Caches/llama.cpp/xiangw21_ggml-meta-llama-3-8b-Q4_K_M.gguf"
+MODEL="$HOME/llama.cpp/models/Ternary-Bonsai-8B-Q2_0.gguf"
 
 # Safe default: CPU benchmark
 ./run_benchmark.sh "$MODEL"
@@ -191,6 +191,49 @@ BACKEND=metal ALLOW_METAL=1 METAL_SAFE=0 RUN_SMOKE=1 ./run_benchmark.sh "$MODEL"
 The script records a redacted log in `results/`. It uses `llama-bench`, basic hardware information, battery state, and `pmset` thermal-limit snapshots. A short run is safer than looping large models. Keep the Mac on a hard surface with clear vents, use AC power, and pause between model tests.
 
 For Vulkan on this Mac, select `Vulkan0` (the AMD GPU). Do not assume the Intel UHD device is faster merely because MoltenVK reports shared memory for it.
+
+### Thermal control with PowerGovernor
+
+Sustained runs on this laptop are cooling-limited: the CPU package and the 5600M share one thermal system, and a hot start makes back-to-back backend results incomparable. Where the [PowerGovernor](../../ChargeGuard) menu-bar app is installed, the harness uses it as a thermal source. Nothing here is required — without PowerGovernor the harness behaves exactly as it did before.
+
+```bash
+# Read-only: the default. Snapshots record fans/temps/watts, and the cooldown
+# between backends waits for the machine to actually be cool.
+BACKEND=all RUN_SMOKE=1 ./run_benchmark.sh "$MODEL"
+
+# Opt-in: hold the "cool" profile (lower PL1/PL2, Turbo off) for the run and
+# restore whatever was set before on the way out, including on ^C.
+POWER_PROFILE=cool BACKEND=vulkan RUN_SMOKE=1 ./run_benchmark.sh "$MODEL"
+
+# Point at a specific build, or turn the temperature gate off entirely.
+POWER_GOVERNOR=/path/to/PowerGovernor COOLDOWN_TEMP_C=0 ./run_benchmark.sh "$MODEL"
+```
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `POWER_GOVERNOR` | installed `.app`, then `PATH` | PowerGovernor executable |
+| `POWER_PROFILE` | unset (read-only) | `cool`, `balanced`, or `performance` to hold for the run |
+| `COOLDOWN_TEMP_C` | `70` | wait until the CPU is at or below this before a sustained run; `0` disables |
+| `COOLDOWN_MAX_SECONDS` | `180` | ceiling on that wait |
+| `COOLDOWN_POLL_SECONDS` | `5` | interval between temperature reads |
+| `PG_TIMEOUT` | `20` | hard bound on any single PowerGovernor call |
+
+Two behaviours are worth knowing about:
+
+- **A PowerGovernor older than its control surface does not reject an unknown verb.** It falls through and launches the menu-bar app instead of answering, so an unbounded call would hang the benchmark and leave a stray instance behind. Every call is bounded and killed at `PG_TIMEOUT`; a call that times out is treated as no reading. Requires a build with the `temps=` line in `--hardware-status` — rebuild with `swift build` and reinstall if `COOLDOWN_TEMP_C` never seems to gate anything.
+- **`POWER_PROFILE` is refused when the current profile cannot be read**, rather than applied and left behind. A setting the harness could not put back is not one it will change.
+
+### MoltenVK argument buffers
+
+The harness sets `MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0` on the Vulkan backend by default. MoltenVK turns Metal argument buffers on by default (since 1.2.11), and on this discrete AMD GPU they measurably slow llama.cpp's batch-GEMM prompt path:
+
+| Model | Prompt tok/s, arg buffers on | Prompt tok/s, arg buffers off |
+|---|---:|---:|
+| Ternary Bonsai 8B Q2_0 | 15.65 | **28.25** (+80%) |
+| Llama 3 8B Q4_K_M | 17.08 | **29.06** (+70%) |
+| Gemma 4 12B QAT | 10.56 | **17.20** (+63%) |
+
+Generation is unchanged to modestly better, and deterministic output is byte-identical with the setting on or off, so this is a pure binding-path change and not a numerics change. The only cost is a single slower sample per process while Metal builds its binding tables; it does not recur. Set `MVK_ARG_BUFFERS=1` to restore MoltenVK's default. Full method and per-sample data: [RESULTS.md](RESULTS.md).
 
 ## Heat and throttling
 
