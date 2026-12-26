@@ -524,7 +524,7 @@ controls only what the engine owns: CPU worker count, ubatch size, and a
 token-rate brake. Target: keep the package under the clamp, accept a smooth
 20 % slowdown over a 3x cliff.
 
-PowerGovernor (`~/Projects/ChargeGuard`) runs on this machine and turns on low
+PowerGovernor, a separate menu bar app for heat and fans, runs on this machine and turns on low
 power mode when the hottest sensor passes its threshold (70 C as configured),
 releasing it 8 C lower. A 2100-token prefill crosses that within seconds. Run
 timings through `tools/govbench.py -- <command>`: it waits for the release and
