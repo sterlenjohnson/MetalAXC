@@ -1,5 +1,5 @@
 From 086874366f3c57fae6837d17ac2d455b32126fc4 Mon Sep 17 00:00:00 2001
-From: Sterlen <sterlenjohnson6@gmail.com>
+From: Sterlen <noreply@example.com>
 Date: Sat, 5 Dec 2026 21:31:49 -0600
 Subject: [PATCH] vulkan: opt-in large tile on RDNA1
  (GGML_VK_RDNA1_LARGE_TILE=1), extends #33784

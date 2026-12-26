@@ -1,5 +1,5 @@
 From b9429882ee8710fe2b5d28d8f97177c0461a4cd6 Mon Sep 17 00:00:00 2001
-From: Sterlen <sterlenjohnson6@gmail.com>
+From: Sterlen <noreply@example.com>
 Date: Sat, 17 Oct 2026 12:55:28 -0500
 Subject: [PATCH] moe-cache: one blocking wait per cached layer instead of
  three

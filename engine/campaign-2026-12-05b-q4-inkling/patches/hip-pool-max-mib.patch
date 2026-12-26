@@ -1,5 +1,5 @@
 From 4abb83e0525620c09ed6ae6135d9cd9f3b2f9518 Mon Sep 17 00:00:00 2001
-From: Sterlen <sterlenjohnson6@gmail.com>
+From: Sterlen <noreply@example.com>
 Date: Sat, 5 Dec 2026 22:18:23 -0600
 Subject: [PATCH] cuda/hip: opt-in GGML_CUDA_POOL_MAX_MIB cap for the legacy
  pool (flush cached buffers before growing past it)

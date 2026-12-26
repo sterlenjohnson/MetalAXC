@@ -1,5 +1,5 @@
 From 24b49923dba6ece05507c15e853b512620ccb19d Mon Sep 17 00:00:00 2001
-From: Sterlen <sterlenjohnson6@gmail.com>
+From: Sterlen <noreply@example.com>
 Date: Sat, 17 Oct 2026 17:14:09 -0500
 Subject: [PATCH] moe-cache: no-upload decode mode (experimental, slower) +
  PCIe byte accounting

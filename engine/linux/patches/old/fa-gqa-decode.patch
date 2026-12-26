@@ -1,5 +1,5 @@
 From a0b96790bd8a390e58ee0e288810c2c17d825773 Mon Sep 17 00:00:00 2001
-From: Sterlen <sterlenjohnson6@gmail.com>
+From: Sterlen <noreply@example.com>
 Date: Sat, 17 Oct 2026 22:03:07 -0500
 Subject: [PATCH] vulkan: RDNA1 GQA decode FA - stage K/V tiles once per
  workgroup, lazy O rescale

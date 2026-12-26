@@ -1,5 +1,5 @@
 From d51927a2f28498571a053f9525817beae5e3e044 Mon Sep 17 00:00:00 2001
-From: Sterlen <sterlenjohnson6@gmail.com>
+From: Sterlen <noreply@example.com>
 Date: Thu, 22 Oct 2026 10:30:54 -0500
 Subject: [PATCH 13/13] vulkan, llama: the pipeline-parallel path is a dead end
  on this VRAM budget

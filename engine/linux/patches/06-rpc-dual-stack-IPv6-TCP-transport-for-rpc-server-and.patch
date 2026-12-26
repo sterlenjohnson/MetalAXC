@@ -1,5 +1,5 @@
 From 17c197d692a91b5ad2b8e2b69608ec02b672c829 Mon Sep 17 00:00:00 2001
-From: Sterlen <sterlenjohnson6@gmail.com>
+From: Sterlen <noreply@example.com>
 Date: Wed, 21 Oct 2026 22:38:16 -0500
 Subject: [PATCH 06/13] rpc: dual-stack (IPv6) TCP transport for rpc-server and
  --rpc clients

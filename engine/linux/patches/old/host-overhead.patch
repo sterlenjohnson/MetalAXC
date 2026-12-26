@@ -1,5 +1,5 @@
 From e39907edadfff84f8b46279f3e9700f8a425c84e Mon Sep 17 00:00:00 2001
-From: Sterlen <sterlenjohnson6@gmail.com>
+From: Sterlen <noreply@example.com>
 Date: Sun, 18 Oct 2026 02:11:13 -0500
 Subject: [PATCH] host-overhead: GGML_HOST_PROF profiler, GGML_VK_PLAN_CACHE
  (per-split fusion/flops cache keyed by cgraph uid), GGML_VK_SUBMIT_DIV,

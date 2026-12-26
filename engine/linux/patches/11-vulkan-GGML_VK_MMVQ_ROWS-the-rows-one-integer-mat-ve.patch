@@ -1,5 +1,5 @@
 From 8849b4274bb18088f79c12e525f02f1bfca9cc7b Mon Sep 17 00:00:00 2001
-From: Sterlen <sterlenjohnson6@gmail.com>
+From: Sterlen <noreply@example.com>
 Date: Thu, 22 Oct 2026 08:08:34 -0500
 Subject: [PATCH 11/13] vulkan: GGML_VK_MMVQ_ROWS, the rows one integer mat-vec
  workgroup computes

@@ -1,5 +1,5 @@
 From ca0f6c3516acc95ba02d553ef2fbce828327a889 Mon Sep 17 00:00:00 2001
-From: Sterlen <sterlenjohnson6@gmail.com>
+From: Sterlen <noreply@example.com>
 Date: Thu, 22 Oct 2026 09:47:17 -0500
 Subject: [PATCH 12/13] vulkan, llama: the PCIe traffic accounting, and what it
  says about the prefill

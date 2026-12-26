@@ -1,5 +1,5 @@
 From 4652cdcdcf486d7b1a313a261b9d28c77733881e Mon Sep 17 00:00:00 2001
-From: Sterlen <sterlenjohnson6@gmail.com>
+From: Sterlen <noreply@example.com>
 Date: Fri, 16 Oct 2026 19:36:35 -0500
 Subject: [PATCH] tests: RDNA1 decode mat-vec and FA decode perf shapes
 

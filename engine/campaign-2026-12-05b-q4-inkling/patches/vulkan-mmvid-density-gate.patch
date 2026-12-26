@@ -1,5 +1,5 @@
 From bd17ddb18bae4b3d91ced3d94662a02e8dd276b4 Mon Sep 17 00:00:00 2001
-From: Sterlen <sterlenjohnson6@gmail.com>
+From: Sterlen <noreply@example.com>
 Date: Sat, 5 Dec 2026 18:55:37 -0600
 Subject: [PATCH] vulkan: opt-in density gate for the MUL_MAT_VEC_ID path
  (GGML_VK_MMVID_DENSITY=1, from #27332)
