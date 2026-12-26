@@ -9506,7 +9506,36 @@ typedef struct {
     uint32_t last[ML_FEW], inj;
     uint32_t steps, kept, rows;
     double t_draft, t_gpu, t_pick;
+    // SG_DFLASH_PLAIN=1 (command line): a step whose draft is not worth a row is a
+    // plain token, from position 1024 on or at the third such step in a row; then
+    // 1, 2, 4 .. SG_DFLASH_REST plain tokens follow without a draft.
+    bool to_plain, was_plain;
+    uint32_t skip, idle, plain;
+    id<MTLBuffer> idx_last;
+    const char *emb; size_t emb_row; uint32_t emb_type;
 } ml_drafts;
+// One token without the check's buffers. Returns 1, 0 = failed.
+static uint32_t ml_draft_plain(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST, ml_act *A, ml_out_head *H, ml_drafts *D,
+                               uint32_t tok, uint32_t pos, bool more, int64_t *prev_tok, uint32_t *out) {
+    const uint32_t n = C->h->n_embd;
+    float *res = (float *)[A->res contents];
+    if (!sg_dequant_row(D->emb_type, D->emb + (size_t)tok * D->emb_row, res, n)) return 0;
+    for (uint32_t q = 1; q < C->h->n_hc; q++) memcpy(res + (size_t)q * n, res, n * sizeof(float));
+    bool pn = more && D->skip > 0;   // a token built ahead must not wait in front of a check
+    C->free_run = true;
+    C->pre_next = pn;
+    if (!ml_ram_decode(C, S, &pn)) return 0;
+    C->pre_next = pn;
+    C->best_ok = false;
+    if (!ml_token_onecb(C, S, LS, ST, A, tok, pos, prev_tok, D->idx_last, H, NULL)) return 0;
+    out[0] = C->best_ok ? C->best : ml_argmax((const float *)[H->logits contents], C->h->n_vocab);
+    C->best_ok = false;
+    D->last[0] = tok;
+    D->inj = 1;
+    D->was_plain = true;
+    D->steps++; D->plain++;
+    return 1;
+}
 
 static bool ml_draft_init(ml_ctx *C, ml_drafts *D, ml_layer *LS, ml_layer_state *ST) {
     return ml_tile_init(C, &D->B, ML_FEW) && ml_few_init(C, &D->F, LS, ST);
@@ -9518,6 +9547,7 @@ static bool ml_draft_flush(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
     for (uint32_t r = 0; r <= ML_FEW; r++) D->dcb[r] = nil;
     if (inj == 0) return true;
     D->inj = 0;
+    if (D->was_plain) { D->was_plain = false; return ml_df_run(C, NULL, 0, inj, pos - inj, NULL, NULL); }
     ml_few_keep(C, LS, ST, A, &D->B, &D->F, D->last, inj, pos - inj, prev_tok);
     return ml_few_plan(C, S, &D->F, D->F.T) && ml_df_run(C, NULL, 0, inj, pos - inj, NULL, NULL);
 }
@@ -9547,14 +9577,19 @@ static uint32_t ml_draft_step(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_sta
     float pr[8] = { 0 }, pc = 1.0f;
     bool ok = true;
     id<MTLCommandBuffer> draft = nil;
-    if (most > 1) {
+    const bool one = D->to_plain && pick == NULL && ml_onecb_ok(C, LS, pos), resting = one && D->skip > 0;
+    if (resting) {
+        D->skip--;
+        if (inj > 0) [ml_df_encode(C, NULL, inj, pos - inj) commit];
+    } else if (most > 1) {
         ok = ml_df_embed(C, tok0);
         if (inj > 0 && D->dcb[inj] != nil) { draft = D->dcb[inj]; df_set(g_df, D->dmk[inj]); }
         else draft = ml_df_encode(C, H, inj, pos - inj);
         [draft commit];
     } else if (inj > 0) ok = ml_df_run(C, NULL, 0, inj, pos - inj, NULL, NULL);
     for (uint32_t r = 0; r <= ML_FEW; r++) D->dcb[r] = nil;
-    if (inj > 0) {   // the rest of the last step, beside the draft
+    if (inj > 0 && D->was_plain) D->inj = 0;
+    else if (inj > 0) {   // the rest of the last step, beside the draft
         ml_few_keep(C, LS, ST, A, B, F, D->last, inj, pos - inj, prev_tok);
         ml_few_trace(S, F, C->h->n_layer, inj);
         // every token's experts count, a rejected draft's too: counting only the kept
@@ -9562,6 +9597,8 @@ static uint32_t ml_draft_step(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_sta
         ok = ok && ml_few_plan(C, S, F, few_kept ? inj : F->T);
         D->inj = 0;
     }
+    D->was_plain = false;
+    if (resting) return ok ? ml_draft_plain(C, S, LS, ST, A, H, D, tok0, pos, more, prev_tok, out) : 0;
     // while the draft runs, the first layers of the check for every number of drafts it may take
     ml_few_cbs K[ML_FEW + 1];
     memset((void *)K, 0, sizeof(K));
@@ -9584,6 +9621,14 @@ static uint32_t ml_draft_step(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_sta
     while (T < most && (pc *= pr[T - 1]) >= p_min) T++;
     D->rows += T - 1;
     D->t_draft += now_s() - a0;
+    D->idle = T > 1 ? 0 : D->idle + (draft != nil);
+    if (T == 1 && one && draft != nil && (pos >= 1024 || D->idle >= 3)) {
+        static int rest = -1;
+        if (rest < 0) rest = getenv("SG_DFLASH_REST") != NULL ? atoi(getenv("SG_DFLASH_REST")) : 8;
+        if (D->idle >= 3) D->skip = D->idle < 8 ? 1u << (D->idle - 3) : 32;
+        if (D->skip > (uint32_t)rest) D->skip = (uint32_t)rest;
+        return ml_draft_plain(C, S, LS, ST, A, H, D, tok0, pos, more, prev_tok, out);
+    }
     ok = ml_few_commit(C, S, LS, ST, A, B, F, &K[T], tok, prev_tok, H);
     for (uint32_t r = 1; ahead && more && ok && r <= T; r++) {
         const df_mark m = df_get(g_df);
@@ -9625,10 +9670,11 @@ static int ml_draft_feed(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *S
 }
 static void ml_draft_report(ml_drafts *D, uint32_t n, double dt) {
     const double per = 1e3 / (D->steps ? D->steps : 1), k = D->steps ? D->steps : 1;
+    if (D->plain > 0) printf("\ndflash: %u of the steps were plain tokens", D->plain);
     printf("\ndflash: %u tokens in %.2f s, %.1f tok/s; %u steps, %u of %u drafts right, %.2f tokens a step; %.2f ms a step: draft %.2f (GPU %.2f, choice %.2f), check GPU %.2f; %.0f experts of which %.0f cold\n",
            n, dt, n / dt, D->steps, D->kept, D->rows, (D->kept + D->steps) / k, per * dt, per * D->t_draft, per * D->t_gpu, per * D->t_pick,
            per * D->F.gpu, (double)D->F.n_exp / k, (double)D->F.n_cold / k);
-    D->steps = D->kept = D->rows = 0; D->t_draft = D->t_gpu = D->t_pick = D->F.gpu = 0; D->F.n_exp = D->F.n_cold = 0;
+    D->steps = D->kept = D->rows = D->plain = 0; D->t_draft = D->t_gpu = D->t_pick = D->F.gpu = 0; D->F.n_exp = D->F.n_cold = 0;
 }
 
 // A conversation: its tokens and checkpoints, and its own K/V rows and indexer
@@ -10903,6 +10949,8 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
         printf(" %u", tok);
         ml_tp_init(C);   // SG_TILE_PROF: the steps' kernels, summed over all steps
         memset(TP.t, 0, sizeof(TP.t)); memset(TP.f, 0, sizeof(TP.f));
+        DR.to_plain = getenv("SG_DFLASH_PLAIN") != NULL && atoi(getenv("SG_DFLASH_PLAIN")) != 0;
+        DR.idx_last = idx_last; DR.emb = (const char *)emb_tab; DR.emb_row = row_bytes; DR.emb_type = te->type;
         bool ok = true;
         const double ts = now_s();
         while (ok && done < n_gen && pos < g_ctx) @autoreleasepool {
