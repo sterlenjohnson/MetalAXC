@@ -32,6 +32,8 @@ static void rnd_rows(uint32_t type, uint8_t *p, size_t bytes) {
     arc4random_buf(p, bytes);
     uint32_t bs, bb; sg_ggml_type_traits(type, &bs, &bb);
     for (size_t o = 0; o + bb <= bytes; o += bb) {
+        if (type == 39) { p[o] = (uint8_t)(110 + p[o] % 16); continue; }
+        if (type == 40) { for (int i = 0; i < 4; i++) p[o + i] = (uint8_t)(p[o + i] % 16 ? 80 + p[o + i] % 40 : p[o + i] >> 4); continue; }
         const uint16_t a = rnd_half(), b = rnd_half();
         memcpy(p + o + (type == 14 ? 208 : 0), &a, 2);
         if (type == 12 || type == 13) memcpy(p + o + 2, &b, 2);
@@ -84,7 +86,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     lib = [dev newLibraryWithSource:[NSString stringWithContentsOfFile:@(argv[1]) encoding:NSUTF8StringEncoding error:&err] options:o error:&err];
     if (lib == nil) { fprintf(stderr, "%s\n", err.localizedDescription.UTF8String); return 1; }
     qu = [dev newCommandQueue];
-    static const uint32_t ALL[] = { 0, 2, 8, 12, 13, 14, 16, 17, 18, 20, 22, 23, 41, 42, 142 };
+    static const uint32_t ALL[] = { 0, 2, 6, 8, 12, 13, 14, 16, 17, 18, 19, 20, 22, 23, 39, 40, 41, 42, 142 };
     int bad = 0;
     printf("%-8s %9s %9s | %-27s | %s\n", "type", "err mv", "err mm", "mv GB/s (Gweights/s) R4 R8 R16", "mm GFLOP/s l m s");
     for (uint32_t ti = 0; ti < sizeof(ALL) / 4; ti++) {

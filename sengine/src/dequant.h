@@ -12,6 +12,7 @@
 #define SG_GGML_TYPE_F32     0
 #define SG_GGML_TYPE_F16     1
 #define SG_GGML_TYPE_Q4_0    2
+#define SG_GGML_TYPE_Q5_0    6
 #define SG_GGML_TYPE_Q8_0    8
 #define SG_GGML_TYPE_Q4_K   12
 #define SG_GGML_TYPE_Q5_K   13
@@ -19,10 +20,13 @@
 #define SG_GGML_TYPE_IQ2_XXS 16
 #define SG_GGML_TYPE_IQ2_XS 17
 #define SG_GGML_TYPE_IQ3_XXS 18
+#define SG_GGML_TYPE_IQ1_S  19
 #define SG_GGML_TYPE_IQ4_NL 20
 #define SG_GGML_TYPE_IQ2_S  22
 #define SG_GGML_TYPE_IQ4_XS 23
 #define SG_GGML_TYPE_BF16   30
+#define SG_GGML_TYPE_MXFP4  39
+#define SG_GGML_TYPE_NVFP4  40
 #define SG_GGML_TYPE_Q1_0   41
 #define SG_GGML_TYPE_Q2_0   42
 #define SG_GGML_TYPE_PQ2_0  142

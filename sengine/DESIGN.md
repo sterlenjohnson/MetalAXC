@@ -893,7 +893,9 @@ in private buffers on the 8 GB card. Two changes, both in the loader:
 
 Short test (512 tokens read, 48 written, one run each): 3.3 tok/s before, 21.3 with the
 table in RAM, 24.1 with both. The written text is the same with and without the pairing,
-and the same as from the PTQ1_0 file.
+and the same as from the PTQ1_0 file. Full length (2,048 read, 128 written, two cool
+runs): 123 read and 23.4 written, against 56 and 7.4 in llama.cpp; the PTQ1_0 file 123
+and 23.3.
 
 ## 10g. Drafted steps for Qwen4, and in the server (2026-12-25)
 
@@ -918,6 +920,41 @@ SG_DFLASH_SPEC=1`, or `--draft` for the server).
 - **What it gains.** Command line, three prompts: 37.6 to 57.2 tok/s. A chat in the
   server gains less: stories are hard to guess (1.6 tokens a step, about even), lists and
   rewrites give 2.5 to 3 tokens a step.
+
+## 10h. Inkling 2 Mini, gpt-oss 20B and Gemma 4 26B (2026-12-25)
+
+All three run in `genx`, with the experts that do not fit in VRAM read from RAM.
+
+- **Formats.** IQ1_S, MXFP4, NVFP4 and Q5_0 are new. The CPU decoders match llama.cpp
+  exactly on real tensors, the GPU ones are checked by `make bench-genx`.
+- **Inkling 2 Mini** (`inkling2_loop`): its middle layers run several times with the same
+  weights. The weights are placed once (`gx_layer.own`), the K/V rows and the short
+  convolutions exist once a pass. Attention has learned relative positions instead of RoPE.
+- **gpt-oss**: biases on every projection and expert, an attention sink a head, windows on
+  the even layers, the SwiGLU of its reference code (`gx_xact`).
+- **Gemma 4 26B**: a dense layer and experts side by side on the same input, each with its
+  own norms (`ffn_beside`); the router reads the layer's input scaled by a vector.
+- **Joined `gate_up` experts** stay one matrix, the activation splits its output.
+- **Same as llama.cpp?** Next-token logits, one token at a time with the 8-bit kernels:
+
+  | Model | text | same top token | KL |
+  |---|---|---:|---:|
+  | Inkling 2 Mini | 58 positions | 57 | 0.002 |
+  | gpt-oss 20B | 39 | 39 | 0.001 |
+  | Gemma 4 26B | 109, a chat | 108 | 0.007 |
+
+  On plain text without a chat around it Gemma is unsure and small rounding shows: KL 0.087,
+  and 0.037 between two llama.cpp runs with other layers on the CPU.
+- **Tokenizers.** Added the splitting rules of gpt-4o and Inkling. Gemma 4's was wrong
+  before (it wrote spaces as "\u0120"): `metalaxc tok` is fixed, and its accuracy numbers from
+  before this date were measured on garbled text. All four agree with llama.cpp on edge
+  cases and on files of up to 58,910 tokens.
+- **8-bit kernels for experts** were never used in `genx`: they were set up before the
+  experts were placed and skipped for having no buffer yet. Fixed.
+- **Context in the server.** The K/V rows are allocated after the weights now, and get
+  shorter when they would not fit (`kv_open`). Before, Bonsai 2.5 27B with 65,536 tokens
+  took 11.1 GiB on the 8 GB card and slowed to a crawl.
+- `tools/serve.py` has no chat format for these three yet.
 
 ## 11. Milestones
 

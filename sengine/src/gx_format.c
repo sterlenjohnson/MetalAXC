@@ -7,6 +7,7 @@ typedef struct { uint32_t type, a, b, s, d, sb, bs, bb; } gx_fmt;
 static const gx_fmt FMT[] = {
     {  0, 128, 0, 0, 0, 256,   1,   4 },   // F32
     {  2,  16, 0, 0, 2,  32,  32,  18 },   // Q4_0
+    {  6,  16, 4, 0, 2,  32,  32,  22 },   // Q5_0
     {  8,  32, 0, 0, 2,  32,  32,  34 },   // Q8_0
     { 12,  16, 0, 2, 4, 256, 256, 144 },   // Q4_K
     { 13,  16, 4, 2, 4, 256, 256, 176 },   // Q5_K
@@ -14,9 +15,12 @@ static const gx_fmt FMT[] = {
     { 16,   4, 4, 0, 2, 256, 256,  66 },   // IQ2_XXS
     { 17,   8, 0, 1, 2, 256, 256,  74 },   // IQ2_XS
     { 18,   8, 4, 0, 2, 256, 256,  98 },   // IQ3_XXS
+    { 19,   4, 0, 2, 2, 256, 256,  50 },   // IQ1_S
     { 20,  16, 0, 0, 2,  32,  32,  18 },   // IQ4_NL
     { 22,   4, 4, 2, 2, 256, 256,  82 },   // IQ2_S
     { 23,  16, 0, 1, 2, 256, 256, 136 },   // IQ4_XS
+    { 39,  16, 0, 1, 0,  32,  32,  17 },   // MXFP4
+    { 40,  16, 0, 2, 0,  64,  64,  36 },   // NVFP4
     { 41,   4, 0, 0, 2, 128, 128,  18 },   // Q1_0
     { 42,   8, 0, 0, 2,  64,  64,  18 },   // Q2_0
     { 142,  8, 0, 0, 2, 128, 128,  34 },   // PQ2_0: Q2_0 with 128 weights per scale
@@ -66,6 +70,14 @@ void gx_repack_row(const gx_layout *l, const uint8_t *src, uint8_t *dst) {
         case 2: case 20: case 8:
             memcpy(d, p, 2); memcpy(a, p + 2, f->bb - 2);
             break;
+        case 6: {   // the high bits as in Q5_K
+            memcpy(d, p, 2); memcpy(a, p + 6, 16);
+            uint8_t v[32];
+            for (uint32_t i = 0; i < 32; i++) v[i] = bits(p + 2, i, 1);
+            const uint32_t w = spread(v, 32, 1);
+            memcpy(bb, &w, 4);
+            break;
+        }
         case 41:   // weight 4g+t of a chunk: byte t, bit g
             memcpy(d, p, 2);
             for (uint32_t c = 0; c < 4; c++) {
@@ -129,6 +141,18 @@ void gx_repack_row(const gx_layout *l, const uint8_t *src, uint8_t *dst) {
         case 22:   // d, qs[32], signs[32], qh[8], scales[8]
             memcpy(d, p, 2); memcpy(a, p + 2, 32); memcpy(bb, p + 34, 32);
             for (uint32_t c = 0; c < 8; c++) { s[2 * c] = p[66 + c]; s[2 * c + 1] = p[74 + c]; }
+            break;
+        case 19: memcpy(d, p, 2); memcpy(a, p + 2, 32); memcpy(s, p + 34, 16); break;
+        case 39: s[0] = p[0]; memcpy(a, p + 1, 16); break;
+        case 40:   // a scale for each half chunk; weight i of a chunk: byte i%16, low digit first
+            for (uint32_t c = 0; c < 2; c++) {
+                const uint8_t *q0 = p + 4 + 16 * c, *q1 = q0 + 8;
+                for (uint32_t h = 0; h < 2; h++) s[2 * c + h] = p[2 * c + h] == 0x7F ? 0 : p[2 * c + h];
+                for (uint32_t i = 0; i < 8; i++) {
+                    a[16 * c + i]     = (uint8_t)((q0[i] & 15) | ((q1[i] & 15) << 4));
+                    a[16 * c + 8 + i] = (uint8_t)((q0[i] >> 4) | (q1[i] & 0xF0));
+                }
+            }
             break;
         case 23: {
             memcpy(d, p, 2); memcpy(a, p + 8, 128);

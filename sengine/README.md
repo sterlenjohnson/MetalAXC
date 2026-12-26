@@ -63,19 +63,27 @@ flash attention off (two to three times faster here than on).
 | Model | reads | llama.cpp | writes | llama.cpp |
 |---|---:|---:|---:|---:|
 | Qwen4 35B | 608 | 151 | 34.8 | 7.6 |
+| Qwen3.6 35B | 305 | 70 | 41.0 | 9.2 |
 | Cascade 3 30B | 404 | 223 | 50.0 | 19.0 |
-| Bonsai 2.5 27B, Q2_0 (7.7 GB) | 115 | 56 (one run) | 4.1 | 7.4 |
-| Bonsai 2.5 27B, PTQ1_0 (6.0 GB) | 115 | cannot run it | 21.3 | |
+| Bonsai 2.5 27B, Q2_0 (7.7 GB) | 123 | 56 (one run) | 23.4 | 7.4 |
+| Bonsai 2.5 27B, PTQ1_0 (6.0 GB) | 123 | cannot run it | 23.3 | |
+| Inkling 2 Mini 26B | not supported yet | 73 (one run) | | 7.4 |
 | LFM2.5 24B | 551 | 397 | 72.8 | 47.4 |
 | Gemma 4 12B | 263 | 92 | 24.8 | 3.4 to 9.4, short of memory |
 | Ornith 1.5 9B | 461 | 220 | 45.8 | 24.2 |
-| Bonsai 2 9B | 440 | 250 | 63.2 | 28.8 |
+| Ornith 1.0 9B | 431 | 216 | 42.9 | 23.8 |
+| Bonsai 2 9B | 455 | 250 | 62.5 | 28.8 |
+| Bonsai 8B, ternary | 432 | 200 | 69.1 | 30.5 |
+| Bonsai 8B, 1-bit | 432 | 202 | 79.1 | 31.9 |
 | LFM2.5 8B | 880 | 767 | 136.3 | 70.4 |
 | OLMoE 7B | 1,230 | 763 | 85.0 | 56.3 |
 | Qwen3.5 4B | 815 | 393 | 69.3 | 37.5 |
+| Qwen3 4B | 733 | 266 | 66.4 | 38.2 |
 | Dory 2 4B (2 loops) | 598 | 107 | 46.7 | 10.5 |
 
-Use the PTQ1_0 file of Bonsai 2.5 27B: the Q2_0 file misses fitting in VRAM by a little.
+Both files of Bonsai 2.5 27B write the same text at the same speed; the PTQ1_0 file leaves
+more room for a long context. Inkling 2 Mini ran in llama.cpp with the experts of nine
+layers on the CPU, and wrote 64 tokens instead of 128.
 
 ### Accuracy
 

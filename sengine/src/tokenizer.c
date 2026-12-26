@@ -18,7 +18,9 @@ typedef struct {
 
 struct sg_tokenizer {
     const sg_gguf *g;
-    bool tekken;   // splitter, see split_match
+    bool tekken, o200k;   // splitter, see split_match
+    bool whole;           // merges only cut what is no token
+    bool plain;           // Gemma 4: tokens are plain UTF-8 with U+2581 for a space and <0xXX> for other bytes
     uint32_t       n_vocab;
     sg_str        *tokens;        // borrowed from the file mapping
     int32_t       *token_types;   // copied
@@ -200,13 +202,23 @@ static size_t tek_word(const uint32_t *cps, size_t n, size_t i) {
     return 0;
 }
 
-static size_t split_match(const uint32_t *cps, size_t n, size_t i, bool tekken) {
+// after an apostrophe: characters of 's 't 'm 'd 're 've 'll, else 0
+static size_t contraction(const uint32_t *cps, size_t n, size_t i) {
+    if (i + 1 >= n || cps[i] != '\'') return 0;
+    const uint32_t d = lower_cp(cps[i + 1]), e = i + 2 < n ? lower_cp(cps[i + 2]) : 0;
+    if (d == 's' || d == 't' || d == 'm' || d == 'd') return 2;
+    return ((d == 'r' || d == 'v') && e == 'e') || (d == 'l' && e == 'l') ? 3 : 0;
+}
+
+// o200k ("gpt-4o", "inkling2"): as tekken, but a contraction stays with its word
+// and up to 3 digits stay together.
+static size_t split_match(const uint32_t *cps, size_t n, size_t i, bool tekken, bool o200k) {
     const uint32_t c = cps[i];
 
     if (tekken) {
         size_t j = i + (c == ' ');
         const size_t w = tek_word(cps, n, i), s = j;
-        if (w > 0) return w;
+        if (w > 0) return w + (o200k ? contraction(cps, n, i + w) : 0);
         while (j < n && !cp_is_space(cps[j]) && !cp_is_letter(cps[j]) && !cp_is_number(cps[j])) j++;
         if (j > s) {
             while (j < n && (cps[j] == '\r' || cps[j] == '\n' || cps[j] == '/')) j++;
@@ -215,17 +227,9 @@ static size_t split_match(const uint32_t *cps, size_t n, size_t i, bool tekken) 
     }
 
     // 1. contractions
-    if (!tekken && c == '\'' && i + 1 < n) {
-        const uint32_t d = lower_cp(cps[i + 1]);
-        if (d == 's' || d == 't' || d == 'm' || d == 'd') {
-            return 2;
-        }
-        if (d == 'r' || d == 'v') {
-            if (i + 2 < n && lower_cp(cps[i + 2]) == 'e') return 3;
-        }
-        if (d == 'l') {
-            if (i + 2 < n && lower_cp(cps[i + 2]) == 'l') return 3;
-        }
+    if (!tekken) {
+        const size_t w = contraction(cps, n, i);
+        if (w > 0) return w;
     }
 
     // 2. optional prefix + letter/mark run
@@ -241,9 +245,11 @@ static size_t split_match(const uint32_t *cps, size_t n, size_t i, bool tekken) 
         return j - i;
     }
 
-    // 3. single digit
+    // 3. digits
     if (cp_is_number(c)) {
-        return 1;
+        size_t j = i + 1;
+        while (o200k && j < n && j < i + 3 && cp_is_number(cps[j])) j++;
+        return j - i;
     }
 
     // 4. optional space + punctuation run + trailing newlines
@@ -340,7 +346,50 @@ static void pair_insert(sg_tokenizer *t, uint32_t l, uint32_t r, uint32_t rank, 
 
 // ---- BPE -----------------------------------------------------------------
 
+// Long pieces: the same merges from a heap (lowest rank first, then the leftmost).
+typedef struct { uint32_t rank, i, l, r; } bpe_cand;
+static bool cand_less(const bpe_cand *a, const bpe_cand *b) { return a->rank != b->rank ? a->rank < b->rank : a->i < b->i; }
+static void cand_push(const sg_tokenizer *t, bpe_cand *h, size_t *nh, const uint32_t *sym, const uint32_t *next, uint32_t i, uint32_t end) {
+    if (i == end || next[i] == end) return;
+    const uint32_t rank = pair_find(t, sym[i], sym[next[i]], NULL);
+    if (rank == UINT32_MAX) return;
+    const bpe_cand c = { rank, i, sym[i], sym[next[i]] };
+    size_t k = (*nh)++;
+    while (k > 0 && cand_less(&c, &h[(k - 1) / 2])) { h[k] = h[(k - 1) / 2]; k = (k - 1) / 2; }
+    h[k] = c;
+}
+static void bpe_merge_heap(const sg_tokenizer *t, uint32_t *sym, size_t *n) {
+    const uint32_t end = (uint32_t)*n, dead = UINT32_MAX;
+    uint32_t *next = xmalloc((size_t)end * 4), *prev = xmalloc((size_t)end * 4);
+    bpe_cand *h = xmalloc((size_t)end * 3 * sizeof(*h));   // a pair at the start, two for each merge
+    size_t nh = 0;
+    for (uint32_t i = 0; i < end; i++) { next[i] = i + 1; prev[i] = i ? i - 1 : end; }
+    for (uint32_t i = 0; i < end; i++) cand_push(t, h, &nh, sym, next, i, end);
+    while (nh > 0) {
+        const bpe_cand c = h[0], last = h[--nh];
+        size_t k = 0;
+        for (size_t m; (m = 2 * k + 1) < nh; k = m) {
+            if (m + 1 < nh && cand_less(&h[m + 1], &h[m])) m++;
+            if (!cand_less(&h[m], &last)) break;
+            h[k] = h[m];
+        }
+        if (nh > 0) h[k] = last;
+        const uint32_t r = next[c.i];
+        if (sym[c.i] != c.l || sym[c.i] == dead || r == end || sym[r] != c.r) continue;   // one of the two is gone
+        pair_find(t, c.l, c.r, &sym[c.i]);
+        sym[r] = dead;
+        next[c.i] = next[r];
+        if (next[r] != end) prev[next[r]] = c.i;
+        cand_push(t, h, &nh, sym, next, prev[c.i], end);
+        cand_push(t, h, &nh, sym, next, c.i, end);
+    }
+    size_t m = 0;
+    for (uint32_t i = 0; i < end; i++) if (sym[i] != dead) sym[m++] = sym[i];
+    *n = m;
+    free(h); free(prev); free(next);
+}
 static void bpe_merge(const sg_tokenizer *t, uint32_t *sym, size_t *n) {
+    if (*n > 48) { bpe_merge_heap(t, sym, n); return; }
     while (*n > 1) {
         uint32_t best_rank = UINT32_MAX;
         uint32_t best_res  = 0;
@@ -381,10 +430,11 @@ static void encode_piece(const sg_tokenizer *t, const char *s, size_t n,
     char *enc = xmalloc(enc_cap);
     size_t m = 0;
     for (size_t i = 0; i < n; i++) {
-        m += utf8_put(t->b2u[(unsigned char)s[i]], enc + m);
+        if (t->plain && s[i] != ' ') enc[m++] = s[i];
+        else m += utf8_put(t->plain ? 0x2581 : t->b2u[(unsigned char)s[i]], enc + m);
     }
 
-    const uint32_t whole = t->tekken ? vocab_find(t, enc, m) : UINT32_MAX;   // merges only cut what is no token
+    const uint32_t whole = t->whole || (t->plain && s[0] == '\n') ? vocab_find(t, enc, m) : UINT32_MAX;
     if (whole != UINT32_MAX) {
         out_push(out, n_out, cap, whole);
         free(enc);
@@ -394,10 +444,17 @@ static void encode_piece(const sg_tokenizer *t, const char *s, size_t n,
     size_t ns = 0;
     size_t i = 0;
     while (i < m) {
-        const size_t l = utf8_seq_len(enc + i);
+        size_t l = utf8_seq_len(enc + i);
+        if (l > m - i) l = m - i;
         const uint32_t id = vocab_find(t, enc + i, l);
         if (id != UINT32_MAX) {
             sym[ns++] = id;
+        } else if (t->plain) {   // no merge has a byte token
+            for (size_t k = 0; k < l; k++) {
+                char b[8];
+                const uint32_t bi = vocab_find(t, b, (size_t)snprintf(b, sizeof(b), "<0x%02X>", (unsigned char)enc[i + k]));
+                if (bi != UINT32_MAX) sym[ns++] = bi;
+            }
         }
         i += l;
     }
@@ -411,12 +468,19 @@ static void encode_piece(const sg_tokenizer *t, const char *s, size_t n,
 
 static void encode_raw(const sg_tokenizer *t, const char *s, size_t n,
                        uint32_t **out, size_t *n_out, size_t *cap) {
+    if (t->plain) {   // lines and runs of line ends
+        for (size_t i = 0, j; i < n; i = j) {
+            for (j = i + 1; j < n && (s[j] == '\n') == (s[i] == '\n'); j++) {}
+            encode_piece(t, s + i, j - i, out, n_out, cap);
+        }
+        return;
+    }
     uint32_t *cps = xmalloc((n + 1) * sizeof(uint32_t));
     uint32_t *off = xmalloc((n + 2) * sizeof(uint32_t));
     const size_t nc = utf8_decode(s, n, cps, off);
     size_t i = 0;
     while (i < nc) {
-        size_t m = split_match(cps, nc, i, t->tekken);
+        size_t m = split_match(cps, nc, i, t->tekken || t->o200k, t->o200k);
         if (m == 0) m = 1;
         encode_piece(t, s + off[i], off[i + m] - off[i], out, n_out, cap);
         i += m;
@@ -453,7 +517,13 @@ sg_tokenizer *sg_tokenizer_init(const sg_gguf *g, char *err, size_t errlen) {
     if (pre != NULL && pre->type == SG_GGUF_TYPE_STRING) {
         const sg_str p = pre->v.str;
         t->tekken = (p.len == 6 && memcmp(p.data, "tekken", 6) == 0) || (p.len == 7 && memcmp(p.data, "pixtral", 7) == 0);
+        const bool ink = p.len == 8 && memcmp(p.data, "inkling2", 8) == 0;
+        t->o200k = ink || (p.len == 6 && memcmp(p.data, "gpt-4o", 6) == 0);
+        t->whole = t->tekken || ink;
     }
+
+    const sg_gguf_value *mdl = sg_gguf_find(g, "tokenizer.ggml.model");
+    if (mdl != NULL && mdl->type == SG_GGUF_TYPE_STRING) t->plain = mdl->v.str.len == 6 && memcmp(mdl->v.str.data, "gemma4", 6) == 0;
 
     // token types (optional)
     const sg_gguf_value *tt_v = sg_gguf_find(g, "tokenizer.ggml.token_type");
@@ -501,7 +571,7 @@ sg_tokenizer *sg_tokenizer_init(const sg_gguf *g, char *err, size_t errlen) {
     for (uint64_t i = 0; i < n_merges; i++) {
         const sg_str *mg = &mg_v->v.arr.items[i].v.str;
         // split at the first space after position 0
-        size_t sp = 0;
+        size_t sp = 0;   // Gemma's tokens hold no space, but line ends
         for (size_t k = 1; k < mg->len; k++) {
             if (mg->data[k] == ' ') { sp = k; break; }
         }
@@ -657,6 +727,15 @@ char *sg_tokenizer_decode(const sg_tokenizer *t, const uint32_t *ids, size_t n,
         if (ty == 3 && !keep_special) continue;   // CONTROL
         const sg_str *tok = &t->tokens[id];
         size_t j = 0;
+        if (t->plain) {
+            if (ty == 6 && tok->len == 6) { char_push(&out, &len, &cap, (char)strtol(tok->data + 1, NULL, 16)); continue; }   // <0xXX>
+            while (j < tok->len) {
+                const bool sp = tok->len - j >= 3 && memcmp(tok->data + j, "\xE2\x96\x81", 3) == 0;
+                char_push(&out, &len, &cap, sp ? ' ' : tok->data[j]);
+                j += sp ? 3 : 1;
+            }
+            continue;
+        }
         while (j < tok->len) {
             const char *p = tok->data + j;
             const size_t want = utf8_seq_len(p), left = tok->len - j;

@@ -13,6 +13,7 @@
 // layout match the reference structs exactly (checked with _Static_assert).
 
 #include "dequant.h"
+#include <math.h>
 #include "quant_tables.h"
 
 #include <stddef.h>
@@ -331,6 +332,57 @@ static void dequant_row_iq4_nl(const block_iq4_nl *x, float *y, uint64_t nb) {
 // Dispatch
 // ---------------------------------------------------------------------------
 
+// IQ1_S: fp16 scale, 32 low index bytes, 8 x u16 (4 x 3 high index bits, 3-bit
+// scale, sign of the offset 1/8) for 256 weights.
+static void dequant_row_iq1_s(const uint8_t *p, float *y, uint64_t nb) {
+    for (uint64_t b = 0; b < nb; b++, p += 50) {
+        uint16_t dh;
+        memcpy(&dh, p, 2);
+        const float d = sg_fp16_to_fp32(dh);
+        for (int i = 0; i < 8; i++) {
+            uint16_t h;
+            memcpy(&h, p + 34 + 2 * i, 2);
+            const float dl = d * (float)(2 * ((h >> 12) & 7) + 1), delta = h & 0x8000 ? -0.125f : 0.125f;
+            for (int l = 0; l < 4; l++) {
+                const uint16_t g = iq1s_grid2[p[2 + 4 * i + l] | (((h >> (3 * l)) & 7) << 8)];
+                for (int j = 0; j < 8; j++) *y++ = dl * ((float)((g >> (2 * j)) & 3) - 1.0f + delta);
+            }
+        }
+    }
+}
+// 4-bit floats of the Open Compute formats, as twice their value (kvalues_mxfp4),
+// so the scales are decoded as half of theirs. MXFP4: a power of two for 32
+// weights. NVFP4: 4 scales with 4 exponent and 3 mantissa bits for 4 x 16.
+static float e8m0_half(uint8_t x) { return ldexpf(1.0f, (int)x - 128); }
+static float ue4m3_half(uint8_t x) {
+    if (x == 0 || x == 0x7F) return 0.0f;
+    const int e = (x >> 3) & 15, m = x & 7;
+    return 0.5f * (e == 0 ? ldexpf((float)m, -9) : ldexpf(1.0f + (float)m / 8.0f, e - 7));
+}
+static void dequant_row_q5_0(const uint8_t *p, float *y, uint64_t nb) {   // scale, 32 high bits, 32 x 4 low bits
+    for (uint64_t b = 0; b < nb; b++, p += 22, y += 32) {
+        uint16_t dh;
+        uint32_t h;
+        memcpy(&dh, p, 2); memcpy(&h, p + 2, 4);
+        const float d = sg_fp16_to_fp32(dh);
+        for (int j = 0; j < 32; j++) y[j] = d * (float)((int)((p[6 + j % 16] >> (j / 16 * 4)) & 15) + (int)((h >> j) & 1) * 16 - 16);
+    }
+}
+static void dequant_row_mxfp4(const uint8_t *p, float *y, uint64_t nb) {
+    for (uint64_t b = 0; b < nb; b++, p += 17, y += 32) {
+        const float d = e8m0_half(p[0]);
+        for (int j = 0; j < 16; j++) { y[j] = d * (float)kvalues_mxfp4[p[1 + j] & 15]; y[j + 16] = d * (float)kvalues_mxfp4[p[1 + j] >> 4]; }
+    }
+}
+static void dequant_row_nvfp4(const uint8_t *p, float *y, uint64_t nb) {
+    for (uint64_t b = 0; b < nb; b++, p += 36)
+        for (int s = 0; s < 4; s++, y += 16) {
+            const float d = ue4m3_half(p[s]);
+            const uint8_t *q = p + 4 + 8 * s;
+            for (int j = 0; j < 8; j++) { y[j] = d * (float)kvalues_mxfp4[q[j] & 15]; y[j + 8] = d * (float)kvalues_mxfp4[q[j] >> 4]; }
+        }
+}
+
 // Formats used only by the general graph backend (genx).
 static bool dequant_row_small(uint32_t type, const uint8_t *p, float *y, uint64_t n) {
     const uint32_t bs = type == SG_GGML_TYPE_Q4_0 ? 32 : type == SG_GGML_TYPE_Q2_0 ? 64 :
@@ -450,6 +502,22 @@ bool sg_dequant_row(uint32_t type, const void *src, float *dst, uint64_t n) {
     case SG_GGML_TYPE_IQ4_NL:
         if (n % QK4_NL) return false;
         dequant_row_iq4_nl(src, dst, n / QK4_NL);
+        return true;
+    case SG_GGML_TYPE_IQ1_S:
+        if (n % QK_K) return false;
+        dequant_row_iq1_s(src, dst, n / QK_K);
+        return true;
+    case SG_GGML_TYPE_Q5_0:
+        if (n % 32) return false;
+        dequant_row_q5_0(src, dst, n / 32);
+        return true;
+    case SG_GGML_TYPE_MXFP4:
+        if (n % 32) return false;
+        dequant_row_mxfp4(src, dst, n / 32);
+        return true;
+    case SG_GGML_TYPE_NVFP4:
+        if (n % 64) return false;
+        dequant_row_nvfp4(src, dst, n / 64);
         return true;
     case SG_GGML_TYPE_Q4_0: case SG_GGML_TYPE_IQ2_XXS: case SG_GGML_TYPE_IQ4_XS:
     case SG_GGML_TYPE_Q1_0: case SG_GGML_TYPE_Q2_0: case SG_GGML_TYPE_PTQ1_0:

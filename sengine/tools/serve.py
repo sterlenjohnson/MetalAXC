@@ -153,7 +153,10 @@ class Engine:
         self.starts.append(time.time())
         self.p = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(self.err_path, 'a'),
                                   env=dict(os.environ, SG_CTX=str(self.ctx), SG_SLOTS=str(self.slots)))
-        self.read('READY')
+        ctx = int(self.read('READY')[1])
+        if ctx < self.ctx:
+            print(f'serve: {ctx} tokens per conversation, more do not fit in VRAM', file=sys.stderr, flush=True)
+            self.ctx = ctx
 
     def watch(self):
         """At the first GPU reset macOS reports the engine goes off for good: loading
@@ -1204,7 +1207,7 @@ def main():
     t = time.time()
     try:
         engine.start()
-        print(f'ready in {time.time() - t:.1f} s: http://127.0.0.1:{o.port} ({o.name}, {o.slots} x {o.ctx} tokens)', flush=True)
+        print(f'ready in {time.time() - t:.1f} s: http://127.0.0.1:{o.port} ({o.name}, {o.slots} x {engine.ctx} tokens)', flush=True)
         http.serve_forever()
     except KeyboardInterrupt:
         pass
