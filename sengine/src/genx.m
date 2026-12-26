@@ -2429,6 +2429,7 @@ static void room_for(uint32_t T);
 static id<MTLCommandBuffer> gx_encode(id<MTLBuffer> ids, uint32_t idx0, uint32_t pos0, uint32_t T, uint32_t out_idx, bool all, bool want) {
     room_for(T);
     const uint32_t n = M.n_embd;
+    G_px.x = NULL; px_new = x_same = false; had_key = -1;   // nothing is packed yet: the last step may have ended before its reader
     if (!G_bo.set) bounce_open();
     G_cb = [G_q commandBuffer];
     // Serial on purpose. In a concurrent encoder this GPU's driver ignores

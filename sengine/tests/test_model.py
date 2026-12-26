@@ -87,6 +87,10 @@ try:
                 print(f'      now {x!r}\n      saved {y!r}')
         check('the saved answers, word for word', same == len(got), f'{same} of {len(got)}')
 
+    # ---- the same question again reads one token only
+    again = [text(post([user(asks[0])], 80)) for _ in range(4)]
+    check('the same question four times', all(x == got[0] for x in again), again)
+
     # ---- a tool call and its result
     tools = [{'type': 'function', 'function': {'name': 'read_file', 'description': 'Read a text file', 'parameters': {
         'type': 'object', 'properties': {'path': {'type': 'string'}, 'limit': {'type': 'integer'}}, 'required': ['path']}}}]
