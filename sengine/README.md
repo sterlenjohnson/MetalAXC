@@ -9,7 +9,7 @@ It reads prompts at about 600 tokens per second and writes about 30.
 
 The code and older notes also call it sengine, its name until 2026-12-25 (`build/sengine` still works).
 
-Status on 2026-12-25, branch `sengine-tune`. The reasons and measurements
+Status on 2026-12-26. The reasons and measurements
 behind it are in [`DESIGN.md`](DESIGN.md).
 
 ## Speed
@@ -55,35 +55,60 @@ its `top_k_mask` shader under MoltenVK).
 
 ### Other models against llama.cpp
 
-A 2,048-token prompt, then 128 tokens written; tokens per second, 2026-12-25, two or
+A 2,048-token prompt, then 128 tokens written; tokens per second, 2026-12-26, two or
 three runs each from a cool machine. llama.cpp `ce04536` (Dory 2: PR 32766) on MoltenVK with
 flash attention off (two to three times faster here than on).
 
 <!-- models -->
 | Model | reads | llama.cpp | writes | llama.cpp |
 |---|---:|---:|---:|---:|
-| Qwen4 35B | 608 | 151 | 34.8 | 7.6 |
-| Qwen3.6 35B | 305 | 70 | 41.0 | 9.2 |
-| Cascade 3 30B | 404 | 223 | 50.0 | 19.0 |
-| Bonsai 2.5 27B, Q2_0 (7.7 GB) | 123 | 56 (one run) | 23.4 | 7.4 |
-| Bonsai 2.5 27B, PTQ1_0 (6.0 GB) | 123 | cannot run it | 23.3 | |
-| Inkling 2 Mini 26B | not supported yet | 73 (one run) | | 7.4 |
-| LFM2.5 24B | 551 | 397 | 72.8 | 47.4 |
-| Gemma 4 12B | 263 | 92 | 24.8 | 3.4 to 9.4, short of memory |
-| Ornith 1.5 9B | 461 | 220 | 45.8 | 24.2 |
-| Ornith 1.0 9B | 431 | 216 | 42.9 | 23.8 |
-| Bonsai 2 9B | 455 | 250 | 62.5 | 28.8 |
-| Bonsai 8B, ternary | 432 | 200 | 69.1 | 30.5 |
-| Bonsai 8B, 1-bit | 432 | 202 | 79.1 | 31.9 |
-| LFM2.5 8B | 880 | 767 | 136.3 | 70.4 |
-| OLMoE 7B | 1,230 | 763 | 85.0 | 56.3 |
-| Qwen3.5 4B | 815 | 393 | 69.3 | 37.5 |
-| Qwen3 4B | 733 | 266 | 66.4 | 38.2 |
-| Dory 2 4B (2 loops) | 598 | 107 | 46.7 | 10.5 |
+| Qwen4 35B | 554 (626 once its SSD rows are cached) | 151 | 34.6 | 7.6 |
+| Gemma 4 26B | 736 | 38 | 23.7 | 9.3 |
+| gpt-oss 20B | 786 | 74 | 26.7 | 9.3 |
+| Qwen3.6 35B | 773 | 70 | 45.3 | 9.2 |
+| Cascade 3 30B | 799 | 223 | 73.8 | 19.0 |
+| Inkling 2 Mini 26B | 351 | 73 (one run) | 33.4 | 7.4 |
+| LFM2.5 24B | 1,063 | 397 | 109.7 | 47.4 |
+| LFM2.5 8B | 1,811 | 767 | 157.1 | 70.4 |
+| OLMoE 7B | 2,175 | 763 | 192.2 | 56.3 |
+| Bonsai 2.5 27B, Q2_0 (7.7 GB) | 128 | 56 (one run) | 22.3 | 7.4 |
+| Bonsai 2.5 27B, PTQ1_0 (6.0 GB) | 123 | cannot run it | 22.4 |  |
+| Gemma 4 12B | 284 | 92 | 36.0 | 3.4 to 9.4, short of memory |
+| Ornith 1.5 9B | 455 | 220 | 50.7 | 24.2 |
+| Bonsai 2 9B | 456 | 250 | 85.1 | 28.8 |
+| Bonsai 8B, ternary | 457 | 200 | 92.6 | 30.5 |
+| Bonsai 8B, 1-bit | 453 | 202 | 113.6 | 31.9 |
+| Qwen3.5 4B | 830 | 393 | 83.3 | 37.5 |
+| Qwen3.5 2B | 2,124 | 980 | 168.5 | 58.6 |
+| Dory 2 4B, 2 loops | 647 | 107 | 63.8 | 10.5 |
+| Dory 2 4B, 3 loops | 486 | 78 | 48.5 | 7.5 |
+| Dory 2 4B, 4 loops | 391 | 63 | 39.3 | 6.0 |
 
-Both files of Bonsai 2.5 27B write the same text at the same speed; the PTQ1_0 file leaves
-more room for a long context. Inkling 2 Mini ran in llama.cpp with the experts of nine
-layers on the CPU, and wrote 64 tokens instead of 128.
+Long prompts, 16,384 tokens (one run each, 64 tokens written). "Before" is the build of
+2026-12-25. The laptop is hot by the end, so these are speeds you would see in real use.
+
+| Model | reads | before | writes | before |
+|---|---:|---:|---:|---:|
+| Qwen4 35B | 474 | | 20.0 | |
+| Gemma 4 26B | 445 | | 15.4 | |
+| gpt-oss 20B | 478 | | 22.9 | |
+| Qwen3.6 35B | 502 | 142 | 24.0 | 17.1 |
+| Cascade 3 30B | 649 | 235 | 53.3 | 25.2 |
+| Inkling 2 Mini 26B | 182 | | 18.9 | |
+| LFM2.5 24B | 857 | 243 | 86.9 | 28.9 |
+| LFM2.5 8B | 1,480 | 534 | 139.1 | 59.1 |
+| Gemma 4 12B | 129 | | 16.0 | |
+| Ornith 1.5 9B | 207 | 193 | 18.5 | 12.8 |
+| Bonsai 2 9B | 265 | 210 | 26.9 | 18.2 |
+| Bonsai 8B, ternary | 165 | 148 | 21.8 | 15.1 |
+| Qwen3.5 4B | 598 | 347 | 39.9 | 18.9 |
+| Dory 2 4B, 2 loops | 476 | 385 | 27.9 | 16.3 |
+
+Bonsai 2.5 27B also takes 16,384 tokens, but reads the hot part at about 50 per second.
+Both files of Bonsai 2.5 27B write the same text; the PTQ1_0 file leaves more room for a long
+context. Models too big for the card ran in llama.cpp with the experts of some layers on the CPU
+(Inkling 9, Gemma 26B 17, gpt-oss 12). The prompt is plain text, which chat models are not
+made for: Gemma 4 and gpt-oss ramble on it in both programs, and answer properly in their chat format.
 
 ### Accuracy
 
@@ -221,7 +246,7 @@ gave llama.cpp about 6 to 9 % on Ornith 1.5 and Qwen4, and made Gemma 4 slower.
 A guess counts only if it is the token the model itself picks, so drafts do not
 make answers worse. The text can still differ from an undrafted run, because the
 rounding differs slightly. Without a server: `metalaxc run MODEL.gguf --draft FILE`.
-The server was tested with Qwen4 and Qwen3.5 4B.
+The server was tested with Qwen4, Qwen3.6, Qwen3.5 4B and Bonsai 2.5 27B.
 
 ## Where the model lives
 
@@ -241,13 +266,16 @@ was the same.
 
 ## What makes it fast
 
-- **Prompts go through in blocks of 2,048 tokens**, so each weight is unpacked
-  once for many tokens.
+- **Prompts go through in blocks of 2,048 tokens** (512 for dense models), so each weight is
+  unpacked once for many tokens.
+- **Experts load while the GPU computes.** During a layer's attention a second queue brings that
+  layer's experts from RAM.
 - **8-bit dot products.** The GPU has an instruction for them that Metal never
   uses. MetalAXC patches it into its own compiled kernels, checks the result
   against the CPU at every start, and falls back to 16-bit math if anything is off.
 - **Experts are placed by use.** The prompt shows which ones the answer will
-  need, and those move to VRAM: 96-97% of the next 64 tokens' experts are found there.
+  need, and those move to VRAM: 96-97% of the next 64 tokens' experts are found there
+  on Qwen4. The other mixture-of-experts models move theirs again every 16 tokens.
 - **One GPU submission per written token**, with the next prepared meanwhile.
 - **Kernels shaped for this GPU**: few registers per thread, no memory rows exactly
   32 KB apart.

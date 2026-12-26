@@ -497,6 +497,7 @@ def render_qwen35(engine, req, said):
 FORMATS = {
     'qwen4exp': (render_qwen4, 'qwen4-35b-a3b', '35B', 0.7, 0.95, 20),
     'qwen35': (render_qwen35, None, '', 0.6, 0.95, 20),
+    'qwen35moe': (render_qwen35, None, '', 0.6, 0.95, 20),   # Qwen3.6 35B, the same format
     'dory2': (render_dory2, 'dory2-4b', '4B', 1.0, 0.95, 0),
 }
 

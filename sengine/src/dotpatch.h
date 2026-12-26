@@ -9,5 +9,5 @@
 // opcode. This rewrites every float multiply-add without a sign bit (real float
 // steps in such kernels carry one) and returns false, with the reason in why,
 // unless the code decodes completely and holds exactly want of them.
-bool sg_dot_patch(uint8_t *b, size_t n, uint32_t want, char *why, size_t why_n);
+bool sg_dot_patch(uint8_t *b, size_t n, uint32_t want, uint32_t perms, char *why, size_t why_n);
 #endif

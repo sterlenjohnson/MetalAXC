@@ -443,14 +443,13 @@ gemma4 (dense), olmoe, lfm2/lfm2moe, nemotron_h_moe.
   stages, up to 16 query rows (`GX_BATCH` caps the tokens; 1 = one per group).
   With one query head per key head (OLMoE) this is 4x faster than without.
   `GX_PAIR=0` goes back to the older kernel.
-- Prompt tiles with heads of 128 use `gx_block_128`: scores and values as two
-  block matrix products per 64 keys, a group being one query head and 32
-  tokens. At 104k positions it takes 3.2 s per 512-token tile where the pair
-  kernel takes 5.7 (Cascade). `GX_BLOCK=0` goes back. Tried without gain:
+- Prompt tiles of 8 tokens and more use `gx_block_*`: scores and values as two
+  block matrix products per 128 keys, a group being one query head and 32
+  tokens (section 10k). `GX_BLOCK=0` goes back, `=n` sets the shortest tile. Tried without gain:
   8-token blocks, packed value weights, scoring without operand reordering.
 - K/V rows are fp16 or 8-bit (`GX_KV=f16|q8`): blocks of 32 values with one
   fp16 scale, 36 bytes instead of 64. 8-bit is the default for nemotron_h_moe
-  only (439 words of real text: nll 2.320 against 2.321 in fp16); Qwen3-4B
+  and Dory 2 with contexts over 32k tokens, else fp16 is faster (439 words of real text: nll 2.320 against 2.321 in fp16); Qwen3-4B
   loses a little (90 against 93 of 99 top tokens) and stays on fp16.
 - A command buffer holds at most 64M token-key pairs of attention, so long
   prompts stay far from the GPU watchdog. `GX_PROGRESS=N` prints the time
@@ -955,6 +954,148 @@ All three run in `genx`, with the experts that do not fit in VRAM read from RAM.
   shorter when they would not fit (`kv_open`). Before, Bonsai 2.5 27B with 65,536 tokens
   took 11.1 GiB on the 8 GB card and slowed to a crawl.
 - `tools/serve.py` has no chat format for these three yet.
+
+## 10i. Experts follow the text in every MoE model (2026-12-25)
+
+What `metal-slabs` does for Qwen4, `genx` now does for all of them, in two parts.
+
+- **Moving (`follow`).** After the prompt, and every 16 written tokens, the RAM experts the
+  text uses most trade places with the VRAM experts it uses least, within a layer. Use fades
+  by 0.8 each time, a trade must gain 2.0 uses, 64 trades at most. They go through two 64 MiB
+  shared buffers, so the GPU never maps the big RAM pools for it. The weights only change
+  places: the text of a run is the same with `GX_FOLLOW=0`.
+- **Small buffers (`bounce`).** One submission can map about 5.75 GiB of host memory. When the
+  RAM experts are bigger than that (Gemma 4 26B), two submissions a token would each throw out
+  what the other had mapped, and that cost far more than the reading itself. So some layers do
+  not map their RAM experts while writing: the GPU signals after routing, the CPU copies the few
+  experts the token needs into a small buffer, the GPU goes on. A token stays one submission.
+  `GX_BOUNCE=n` forces n layers.
+- **The policy was chosen with a simulator**, `tools/expert_sim.c`: record a run once with
+  `GX_TRACE=file`, replay any policy in a moment. Experts read from RAM per written token,
+  swaps included, 256 tokens after a 1,536-token prompt:
+
+  | Model | in VRAM | fixed places | moved after the prompt | and every 16 tokens |
+  |---|---:|---:|---:|---:|
+  | Gemma 4 26B | 44% | 125 | 48 | 26 |
+  | Qwen3.6 35B | 51% | 157 | 56 | 35 |
+  | gpt-oss 20B | 64% | 35 | 20 | 2.5 |
+
+## 10j. Longer blocks, spare room, fewer small steps (2026-12-26)
+
+Everything here is in `genx`. Speeds are an A B B A series from the same heat, 2,048 tokens read
+and 96 or 128 written.
+
+- **Blocks of 2,048 tokens for experts.** The RAM experts cross PCIe once a block, whatever its
+  length, so four times longer blocks cost a quarter of the traffic. A long block needs wide
+  working memory, which would push experts out of VRAM, so only the experts see all of it:
+  attention, convolution, gated delta net and Mamba-2 take it in slices of 512 (`GX_SLICE`).
+  Dory 2 too: it unpacks the weights of its loops once a loop and block (+5%). Inkling stays at
+  1,024: with 2,048 it reads 22% faster and writes 6% slower. Dense models gain nothing and stay
+  at 512. `--tile N` overrides the choice.
+- **RAM experts are loaded while the GPU computes.** They took 13 to 24% of the reading time, and
+  nothing else ran meanwhile. Now a second queue copies the next layer's into the stage while the
+  main queue does that layer's attention and the rest. All of a layer's, for the block's choice
+  is not known yet, but a long block uses most. The stage is refilled in two parts, gate and up
+  as soon as they are done, then down, so every matrix kind has a fixed place in it. Shared
+  events order the two queues. A wait inside a command buffer holds the whole GPU, the copies
+  too, until the watchdog ends it: it has to be the first command of a new buffer. Blocks under
+  1,024 tokens fetch what they use, as before. `GX_EARLY=0` turns it off. The text is the same.
+
+  | Model, 2,048 tokens | reading before | after |
+  |---|---:|---:|
+  | Gemma 4 26B | 525 | 737 |
+  | Qwen3.6 35B | 606 | 772 |
+  | gpt-oss 20B | 649 | 780 |
+  | Cascade 3 30B | 690 | 796 |
+  | LFM2.5 24B | 1,050 | 1,059 |
+  | Inkling 2 Mini, blocks 512 -> 1,024 | 226 | 355 |
+  | Qwen3.6 35B, 16,384 tokens | 393 | 462 |
+
+- **Spare room.** The working memory of a long block and the stage for RAM experts lie idle while
+  one token at a time is written. Then they hold copies of the RAM experts the text uses most
+  (bit 30 in the slot table), and one-token steps work in small buffers of their own. The next
+  block of a prompt takes the memory back; the originals never left RAM, so nothing is copied
+  out. A copy costs half a trade, so `follow` prefers it. Gemma 4 26B writes 14.8% faster with
+  it and the text is the same to the token. Off with a drafter, whose steps need the stage.
+  `GX_ROOM=0` turns it off.
+- **8-bit prompt experts (`gx_dotx`).** The experts of a prompt block use the same patched dot
+  product as the dense layers when a block sends at least 16 tokens to an expert (`GX_DOTX_MIN`).
+- **Trades in both directions at once.** While one batch of experts leaves VRAM, the batch before
+  it enters, on two queues.
+- **Fewer small steps.** On this card each dispatch of a one-token step costs about 3.5 us
+  whatever it does, and a 32-layer hybrid had over 700 of them. So the norm writes its result in
+  int8 too, the three rotations and norms of attention are one dispatch, so is everything before
+  the delta net's state update and everything after it, and matrices that read the same input lie next to each
+  other in VRAM and are one product (`joins`). Packing to int8 has to keep one lane per four
+  floats: with eight times that a lane, the merged kernels were slower than separate steps.
+  `GX_MERGE` is a sum of 1 norms, 2 activations, 4 rotations, 8 before and 16 after the state
+  update, 32 Hadamard, 64 joined products; 0 turns all off. The text is the same with any value.
+
+  | Model | writing before | after |
+  |---|---:|---:|
+  | Qwen3.5 4B | 70.9 | 77.0 |
+  | Dory 2, 2 loops | 46.9 | 48.8 |
+  | Cascade 3 30B | 46.6 | 48.3 |
+
+- **Block attention for heads of 64 and 256** as well as 128 (`GX_BLOCK`; rewritten since, see 10k).
+
+  | Model | reading, before | after | writing, before | after |
+  |---|---:|---:|---:|---:|
+  | Cascade 3 30B | 381 | 657 | 54.6 | 55.9 |
+  | Gemma 4 26B | 220 | 428 | 17.7 | 19.7 |
+  | Qwen3.6 35B | 294 | 542 | 41.0 | 40.7 |
+
+- **Does it stay accurate?** Loss on the true next token, against full precision everywhere:
+  LFM2.5 8B 4.115, 4.089 with the 8-bit experts (1,024 positions); Gemma 4 26B 4.677, 4.661 with
+  them and long blocks (2,048 positions).
+
+## 10k. Attention again, and how to write a kernel for this card (2026-12-26)
+
+- **One token (`gx_one_*`).** A simdgroup takes one range of the keys (up to `GX_SEGS` ranges) for
+  one to three query heads that share them. A lane reads its 16 bytes of up to 16 keys at once, and
+  the lanes add up their parts of the scores by exchange (`gx_sums`), without threadgroup memory.
+  Per layer 129 -> 50 us (heads of 256, 2k keys), 472 -> 237 (128, 16k), 728 -> 178 (512, 2k).
+  `GX_ONE=0` goes back to the pair kernels.
+- **A block of the prompt (`gx_block_*`).** A group is one query head and 32 tokens and takes 128
+  keys at a time. Operands stay in pairs of fp16 as they are stored, and each thread reads all of
+  its share of a part at once. TFLOP/s at 4,096 keys:
+
+  | head size | pair kernel | first block kernel | now |
+  |---|---:|---:|---:|
+  | 64 | 0.74 | 2.12 | 3.03 |
+  | 128 | 1.44 | 1.95 | 3.13 |
+  | 256 | 1.40 | 0.88 | 3.20 |
+  | 512 | 0.86 | | 3.02 |
+
+  The sums of the scores are fp32 for heads of 128 and more. fp16 is a tenth faster, but Gemma 4
+  does not scale its scores down, and its loss is lower with fp32 (12B: 7.65 against 7.76 to 7.87).
+- **8-bit K/V rows** (Dory 2, Cascade) only for contexts over 32k tokens: `gx_one_*` reads fp16.
+- **Writing with it**, A B B A: OLMoE 93 -> 185 tok/s (one query head per key head, so the pair
+  kernel had 2 to 3 groups doing the same work), Bonsai 8B 66 -> 77, Dory 2 53 -> 60; at 8k
+  tokens Dory 2 +10%, Cascade +4%; at 16k Qwen3.5 4B +6.5% (reading +27%).
+- **Dory's scan** reads the inputs of four tokens ahead: 8 -> 5.5% of the reading time.
+
+What the measurements say about RDNA1 behind Metal:
+
+- **Waiting for memory.** A thread that reads one piece per loop turn waits each turn. Read
+  everything a step needs first, in one unrolled loop, then compute.
+- **Registers.** The compiler moves all reads of an unrolled loop to its start. If they do not fit
+  in 256 registers it spills to memory: two to four times slower, visible as hundreds of extra
+  buffer instructions. Even without a spill, a kernel that uses all registers runs few groups at
+  once. `GX_LOOP` keeps a loop a loop; where the compiler unrolls anyway, a length it cannot know
+  helps (`n32` in `gx_block_body`).
+- **Branches.** `?:` on arrays between lanes became 290 branches; bit masks and `simd_shuffle(x,
+  lane ^ b)` (one instruction) do the same without any.
+- **Rows a power of two apart** fall into the same cache sets: the 8-bit matrix product drops from
+  4.8 to between 0.8 and 2.6 TMAC/s without the 32 bytes of padding.
+- **No help where the arithmetic is the limit**: reading two chunks of weights at once in `gx_mvd` gains
+  nothing, four lose 25%; the 8 reads of `t_attn_pair` (Qwen4) in one go gain 4% of that kernel.
+- **Where it ends.** The 8-bit product runs at 4.5 to 4.9 TMAC/s; larger scale blocks, other
+  staging sizes, other orders and paddings gain nothing. Unpacking weights to int8 moves 330 GB/s,
+  all the VRAM has.
+- **A timer has to be like the engine**: private buffers (a shared one is read over PCIe), the
+  same row padding, fast math off, the same threads per group, bursts of 30 ms and more. Each of
+  these has misled us once.
 
 ## 11. Milestones
 

@@ -59,14 +59,14 @@ static bool find_code(const uint8_t *b, size_t n, size_t *off, size_t *len, char
     return true;
 }
 
-bool sg_dot_patch(uint8_t *b, size_t n, uint32_t want, char *why, size_t why_n) {
+bool sg_dot_patch(uint8_t *b, size_t n, uint32_t want, uint32_t perms, char *why, size_t why_n) {
     size_t off = 0, len = 0, start = 0;
     if (!find_code(b, n, &off, &len, why, why_n)) return false;
     uint32_t starts = 0;
     for (size_t o = off; o + 4 <= off + len; o += 4) if (rd(b, o) == 0xb0804004) { start = o; starts++; }   // s_version
     if (starts != 1) BAD("%u code starts", starts);
     for (int pass = 0; pass < 2; pass++) {   // count and check everything, then write
-        uint32_t got = 0;
+        uint32_t got = 0, moved = 0;
         bool ended = false;
         for (size_t o = start; !ended; ) {
             if (o + 12 > off + len) BAD("no end of program");
@@ -76,6 +76,10 @@ bool sg_dot_patch(uint8_t *b, size_t n, uint32_t want, char *why, size_t why_n) 
                 if (l != 4) BAD("multiply-add with a literal or lane shuffle");
                 if (pass) wr(b, o, (w & 0x01ffffff) | 0x0du << 25);
                 got++;
+            } else if (w >> 16 == 0xd559) {   // v_med3_u32 a, b, c -> v_perm_b32: bytes c of b (0-3) and a (4-7)
+                if ((w & 0xff00) || w2 >> 27) BAD("byte shuffle with modifiers");
+                if (pass) wr(b, o, 0xd7440000u | (w & 0xff));
+                moved++;
             } else if ((w >> 16 == 0xd54b || w >> 16 == 0xd52b) && w2 >> 29 == 0) {   // v_fma_f32 -> v_dot4_i32_i8
                 if (w >> 16 == 0xd52b || (w & 0xff00) || w2 >> 27 || l != 8) BAD("multiply-add with modifiers");
                 if (pass) { wr(b, o, 0xcc164000u | (w & 0xff)); wr(b, o + 4, w2 | 0x18000000u); }
@@ -84,7 +88,7 @@ bool sg_dot_patch(uint8_t *b, size_t n, uint32_t want, char *why, size_t why_n) 
             ended = w == 0xbf810000;   // s_endpgm
             o += l;
         }
-        if (got != want) BAD("%u multiply-adds, expected %u", got, want);
+        if (got != want || moved != perms) BAD("%u multiply-adds and %u byte shuffles, expected %u and %u", got, moved, want, perms);
     }
     return true;
 }

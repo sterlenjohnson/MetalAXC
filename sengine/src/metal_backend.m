@@ -1409,7 +1409,7 @@ static bool ml_dot_check(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLCompute
 
 // fn with its want multiply-adds turned into 8-bit dot products. Any surprise
 // (another GPU, another compiler or archive format) gives nil and says why.
-id<MTLComputePipelineState> sg_dot_load(id<MTLDevice> dev, id<MTLFunction> fn, uint32_t want, char *why, size_t why_n) {
+id<MTLComputePipelineState> sg_dot_load(id<MTLDevice> dev, id<MTLFunction> fn, uint32_t want, uint32_t perms, char *why, size_t why_n) {
     NSError *err = nil;
     NSURL *url = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:
                   [NSString stringWithFormat:@"metalaxc-dot-%@.metallib", [NSUUID UUID].UUIDString]]];
@@ -1422,7 +1422,7 @@ id<MTLComputePipelineState> sg_dot_load(id<MTLDevice> dev, id<MTLFunction> fn, u
     if (ar != nil && [ar addComputePipelineFunctionsWithDescriptor:pd error:&err] && [ar serializeToURL:url error:&err])
         code = [NSMutableData dataWithContentsOfURL:url];
     if (code == nil) snprintf(why, why_n, "no binary archive");
-    else if (sg_dot_patch(code.mutableBytes, code.length, want, why, why_n) && [code writeToURL:url options:NSDataWritingAtomic error:&err]) {
+    else if (sg_dot_patch(code.mutableBytes, code.length, want, perms, why, why_n) && [code writeToURL:url options:NSDataWritingAtomic error:&err]) {
         MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
         bd.url = url;
         ar = [dev newBinaryArchiveWithDescriptor:bd error:&err];
@@ -1440,7 +1440,7 @@ id<MTLComputePipelineState> sg_dot_load(id<MTLDevice> dev, id<MTLFunction> fn, u
 id<MTLComputePipelineState> sg_dot_make(id<MTLDevice> dev, id<MTLLibrary> lib, bool grouped) {
     const double t0 = now_s();
     char why[160] = "";
-    id<MTLComputePipelineState> ps = sg_dot_load(dev, [lib newFunctionWithName:grouped ? @"mm_dotg" : @"mm_dot"], 512, why, sizeof(why));
+    id<MTLComputePipelineState> ps = sg_dot_load(dev, [lib newFunctionWithName:grouped ? @"mm_dotg" : @"mm_dot"], 512, 0, why, sizeof(why));
     if (ps != nil && (ps.maxTotalThreadsPerThreadgroup < 64 || !ml_dot_check(dev, [dev newCommandQueue], ps, grouped))) {
         ps = nil;
         snprintf(why, sizeof(why), "wrong results");
@@ -1519,7 +1519,7 @@ static void ml_xd_start(id<MTLDevice> dev, id<MTLLibrary> lib) {
             NSError *err = nil;
             MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
             [cv setConstantValue:&XD_TYPE[i] type:MTLDataTypeUInt atIndex:60];
-            id<MTLComputePipelineState> ps = sg_dot_load(dev, [lib newFunctionWithName:@"mv_xdot" constantValues:cv error:&err], 16, why, sizeof(why));
+            id<MTLComputePipelineState> ps = sg_dot_load(dev, [lib newFunctionWithName:@"mv_xdot" constantValues:cv error:&err], 16, 0, why, sizeof(why));
             if (ps != nil && !ml_xd_check(dev, ps, XD_TYPE[i])) { ps = nil; snprintf(why, sizeof(why), "wrong results"); }
             if (ps == nil) fprintf(stderr, "gen: no 8-bit expert decode for type %u (%s)\n", XD_TYPE[i], why);
             else sg_prof_name(ps, "mv_xdot");
