@@ -1,20 +1,36 @@
-# MetalAXC: Qwen4-35B on a 2019 MacBook Pro
+# MetalAXC: local AI on an Intel MacBook Pro
 
-MetalAXC is an inference engine written from scratch in C and Metal for one
-machine: the 16-inch MacBook Pro with an Intel i9-9880H, 16 GB of RAM and a
-Radeon Pro 5600M (8 GB). Its main model is **Qwen4-35B-A3B**, a
-mixture-of-experts model whose 22.8 GiB file is larger than RAM.
+## Why I built this
 
-It reads prompts at about 600 tokens per second and writes about 30.
+I created this engine because Ollama only uses the CPU on an Intel Mac, and LM Studio
+for Mac only supports the M series. Running T2 Linux showed me there was more potential in this
+graphics card and this laptop. Yes, heat is the issue. But even though the Golden Gate
+has closed on Intel Macs (yes, I know it's a bridge), there is still untapped potential
+here, without having to go to Linux just yet.
 
-The code and older notes also call it sengine, its name until 2026-12-25 (`build/sengine` still works).
+## The details
 
-Status on 2026-12-26. The reasons and measurements
-behind it are in [`DESIGN.md`](DESIGN.md).
+MetalAXC is an inference engine written from scratch in C and Metal (the name: Metal,
+AMD, x86, C). It is built for one machine: the 16-inch 2019 MacBook Pro with an Intel
+i9-9880H, 16 GB of RAM and a Radeon Pro 5600M with 8 GB.
+
+- **It runs models larger than this Mac's memory.** The main one, Qwen4-35B-A3B, is a
+  22.8 GiB file. It reads prompts at about 600 tokens per second and writes about 30.
+- **It is faster than llama.cpp here** on all 17 models compared, at a 2,048-token prompt.
+- **It works with your apps** through the OpenAI, Anthropic and Ollama APIs. Tool calls
+  were tested with the first two.
+- **It reads pictures**, and with some models video and sound.
+- **It drafts ahead** with DFlash and DFlash 2, which makes writing about 1.5 times as fast
+  on the models that have a drafter.
+- **Heat is the limit.** Full speed lasts 30 to 40 seconds from a cool start; see [Limits](#limits).
+
+The code and older notes also call it sengine, its name until 2026-12-25 (`build/sengine`
+still works). This page describes 2026-12-26. The reasons and measurements are in
+[`DESIGN.md`](DESIGN.md).
 
 ## Speed
 
-File: `UD-IQ2_XS`. One or two runs each from a cool start; long runs get slower
+Qwen4-35B-A3B, file `UD-IQ2_XS`. One or two runs each from a cool start; long runs get slower
 as the machine heats up.
 
 | Prompt | Time to read | Tokens/s |
@@ -72,7 +88,7 @@ flash attention off (two to three times faster here than on).
 | LFM2.5 8B | 1,811 | 767 | 157.1 | 70.4 |
 | OLMoE 7B | 2,175 | 763 | 192.2 | 56.3 |
 | Bonsai 2.5 27B, Q2_0 (7.7 GB) | 128 | 56 (one run) | 22.3 | 7.4 |
-| Bonsai 2.5 27B, PTQ1_0 (6.0 GB) | 123 | cannot run it | 22.4 |  |
+| Bonsai 2.5 27B, PTQ1_0 (6.0 GB) | 123 | cannot run it | 22.4 | |
 | Gemma 4 12B | 284 | 92 | 36.0 | 3.4 to 9.4, short of memory |
 | Ornith 1.5 9B | 455 | 220 | 50.7 | 24.2 |
 | Bonsai 2 9B | 456 | 250 | 85.1 | 28.8 |
@@ -84,21 +100,32 @@ flash attention off (two to three times faster here than on).
 | Dory 2 4B, 3 loops | 486 | 78 | 48.5 | 7.5 |
 | Dory 2 4B, 4 loops | 391 | 63 | 39.3 | 6.0 |
 
-Long prompts, 16,384 tokens, 64 written, one run each. "Before" is the build of 2026-12-25.
-Each run came after the same three minutes of rest, the older build first.
+Long prompts, 16,384 tokens, 64 written, one run each after the same three minutes of rest.
+"Before" is the build of 2026-12-25; empty where that build could not run the model or was not timed.
 
 | Model | reads | before | writes | before |
 |---|---:|---:|---:|---:|
-| Qwen3.6 35B | 583 | 211 | 28.2 | 18.5 |
+| OLMoE 7B | 1,265 | 755 | 87.7 | 21.8 |
+| Qwen3.5 2B | 1,638 | 1,324 | 144.2 | 78.1 |
+| LFM2.5 8B | 1,453 | 601 | 136.6 | 109.4 |
 | LFM2.5 24B | 877 | 372 | 86.9 | 54.6 |
+| Cascade 3 30B | 649 | 321 | 53.0 | 38.4 |
+| Qwen3.5 4B | 589 | 427 | 50.2 | 32.1 |
+| Qwen3.6 35B | 583 | 211 | 28.2 | 18.5 |
+| Qwen4 35B | 568 | 554 | 29.2 | 27.0 |
+| gpt-oss 20B | 521 | | 29.0 | |
+| Dory 2 4B, 2 loops | 500 | 438 | 44.0 | 29.3 |
+| Gemma 4 26B | 485 | | 14.6 | |
 | Ornith 1.5 9B | 354 | 318 | 31.7 | 25.2 |
 | Inkling 2 Mini 26B | 299 | | 26.5 | |
+| Bonsai 8B, 1-bit * | 223 | 198 | 26.6 | 16.3 |
+| Bonsai 2 9B * | 210 | | 22.6 | |
+| Bonsai 8B, ternary * | 141 | 154 | 22.0 | 12.6 |
+| Gemma 4 12B * | 112 | 99 | 13.8 | 10.6 |
+| Bonsai 2.5 27B, PTQ1_0 * | 63 | | 3.2 | |
 
-The others ran one after another on a card still hot from the last model, so rested they should be
-faster (reads / writes): Qwen4 474 / 20.0, Gemma 4 26B 445 / 15.4, gpt-oss 478 / 22.9,
-Cascade 3 649 / 53.3, LFM2.5 8B 1,480 / 139, Gemma 4 12B 129 / 16.0, Bonsai 2 9B 265 / 26.9,
-Bonsai 8B ternary 165 / 21.8, Qwen3.5 4B 598 / 39.9, Dory 2 with 2 loops 476 / 27.9. Bonsai 2.5 27B
-read 58, and 50 once hot.
+\* These runs were long enough for macOS to slow the Mac down before they ended (to about a
+third of its CPU speed, except the older Bonsai 8B ternary run), so they show heat as much as the engine.
 
 Both files of Bonsai 2.5 27B write the same text; the PTQ1_0 file leaves more room for a long
 context. Models too big for the card ran in llama.cpp with the experts of some layers on the CPU
