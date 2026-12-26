@@ -350,6 +350,35 @@ static void dequant_row_iq1_s(const uint8_t *p, float *y, uint64_t nb) {
         }
     }
 }
+// IQ1_M: 32 low index bytes, 16 bytes of 2 x (3 high index bits, sign of the offset
+// 1/8), 4 x u16 (4 x 3-bit scales, a quarter of the fp16 scale) for 256 weights.
+static void dequant_row_iq1_m(const uint8_t *p, float *y, uint64_t nb) {
+    for (uint64_t b = 0; b < nb; b++, p += 56) {
+        uint16_t sc[4];
+        memcpy(sc, p + 48, 8);
+        const float d = sg_fp16_to_fp32((uint16_t)(sc[0] >> 12 | (sc[1] >> 12) << 4 | (sc[2] >> 12) << 8 | (sc[3] >> 12) << 12));
+        for (int i = 0; i < 32; i++) {   // 8 weights each, two of them a scale
+            const int h = p[32 + i / 2] >> (4 * (i & 1)), q = i / 4;
+            const float dl = d * (float)(2 * ((sc[q / 2] >> (6 * (q & 1) + 3 * ((i >> 1) & 1))) & 7) + 1), delta = h & 8 ? -0.125f : 0.125f;
+            const uint16_t g = iq1s_grid2[p[i] | (h & 7) << 8];
+            for (int j = 0; j < 8; j++) *y++ = dl * ((float)((g >> (2 * j)) & 3) - 1.0f + delta);
+        }
+    }
+}
+// IQ3_S: fp16 scale, 64 low index bytes, 8 bytes of high index bits, 32 of signs, 4 of scales.
+static void dequant_row_iq3_s(const uint8_t *p, float *y, uint64_t nb) {
+    for (uint64_t b = 0; b < nb; b++, p += 110) {
+        uint16_t dh;
+        memcpy(&dh, p, 2);
+        const float d = sg_fp16_to_fp32(dh);
+        for (int i = 0; i < 64; i++) {   // 4 weights each, 8 of them a scale
+            const int sc = (p[106 + i / 16] >> (4 * ((i >> 3) & 1))) & 15, s = p[74 + i / 2] >> (4 * (i & 1));
+            const float db = d * (float)(1 + 2 * sc);
+            const uint32_t g = iq3s_grid[p[2 + i] | ((p[66 + i / 8] >> (i & 7)) & 1) << 8];
+            for (int j = 0; j < 4; j++) *y++ = db * (float)((g >> (8 * j)) & 255) * (s & (1 << j) ? -1.0f : 1.0f);
+        }
+    }
+}
 // 4-bit floats of the Open Compute formats, as twice their value (kvalues_mxfp4),
 // so the scales are decoded as half of theirs. MXFP4: a power of two for 32
 // weights. NVFP4: 4 scales with 4 exponent and 3 mantissa bits for 4 x 16.
@@ -506,6 +535,14 @@ bool sg_dequant_row(uint32_t type, const void *src, float *dst, uint64_t n) {
     case SG_GGML_TYPE_IQ1_S:
         if (n % QK_K) return false;
         dequant_row_iq1_s(src, dst, n / QK_K);
+        return true;
+    case SG_GGML_TYPE_IQ1_M:
+        if (n % QK_K) return false;
+        dequant_row_iq1_m(src, dst, n / QK_K);
+        return true;
+    case SG_GGML_TYPE_IQ3_S:
+        if (n % QK_K) return false;
+        dequant_row_iq3_s(src, dst, n / QK_K);
         return true;
     case SG_GGML_TYPE_Q5_0:
         if (n % 32) return false;

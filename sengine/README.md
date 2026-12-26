@@ -313,6 +313,7 @@ license, on its page.
 | Model | Made by | File used (quant) | Quantized and shared by |
 |---|---|---|---|
 | Qwen4 35B-A3B | Qwen (Alibaba) | `UD-IQ2_XS`, two parts | [unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) |
+| Qwen4 35B-A3B, also tested § | Qwen (Alibaba) | `GSQ-RCO-IQ3_XXS`, first part | [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) |
 | Qwen3.6 35B-A3B | Qwen (Alibaba) | `UD-IQ3_XXS`, `UD-IQ2_M` | [unsloth](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) † |
 | Qwen3.5 4B | Qwen (Alibaba) | `Q4_K_M` | [unsloth](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF) |
 | Qwen3.5 2B | Qwen (Alibaba) | `Q4_K_M` | [unsloth](https://huggingface.co/unsloth/Qwen3.5-2B-GGUF) |
@@ -334,6 +335,10 @@ license, on its page.
 † No longer on the test machine: the source is the repository that publishes a file of that name.
 The others match their repository's file by size; Dory 2 is a slightly older upload.
 ‡ Some runs used a copy with its output matrix requantized to Q5_K here.
+
+§ It runs, but `UD-IQ2_XS` is the better choice on this Mac: 17 instead of 36 tok/s, no gain from
+a drafter, and it predicted two test texts no better. It was used with unsloth's second part (the
+n-gram table), which is smaller than its own. As a server it needs `SG_TILE=1024` and `--ctx 8192`.
 
 Drafters, the small helper models for `--draft`:
 

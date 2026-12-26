@@ -394,7 +394,27 @@ sequential. The record's MoE cache review is the prior art.
     1 / 2 / 3 GiB (65 / 166 / 317 second runs), same text. 900 tokens with
     another program taking 4 GiB: swap +0 instead of +631 MB, 32.5 instead of 27.3 s.
   - Drafts, MTP and the self-test keep every record in decode.
-  - `SG_RAM_KEEP=1` turns it off, `SG_RAM_DROP=n` always gives back n chunks (tests).
+  - At most 25 chunks (6.25 GiB, `ML_MAP_CHUNKS`) stay in decode however much memory
+    is free. With 26 or more in use the driver maps them anew for every token: Qwen4
+    GSQ-RCO IQ3_XXS (28 chunks) took 336 ms a token with all of them, 190 without 2,
+    61 without 3, SSD reads and second runs included. Same text each time.
+  - The chunk to give back is the one that leaves every size class the largest part of
+    its records, and at least a fifth of them in RAM: a small class can sit in one chunk.
+  - `SG_RAM_KEEP=1` turns it off (but for the 25), `SG_RAM_DROP=n` always gives back n chunks (tests).
+- Files with many expert sizes (Qwen4 GSQ-RCO IQ3_XXS: 14 classes, IQ1_M to IQ3_S):
+  - A class is one record size in one set of formats. By size alone, layers 26 and 28
+    shared a class; a missing record's address then pointed at one in another format,
+    which read as NaN, and the router picked expert 4294967295.
+  - One submission per class change would be 30 a token. Layers share a submission until
+    their host chunks exceed 20 (`ml_sub_plan`).
+  - IQ2_XXS, IQ3_S and IQ1_M have 8-bit kernels, checked at start like the others. Dense
+    IQ4_XS is turned into IQ4_NL at load: the same codes, a fp16 scale per 32 weights.
+  - Against the CPU (66 rows): KL 0.0089 plain, 0.0086 drafted.
+  - 120 tokens: 17 tok/s, UD-IQ2_XS 36 in the same conditions. About 40 ms a token and 18
+    for second runs. Drafted 7.2: its steps need all 28 chunks.
+  - Loss on given text, GSQ and UD-IQ2_XS: 1.917 / 1.880 (868 tokens, prose and C) and
+    2.109 / 2.044 (568 tokens of a manual page; paired difference 0.066 +- 0.032). Both
+    with unsloth's IQ4_NL n-gram table.
 - `SG_CTX` sets the context (default: prompt + output rounded up to 512, at
   most 262144). Every reserved position takes VRAM from the expert arena.
 - `SG_SESSION=file` saves the conversation state and resumes from the longest

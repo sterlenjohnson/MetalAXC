@@ -170,6 +170,52 @@ static inline void iq3_xxs_sub(device const uchar *p, uint i, thread float *out)
     }
 }
 
+// ---- IQ2_XXS (16), IQ3_S (21), IQ1_M (29): decoded to small integers ----
+static inline uint iqn_u16(device const uchar *p) { return *(device const ushort *)p; }
+static inline uint iqn_u16(threadgroup const uchar *p) { return *(threadgroup const ushort *)p; }
+static inline uint neg4(uint g, uint s) {   // the 4 bytes of g, negated where s has a bit
+    const uint b = mul24(s, 0x204081u) & 0x01010101u;
+    return (g ^ ((b << 8) - b)) + b;
+}
+static inline bool iqn_is(uint type) { return type == 16 || type == 21 || type == 29; }
+static inline uint iq_bb(uint type) {   // bytes for 256 weights
+    return type == 17 ? 74 : type == 22 ? 82 : type == 18 ? 98 : type == 16 ? 66 : type == 21 ? 110 : 56;
+}
+static inline uint iq1_4(uint x) {   // 4 x 2 bits to 4 bytes
+    x = (x | (x << 12)) & 0x000F000Fu;
+    return (x | (x << 6)) & 0x03030303u;
+}
+// weights lane * 8 .. + 7 of a block as int8 in g, their scale returned
+template <typename P> static inline float iqn_w(uint type, P p, uint lane, thread uint2 &g) {
+    const uint i = lane >> 2, l = lane & 3;
+    if (type == 16) {
+        P q = p + 2 + 8 * i;
+        const uint a = iqn_u16(q + 4) | (iqn_u16(q + 6) << 16), s7 = (a >> (7 * l)) & 127u, s = s7 | ((popcount(s7) & 1u) << 7);
+        const uint2 v = as_type<uint2>(iq2xxs_grid[q[l]]);
+        g = uint2(neg4(v.x, s & 15), neg4(v.y, s >> 4));
+        return float(as_type<half>(ushort(iqn_u16(p)))) * (0.5f + float(a >> 28)) * 0.25f;
+    }
+    if (type == 21) {
+        const uint h = p[66 + i] >> (2 * l), s = p[74 + lane], sc = (p[106 + (i >> 1)] >> (4 * (i & 1))) & 15u;
+        g = uint2(neg4(iq3s_grid[uint(p[2 + 2 * lane]) | ((h & 1u) << 8)], s & 15),
+                  neg4(iq3s_grid[uint(p[3 + 2 * lane]) | ((h & 2u) << 7)], s >> 4));
+        return float(as_type<half>(ushort(iqn_u16(p)))) * float(1 + 2 * sc);
+    }
+    // IQ1_M: -1, 0, 1 plus or minus 1/8, in eighths; the fp16 scale is in the
+    // top bits of the four words of 3-bit scales
+    const uint c0 = iqn_u16(p + 48), c1 = iqn_u16(p + 50), c2 = iqn_u16(p + 52), c3 = iqn_u16(p + 54);
+    const uint d = (c0 >> 12) | ((c1 >> 12) << 4) | ((c2 >> 12) << 8) | ((c3 >> 12) << 12);
+    const uint h = p[32 + (lane >> 1)] >> (4 * (l & 1)), c = i < 4 ? (i < 2 ? c0 : c1) : (i < 6 ? c2 : c3);
+    const uint v = iq1s_grid2[uint(p[lane]) | ((h & 7u) << 8)], k = (h & 8u) ? 0x09090909u : 0x07070707u;
+    g = uint2(((iq1_4(v & 255u) * 8u + 0x80808080u) - k) ^ 0x80808080u, ((iq1_4(v >> 8) * 8u + 0x80808080u) - k) ^ 0x80808080u);
+    return float(as_type<half>(ushort(d))) * float(2 * ((c >> (6 * (i & 1) + 3 * (l >> 1))) & 7u) + 1) * 0.125f;
+}
+template <typename P> static inline void iqn_w8(uint type, P p, uint lane, thread float4 &w0, thread float4 &w1) {
+    uint2 g;
+    const float f = iqn_w(type, p, lane, g);
+    w0 = f * float4(as_type<char4>(g.x)); w1 = f * float4(as_type<char4>(g.y));
+}
+
 // Decodes `block_elems` values of one block into out.
 static inline void decode_block(uint type, device const uchar *p, uint block_elems, thread float *out) {
     switch (type) {
@@ -1151,7 +1197,7 @@ constant bool skip_cold = is_function_constant_defined(skip_cold_c) ? skip_cold_
 // matvec_group_xr stages cold rows in threadgroup memory (off: function constant 4 = false)
 constant bool xr_stage_c [[function_constant(4)]];
 constant bool xr_stage = is_function_constant_defined(xr_stage_c) ? xr_stage_c : true;
-#define XR_STAGE 3200   // bytes: 4 rows of a 2048-wide IQ3_XXS row (784 B) fit
+#define XR_STAGE 3520   // bytes: 4 rows of a 2048-wide IQ3_S row (880 B)
 
 static inline float mv_acc(uint type, device const uchar *p, device const float *x,
                            uint n_in, uint lane, uint b0, uint bstep) {
@@ -1224,6 +1270,13 @@ static inline float mv_acc(uint type, device const uchar *p, device const float 
             else if (type == 22) acc += iq2_s_dot8(q, lane * 8, x0, x1);
             else if (type == 13) acc += q5_K_dot8(q, lane * 8, x0, x1);
             else                 acc += q6_K_dot8(q, lane * 8, x0, x1);
+        }
+    } else if (iqn_is(type)) {
+        for (uint b = b0; b < n_in / QK_K; b += bstep) {
+            device const float4 *x4 = (device const float4 *)(x + b * QK_K + lane * 8);
+            float4 w0, w1;
+            iqn_w8(type, p + (ulong)b * iq_bb(type), lane, w0, w1);
+            acc += dot(w0, x4[0]) + dot(w1, x4[1]);
         }
     } else if (type == 17) {
         const uint nb = n_in / QK_K;
@@ -2461,6 +2514,12 @@ constant uint mm_exp = is_function_constant_defined(mm_exp_c) ? mm_exp_c : 0;
 
 // 8 consecutive weights of one row starting at column k0 (k0 % 8 == 0)
 static inline void deq8(uint type, device const uchar *row, uint k0, thread float *v) {
+    if (iqn_is(type)) {
+        float4 w0, w1;
+        iqn_w8(type, row + (ulong)(k0 / QK_K) * iq_bb(type), (k0 % QK_K) / 8, w0, w1);
+        for (uint j = 0; j < 4; j++) { v[j] = w0[j]; v[4 + j] = w1[j]; }
+        return;
+    }
     if (rp_is(type)) {
         const uint t = type & 0xffu;
         const rp_chunk c = rp_load(t, row, (type >> 8) * 8, k0 / 32);
@@ -4723,6 +4782,7 @@ static inline float few_half(threadgroup const uchar *p) { return float(*(thread
 template <typename P>
 static inline void few_w8(P p, uint i, thread float4 &w0, thread float4 &w1) {
     const uint ib32 = i >> 5, l = (i & 31) >> 3;
+    if (iqn_is(few_type)) { iqn_w8(few_type, p, i >> 3, w0, w1); return; }
     uint g0, g1, s; float db = few_half(p);
     if (few_type == 18) {
         P ss = p + 2 + QK_K / 4 + 4 * ib32;
@@ -4752,7 +4812,7 @@ static inline void few_w8(P p, uint i, thread float4 &w0, thread float4 &w1) {
 typedef struct { uint n_in, n_out, rb, x_stride, x_div, pad; ulong proj_off; } few_xargs;
 template <uint C, typename P>
 static inline void few_rows(P rows, device const float *x, device float *y, constant few_xargs &a, thread const uint *slot, uint r0, uint lane) {
-    const uint bb = few_type == 17 ? 74 : few_type == 22 ? 82 : 98;
+    const uint bb = iq_bb(few_type);
     device const float4 *xp[C];
 #pragma clang loop unroll(full)
     for (uint c = 0; c < C; c++) xp[c] = (device const float4 *)(x + (ulong)(slot[c] / a.x_div) * a.x_stride) + lane * 2;
@@ -4820,15 +4880,12 @@ kernel void few_x(device const ulong *xtab [[buffer(0)]], device const float *x 
 constant uint xd_type [[function_constant(60)]];
 static inline uint rd16(device const uchar *p) { return *(device const ushort *)p; }
 static inline uint rd16(threadgroup const uchar *p) { return *(threadgroup const ushort *)p; }
-static inline uint neg4(uint g, uint s) {   // the 4 bytes of g, negated where s has a bit
-    const uint b = mul24(s, 0x204081u) & 0x01010101u;
-    return (g ^ ((b << 8) - b)) + b;
-}
 // weights lane * 8 .. + 7 of a block: int8 in w, their scale returned
 template <typename P> static inline float xd_w(P p, uint lane, thread float2 &w) {
     const uint i = lane >> 2, l = lane & 3;
-    const float d = float(as_type<half>(ushort(rd16(p))));
     uint2 g; uint s; float f;
+    if (iqn_is(xd_type)) { f = iqn_w(xd_type, p, lane, g); w = as_type<float2>(g); return f; }
+    const float d = float(as_type<half>(ushort(rd16(p))));
     if (xd_type == 17) {   // IQ2_XS
         const uint q = rd16(p + 2 + lane * 2), sc = p[2 + 64 + i], s7 = q >> 9;
         g = as_type<uint2>(iq2xs_grid[q & 511]);
@@ -4850,7 +4907,7 @@ template <typename P> static inline float xd_w(P p, uint lane, thread float2 &w)
 }
 // acc: minus the sum
 template <typename P> static inline void xd_rows(P base, device const uint4 *x, constant mv_xargs &a, uint lane, thread float *acc) {
-    const uint nb = a.n_in / QK_K, bb = xd_type == 17 ? 74 : xd_type == 22 ? 82 : 98;
+    const uint nb = a.n_in / QK_K, bb = iq_bb(xd_type);
     for (uint b = 0; b < nb; b++) {
         const uint4 z = x[b * 32 + lane];
         const float2 xv = as_type<float2>(z.xy);
@@ -4892,7 +4949,7 @@ kernel void mv_xdot(device const ulong *xtab [[buffer(0)]], device const uint4 *
 // 4 slots. Patched like mv_xdot; 160 fma() without a minus.
 template <uint C, typename P>
 static inline void few_xd_rows(P rows, device const uint4 *x, device float *y, constant few_xargs &a, thread const uint *slot, uint r0, uint lane) {
-    const uint nb = a.n_in / QK_K, bb = xd_type == 17 ? 74 : xd_type == 22 ? 82 : 98;
+    const uint nb = a.n_in / QK_K, bb = iq_bb(xd_type);
     device const uint4 *xp[C];
     MM_UN for (uint c = 0; c < C; c++) xp[c] = x + (ulong)(slot[c] / a.x_div) * (a.x_stride / 8) + lane;
     float acc[4][C];   // minus the sums
