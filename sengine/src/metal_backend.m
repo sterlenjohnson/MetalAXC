@@ -14,6 +14,7 @@
 #import <Foundation/Foundation.h>
 
 #include "pace.h"
+#include "see.h"
 #include "serve_io.h"
 #include "metal_backend.h"
 #include "tokenizer.h"
@@ -854,7 +855,7 @@ typedef struct {
     id<MTLComputePipelineState> mv, silu, sigmoid, softmax, router, grms, rms, conv, gdn, gdnp,
         pgate, hcmix, hccomb, l2n, ssmg, mulsig, silumul, rope, attn, pGather, sscal, axpy, axpyg, dot,
         qgnorm, mvm, gather, accum, vcopy, sw, mvg, axpys, acc8, dotsig, axpgc, ka,
-        grms_tg, dotsig_tg, mvgx, acc8x, cpl, mvgxr, mvr4, capa, capm, mvgxr2, mvgxf, mvgxfl, mmq, gdnseq, gdnrow, gdnfew, convseq, mmqg, t_grms, t_ssil, t_hcmix, t_ssmg, t_l2n, t_mulsig, t_hccomb, t_topk, t_ffncomb, t_qgn, t_rope, t_attn, t_attn_flash, t_attn_pair, t_attn_psel, attn_part, attn_few, attn_fews, attn_merge, t_attn_fsel, t_ipool, t_iscore, t_iscoremm, t_isel, t_iexp, t_pgate, mmqg32, mmq84, mmq88, mmqgb, mmqgp32, mmqgp16, mmqg44, mmqg82, mmqg84, mmqdb, mmqh, kvq, kvqd, t_grms4,
+        grms_tg, dotsig_tg, mvgx, acc8x, cpl, mvgxr, mvr4, capa, capm, mvgxr2, mvgxf, mvgxfl, mmq, gdnseq, gdnrow, gdnfew, convseq, mmqg, t_grms, t_ssil, t_hcmix, t_ssmg, t_l2n, t_mulsig, t_hccomb, t_topk, t_ffncomb, t_qgn, t_rope, t_rope3, t_attn, t_attn_flash, t_attn_pair, t_attn_psel, attn_part, attn_few, attn_fews, attn_merge, t_attn_fsel, t_ipool, t_ipool3, t_iscore, t_iscoremm, t_isel, t_iexp, t_pgate, mmqg32, mmq84, mmq88, mmqgb, mmqgp32, mmqgp16, mmqg44, mmqg82, mmqg84, mmqdb, mmqh, kvq, kvqd, t_grms4,
         mv2, sw2, mvr42;
     // decode-time QSA selection (one token at a time), Private
     id<MTLBuffer> attn_parts;   // attn_part -> attn_merge, Private, for ML_ATTN_ROWS rows
@@ -2093,6 +2094,7 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
     C->t_ffncomb = ml_pipe(dev, lib, @"t_ffn_comb", &err);
     C->t_qgn  = ml_pipe(dev, lib, @"t_q_gate_norm", &err);
     C->t_rope = ml_pipe(dev, lib, @"t_rope_neox", &err);
+    C->t_rope3 = ml_pipe(dev, lib, @"t_rope_neox3", &err);
     C->t_attn = ml_pipe(dev, lib, @"t_attn_causal", &err);
     C->t_attn_flash = ml_pipe(dev, lib, @"t_attn_flash", &err);
     C->t_attn_pair = ml_pipe(dev, lib, @"t_attn_pair", &err);
@@ -2103,6 +2105,7 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
     C->attn_merge = ml_pipe(dev, lib, @"attn_merge", &err);
     C->t_attn_fsel = ml_pipe(dev, lib, @"t_attn_flash_sel", &err);
     C->t_ipool = ml_pipe(dev, lib, @"t_idx_pool", &err);
+    C->t_ipool3 = ml_pipe(dev, lib, @"t_idx_pool3", &err);
     C->t_iscore = ml_pipe(dev, lib, @"t_idx_score", &err);
     C->t_iscoremm = ml_pipe(dev, lib, @"t_idx_score_mm", &err);
     C->t_isel = ml_pipe(dev, lib, getenv("SG_SEL_OLD") != NULL ? @"t_idx_select" : @"t_idx_select_few", &err);
@@ -2182,7 +2185,7 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
         C->pgate == nil || C->hcmix == nil || C->hccomb == nil || C->l2n == nil || C->ssmg == nil ||
         C->mulsig == nil || C->silumul == nil || C->rope == nil || C->attn == nil ||
         C->t_attn == nil || C->t_attn_flash == nil ||
-        C->attn_part == nil || C->attn_few == nil || C->attn_fews == nil || C->attn_merge == nil || C->t_attn_fsel == nil || C->t_ipool == nil || C->t_iscore == nil || C->t_isel == nil || C->t_iexp == nil || C->sscal == nil ||
+        C->attn_part == nil || C->attn_few == nil || C->attn_fews == nil || C->attn_merge == nil || C->t_attn_fsel == nil || C->t_ipool == nil || C->t_ipool3 == nil || C->t_rope3 == nil || C->t_iscore == nil || C->t_isel == nil || C->t_iexp == nil || C->sscal == nil ||
         C->axpy == nil || C->axpyg == nil || C->dot == nil || C->qgnorm == nil ||
         C->mvm == nil || C->gather == nil || C->accum == nil || C->vcopy == nil ||
         C->sw == nil || C->mvg == nil || C->axpys == nil || C->acc8 == nil ||
@@ -3038,11 +3041,17 @@ static bool ml_ffn_end(ml_ctx *C, ml_ffn_pend *pd) {
     return ok;
 }
 
+// A prompt with pictures (see.h): the place (time, row, column) of every token of the
+// context. A word has the same number three times, though not its index.
+static bool g_see;
+static id<MTLBuffer> g_place;   // [g_ctx + 64][4]
+static uint32_t ml_place(uint32_t pos, uint32_t axis) { return g_see ? ((const uint32_t *)g_place.contents)[(size_t)pos * 4 + axis] : pos; }
+
 // Host-side NEOX rope for the pooled indexer key (mirrors forward.c).
 static void rope_host_one(float *x, uint32_t n_rot, uint32_t pos, float freq_base) {
     const uint32_t half = n_rot / 2;
     for (uint32_t p = 0; p < half; p++) {
-        const float theta = (float)pos * powf(freq_base, -2.0f * (float)p / (float)n_rot);
+        const float theta = (float)ml_place(pos, p % 3) * powf(freq_base, -2.0f * (float)p / (float)n_rot);
         const float c = cosf(theta), s = sinf(theta);
         const float x0 = x[p], x1 = x[p + half];
         x[p]        = x0 * c - x1 * s;
@@ -3081,6 +3090,7 @@ static void ml_attn_enc_a(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer 
 static void ml_attn_post(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, ml_act *A,
                          uint32_t pos) {
     const sg_hparams *h = C->h;
+    const uint32_t place = ml_place(pos, 0);   // single tokens are words
     const uint32_t hd = h->n_embd_head_k, nh = h->n_head, nkv = h->n_head_kv;
     const uint32_t idx_dim = h->indexer_head_size;
     const uint32_t ratio = h->compress_ratio[L->il];
@@ -3103,7 +3113,7 @@ static void ml_attn_post(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *
         [enc setBuffer:A->qn offset:0 atIndex:0];
         [enc setBytes:&hd length:sizeof(hd) atIndex:1];
         [enc setBytes:&nrot length:sizeof(nrot) atIndex:2];
-        [enc setBytes:&pos length:sizeof(pos) atIndex:3];
+        [enc setBytes:&place length:sizeof(place) atIndex:3];
         [enc setBytes:&fb length:sizeof(fb) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(nh, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         [enc setBuffer:A->kn offset:0 atIndex:0];
@@ -3117,7 +3127,7 @@ static void ml_attn_post(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *
         [enc setBuffer:A->idx_q offset:0 atIndex:0];
         [enc setBytes:&idx_dim length:sizeof(idx_dim) atIndex:1];
         [enc setBytes:&nrot length:sizeof(nrot) atIndex:2];
-        [enc setBytes:&pos length:sizeof(pos) atIndex:3];
+        [enc setBytes:&place length:sizeof(place) atIndex:3];
         [enc setBytes:&fb length:sizeof(fb) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(h->indexer_n_head, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     }
@@ -3224,6 +3234,10 @@ static void ml_attn_pool_host(ml_ctx *C, ml_layer *L, ml_act *A, uint32_t pos, c
 
 // True when the QSA indexer keeps every key at pos (n_pool <= top-k pools):
 // attention then needs no host selection, so it can stay on the GPU.
+static void ml_t_place(id<MTLComputeCommandEncoder> enc, uint32_t pos0) {   // for t_rope, t_rope3
+    if (g_see) [enc setBuffer:g_place offset:(NSUInteger)pos0 * 16 atIndex:3];
+    else [enc setBytes:&pos0 length:4 atIndex:3];
+}
 static bool ml_attn_selects_all(const sg_hparams *h, uint32_t il, uint32_t pos) {
     const uint32_t ratio = h->compress_ratio[il];
     if (ratio == 0) return true;
@@ -5491,10 +5505,10 @@ static void ml_t_attn(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, 
     ml_rmsrows(enc, C->rms, B->kn, L->k_norm, B->kn, hd, T * nkv, eps);
     for (int qk = 0; qk < 2; qk++) {
         const uint32_t heads = qk == 0 ? nh : nkv;
-        [enc setComputePipelineState:C->t_rope];
+        [enc setComputePipelineState:g_see ? C->t_rope3 : C->t_rope];
         [enc setBuffer:(qk == 0 ? B->qn : B->kn) offset:0 atIndex:0];
         [enc setBytes:&hd length:4 atIndex:1]; [enc setBytes:&nrot length:4 atIndex:2];
-        [enc setBytes:&pos0 length:4 atIndex:3]; [enc setBytes:&fb length:4 atIndex:4];
+        ml_t_place(enc, pos0); [enc setBytes:&fb length:4 atIndex:4];
         [enc setBytes:&heads length:4 atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(heads, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     }
@@ -5508,7 +5522,8 @@ static void ml_t_attn(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, 
             id<MTLBuffer> prev = [C->dev newBufferWithBytes:A->idx_raw_h   // the rows of block b0 before pos0
                                                      length:(NSUInteger)ratio * idx_dim * 4
                                                     options:MTLResourceStorageModeShared];
-            [enc setComputePipelineState:C->t_ipool];
+            [enc setComputePipelineState:g_see ? C->t_ipool3 : C->t_ipool];
+            if (g_see) [enc setBuffer:g_place offset:0 atIndex:8];
             [enc setBuffer:B->idxraw offset:0 atIndex:0]; [enc setBuffer:prev offset:0 atIndex:1];
             [enc setBuffer:L->ik_norm offset:0 atIndex:2]; [enc setBuffer:ipool offset:0 atIndex:3];
             [enc setBytes:&sa length:sizeof(sa) atIndex:4]; [enc setBytes:&nrot length:4 atIndex:5];
@@ -5519,10 +5534,10 @@ static void ml_t_attn(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, 
     if (sel) {
         const uint32_t nih = h->indexer_n_head;
         ml_rmsrows(enc, C->rms, B->idxq, L->iq_norm, B->idxq, idx_dim, T * nih, eps);
-        [enc setComputePipelineState:C->t_rope];
+        [enc setComputePipelineState:g_see ? C->t_rope3 : C->t_rope];
         [enc setBuffer:B->idxq offset:0 atIndex:0];
         [enc setBytes:&idx_dim length:4 atIndex:1]; [enc setBytes:&nrot length:4 atIndex:2];
-        [enc setBytes:&pos0 length:4 atIndex:3]; [enc setBytes:&fb length:4 atIndex:4];
+        ml_t_place(enc, pos0); [enc setBytes:&fb length:4 atIndex:4];
         [enc setBytes:&nih length:4 atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(nih, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         ml_sel_encode(enc, C, B->idxq, ipool, B->iscore, B->iblk, &sa, T);
@@ -6495,7 +6510,9 @@ static bool ml_prefill_tile(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state
     float *sres = (float *)[B->st_res contents];
     for (uint32_t t = 0; t < T; t++) {
         float *r0 = sres + (size_t)t * hcd;
-        if (!sg_dequant_row(te->type, emb_tab + (size_t)tokens[t] * row_bytes, r0, n)) return false;
+        const float *seen = sg_see_row(pos0 + t, NULL);
+        if (seen != NULL) memcpy(r0, seen, n * sizeof(float));
+        else if (!sg_dequant_row(te->type, emb_tab + (size_t)tokens[t] * row_bytes, r0, n)) return false;
         for (uint32_t s = 1; s < hc; s++) memcpy(r0 + (size_t)s * n, r0, n * sizeof(float));
     }
     bool res_staged = true;   // st_res holds the newest residual (else B->res does)
@@ -9683,8 +9700,8 @@ static int ml_serve(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST0, m
     const uint8_t *emb_tab = sg_gguf_tensor_data(C->m->g, te);
     float *embd = malloc(n * sizeof(float));
     g_ram.stamp = calloc((size_t)S->n_load * h->n_expert, sizeof(uint32_t));
-    uint32_t *prompt = malloc((size_t)g_ctx * sizeof(uint32_t));
-    if (tk == NULL || embd == NULL || g_ram.stamp == NULL || prompt == NULL) SV_FAIL("setup failed");
+    uint32_t *prompt = malloc((size_t)g_ctx * sizeof(uint32_t)), *words = malloc((size_t)g_ctx * sizeof(uint32_t));   // words: prompt, ids of the vocabulary only
+    if (tk == NULL || embd == NULL || g_ram.stamp == NULL || prompt == NULL || words == NULL) SV_FAIL("setup failed");
     static ml_chat slots[ML_SLOTS_MAX];
     for (uint32_t s = 0; s < g_slots; s++) if (!ml_chat_init(C, &slots[s], ST0, s == 0)) SV_FAIL("no memory for the conversations");
     uint64_t turn = 0;
@@ -9699,10 +9716,17 @@ static int ml_serve(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST0, m
     id<MTLBuffer> h_logits = nil;
     uint32_t df_si = UINT32_MAX;  // the slot whose text the drafter has read
     if (g_df != NULL && g_df_n > ML_FEW - 1) g_df_n = ML_FEW - 1;
+    const char *mmproj = getenv("SG_MMPROJ");
+    if (mmproj != NULL && mmproj[0] != 0) {   // its layers pass through VRAM only while it reads a picture
+        sg_see_encoder(mmproj);
+        sg_see_model(C->m->g, "qwen4exp", n);
+        if ((g_place = [C->dev newBufferWithLength:((NSUInteger)g_ctx + 64) * 16 options:MTLResourceStorageModeShared]) == nil) SV_FAIL("setup failed");
+    }
     fprintf(out, "READY %u %u\n", g_ctx, h->n_vocab);
     fflush(out);
     for (char *line; (line = sg_sv_line(&I)) != NULL; free(line)) {
         if (line[0] == 'X' || line[0] == 0) continue;   // a stop that came after the end
+        if (line[0] == 'V' || line[0] == 'M' || line[0] == 'A') { @autoreleasepool { sg_see_request(line, out); } continue; }
         if (line[0] == 'E') {
             const size_t len = strtoull(line + 1, NULL, 10);
             while (I.n < len && sg_sv_fill(&I, true)) {}
@@ -9735,7 +9759,7 @@ static int ml_serve(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST0, m
         for (uint32_t i = 0; i < n_prompt; i++) {
             char *e;
             prompt[i] = (uint32_t)strtoul(q, &e, 10);
-            if (e == q || prompt[i] >= h->n_vocab) ids_ok = false;
+            if (e == q || (prompt[i] >= h->n_vocab && !sg_see_known(prompt[i]))) ids_ok = false;
             q = e;
         }
         if (!ids_ok) SV_FAIL("bad token ids");
@@ -9767,6 +9791,10 @@ static int ml_serve(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST0, m
         }
         memcpy(Z->toks, prompt, (size_t)n_prompt * sizeof(uint32_t));
         sl->live = start;
+        g_see = sg_see_prompt(prompt, n_prompt, words, g_place.contents, g_place == nil ? 0 : g_ctx + 64) != 0;
+        bool seen = false;   // the new part has pictures: it goes through the tiles
+        for (uint32_t i = start; i < n_prompt; i++) seen |= prompt[i] >= h->n_vocab;
+        @autoreleasepool { if (!sg_see_ready(start)) SV_FAIL("a picture could not be read again"); }
         fprintf(out, "R %u %u %u\n", start, n_prompt, si);
         fflush(out);
         bool cancel = false, head_ready = false;
@@ -9779,21 +9807,21 @@ static int ml_serve(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST0, m
             df_si = si;
         }
         int fed = -1;   // the prompt's last token was row `fed` of a drafted step
-        if (decoding && n_prompt - start <= ML_SV_TAIL && n_prompt > start && g_df != NULL) {
+        if (decoding && !seen && n_prompt - start <= ML_SV_TAIL && n_prompt > start && g_df != NULL) {
             DR.F.h_logits = h_logits;
-            fed = ml_draft_feed(C, S, LS, ST, A, H, &DR, prompt + pos, n_prompt - pos, pos, prev_tok);
+            fed = ml_draft_feed(C, S, LS, ST, A, H, &DR, words + pos, n_prompt - pos, pos, prev_tok);
             if (fed < 0) fail = "a prompt token failed";
             pos = n_prompt;
-        } else if (decoding && n_prompt - start <= ML_SV_TAIL && g_df == NULL) {
+        } else if (decoding && !seen && n_prompt - start <= ML_SV_TAIL && g_df == NULL) {
             // ---- a few tokens: through decode, everything stays where it is
             for (; pos < n_prompt && fail == NULL; pos++) @autoreleasepool {
                 bool pn = false;
-                if (!sg_dequant_row(te->type, emb_tab + (size_t)prompt[pos] * row_bytes, embd, n)) { fail = "embedding"; break; }
+                if (!sg_dequant_row(te->type, emb_tab + (size_t)words[pos] * row_bytes, embd, n)) { fail = "embedding"; break; }
                 for (uint32_t s = 0; s < h->n_hc; s++) memcpy((float *)[A->res contents] + (size_t)s * n, embd, n * sizeof(float));
                 C->free_run = false;
                 if (!ml_ram_decode(C, S, &pn)) { fail = "host memory"; break; }
                 C->pre_next = false;
-                if (!ml_token_onecb(C, S, LS, ST, A, prompt[pos], pos, prev_tok, idx_last, H, NULL)) fail = "a prompt token failed";
+                if (!ml_token_onecb(C, S, LS, ST, A, words[pos], pos, prev_tok, idx_last, H, NULL)) fail = "a prompt token failed";
             }
             head_ready = true;
         } else {
@@ -9836,14 +9864,14 @@ static int ml_serve(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST0, m
                     B->seed_ev2 = [C->dev newSharedEvent];
                     if (B->seed_ev == nil || B->seed_ev2 == nil) { fail = "events"; break; }
                 }
-                g_ple_ahead.want = prompt + pos + tn;
+                g_ple_ahead.want = words + pos + tn;
                 g_ple_ahead.want_T = pos + tn >= n_prompt ? 0 : n_prompt - pos - tn < tile_len ? n_prompt - pos - tn : tile_len;
                 // a short tile copies its experts from the host chunks themselves: all must be there
                 for (uint32_t c = 0; c < S->n_host_chunks && tile_len < ml_t_stage_min() && fail == NULL; c++)
                     if (g_ram.gone[c] && !ml_ram_back(C, S, c)) fail = "host memory";
                 if (fail != NULL) break;
                 if (!ml_ram_adapt(C, S, B, tile_len < ml_t_stage_min() ? 1 : left)) { fail = "host memory"; break; }
-                if (!ml_prefill_tile(C, S, LS, ST, A, B, prompt + pos, tn, pos, prev_tok)) { fail = "a prompt tile failed"; break; }
+                if (!ml_prefill_tile(C, S, LS, ST, A, B, words + pos, tn, pos, prev_tok)) { fail = "a prompt tile failed"; break; }
                 if (g_df != NULL && !ml_df_run(C, NULL, 0, tn, pos, NULL, NULL)) { fail = "the drafter failed"; break; }
                 pos += tn;
                 fprintf(out, "P %u %u\n", pos, n_prompt);

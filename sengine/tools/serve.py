@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""serve.py MODEL.gguf [--port 8090] [--ctx 131072] [--slots N] [--loops N] [--draft FILE] [--log FILE]
+"""serve.py MODEL.gguf [--port 8090] [--ctx 131072] [--slots N] [--loops N] [--draft FILE] [--mmproj FILE] [--log FILE]
 
 Qwen4, Qwen3.5 and its relatives (Ornith 1.5, Bonsai 2) or Nemotron Dory 2 on MetalAXC behind the APIs that apps already speak, on this machine only:
 
@@ -13,11 +13,16 @@ VRAM (Qwen4), --ctx tokens each: a request that continues one of them only reads
 its new tokens, and requests of several agents take turns. After an error the
 engine is started again, at most 3 times an hour; after a GPU reset it is not.
 --draft FILE: a DFlash 2 drafter made for the
-model (Qwen4, Qwen3.5 family); the same answers, sooner. Any API key is accepted. Standard library only.
+model (Qwen4, Qwen3.5 family); the same answers, sooner. --mmproj FILE: the model's
+picture encoder (Qwen3.5 family); requests can then hold pictures, as data, not as
+web addresses. Any API key is accepted. Standard library only.
 """
 import argparse
+import base64
+import binascii
 import codecs
 import collections
+import hashlib
 import json
 import os
 import re
@@ -26,6 +31,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -34,11 +40,59 @@ from urllib.parse import urlsplit
 
 MARKS = ('<|im_start|>', '<|im_end|>', '<|endoftext|>', '<think>', '</think>', '<tool_call>', '</tool_call>')
 IM_START = IM_END = END_TEXT = THINK = END_THINK = CALL = END_CALL = None   # their token ids: read_vocab
+SEE = []   # ids of <|vision_start|> and <|vision_end|>
 KEEP_THINKING = False   # Qwen3.5 family: the model's template shows it the reasoning of all its turns (Ornith), not only after the last question
 
 
 class Bad(Exception):
     """The request is wrong; the client gets this text with status 400."""
+
+
+class Pictures:
+    """The pictures and videos of the latest requests, as files for the engine. In the text of a
+    message one is MARK + its hash + MARK; Engine.encode puts its tokens there."""
+    MARK, KEPT = '\ue0fe', 64
+
+    def __init__(self, most, video):
+        self.video = video   # most tokens of a video
+        self.most, self.dir, self.files, self.lock = most, tempfile.TemporaryDirectory(prefix='metalaxc-'), collections.OrderedDict(), threading.Lock()
+        self.cut = re.compile(f'{self.MARK}([0-9a-f]{{64}}){self.MARK}')
+
+    def add(self, data):
+        end = ''
+        if data[4:8] in (b'ftyp', b'moov', b'mdat', b'wide', b'free') and data[8:12] not in (b'heic', b'heix', b'mif1', b'msf1', b'avif'):
+            end = '.mov' if data[4:12] != b'ftyp' + data[8:12] or data[8:12] == b'qt  ' else '.mp4'
+        elif not data.startswith((b'\x89PNG', b'\xff\xd8\xff', b'GIF8', b'RIFF', b'BM', b'II*\0', b'MM\0*')) and data[4:8] != b'ftyp':
+            raise Bad('not a file this server can read (pictures: PNG, JPEG, WebP, GIF, HEIC, TIFF or BMP; videos: MP4 or MOV)')
+        key = hashlib.sha256(data).hexdigest()
+        with self.lock:
+            if key not in self.files:
+                self.files[key] = os.path.join(self.dir.name, key + end)
+                with open(self.files[key], 'wb') as f:
+                    f.write(data)
+            self.files.move_to_end(key)
+            while len(self.files) > self.KEPT:
+                os.unlink(self.files.popitem(last=False)[1])
+        return self.MARK + key + self.MARK
+
+
+PICTURES = None   # with --mmproj
+
+
+def picture(src):
+    """The mark of a picture given as a data: address or as base64."""
+    if PICTURES is None:
+        raise Bad('this model reads text only, not images')   # or it was started without --mmproj
+    if not isinstance(src, str):
+        raise Bad('a picture without data')
+    if src.startswith('data:'):
+        src = src.partition(',')[2]
+    elif re.match('[a-z]+://', src[:16]):
+        raise Bad('send the picture itself (a data: address), this server does not fetch from the web')
+    try:
+        return PICTURES.add(base64.b64decode(src, validate=True))
+    except binascii.Error:
+        raise Bad('the picture is not valid base64') from None
 
 
 # ---- the model file: token texts ---------------------------------------------
@@ -85,6 +139,7 @@ def read_vocab(path):
     if lacks:
         raise SystemExit(f'the vocabulary has no {lacks[0]}')
     IM_START, IM_END, END_TEXT, THINK, END_THINK, CALL, END_CALL = (where.get(t) for t in MARKS)
+    SEE[:] = [i for t in ('<|vision_start|>', '<|vision_end|>') for i, x in enumerate(items) if x == t]
     return arch, out
 
 
@@ -203,9 +258,30 @@ class Engine:
         time.sleep(1.5)   # a GPU reset shows up in watch()
         raise RuntimeError(self.down or f'the engine stopped ({why}). It starts again with the next request: send this one again')
 
+    def picture(self, key):
+        file = PICTURES.files.get(key)
+        if file is None:
+            raise Bad('too many pictures in one request')
+        if file.endswith(('.mov', '.mp4')):
+            self.send(f'M {PICTURES.video} {file}\n'.encode())
+            at = self.read('M')[1:]
+            if not at:
+                raise Bad('a video cannot be read')
+            return [t for k, s in enumerate(at) for t in (*self.encode(f'<{float(s):.1f} seconds>'), *self.rows(PICTURES.video, f'{key}@{k}', file))]
+        return self.rows(PICTURES.most, key, file)
+
+    def rows(self, most, key, file):
+        self.send(f'V {most} {key} {file}\n'.encode())
+        first, w, h = map(int, self.read('S')[1:])
+        if not first:
+            raise Bad('a picture cannot be read')
+        return [SEE[0], *range(first, first + w * h), SEE[1]]
+
     def encode(self, text):
         if not text:
             return []
+        if PICTURES is not None and PICTURES.MARK in text:
+            return [t for i, part in enumerate(PICTURES.cut.split(text)) for t in (self.picture(part) if i % 2 else self.encode(part))]
         got = self.ids.get(text)
         if got is None:
             data = text.encode('utf8', 'replace')
@@ -656,8 +732,17 @@ def text_of(content):
             out += c.get('text') or ''
         elif c.get('type') in ('refusal',):
             out += c.get('refusal') or ''
+        elif c.get('type') in ('image_url', 'input_image'):   # OpenAI chat, Responses
+            u = c.get('image_url')
+            out += picture(u.get('url') if isinstance(u, dict) else u)
+        elif c.get('type') in ('video_url', 'input_video'):
+            u = c.get('video_url') or c.get('input_video') or c.get('data')
+            out += picture((u.get('url') or u.get('data')) if isinstance(u, dict) else u)
+        elif c.get('type') == 'image':   # Anthropic
+            u = c.get('source') or {}
+            out += picture(u.get('data') if u.get('type') == 'base64' else u.get('url'))
         else:
-            raise Bad(f'this model reads text only, not {c.get("type")}')
+            raise Bad(f'this server does not take {c.get("type")}, only text, pictures and videos')
     return out
 
 
@@ -796,18 +881,16 @@ def from_ollama(b, chat):
     if chat:
         ms = []
         for m in b.get('messages') or []:
-            if m.get('images'):
-                raise Bad('this model reads text only, not images')
+            seen = ''.join(picture(i) for i in m.get('images') or [])
             if m.get('role') == 'assistant':
                 calls = [{'id': None, 'name': c['function']['name'], 'args': args_of(c['function'].get('arguments'))}
                          for c in m.get('tool_calls') or []]
                 ms.append(msg('assistant', m.get('content') or '', reasoning=m.get('thinking'), calls=calls))
             else:
-                ms.append(msg(m.get('role'), m.get('content') or ''))
+                ms.append(msg(m.get('role'), seen + (m.get('content') or '')))
     else:
-        if b.get('images'):
-            raise Bad('this model reads text only, not images')
-        ms = ([msg('system', b['system'])] if b.get('system') else []) + [msg('user', b.get('prompt') or '')]
+        seen = ''.join(picture(i) for i in b.get('images') or [])
+        ms = ([msg('system', b['system'])] if b.get('system') else []) + [msg('user', seen + (b.get('prompt') or ''))]
     o = b.get('options') or {}
     think = b.get('think')
     effort = 'off' if think is False else effort_of(think if isinstance(think, str) else None)
@@ -1120,7 +1203,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/api/show':
                 return self.reply(200, {'details': {'format': 'gguf', 'family': sv.arch, 'parameter_size': sv.size, 'quantization_level': ''},
                                         'model_info': {'general.architecture': sv.arch, sv.arch + '.context_length': sv.engine.ctx},
-                                        'capabilities': ['completion', 'tools', 'thinking'], 'template': '', 'parameters': ''})
+                                        'capabilities': ['completion', 'tools', 'thinking'] + (['vision'] if PICTURES else []), 'template': '', 'parameters': ''})
             else:
                 return self.refuse(404, 'not found')
             try:
@@ -1184,6 +1267,9 @@ def main():
     a.add_argument('--name', help='what the model is called in the APIs')
     a.add_argument('--loops', type=int, default=2, help='Dory 2: passes through the middle layers, 1 (fastest) to 4 (most accurate); 2 is what NVIDIA suggests to start with')
     a.add_argument('--draft', help='Qwen4 and Qwen3.5 family: a DFlash 2 drafter (GGUF) made for this model')
+    a.add_argument('--mmproj', help='Qwen4 and Qwen3.5 family: the model\'s picture encoder (GGUF, "mmproj"); it takes about 0.35 GB of VRAM while it reads a picture')
+    a.add_argument('--image-tokens', type=int, default=1024, help='most tokens a picture is read with, 64 to 2304; one is 32 x 32 pixels')
+    a.add_argument('--video-tokens', type=int, default=4096, help='most tokens a video is read with, 128 to 24576; two frames take at least 64')
     a.add_argument('--temp', type=float, help='temperature for apps that send none (default: what the model recommends)')
     a.add_argument('--bin', default=os.path.join(here, 'build', 'metalaxc'))
     a.add_argument('--log', help='one JSON line per request: tokens, seconds, tok/s')
@@ -1197,6 +1283,16 @@ def main():
         if arch not in ('qwen35', 'qwen4exp'):
             a.error('--draft needs Qwen4 or a model of the Qwen3.5 family')
         os.environ['SG_DRAFT' if arch == 'qwen35' else 'SG_DFLASH'] = o.draft
+    if o.mmproj:
+        global PICTURES
+        if arch not in ('qwen35', 'qwen35moe', 'qwen4exp') or len(SEE) != 2:
+            a.error('--mmproj needs Qwen4 or a model of the Qwen3.5 family')
+        if not 64 <= o.image_tokens <= 2304:
+            a.error('--image-tokens must be 64 to 2304')
+        if not 128 <= o.video_tokens <= 24576:
+            a.error('--video-tokens must be 128 to 24576')
+        PICTURES = Pictures(o.image_tokens, o.video_tokens)
+        os.environ['SG_MMPROJ'] = o.mmproj
     if o.slots > 1 and arch != 'qwen4exp':
         a.error('--slots needs a Qwen4 model')
     engine = Engine(o.bin, o.model, o.ctx, o.engine_log, o.slots)

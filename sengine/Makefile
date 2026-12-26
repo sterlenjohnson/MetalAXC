@@ -19,7 +19,7 @@ MLIB   := build/metalaxc.metallib
 SRCS   := $(wildcard src/*.c)
 OBJS   := $(SRCS:src/%.c=build/%.o)
 OBJS   += $(patsubst src/%.m,build/%.o,$(wildcard src/*.m))
-FRAMEWORKS := -framework Metal -framework Foundation -framework ImageIO -framework CoreGraphics -framework Accelerate
+FRAMEWORKS := -framework Metal -framework Foundation -framework ImageIO -framework CoreGraphics -framework AVFoundation -framework CoreMedia -framework AudioToolbox -framework Accelerate
 
 all: $(TARGET)
 

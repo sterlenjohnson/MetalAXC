@@ -27,7 +27,7 @@
 #include "gguf.h"
 #include "dflash.h"
 #include "gx_format.h"
-#include "vision.h"
+#include "see.h"
 #include "dotmake.h"
 #include "stream.h"
 #include "msl_source.h"
@@ -181,20 +181,10 @@ typedef struct {
 } gx_scratch;
 static gx_scratch S;
 
-// ---- pictures ------------------------------------------------------------------
-// A picture's tokens stand in the prompt as ids no word has: GX_SEE | number of the
-// picture << 13 | place in it. So two prompts agree where they show the same picture.
-#define GX_SEE 0x40000000u
-#define GX_SEE_ROWS 16u   // pictures whose rows are kept
-typedef struct { char *key, *path; uint32_t w, h, most, used; __strong id<MTLBuffer> rows; } gx_pic;
-static struct {
-    sg_vision *v;
-    bool on;                      // the prompt has pictures
-    uint32_t pad, n, clock;       // token of a picture's place, pictures seen
-    gx_pic *p;
-    uint32_t *id, np;             // the prompt with the ids above
-    id<MTLBuffer> pos;            // place (time, row, column) of every row of the K/V cache
-} G_see = { .pad = UINT32_MAX };
+// ---- pictures (see.h) ----------------------------------------------------------
+static bool G_rows, G_see;    // the prompt has some; and its places are not 0, 1, 2, ..
+static bool G_both;           // the tile is a picture whose tokens see each other in both directions
+static id<MTLBuffer> G_pos;   // then: the place (time, row, column) of every row of the K/V cache
 
 // ---- memory and weights -------------------------------------------------------
 // Only the weight slabs (written once, waited for) skip hazard tracking:
@@ -1561,8 +1551,8 @@ static void ewp(int op, id<MTLBuffer> a, NSUInteger ao, id<MTLBuffer> b, NSUInte
 static void qk(id<MTLBuffer> x, uint32_t xh, uint32_t xs, gx_ref w, gx_ref y, uint32_t yh, uint32_t ys, uint32_t heads,
                const gx_layer *L, uint32_t pos0, uint32_t T, int norm, bool rope, bool half_out, uint32_t rows) {
     const gx_qk_args a = { L->hd, xh, xs, yh, ys, pos0, (uint32_t)norm, rope ? L->rot : 0, half_out, M.eps, M.mscale, rows, 0, 0, 0 };
-    [E setComputePipelineState:P(P_QK, (half_out && L->q8) | (G_see.on ? 2u : 0))];
-    if (G_see.on) [E setBuffer:G_see.pos offset:0 atIndex:5];
+    [E setComputePipelineState:P(P_QK, (half_out && L->q8) | (G_see ? 2u : 0))];
+    if (G_see) [E setBuffer:G_pos offset:0 atIndex:5];
     [E setBuffer:x offset:0 atIndex:0]; [E setBuffer:w.buf ? w.buf : x offset:w.buf ? w.off : 0 atIndex:1];
     [E setBuffer:G_inv[L->freq] offset:0 atIndex:2]; [E setBuffer:y.buf offset:y.off atIndex:3];
     [E setBytes:&a length:sizeof(a) atIndex:4];
@@ -1638,7 +1628,8 @@ static void attend(const gx_layer *L, uint32_t pos0, uint32_t T, gx_ref sink, ui
     const bool block = blk && up && T > 1 && T >= (uint32_t)blk;
     if (one) [E setComputePipelineState:P(hd == 64 ? P_ONE64 : hd == 128 ? P_ONE128 : hd == 256 ? P_ONE256 : P_ONE512, (kind & 4) | gq << 3)];
     else [E setComputePipelineState:P(block ? (hd == 64 ? P_BLK64 : hd == 128 ? P_BLK : hd == 256 ? P_BLK256 : P_BLK512) : up ? (hd == 64 ? P_PA64 : hd == 128 ? P_PA128 : hd == 256 ? P_PA256 : P_PA512)
-                                    : hd == 64 ? P_AT64 : hd == 128 ? P_AT128 : hd == 256 ? P_AT256 : P_AT512, kind)];
+                                    : hd == 64 ? P_AT64 : hd == 128 ? P_AT128 : hd == 256 ? P_AT256 : P_AT512, kind | (G_both ? 8u : 0))];
+    if (G_both && !block) die("pictures", "this model's attention cannot run them");
     [E setBuffer:S.d offset:0 atIndex:0]; [E setBuffer:L->kc.buf offset:L->kc.off atIndex:1]; [E setBuffer:L->vc.buf offset:L->vc.off atIndex:2];
     [E setBuffer:(segs ? S.part : S.c) offset:0 atIndex:3]; [E setBytes:&a length:sizeof(a) atIndex:4];
     if (sink.buf) [E setBuffer:sink.buf offset:sink.off atIndex:5];
@@ -1677,8 +1668,8 @@ static void mix_attn(const gx_layer *L, uint32_t pos0, uint32_t T) {
                                   { hd, hd, kd, hd, kd, pos0, M.v_norm ? 2 : 0, 0, 1, M.eps, M.mscale, L->rows, 0, 0, 0 } };
         const uint32_t heads[2] = { L->nh, L->nkv };
         const gx_ref in[9] = { { S.a, 0 }, { one ? S.a : S.b, one ? qs * 4ull : 0 }, { one ? S.a : L->v.on ? S.c : S.b, one ? (qs + kd) * 4ull : 0 }, L->qn.buf ? L->qn : qo, L->kn.buf ? L->kn : qo, { G_inv[L->freq], 0 }, qo, ko, vo };
-        [E setComputePipelineState:P(P_QK3, L->q8 | (G_see.on ? 2u : 0))];
-        if (G_see.on) [E setBuffer:G_see.pos offset:0 atIndex:11];
+        [E setComputePipelineState:P(P_QK3, L->q8 | (G_see ? 2u : 0))];
+        if (G_see) [E setBuffer:G_pos offset:0 atIndex:11];
         for (NSUInteger i = 0; i < 9; i++) [E setBuffer:in[i].buf offset:in[i].off atIndex:i];
         [E setBytes:a length:sizeof(a) atIndex:9]; [E setBytes:heads length:sizeof(heads) atIndex:10];
         [E dispatchThreadgroups:sz(L->nh + 2 * L->nkv, T, 1) threadsPerThreadgroup:row_group(L->hd > 64 ? 2 * L->hd : 128, T)];   // a float a thread, half a head at once
@@ -2411,84 +2402,31 @@ static void embed(id<MTLBuffer> ids, uint32_t idx0, id<MTLBuffer> y, uint32_t T)
     tp("embed", 0);
     if (M.had_embd) hadamard(y, 0, n, n, y, n, T, false, true, false);   // table rows are stored rotated
 }
-static bool see_encode(gx_pic *p) {
-    sg_picture q;
-    if (!sg_vision_image(G_see.v, p->path, p->most, &q)) return false;
-    if (q.dim != M.n_embd) die("pictures", "the projector file belongs to another model");
-    p->w = q.w; p->h = q.h;
-    p->rows = [G_dev newBufferWithBytes:q.rows length:(NSUInteger)q.n * q.dim * 4 options:MTLResourceStorageModeShared];
-    free(q.rows);
-    printf("genx: picture of %u x %u tokens, pixels %.0f ms, encoder %.0f ms\n", q.w, q.h, q.prep_s * 1e3, q.encode_s * 1e3);
-    return p->rows != nil;
+static void see_prompt(const uint32_t *id, uint32_t np, uint32_t *sid) {   // nothing of it runs yet
+    for (uint32_t i = 0; i < np && G_pos == nil; i++) if (id[i] >= SG_SEE && (G_pos = [G_dev newBufferWithLength:(NSUInteger)M.n_ctx * 16 options:MTLResourceStorageModeShared]) == nil) die("pictures", "out of memory");
+    const int how = sg_see_prompt(id, np, sid, G_pos.contents, G_pos == nil ? 0 : M.n_ctx);
+    G_rows = how & SG_SEE_ROWS; G_see = how & SG_SEE_PLACES;
 }
-static gx_pic *see_new(void) {
-    if (G_see.n == 1u << 17) die("pictures", "too many");
-    if ((G_see.n & (G_see.n - 1)) == 0 && (G_see.p = realloc(G_see.p, (size_t)(G_see.n ? 2 * G_see.n : 1) * sizeof(gx_pic))) == NULL) die("pictures", "out of memory");
-    gx_pic *p = memset((void *)&G_see.p[G_see.n], 0, sizeof(gx_pic));
-    return p;
-}
-static bool see_known(uint32_t id) { return id >= GX_SEE && (id & (GX_SEE - 1)) >> 13 < G_see.n && (id & 8191) < G_see.p[(id & (GX_SEE - 1)) >> 13].w * G_see.p[(id & (GX_SEE - 1)) >> 13].h; }
-// A new prompt, nothing of it running: the places of its tokens and of all that follow it. sid gets the ids of the vocabulary.
-static void see_prompt(const uint32_t *id, uint32_t np, uint32_t *sid) {
-    G_see.on = false;
-    for (uint32_t i = 0; i < np; i++) if (id[i] >= GX_SEE) G_see.on = true;
-    if (!G_see.on) return;
-    if (G_see.pos == nil) { G_see.pos = [G_dev newBufferWithLength:(NSUInteger)M.n_ctx * 16 options:MTLResourceStorageModeShared]; G_see.id = malloc((size_t)M.n_ctx * 4); }
-    if (G_see.pos == nil || G_see.id == NULL) die("pictures", "out of memory");
-    memcpy(G_see.id, id, (size_t)np * 4); G_see.np = np;
-    uint32_t (*const p)[4] = G_see.pos.contents, at = 0;
-    for (uint32_t i = 0; i < M.n_ctx; i++) {
-        if (i < np && id[i] >= GX_SEE) {
-            const gx_pic *c = &G_see.p[(id[i] & (GX_SEE - 1)) >> 13];
-            const uint32_t k = id[i] & 8191;
-            p[i][0] = at; p[i][1] = at + k / c->w; p[i][2] = at + k % c->w; p[i][3] = 0;
-            sid[i] = G_see.pad;
-            if (k + 1 == c->w * c->h || i + 1 == np) at += c->w > c->h ? c->w : c->h;
-        } else { p[i][0] = p[i][1] = p[i][2] = at++; p[i][3] = 0; if (i < np) sid[i] = id[i]; }
-    }
-}
-// The pictures of [from, np) are encoded, unless their rows are still there.
-static bool see_ready(uint32_t from) {
-    if (!G_see.on) return true;
-    uint32_t held = 0;
-    for (uint32_t i = from; i < G_see.np; i++) if (G_see.id[i] >= GX_SEE && (i == from || (G_see.id[i] & 8191) == 0)) {
-        gx_pic *p = &G_see.p[(G_see.id[i] & (GX_SEE - 1)) >> 13];
-        p->used = ++G_see.clock;
-        if (p->rows == nil && !see_encode(p)) return false;
-        held++;
-    }
-    for (;;) {   // the rows longest not used go
-        uint32_t n = 0, old = UINT32_MAX;
-        for (uint32_t i = 0; i < G_see.n; i++) if (G_see.p[i].rows != nil) { n++; if (old == UINT32_MAX || G_see.p[i].used < G_see.p[old].used) old = i; }
-        if (n <= GX_SEE_ROWS || n <= held) return true;
-        G_see.p[old].rows = nil;
-    }
+static uint32_t step(uint32_t pos, uint32_t T) {   // the next tile: T tokens, less where a picture of Gemma begins, or that picture
+    T = sg_see_step(pos, T, &G_both);
+    if (T > M.tile) die("pictures", "a picture is larger than a tile (--tile)");
+    return T;
 }
 static void see_rows(uint32_t pos0, uint32_t T) {   // picture rows over the word rows in S.x
-    for (uint32_t i = pos0; i < pos0 + T && i < G_see.np;) {
-        const uint32_t id = G_see.id[i];
-        if (id < GX_SEE) { i++; continue; }
-        uint32_t n = 1;
-        while (i + n < pos0 + T && i + n < G_see.np && G_see.id[i + n] == id + n) n++;
-        const gx_ew_args p = { M.n_embd, M.n_embd, 0, M.n_embd, EW_SCALE, 1.0f };
+    const uint32_t n = M.n_embd;
+    for (uint32_t i = pos0; i < pos0 + T; i++) {
+        uint32_t k;
+        const float *row = sg_see_row(i, &k);
+        if (row == NULL) continue;
+        if (k > pos0 + T - i) k = pos0 + T - i;
+        const gx_ew_args p = { n, n, 0, n, EW_SCALE, 1.0f };
         [E setComputePipelineState:P(P_EW, 0)];
-        [E setBuffer:G_see.p[(id & (GX_SEE - 1)) >> 13].rows offset:(NSUInteger)(id & 8191) * M.n_embd * 4 atIndex:0]; [E setBuffer:S.x offset:0 atIndex:1];
-        [E setBuffer:S.x offset:(NSUInteger)(i - pos0) * M.n_embd * 4 atIndex:2]; [E setBytes:&p length:sizeof(p) atIndex:3];
-        grid(M.n_embd / 4, n);
+        [E setBuffer:[G_dev newBufferWithBytes:row length:(NSUInteger)k * n * 4 options:MTLResourceStorageModeShared] offset:0 atIndex:0]; [E setBuffer:S.x offset:0 atIndex:1];
+        [E setBuffer:S.x offset:(NSUInteger)(i - pos0) * n * 4 atIndex:2]; [E setBytes:&p length:sizeof(p) atIndex:3];
+        grid(n / 4, k);
         tp("picture rows", 0);
-        i += n;
+        i += k - 1;
     }
-}
-static void see_open(void) {   // the model has been opened
-    static const uint32_t want[3] = { 11, 11, 10 };
-    char key[128];
-    snprintf(key, sizeof(key), "%s.rope.dimension_sections", M.arch);
-    const sg_gguf_value *s = sg_gguf_find(M.g, key), *t = sg_gguf_find(M.g, "tokenizer.ggml.tokens");
-    if (s == NULL || s->type != SG_GGUF_TYPE_ARRAY || s->v.arr.n < 3) die("pictures", "this model reads text only");
-    for (int i = 0; i < 3; i++) if ((uint32_t)num(&s->v.arr.items[i], 0) != want[i]) die("pictures", "unexpected position sections");
-    if (t != NULL && t->type == SG_GGUF_TYPE_ARRAY && t->v.arr.type == SG_GGUF_TYPE_STRING)
-        for (uint64_t i = 0; i < t->v.arr.n; i++) { const sg_str *x = &t->v.arr.items[i].v.str; if (x->len == 13 && memcmp(x->data, "<|image_pad|>", 13) == 0) G_see.pad = (uint32_t)i; }
-    if (G_see.pad == UINT32_MAX) die("pictures", "the vocabulary has no <|image_pad|>");
 }
 static void argmax(NSUInteger row, id<MTLBuffer> out, NSUInteger at) {
     [E setComputePipelineState:P(P_ARGMAX, 0)];
@@ -2526,6 +2464,7 @@ static void room_for(uint32_t T);
 static id<MTLCommandBuffer> gx_encode(id<MTLBuffer> ids, uint32_t idx0, uint32_t pos0, uint32_t T, uint32_t out_idx, bool all, bool want) {
     room_for(T);
     const uint32_t n = M.n_embd;
+    G_px.x = NULL; px_new = x_same = false; had_key = -1;   // nothing is packed yet: the last step may have ended before its reader
     if (!G_bo.set) bounce_open();
     G_cb = [G_q commandBuffer];
     // Serial on purpose. In a concurrent encoder this GPU's driver ignores
@@ -2536,7 +2475,7 @@ static id<MTLCommandBuffer> gx_encode(id<MTLBuffer> ids, uint32_t idx0, uint32_t
     if (G_early.on) for (int i = 0; i < 2; i++) { early_cut(i, -1); early_copy(0, i); }
     tp(NULL, 0);
     embed(ids, idx0, S.x, T);
-    if (G_see.on) see_rows(pos0, T);
+    if (G_rows) see_rows(pos0, T);
     probe("embed", S.x, (NSUInteger)T * n);
     if (M.ink) rms(S.x, M.tok_norm, S.x, n, T);
     else rmsw(S.x, M.L[0].attn_norm, 1, S.nrm, n, nst(), T);
@@ -2875,8 +2814,8 @@ static uint32_t G_from;   // --dump-from: tiles that end before this position le
 static void gx_run(uint32_t np, uint32_t ng, FILE *dump, double *tp, double *tg) {
     const uint32_t every = getenv("GX_PROGRESS") ? (uint32_t)atoi(getenv("GX_PROGRESS")) : 0;   // tokens between progress lines
     double t0 = now_s();
-    for (uint32_t p = 0; p < np; p += M.tile) @autoreleasepool {
-        const uint32_t T = np - p < M.tile ? np - p : M.tile;
+    for (uint32_t p = 0, T; p < np; p += T) @autoreleasepool {
+        T = step(p, np - p < M.tile ? np - p : M.tile);
         const double tt = now_s();
         id<MTLCommandBuffer> cb = gx_encode(S.ids, p, p, T, 0, dump != NULL && p + T > G_from, p + T == np);
         done(cb); trace_use();
@@ -3164,9 +3103,9 @@ int gx_serve(const char *path) { @autoreleasepool {
     M.vram_limit = (uint64_t)((getenv("GX_VRAM_GIB") ? atof(getenv("GX_VRAM_GIB")) : 7.4) * 1073741824.0);
     if (getenv("GX_LOOPS")) M.loops = (uint32_t)atoi(getenv("GX_LOOPS"));
     const char *mmproj = getenv("SG_MMPROJ");
-    if (mmproj != NULL && mmproj[0]) { G_see.v = sg_vision_open(mmproj); M.vram_limit -= sg_vision_bytes(G_see.v); }
+    if (mmproj != NULL && mmproj[0]) { sg_see_encoder(mmproj); M.vram_limit -= sg_see_bytes(); }
     gx_open(path, (ctx + 31) / 32 * 32, 0, ctx);
-    if (G_see.v != NULL) see_open();
+    if (sg_see_on()) sg_see_model(M.g, M.arch, M.n_embd);
     if (getenv("SG_DRAFT") != NULL && getenv("SG_DRAFT")[0]) spec_open(getenv("SG_DRAFT"));
     scratch(false); dot_open(); mvd_open(); kv_open(true);
     place_experts();
@@ -3220,26 +3159,7 @@ int gx_serve(const char *path) { @autoreleasepool {
             free(ids);
             continue;
         }
-        if (line[0] == 'V') {   // V <most tokens> <key> <file>: a picture; answer: S <first id> <width> <height>, S 0 0 0 if it cannot be read
-            char *q = line + 1;
-            const uint32_t most = (uint32_t)strtoul(q, &q, 10);
-            while (*q == ' ') q++;
-            char *file = strchr(q, ' ');
-            uint32_t i = 0;
-            bool ok = G_see.v != NULL && file != NULL && most >= 64 && most <= SG_VISION_MOST;
-            if (ok) {
-                *file++ = 0;
-                while (i < G_see.n && (G_see.p[i].most != most || strcmp(G_see.p[i].key, q) != 0)) i++;
-                if (i == G_see.n) {
-                    gx_pic *p = see_new();
-                    p->key = strdup(q); p->path = strdup(file); p->most = most; p->used = ++G_see.clock;
-                    if ((ok = see_encode(p))) G_see.n++; else { free(p->key); free(p->path); }
-                } else { free(G_see.p[i].path); G_see.p[i].path = strdup(file); }
-            }
-            if (ok) fprintf(out, "S %u %u %u\n", GX_SEE | i << 13, G_see.p[i].w, G_see.p[i].h); else fprintf(out, "S 0 0 0\n");
-            fflush(out);
-            continue;
-        }
+        if (line[0] == 'V' || line[0] == 'M' || line[0] == 'A') { sg_see_request(line, out); continue; }
         if (line[0] != 'G') { fprintf(out, "F unknown request\n"); fflush(out); return 1; }
         char *q = line + 1;
         uint32_t max_new = (uint32_t)strtoul(q, &q, 10);
@@ -3252,7 +3172,7 @@ int gx_serve(const char *path) { @autoreleasepool {
         for (uint32_t i = 0; i < np; i++) {
             char *e;
             prompt[i] = (uint32_t)strtoul(q, &e, 10);
-            if (e == q || (prompt[i] >= M.n_vocab && !see_known(prompt[i]))) { fprintf(out, "F bad token ids\n"); fflush(out); return 1; }
+            if (e == q || (prompt[i] >= M.n_vocab && !sg_see_known(prompt[i]))) { fprintf(out, "F bad token ids\n"); fflush(out); return 1; }
             q = e;
         }
         uint32_t common = 0, pos = 0;
@@ -3277,14 +3197,14 @@ int gx_serve(const char *path) { @autoreleasepool {
         }
         memcpy(sid, prompt, (size_t)np * 4);
         see_prompt(prompt, np, sid);
-        if (!see_ready(pos)) { fprintf(out, "F a picture is gone\n"); fflush(out); return 1; }
+        if (!sg_see_ready(pos)) { fprintf(out, "F a picture is gone\n"); fflush(out); return 1; }
         const uint32_t start = pos;
         fprintf(out, "R %u %u\n", start, np);
         fflush(out);
         bool cancel = false;
         while (pos < np && !cancel) @autoreleasepool {
             // the last token goes alone: the next turn often differs from there on
-            const uint32_t left = np - pos, T = left == 1 ? 1 : left - 1 < M.tile ? left - 1 : M.tile;
+            const uint32_t left = np - pos, T = step(pos, left == 1 ? 1 : left - 1 < M.tile ? left - 1 : M.tile);
             const double tt = now_s();
             if (side) {}
             else if (left == 1) ckpt(&ck[1], pos);
@@ -3357,9 +3277,10 @@ int gx_main(int argc, char **argv) { @autoreleasepool {
                         "       metalaxc run MODEL --bench PP TG [REPS]\n");
         return 2;
     }
-    const char *path = argv[0], *ids = NULL, *dumpf = NULL, *idf = NULL, *hot = NULL, *drafter = NULL, *mmproj = NULL, *see[GX_SEE_ROWS];
+    const char *path = argv[0], *ids = NULL, *dumpf = NULL, *idf = NULL, *hot = NULL, *drafter = NULL, *mmproj = NULL, *see[16];
+    bool loud[16] = { false };   // see[i] is a sound
     uint32_t n_see = 0, most = 1024;
-    sg_picture seen[GX_SEE_ROWS];
+    sg_picture seen[16];
     uint32_t gen = 0, tile = 0, pp = 0, tg = 0, reps = 2;
     bool warm = false;
     for (int i = 1; i < argc; i++) {
@@ -3373,7 +3294,8 @@ int gx_main(int argc, char **argv) { @autoreleasepool {
         else if (!strcmp(argv[i], "--loops") && more) M.loops = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--hot") && more) hot = argv[++i];
         else if (!strcmp(argv[i], "--mmproj") && more) mmproj = argv[++i];
-        else if (!strcmp(argv[i], "--image") && more && n_see < GX_SEE_ROWS) see[n_see++] = argv[++i];
+        else if (!strcmp(argv[i], "--image") && more && n_see < 16) see[n_see++] = argv[++i];
+        else if (!strcmp(argv[i], "--sound") && more && n_see < 16) { loud[n_see] = true; see[n_see++] = argv[++i]; }
         else if (!strcmp(argv[i], "--image-tokens") && more) most = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--draft") && more) drafter = argv[++i];
         else if (!strcmp(argv[i], "--tile") && more) tile = (uint32_t)atoi(argv[++i]);
@@ -3404,13 +3326,14 @@ int gx_main(int argc, char **argv) { @autoreleasepool {
     M.hot = hot;
     if (n_see) {   // the encoder is gone again before the model is loaded
         if (mmproj == NULL || most < 64 || most > SG_VISION_MOST) die("--image", "needs --mmproj FILE and 64 to 2304 --image-tokens");
-        sg_vision *v = sg_vision_open(mmproj);
+        sg_see_encoder(mmproj);
         for (uint32_t i = 0; i < n_see; i++) {
-            if (!sg_vision_image(v, see[i], most, &seen[i])) die(see[i], "not a readable picture");
-            printf("genx: picture of %u x %u tokens, pixels %.0f ms, encoder %.0f ms\n", seen[i].w, seen[i].h, seen[i].prep_s * 1e3, seen[i].encode_s * 1e3);
+            if (!sg_see_file(see[i], loud[i], most, &seen[i])) die(see[i], loud[i] ? "not a readable sound, or not for this model" : "not a readable picture");
+            if (loud[i]) printf("genx: sound of %u tokens, %.0f ms\n", seen[i].n, (seen[i].prep_s + seen[i].encode_s) * 1e3);
+            else printf("genx: picture of %u x %u tokens, pixels %.0f ms, encoder %.0f ms\n", seen[i].w, seen[i].h, seen[i].prep_s * 1e3, seen[i].encode_s * 1e3);
             n += seen[i].n - 1;
         }
-        sg_vision_close(v);
+        sg_see_close();
     }
     gx_open(path, (n + gen + tg + (drafter ? GX_SPEC : 0) + 31) / 32 * 32, tile, (uint32_t)n);
     if (drafter) { if (pp || dumpf) die("--draft", "not together with --bench or --dump"); spec_open(drafter); }
@@ -3439,21 +3362,19 @@ int gx_main(int argc, char **argv) { @autoreleasepool {
         return 0;
     }
     if (n_see) {
-        see_open();
+        sg_see_model(M.g, M.arch, M.n_embd);
         uint32_t *all = malloc((size_t)n * 4), from = 0, to = 0, k = 0, nt = n;
         for (uint32_t i = 0; i < n_see; i++) nt -= seen[i].n - 1;
         for (; from < nt; from++) {
-            if (tok[from] != G_see.pad || k == n_see) { if (to < n) all[to++] = tok[from]; continue; }
-            gx_pic *p = see_new();
-            p->w = seen[k].w; p->h = seen[k].h; p->rows = [G_dev newBufferWithBytes:seen[k].rows length:(NSUInteger)seen[k].n * seen[k].dim * 4 options:MTLResourceStorageModeShared];
-            if (seen[k].dim != M.n_embd) die(mmproj, "the projector file belongs to another model");
-            for (uint32_t j = 0; j < seen[k].n && to < n; j++) all[to++] = GX_SEE | G_see.n << 13 | j;
-            G_see.n++; free(seen[k++].rows);
+            if (k == n_see || tok[from] != sg_see_pad(loud[k])) { if (to < n) all[to++] = tok[from]; continue; }
+            const uint32_t id = sg_see_add(&seen[k], loud[k]);
+            for (uint32_t j = 0; j < seen[k].n && to < n; j++) all[to++] = id | j;
+            k++;
         }
-        if (k != n_see || to != n) die("--image", "the prompt needs one <|image_pad|> for each picture");
+        if (k != n_see || to != n) die("--image", "the prompt needs one <|image_pad|> (Gemma: <|image|>, <|audio|>) for each picture and sound, in the same order");
         free(tok); tok = all;
     }
-    for (uint32_t i = 0; i < n; i++) { if (tok[i] >= M.n_vocab && !see_known(tok[i])) die("run", "token id out of range"); sid[i] = tok[i]; }
+    for (uint32_t i = 0; i < n; i++) { if (tok[i] >= M.n_vocab && !sg_see_known(tok[i])) die("run", "token id out of range"); sid[i] = tok[i]; }
     see_prompt(tok, n, sid);
     FILE *df = dumpf ? fopen(dumpf, "wb") : NULL;
     if (dumpf && df == NULL) die(dumpf, "cannot write");

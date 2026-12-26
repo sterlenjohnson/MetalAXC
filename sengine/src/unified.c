@@ -1,0 +1,146 @@
+#include "unified.h"
+
+#include <Accelerate/Accelerate.h>
+#include <AudioToolbox/AudioToolbox.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/time.h>
+
+#include "dequant.h"
+#include "gguf.h"
+
+#define LEAST 70u              // tokens of a picture, as Google trained it
+#define MOST 1120u
+#define SOUND_SECONDS 1200u
+
+struct sg_unified { sg_gguf *g; uint32_t side, dim, wide, grid, chunk; };   // side: pixels of a token's side; wide: of the picture rows; chunk: samples of a sound token
+
+static double now_s(void) { struct timeval t; gettimeofday(&t, NULL); return (double)t.tv_sec + (double)t.tv_usec * 1e-6; }
+static void die(const char *what, const char *why) { fprintf(stderr, "projector: %s: %s\n", what, why); exit(1); }
+
+static float *tensor(const sg_unified *u, const char *name, uint64_t want) {
+    const sg_gguf_tensor_info *t = sg_gguf_find_tensor(u->g, name);
+    if (t == NULL || sg_gguf_tensor_nelements(t) != want || sg_gguf_tensor_data(u->g, t) == NULL) die(name, "missing or of an unexpected size");
+    float *f = malloc(want * 4);
+    const uint64_t rows = want / t->dims[0], rb = sg_gguf_tensor_nbytes(t) / rows;
+    if (f == NULL) die(name, "out of memory");
+    for (uint64_t y = 0; y < rows; y++) if (!sg_dequant_row(t->type, (const uint8_t *)sg_gguf_tensor_data(u->g, t) + y * rb, f + y * t->dims[0], t->dims[0])) die(name, "unsupported type");
+    return f;
+}
+static bool kind(const sg_gguf *g, const char *key, const char *want) {
+    const sg_gguf_value *v = sg_gguf_find(g, key);
+    return v != NULL && v->type == SG_GGUF_TYPE_STRING && v->v.str.len == strlen(want) && memcmp(v->v.str.data, want, v->v.str.len) == 0;
+}
+sg_unified *sg_unified_open(const char *path) {
+    char err[256] = "";
+    sg_gguf *g = sg_gguf_open(path, err, sizeof(err));
+    if (g == NULL) die(path, err);
+    if (!kind(g, "clip.vision.projector_type", "gemma4uv") || !kind(g, "clip.audio.projector_type", "gemma4ua")) { sg_gguf_close(g); return NULL; }
+    const sg_gguf_tensor_info *e = sg_gguf_find_tensor(g, "v.patch_embd.weight"), *p = sg_gguf_find_tensor(g, "mm.input_projection.weight"), *a = sg_gguf_find_tensor(g, "mm.a.input_projection.weight"),
+                              *at = sg_gguf_find_tensor(g, "v.position_embd.weight");
+    if (e == NULL || p == NULL || a == NULL || at == NULL) die(path, "tensors are missing");
+    sg_unified *u = calloc(1, sizeof(*u));
+    u->g = g; u->side = (uint32_t)lround(sqrt((double)e->dims[0] / 3)); u->wide = (uint32_t)e->dims[1]; u->dim = (uint32_t)p->dims[1]; u->grid = (uint32_t)at->dims[1]; u->chunk = (uint32_t)a->dims[0];
+    if ((uint64_t)u->side * u->side * 3 != e->dims[0] || p->dims[0] != u->wide || a->dims[1] != u->dim || u->chunk == 0) die(path, "unexpected sizes");
+    return u;
+}
+void sg_unified_close(sg_unified *u) { if (u != NULL) { sg_gguf_close(u->g); free(u); } }
+// y = LayerNorm(y) * w + b, or y / rms(y)
+static void layernorm(float *y, uint32_t n, uint32_t rows, const float *w, const float *b) {
+    for (uint32_t r = 0; r < rows; r++, y += n) {
+        float mean, var;
+        vDSP_meanv(y, 1, &mean, n);
+        mean = -mean; vDSP_vsadd(y, 1, &mean, y, 1, n);
+        vDSP_measqv(y, 1, &var, n);
+        const float s = 1.0f / sqrtf(var + 1e-5f);
+        for (uint32_t i = 0; i < n; i++) y[i] = y[i] * s * w[i] + b[i];
+    }
+}
+static void rmsnorm(float *y, uint32_t n, uint32_t rows) {
+    for (uint32_t r = 0; r < rows; r++, y += n) {
+        float q;
+        vDSP_measqv(y, 1, &q, n);
+        q = 1.0f / sqrtf(q + 1e-6f); vDSP_vsmul(y, 1, &q, y, 1, n);
+    }
+}
+static float *times(const sg_unified *u, const char *name, const float *x, uint32_t rows, uint32_t n, uint32_t m) {
+    float *w = tensor(u, name, (uint64_t)n * m), *y = malloc((size_t)rows * m * 4);
+    if (y == NULL) die(name, "out of memory");
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int)rows, (int)m, (int)n, 1, x, (int)n, w, (int)n, 0, y, (int)m);
+#pragma clang diagnostic pop
+    free(w);
+    return y;
+}
+bool sg_unified_image(sg_unified *u, const char *path, uint32_t most, sg_picture *out) {
+    const double t0 = now_s();
+    uint32_t W, H;
+    const uint32_t p = u->side, in = p * p * 3, n = u->wide;
+    uint8_t *px = sg_vision_pixels(path, p, LEAST, most < LEAST ? LEAST : most > MOST ? MOST : most, &W, &H);
+    if (px == NULL) return false;
+    const double t1 = now_s();
+    const uint32_t w = W / p, h = H / p, T = w * h;
+    if (w > u->grid || h > u->grid) { free(px); return false; }
+    float *x = malloc((size_t)T * in * 4), *nw, *nb;
+    if (x == NULL) die(path, "out of memory");
+    for (uint32_t t = 0; t < T; t++) for (uint32_t c = 0; c < 3; c++) for (uint32_t j = 0; j < p; j++) for (uint32_t i = 0; i < p; i++)
+        x[((size_t)t * 3 + c) * p * p + j * p + i] = (float)px[(((size_t)(t / w) * p + j) * W + (t % w) * p + i) * 3 + c] / 255.0f;
+    free(px);
+    nw = tensor(u, "v.patch_norm.1.weight", in); nb = tensor(u, "v.patch_norm.1.bias", in);
+    layernorm(x, in, T, nw, nb); free(nw); free(nb);
+    float *y = times(u, "v.patch_embd.weight", x, T, in, n), *b = tensor(u, "v.patch_embd.bias", n);
+    free(x);
+    for (uint32_t t = 0; t < T; t++) vDSP_vadd(y + (size_t)t * n, 1, b, 1, y + (size_t)t * n, 1, n);
+    free(b);
+    nw = tensor(u, "v.patch_norm.2.weight", n); nb = tensor(u, "v.patch_norm.2.bias", n);
+    layernorm(y, n, T, nw, nb); free(nw); free(nb);
+    float *at = tensor(u, "v.position_embd.weight", (uint64_t)n * u->grid * 2);   // one table for the column, one for the row
+    for (uint32_t t = 0; t < T; t++) {
+        float *r = y + (size_t)t * n;
+        vDSP_vadd(r, 1, at + (size_t)(t % w) * n, 1, r, 1, n);
+        vDSP_vadd(r, 1, at + ((size_t)u->grid + t / w) * n, 1, r, 1, n);
+    }
+    free(at);
+    nw = tensor(u, "v.patch_norm.3.weight", n); nb = tensor(u, "v.patch_norm.3.bias", n);
+    layernorm(y, n, T, nw, nb); free(nw); free(nb);
+    rmsnorm(y, n, T);
+    out->rows = times(u, "mm.input_projection.weight", y, T, n, u->dim);
+    free(y);
+    out->w = w; out->h = h; out->n = T; out->dim = u->dim; out->prep_s = t1 - t0; out->encode_s = now_s() - t1;
+    return true;
+}
+bool sg_unified_sound(sg_unified *u, const char *path, sg_picture *out) {
+    const double t0 = now_s();
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
+    ExtAudioFileRef f = NULL;
+    const OSStatus open = url == NULL ? -1 : ExtAudioFileOpenURL(url, &f);
+    if (url != NULL) CFRelease(url);
+    if (open != noErr) return false;
+    const AudioStreamBasicDescription want = { .mSampleRate = 16000, .mFormatID = kAudioFormatLinearPCM, .mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagsNativeEndian,
+                                               .mBytesPerPacket = 4, .mFramesPerPacket = 1, .mBytesPerFrame = 4, .mChannelsPerFrame = 1, .mBitsPerChannel = 32 };
+    const size_t most = (size_t)SOUND_SECONDS * 16000;
+    size_t n = 0, room = 0;
+    float *x = NULL;
+    bool ok = ExtAudioFileSetProperty(f, kExtAudioFileProperty_ClientDataFormat, sizeof(want), &want) == noErr;
+    while (ok && n < most) {
+        if (n + 65536 > room) { room = room ? 2 * room : 1 << 20; if ((x = realloc(x, room * 4)) == NULL) die(path, "out of memory"); }
+        AudioBufferList b = { .mNumberBuffers = 1, .mBuffers = { { .mNumberChannels = 1, .mDataByteSize = 65536 * 4, .mData = x + n } } };
+        UInt32 got = 65536;
+        ok = ExtAudioFileRead(f, &got, &b) == noErr;
+        if (got == 0) break;
+        n += got;
+    }
+    ExtAudioFileDispose(f);
+    if (!ok || n == 0) { free(x); return false; }
+    const uint32_t T = (uint32_t)((n + u->chunk - 1) / u->chunk);
+    if ((size_t)T * u->chunk > room && (x = realloc(x, (size_t)T * u->chunk * 4)) == NULL) die(path, "out of memory");
+    memset(x + n, 0, ((size_t)T * u->chunk - n) * 4);
+    const double t1 = now_s();
+    rmsnorm(x, u->chunk, T);
+    out->rows = times(u, "mm.a.input_projection.weight", x, T, u->chunk, u->dim);
+    free(x);
+    out->w = T; out->h = 1; out->n = T; out->dim = u->dim; out->prep_s = t1 - t0; out->encode_s = now_s() - t1;
+    return true;
+}

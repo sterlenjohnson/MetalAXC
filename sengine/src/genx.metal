@@ -995,6 +995,7 @@ GX_PAIR(gx_pair_512, 128, 4, 8, 64)   // a whole row would not fit in threadgrou
 // a thread reads all of its share of a part at once: one wait for memory per part, not one per row.
 // Scores: SD half4 of a row at a time; values: SV half4 of KV keys. F: the type of the sums
 // of the scores. fp16 is a tenth faster, but Gemma, whose scores are not scaled down, predicts text worse with it.
+constant bool GX_BOTH = (GXT & 8) != 0;   // the tile is a picture of Gemma: its tokens see each other in both directions
 template <typename F, uint H4, uint BT, uint BK, uint SD, uint SV>
 static inline void gx_block_body(device const float *q, device const half *k, device const half *v, device float *y,
                                 constant gx_attn_args &a, device const float *sink, device const half *rel, uint2 tg, uint tid,
@@ -1004,7 +1005,7 @@ static inline void gx_block_body(device const float *q, device const half *k, de
     const uint kvd = a.nkv * H4 * 4, h = tg.x, kh = h / (a.nh / a.nkv), t0 = tg.y * BT;
     const uint n32 = a.T == 0 ? 0 : 32;   // 32, but the compiler does not know: with the loop over the values unrolled a thread takes so many registers that fewer groups run
     const uint tb = tid % (BT / 4), kb = tid / (BT / 4);   // block of 4 tokens; block of 8 keys and of dims
-    const uint p0 = a.pos0 + t0, hi = a.pos0 + min(t0 + BT, a.T), lo = a.win && p0 + 1 > a.win ? p0 + 1 - a.win : 0;
+    const uint p0 = a.pos0 + t0, hi = a.pos0 + (GX_BOTH ? a.T : min(t0 + BT, a.T)), lo = a.win && p0 + 1 > a.win ? p0 + 1 - a.win : 0;
     float4 acc[4][NV * DV];
     float4 m = -1e30f, l = 0.0f;
     GX_UNROLL for (uint j = 0; j < 4; j++) GX_UNROLL for (uint i = 0; i < NV * DV; i++) acc[j][i] = 0.0f;
@@ -1042,7 +1043,7 @@ static inline void gx_block_body(device const float *q, device const half *k, de
         float4 top = -1e30f;
         GX_UNROLL for (uint i = 0; i < 8; i++) {
             const uint at = k0 + kb * 8 + i;
-            sees[i] = at < hi && at <= pos && at >= from;
+            sees[i] = at < hi && (GX_BOTH || at <= pos) && at >= from;
             if (GX_REL) GX_UNROLL for (uint j = 0; j < 4; j++) if (sees[i][j] && pos[j] - at < GX_FAR) sc[i][j] += float(rel[((ulong)min(t0 + tb * 4 + j, a.T - 1) * a.nh + h) * GX_FAR + pos[j] - at]);
             sc[i] = select(float4(-1e30f), sc[i], sees[i]);
             top = max(top, sc[i]);

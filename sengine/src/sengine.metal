@@ -3813,6 +3813,24 @@ kernel void t_rope_neox(device float *x [[buffer(0)]], constant uint &head_dim [
     }
 }
 
+// The same for prompts with pictures: a token has a time, a row and a column, taken in turn by the pairs.
+kernel void t_rope_neox3(device float *x [[buffer(0)]], constant uint &head_dim [[buffer(1)]],
+                        constant uint &n_rot [[buffer(2)]], device const uint4 *place [[buffer(3)]],
+                        constant float &freq_base [[buffer(4)]], constant uint &nh [[buffer(5)]],
+                        uint2 tg [[threadgroup_position_in_grid]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+    const uint hrot = n_rot / 2;
+    const uint4 at = place[tg.y];
+    device float *xh = x + ((ulong)tg.y * nh + tg.x) * head_dim;
+    for (uint p = lane; p < hrot; p += 32) {
+        const float theta = (float)at[p % 3] * pow(freq_base, -2.0f * (float)p / (float)n_rot);
+        const float c = cos(theta), s = sin(theta);
+        const float x0 = xh[p], x1 = xh[p + hrot];
+        xh[p]        = x0 * c - x1 * s;
+        xh[p + hrot] = x0 * s + x1 * c;
+    }
+}
+
 // attn_sel with every key 0..pos0+t selected (causal), one threadgroup per
 // (head, token). Same summation structure as attn_sel.
 kernel void t_attn_causal(device const float *q   [[buffer(0)]],
@@ -3921,6 +3939,36 @@ kernel void t_idx_pool(device const float *raw [[buffer(0)]], device const float
     for (uint j = 0; j < 4; j++) x[j] = x[j] * g * w[lane + j * 32];
     const uint hrot = n_rot / 2;   // <= 32: the pair (p, p + hrot) needs hrot == 32
     const float theta = (float)first * pow(freq_base, -2.0f * (float)lane / (float)n_rot);
+    if (hrot == 32) {
+        const float c = cos(theta), s = sin(theta), x0 = x[0], x1 = x[1];
+        x[0] = x0 * c - x1 * s;
+        x[1] = x0 * s + x1 * c;
+    }
+    for (uint j = 0; j < 4; j++) pool[block * 128 + lane + j * 32] = x[j];
+}
+
+// The same for prompts with pictures (see t_rope_neox3).
+kernel void t_idx_pool3(device const float *raw [[buffer(0)]], device const float *prev [[buffer(1)]],
+                       device const float *w [[buffer(2)]], device float *pool [[buffer(3)]],
+                       constant sel_args &a [[buffer(4)]], constant uint &n_rot [[buffer(5)]],
+                       constant float &freq_base [[buffer(6)]], constant float &eps [[buffer(7)]],
+                       device const uint4 *place [[buffer(8)]],
+                       uint bi [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint b0 = a.pos0 / a.ratio, block = b0 + bi, first = block * a.ratio;
+    float x[4];
+    for (uint j = 0; j < 4; j++) {
+        x[j] = 0.0f;
+        for (uint i = 0; i < a.ratio; i++) {
+            const uint p = first + i, d = lane + j * 32;
+            x[j] += p >= a.pos0 ? raw[(p - a.pos0) * 128 + d] : prev[(p - b0 * a.ratio) * 128 + d];
+        }
+        x[j] *= 1.0f / (float)a.ratio;
+    }
+    const float ss = simd_sum(x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3]);
+    const float g = 1.0f / sqrt(ss / 128.0f + eps);
+    for (uint j = 0; j < 4; j++) x[j] = x[j] * g * w[lane + j * 32];
+    const uint hrot = n_rot / 2;   // <= 32: the pair (p, p + hrot) needs hrot == 32
+    const float theta = (float)place[first][lane % 3] * pow(freq_base, -2.0f * (float)lane / (float)n_rot);
     if (hrot == 32) {
         const float c = cos(theta), s = sin(theta), x0 = x[0], x1 = x[1];
         x[0] = x0 * c - x1 * s;
