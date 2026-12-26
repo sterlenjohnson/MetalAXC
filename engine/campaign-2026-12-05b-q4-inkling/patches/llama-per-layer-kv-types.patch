@@ -1,0 +1,96 @@
+From c055642411c7cefc881e7b52f70ca608aea2eaac Mon Sep 17 00:00:00 2001
+From: Sterlen <sterlenjohnson6@gmail.com>
+Date: Sun, 6 Dec 2026 07:59:36 -0600
+Subject: [PATCH] llama: opt-in per-layer KV cache types (LLAMA_KV_EDGE,
+ LLAMA_KV_LAYER_TYPES), KVTuner-style adaptive KV precision
+
+---
+ src/llama-kv-cache.cpp | 65 ++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 63 insertions(+), 2 deletions(-)
+
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 80742ed2f..d688223d2 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -162,6 +162,67 @@ llama_kv_cache::llama_kv_cache(
+ 
+     const bool is_mla = hparams.is_mla();
+ 
++    // opt-in per-layer KV types ("adaptive" KV, KVTuner-style): off unless one of these is set
++    //   LLAMA_KV_EDGE="N:ktype/vtype"            first N and last N KV layers of this cache use these types
++    //   LLAMA_KV_LAYER_TYPES="il:ktype/vtype,..." explicit model layers (applied after LLAMA_KV_EDGE)
++    std::vector<std::pair<ggml_type, ggml_type>> kv_layer_types(n_layer, { type_k, type_v });
++    {
++        auto parse_type = [](const std::string & n) -> ggml_type {
++            for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
++                const char * tn = ggml_type_name((ggml_type) t);
++                if (tn && n == tn) {
++                    return (ggml_type) t;
++                }
++            }
++            throw std::runtime_error("LLAMA_KV_*: unknown type " + n);
++        };
++        auto parse_kv = [&](const std::string & kv) {
++            const size_t sl = kv.find('/');
++            if (sl == std::string::npos) {
++                throw std::runtime_error("LLAMA_KV_*: expected ktype/vtype, got " + kv);
++            }
++            return std::make_pair(parse_type(kv.substr(0, sl)), parse_type(kv.substr(sl + 1)));
++        };
++        std::vector<uint32_t> kv_ils;
++        for (uint32_t il = 0; il < n_layer; il++) {
++            if (hparams.has_kv(il) && (!filter || filter(il))) {
++                kv_ils.push_back(il);
++            }
++        }
++        if (const char * e = getenv("LLAMA_KV_EDGE")) {
++            const std::string es(e);
++            const size_t c = es.find(':');
++            const uint32_t n = (uint32_t) std::stoul(es.substr(0, c));
++            const auto tt = parse_kv(es.substr(c + 1));
++            for (uint32_t i = 0; i < kv_ils.size(); ++i) {
++                if (i < n || i + n >= kv_ils.size()) {
++                    kv_layer_types[kv_ils[i]] = tt;
++                }
++            }
++        }
++        if (const char * e = getenv("LLAMA_KV_LAYER_TYPES")) {
++            std::string es(e);
++            size_t pos = 0;
++            while (pos < es.size()) {
++                size_t end = es.find(',', pos);
++                if (end == std::string::npos) end = es.size();
++                const std::string item = es.substr(pos, end - pos);
++                const size_t c = item.find(':');
++                const uint32_t il = (uint32_t) std::stoul(item.substr(0, c));
++                if (il < n_layer) {
++                    kv_layer_types[il] = parse_kv(item.substr(c + 1));
++                }
++                pos = end + 1;
++            }
++        }
++        if (getenv("LLAMA_KV_EDGE") || getenv("LLAMA_KV_LAYER_TYPES")) {
++            for (uint32_t il : kv_ils) {
++                LLAMA_LOG_WARN("%s: layer %3u: K %s, V %s (per-layer KV types)\n", __func__, il,
++                        ggml_type_name(kv_layer_types[il].first), ggml_type_name(kv_layer_types[il].second));
++            }
++        }
++    }
++
+     for (uint32_t il = 0; il < n_layer; il++) {
+         if (!hparams.has_kv(il)) {
+             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
+@@ -230,8 +291,8 @@ llama_kv_cache::llama_kv_cache(
+         const bool has_k = true;
+         const bool has_v = !is_mla;
+ 
+-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
+-        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
++        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, kv_layer_types[il].first,  n_embd_k_gqa, kv_size, n_stream) : nullptr;
++        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, kv_layer_types[il].second, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+ 
+         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
+         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
+-- 
+2.56.0
+

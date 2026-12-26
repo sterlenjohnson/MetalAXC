@@ -1,0 +1,58 @@
+0.00.000.953 I srv  llama_server: initializing ...
+0.00.023.745 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.024.156 W srv  llama_server: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.026.342 I srv    load_model: loading model '/home/sterl/models/qwen4/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf'
+0.00.572.253 I common_params_fit_impl: MoE expert cache: all 41 layers on the devices, the experts in system memory
+0.00.860.465 W model has unused tensor blk.40.hc_attn_norm.weight (size = 32768 bytes) -- ignoring
+0.00.860.471 W model has unused tensor blk.40.hc_attn_down.weight (size = 1179648 bytes) -- ignoring
+0.00.860.474 W model has unused tensor blk.40.hc_attn_up.weight (size = 1179648 bytes) -- ignoring
+0.00.860.477 W model has unused tensor blk.40.hc_attn_inject.weight (size = 18432 bytes) -- ignoring
+0.00.860.480 W model has unused tensor blk.40.hc_ffn_norm.weight (size = 32768 bytes) -- ignoring
+0.00.860.483 W model has unused tensor blk.40.hc_ffn_down.weight (size = 1179648 bytes) -- ignoring
+0.00.860.486 W model has unused tensor blk.40.hc_ffn_up.weight (size = 1179648 bytes) -- ignoring
+0.00.860.489 W model has unused tensor blk.40.hc_ffn_inject.weight (size = 18432 bytes) -- ignoring
+0.00.860.497 W model has unused tensor blk.40.attn_q.weight (size = 9437184 bytes) -- ignoring
+0.00.860.500 W model has unused tensor blk.40.attn_k.weight (size = 589824 bytes) -- ignoring
+0.00.860.503 W model has unused tensor blk.40.attn_v.weight (size = 589824 bytes) -- ignoring
+0.00.860.512 W model has unused tensor blk.40.attn_output.weight (size = 4718592 bytes) -- ignoring
+0.00.860.515 W model has unused tensor blk.40.attn_q_norm.weight (size = 1024 bytes) -- ignoring
+0.00.860.518 W model has unused tensor blk.40.attn_k_norm.weight (size = 1024 bytes) -- ignoring
+0.00.860.522 W model has unused tensor blk.40.indexer.q_proj.weight (size = 2097152 bytes) -- ignoring
+0.00.860.525 W model has unused tensor blk.40.indexer.k_proj.weight (size = 524288 bytes) -- ignoring
+0.00.860.528 W model has unused tensor blk.40.indexer.q_norm.weight (size = 512 bytes) -- ignoring
+0.00.860.550 W model has unused tensor blk.40.indexer.k_norm.weight (size = 512 bytes) -- ignoring
+0.00.860.553 W model has unused tensor blk.40.ffn_gate_inp.weight (size = 2097152 bytes) -- ignoring
+0.00.860.556 W model has unused tensor blk.40.ffn_down_exps.weight (size = 150994944 bytes) -- ignoring
+0.00.860.561 W model has unused tensor blk.40.ffn_gate_exps.weight (size = 150994944 bytes) -- ignoring
+0.00.860.564 W model has unused tensor blk.40.ffn_up_exps.weight (size = 150994944 bytes) -- ignoring
+0.00.860.567 W model has unused tensor blk.40.ffn_gate_inp_shexp.weight (size = 8192 bytes) -- ignoring
+0.00.860.570 W model has unused tensor blk.40.ffn_gate_shexp.weight (size = 589824 bytes) -- ignoring
+0.00.860.573 W model has unused tensor blk.40.ffn_up_shexp.weight (size = 589824 bytes) -- ignoring
+0.00.860.595 W model has unused tensor blk.40.ffn_down_shexp.weight (size = 589824 bytes) -- ignoring
+0.00.860.599 W model has unused tensor blk.40.nextn.eh_proj.weight (size = 4718592 bytes) -- ignoring
+0.00.860.602 W model has unused tensor blk.40.nextn.enorm.weight (size = 8192 bytes) -- ignoring
+0.00.860.605 W model has unused tensor blk.40.nextn.hnorm.weight (size = 32768 bytes) -- ignoring
+0.00.860.609 W model has unused tensor blk.40.nextn.hc_head_norm.weight (size = 32768 bytes) -- ignoring
+0.00.860.612 W model has unused tensor blk.40.nextn.hc_head_down.weight (size = 1179648 bytes) -- ignoring
+0.00.860.615 W model has unused tensor blk.40.nextn.hc_head_up.weight (size = 1179648 bytes) -- ignoring
+0.08.010.294 I cmn          init: llama threadpool init, n_threads = 8
+0.09.208.998 I srv    load_model: initializing, n_slots = 1, n_ctx_slot = 131072, kv_unified = 'false'
+0.09.209.038 I srv    load_model: model (22.8 GiB) is larger than RAM (15.5 GiB): prompt cache disabled, use `--cache-ram N` to force it
+0.09.209.063 W srv          init: --cache-idle-slots requires --cache-ram, disabling
+0.09.223.078 W srv          init: chat template supports preserving reasoning, it is enabled by default (may use more tokens, disable via --no-reasoning-preserve)
+0.09.223.134 I srv  llama_server: model loaded
+0.09.223.139 I srv  llama_server: listening on http://127.0.0.1:23822
+0.11.952.024 I slot get_availabl: id  0 | task -1 | selected slot by LRU, t_last = -1
+0.11.952.045 I slot launch_slot_: id  0 | task 0 | processing task, is_child = 0
+0.18.047.588 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =    985, progress = 0.50, t =   6.07 s / 162.22 tokens per second
+0.27.956.293 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =   1969, progress = 1.00, t =  16.00 s / 123.03 tokens per second
+1.07.222.677 I slot print_timing: id  0 | task 0 | prompt eval time =   17287.57 ms /  1973 tokens (    8.76 ms per token,   114.13 tokens per second)
+1.07.222.680 I slot print_timing: id  0 | task 0 |        eval time =   37983.04 ms /    64 tokens (  602.91 ms per token,     1.66 tokens per second)
+1.07.222.681 I slot print_timing: id  0 | task 0 |       total time =   55270.61 ms /  2037 tokens
+1.07.222.690 I slot print_timing: id  0 | task 0 |    graphs reused =         63
+1.07.223.925 I [mem] host avail 2705 MiB | model 23330 MiB (dense 13618, experts 9712)
+1.07.223.944 I [mem] gpu ROCm0: free 256 MiB, kv 961 MiB, pool 2047/5990 experts (5682 MiB), arena 0/0 MiB, hit 67.8% of 22680 probes, fill 2028 avg 266 max 569 us, wait avg 185 max 5267 us
+1.07.223.946 I [mem] gpu ROCm0: fill-fail 0, dispatch-fail 0, collect-fail 0, evictions 0, skips 0/5670, arena fail/refused/zone-full 0/0/0
+1.07.223.948 I slot      release: id  0 | task 0 | stop processing: n_tokens = 2036, truncated = 0
+1.07.227.098 I slot get_availabl: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 1.000 (> 0.100 thold), f_keep = 0.969
+1.07.227.398 I slot launch_slot_: id  0 | task 67 | processing task, is_child = 0

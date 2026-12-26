@@ -1,0 +1,11 @@
+A laptop heat pipe is a sealed copper tube containing a small amount of liquid coolant and a wick structure lining its inner walls. Here's how it works:
+
+**Evaporation at the hot end.** The end pressed against the GPU absorbs intense heat. This heat causes the liquid coolant inside to boil and turn into vapor almost instantly.
+
+**Vapor transport.** The hot vapor travels rapidly through the hollow center of the tube toward the cooler end. Because vapor moves at high speed with very little pressure drop, heat is transferred over distance far more efficiently than through solid metal alone.
+
+**Condensation at the cool end.** When the vapor reaches the fin stack—cooled by a fan—it releases its heat and condenses back into liquid.
+
+**Capillary return.** The wick structure (usually a fine copper mesh or sintered powder) uses capillary action to draw the condensed liquid back to the hot end against gravity, completing the cycle.
+
+This phase-change process—evaporation, transport, condensation, and capillary return—runs continuously and passively. It can move heat hundreds of times more efficiently than solid copper conduction alone, which is why heat pipes are essential in thin laptops where there's no room for bulky fans or large heatsinks.

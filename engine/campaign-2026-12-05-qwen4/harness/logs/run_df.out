@@ -1,0 +1,148 @@
+BUILD_RC=2
+=== stage DF 19:01:25
+SPEC_upd_none_1901 edit 1 tg 18.22 draft 0 accepted 0
+SPEC_upd_none_1901 edit 2 tg 15.38 draft 0 accepted 0
+SPEC_upd_none_1901 summary 1 tg 14.79 draft 0 accepted 0
+SPEC_upd_none_1901 summary 2 tg 10.75 draft 0 accepted 0
+SPEC_upd_none_1901 prose 1 tg 12.05 draft 0 accepted 0
+SPEC_upd_none_1901 prose 2 tg 12.63 draft 0 accepted 0
+SPEC_upd_mtp2_1903 edit 1 tg 21.46 draft 187 accepted 161
+SPEC_upd_mtp2_1903 edit 2 tg 23.74 draft 187 accepted 161
+SPEC_upd_mtp2_1903 summary 1 tg 19.9 draft 226 accepted 141
+SPEC_upd_mtp2_1903 summary 2 tg 17.04 draft 226 accepted 141
+SPEC_upd_mtp2_1903 prose 1 tg 14.25 draft 236 accepted 136
+SPEC_upd_mtp2_1903 prose 2 tg 14.78 draft 236 accepted 136
+SPEC_upd_df3_1906 edit 1 tg 26.14 draft 192 accepted 190
+SPEC_upd_df3_1906 edit 2 tg 29.07 draft 192 accepted 190
+SPEC_upd_df3_1906 summary 1 tg 19.53 draft 243 accepted 135
+SPEC_upd_df3_1906 summary 2 tg 19.67 draft 243 accepted 135
+SPEC_upd_df3_1906 prose 1 tg 13.2 draft 351 accepted 136
+SPEC_upd_df3_1906 prose 2 tg 12.27 draft 351 accepted 136
+SPEC_upd_df5_1908 edit 1 tg 25.29 draft 217 accepted 211
+SPEC_upd_df5_1908 edit 2 tg 32.4 draft 217 accepted 211
+SPEC_upd_df5_1908 summary 1 tg 18.32 draft 365 accepted 163
+SPEC_upd_df5_1908 summary 2 tg 16.97 draft 365 accepted 163
+SPEC_upd_df5_1908 prose 1 tg 10.33 draft 518 accepted 150
+SPEC_upd_df5_1908 prose 2 tg 10.57 draft 518 accepted 150
+SPEC_upd_df7_1911 edit 1 tg 24.38 draft 238 accepted 220
+SPEC_upd_df7_1911 edit 2 tg 32.32 draft 238 accepted 220
+SPEC_upd_df7_1911 summary 1 tg 14.27 draft 434 accepted 138
+SPEC_upd_df7_1911 summary 2 tg 13.16 draft 434 accepted 138
+SPEC_upd_df7_1911 prose 1 tg 8.75 draft 725 accepted 150
+SPEC_upd_df7_1911 prose 2 tg 8.53 draft 725 accepted 150
+SPEC_upd_suffix+df5_1913 edit 1 tg 39.71 draft 254 accepted 243
+SPEC_upd_suffix+df5_1913 edit 2 tg 62.12 draft 251 accepted 251
+SPEC_upd_suffix+df5_1913 summary 1 tg 18.23 draft 365 accepted 163
+SPEC_upd_suffix+df5_1913 summary 2 tg 13.8 draft 466 accepted 134
+SPEC_upd_suffix+df5_1913 prose 1 tg 11.22 draft 518 accepted 150
+SPEC_upd_suffix+df5_1913 prose 2 tg 7.88 draft 728 accepted 137
+SPEC_upd_none_1916 edit 1 tg 17.11 draft 0 accepted 0
+SPEC_upd_none_1916 edit 2 tg 17.46 draft 0 accepted 0
+SPEC_upd_none_1916 summary 1 tg 16.88 draft 0 accepted 0
+SPEC_upd_none_1916 summary 2 tg 10.26 draft 0 accepted 0
+SPEC_upd_none_1916 prose 1 tg 11.61 draft 0 accepted 0
+SPEC_upd_none_1916 prose 2 tg 11.39 draft 0 accepted 0
+=== stage BUILD:q4m 19:18:56
+BUILD /home/sterl/llama.cpp-q4m rc 0
+=== stage DF2 19:22:20
+SPEC_upd_df5p3_1922 edit 1 tg 28.89 draft 217 accepted 211
+SPEC_upd_df5p3_1922 edit 2 tg 32.86 draft 217 accepted 211
+SPEC_upd_df5p3_1922 summary 1 tg 17.52 draft 336 accepted 175
+SPEC_upd_df5p3_1922 summary 2 tg 19.14 draft 336 accepted 175
+SPEC_upd_df5p3_1922 prose 1 tg 11.06 draft 459 accepted 127
+SPEC_upd_df5p3_1922 prose 2 tg 9.81 draft 459 accepted 127
+SPEC_upd_df5p6_1924 edit 1 tg 28.15 draft 211 accepted 211
+SPEC_upd_df5p6_1924 edit 2 tg 32.99 draft 211 accepted 211
+SPEC_upd_df5p6_1924 summary 1 tg 17.35 draft 176 accepted 125
+SPEC_upd_df5p6_1924 summary 2 tg 18.68 draft 176 accepted 125
+SPEC_upd_df5p6_1924 prose 1 tg 14.26 draft 169 accepted 115
+SPEC_upd_df5p6_1924 prose 2 tg 14.27 draft 169 accepted 115
+SPEC_upd_df7p6_1926 edit 1 tg 23.64 draft 227 accepted 220
+SPEC_upd_df7p6_1926 edit 2 tg 33.11 draft 227 accepted 220
+SPEC_upd_df7p6_1926 summary 1 tg 17.01 draft 182 accepted 132
+SPEC_upd_df7p6_1926 summary 2 tg 18.63 draft 182 accepted 132
+SPEC_upd_df7p6_1926 prose 1 tg 14.54 draft 194 accepted 118
+SPEC_upd_df7p6_1926 prose 2 tg 13.97 draft 194 accepted 118
+SPEC_upd_mtp+df5p6_1929 load None pp None tg None vram None jct None paused None W None ok 0 server failed to start SPEC_upd_mtp+df5p6_1929
+SPEC_upd_mtp2_1929 edit 1 tg 21.55 draft 187 accepted 161
+SPEC_upd_mtp2_1929 edit 2 tg 24.38 draft 187 accepted 161
+SPEC_upd_mtp2_1929 summary 1 tg 19.57 draft 226 accepted 141
+SPEC_upd_mtp2_1929 summary 2 tg 18.51 draft 226 accepted 141
+SPEC_upd_mtp2_1929 prose 1 tg 14.49 draft 236 accepted 136
+SPEC_upd_mtp2_1929 prose 2 tg 13.43 draft 236 accepted 136
+=== stage MOE 19:31:56
+MOE_upd_r0_1931 d2k_a 1 pp 381.9 tg 17.6 vram 7844 jct 89 paused 0 W 27 ok 1 MOE_upd_r0_1931
+MOE_upd_r0_1931 d2k_b 1 pp 223.3 tg 15.66 vram 7849 jct 98 paused 6 W 22 ok 1 MOE_upd_r0_1931
+MOE_upd_r0_1931 d2k_c 1 pp 209.7 tg 14.06 vram 7855 jct 101 paused 9 W 21 ok 1 MOE_upd_r0_1931
+MOE_upd_r0_1931 2k 1 pp 214.7 tg 17.25 vram 7855 jct 101 paused 5 W 24 ok 1 MOE_upd_r0_1931
+MOE_upd_r0_1931 8k 1 pp 212.3 tg 18.55 vram 7871 jct 100 paused 18 W 25 ok 1 MOE_upd_r0_1931
+MOE_upm_r0_1934 d2k_a 1 pp 373.3 tg 17.78 vram 7846 jct 90 paused 0 W 24 ok 1 MOE_upm_r0_1934
+MOE_upm_r0_1934 d2k_b 1 pp 223.6 tg 14.87 vram 7851 jct 98 paused 7 W 22 ok 1 MOE_upm_r0_1934
+MOE_upm_r0_1934 d2k_c 1 pp 210.0 tg 15.83 vram 7857 jct 101 paused 7 W 23 ok 1 MOE_upm_r0_1934
+MOE_upm_r0_1934 2k 1 pp 193.4 tg 17.71 vram 7857 jct 101 paused 6 W 21 ok 1 MOE_upm_r0_1934
+MOE_upm_r0_1934 8k 1 pp 213.7 tg 16.54 vram 7873 jct 101 paused 18 W 25 ok 1 MOE_upm_r0_1934
+MOE_upd_r1_1937 d2k_a 1 pp 379.9 tg 17.74 vram 7844 jct 90 paused 0 W 25 ok 1 MOE_upd_r1_1937
+MOE_upd_r1_1937 d2k_b 1 pp 225.6 tg 15.55 vram 7849 jct 99 paused 6 W 23 ok 1 MOE_upd_r1_1937
+MOE_upd_r1_1937 d2k_c 1 pp 193.0 tg 14.85 vram 7855 jct 101 paused 9 W 22 ok 1 MOE_upd_r1_1937
+MOE_upd_r1_1937 2k 1 pp 215.2 tg 17.25 vram 7855 jct 102 paused 5 W 24 ok 1 MOE_upd_r1_1937
+MOE_upd_r1_1937 8k 1 pp 215.3 tg 17.77 vram 7871 jct 101 paused 18 W 25 ok 1 MOE_upd_r1_1937
+MOE_upm_r1_1939 d2k_a 1 pp 373.3 tg 17.37 vram 7845 jct 87 paused 0 W 24 ok 1 MOE_upm_r1_1939
+MOE_upm_r1_1939 d2k_b 1 pp 257.5 tg 17.63 vram 7850 jct 97 paused 3 W 25 ok 1 MOE_upm_r1_1939
+MOE_upm_r1_1939 d2k_c 1 pp 189.3 tg 15.45 vram 7857 jct 100 paused 8 W 22 ok 1 MOE_upm_r1_1939
+MOE_upm_r1_1939 2k 1 pp 177.2 tg 17.15 vram 7857 jct 102 paused 7 W 21 ok 1 MOE_upm_r1_1939
+MOE_upm_r1_1939 8k 1 pp 223.6 tg 16.7 vram 7873 jct 102 paused 16 W 24 ok 1 MOE_upm_r1_1939
+=== stage DEN 19:42:31
+SPEC_upm_suffix_1942 edit 1 tg 38.36 draft 224 accepted 217
+SPEC_upm_suffix_1942 edit 2 tg 63.22 draft 251 accepted 251
+SPEC_upm_suffix_1942 summary 1 tg 17.21 draft 0 accepted 0
+SPEC_upm_suffix_1942 summary 2 tg 13.23 draft 348 accepted 75
+SPEC_upm_suffix_1942 prose 1 tg 13.4 draft 0 accepted 0
+SPEC_upm_suffix_1942 prose 2 tg 13.58 draft 192 accepted 79
+SPEC_upm_suffixden_1944 edit 1 tg 40.08 draft 224 accepted 217
+SPEC_upm_suffixden_1944 edit 2 tg 62.13 draft 251 accepted 251
+SPEC_upm_suffixden_1944 summary 1 tg 16.93 draft 0 accepted 0
+SPEC_upm_suffixden_1944 summary 2 tg 12.81 draft 341 accepted 68
+SPEC_upm_suffixden_1944 prose 1 tg 13.14 draft 0 accepted 0
+SPEC_upm_suffixden_1944 prose 2 tg 11.14 draft 64 accepted 13
+SPEC_upm_suffix_1947 edit 1 tg 39.87 draft 224 accepted 217
+SPEC_upm_suffix_1947 edit 2 tg 62.96 draft 251 accepted 251
+SPEC_upm_suffix_1947 summary 1 tg 16.9 draft 0 accepted 0
+SPEC_upm_suffix_1947 summary 2 tg 12.63 draft 348 accepted 75
+SPEC_upm_suffix_1947 prose 1 tg 11.79 draft 0 accepted 0
+SPEC_upm_suffix_1947 prose 2 tg 13.29 draft 192 accepted 79
+SPEC_upm_suffixden_1949 edit 1 tg 40.14 draft 224 accepted 217
+SPEC_upm_suffixden_1949 edit 2 tg 62.68 draft 251 accepted 251
+SPEC_upm_suffixden_1949 summary 1 tg 17.44 draft 0 accepted 0
+SPEC_upm_suffixden_1949 summary 2 tg 12.0 draft 341 accepted 68
+SPEC_upm_suffixden_1949 prose 1 tg 12.04 draft 0 accepted 0
+SPEC_upm_suffixden_1949 prose 2 tg 10.26 draft 64 accepted 13
+=== stage RADV 19:51:45
+RADV_upm_def_r0_1951 d2k_a 1 pp 375.2 tg 17.68 vram 7845 jct 89 paused 0 W 26 ok 1 RADV_upm_def_r0_1951
+RADV_upm_def_r0_1951 d2k_b 1 pp 223.1 tg 15.92 vram 7850 jct 98 paused 6 W 22 ok 1 RADV_upm_def_r0_1951
+RADV_upm_def_r0_1951 d2k_c 1 pp None tg None vram 7857 jct 103 paused None W None ok 0 watchdog Remote end closed connection without response
+RADV_upm_cs32_r0_1953 d2k_a 1 pp 295.0 tg 17.18 vram 7845 jct 88 paused 0 W 23 ok 1 RADV_upm_cs32_r0_1953
+RADV_upm_cs32_r0_1953 d2k_b 1 pp 254.6 tg 15.66 vram 7850 jct 98 paused 5 W 23 ok 1 RADV_upm_cs32_r0_1953
+RADV_upm_cs32_r0_1953 d2k_c 1 pp 187.6 tg 14.19 vram 7857 jct 102 paused 10 W 21 ok 1 RADV_upm_cs32_r0_1953
+RADV_upm_cs32_r0_1953 2k 1 pp 193.7 tg 17.37 vram 7857 jct 101 paused 6 W 22 ok 1 RADV_upm_cs32_r0_1953
+RADV_upm_def_r1_1955 d2k_a 1 pp 375.7 tg 17.4 vram 7845 jct 89 paused 0 W 24 ok 1 RADV_upm_def_r1_1955
+RADV_upm_def_r1_1955 d2k_b 1 pp 225.1 tg 15.45 vram 7850 jct 98 paused 6 W 22 ok 1 RADV_upm_def_r1_1955
+RADV_upm_def_r1_1955 d2k_c 1 pp 209.9 tg 14.18 vram 7857 jct 100 paused 9 W 21 ok 1 RADV_upm_def_r1_1955
+RADV_upm_def_r1_1955 2k 1 pp None tg None vram 7857 jct 103 paused None W None ok 0 watchdog Remote end closed connection without response
+RADV_upm_cs32_r1_1957 d2k_a 1 pp 375.3 tg 18.0 vram 7845 jct 90 paused 0 W 24 ok 1 RADV_upm_cs32_r1_1957
+RADV_upm_cs32_r1_1957 d2k_b 1 pp 222.5 tg 15.57 vram 7850 jct 98 paused 6 W 21 ok 1 RADV_upm_cs32_r1_1957
+RADV_upm_cs32_r1_1957 d2k_c 1 pp 191.6 tg 14.4 vram 7857 jct 101 paused 10 W 21 ok 1 RADV_upm_cs32_r1_1957
+RADV_upm_cs32_r1_1957 2k 1 pp 194.4 tg 18.59 vram 7857 jct 101 paused 6 W 23 ok 1 RADV_upm_cs32_r1_1957
+=== stage KV 19:59:21
+KV_upm_q4_0_1959 2k 1 pp 422.3 tg 15.55 vram 7106 jct 90 paused 0 W 33 ok 1 KV_upm_q4_0_1959
+KV_upm_q4_0_1959 8k 1 pp 297.5 tg 17.72 vram 7124 jct 96 paused 8 W 31 ok 1 KV_upm_q4_0_1959
+KV_upm_q4_0_1959 32k 1 pp 195.2 tg 16.57 vram 7220 jct 96 paused 43 W 26 ok 1 KV_upm_q4_0_1959
+KV_upm_q8_0_2003 2k 1 pp 429.3 tg 16.53 vram 7356 jct 89 paused 0 W 31 ok 1 KV_upm_q8_0_2003
+KV_upm_q8_0_2003 8k 1 pp 323.1 tg 17.95 vram 7374 jct 95 paused 7 W 33 ok 1 KV_upm_q8_0_2003
+KV_upm_q8_0_2003 32k 1 pp 250.6 tg 16.5 vram 7470 jct 96 paused 50 W 29 ok 1 KV_upm_q8_0_2003
+KV_upm_f16_2006 2k 1 pp 56.4 tg 15.12 vram 7819 jct 78 paused 0 W 10 ok 1 KV_upm_f16_2006
+KV_upm_f16_2006 8k 1 pp 426.8 tg 17.87 vram 7837 jct 94 paused 1 W 40 ok 1 KV_upm_f16_2006
+KV_upm_f16_2006 32k 1 pp 256.5 tg 17.61 vram 7933 jct 96 paused 46 W 30 ok 1 KV_upm_f16_2006
+KV_upm_q4_0_2010 2k 1 pp 424.1 tg 15.05 vram 7106 jct 89 paused 0 W 29 ok 1 KV_upm_q4_0_2010
+KV_upm_q4_0_2010 8k 1 pp 308.2 tg 17.25 vram 7124 jct 95 paused 7 W 30 ok 1 KV_upm_q4_0_2010
+KV_upm_q4_0_2010 32k 1 pp 226.0 tg 15.53 vram 7220 jct 96 paused 52 W 30 ok 1 KV_upm_q4_0_2010
+=== queue done 20:14:05

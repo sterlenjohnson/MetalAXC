@@ -1,0 +1,5 @@
+The provided text covers two unrelated topics.
+
+The first section details the later life of Osbert, a historical figure who ceased to be archdeacon by 1158 but continued to hold lands and act as a steward. He was alive as of 1184 and likely died around 1194. Osbert had two sons and was a significant benefactor to several monasteries and religious orders.
+
+The second section describes the Dvorak technique, a method developed by Vernon Dvorak between 1969 and 1984 to estimate tropical cyclone intensity using satellite imagery. The system analyzes visual patterns—such as curved bands, central dense overcasts, and eye formations—to assign a "T-number" indicating storm strength. While originally based on pattern matching, the technique evolved to incorporate infrared imagery and objective measurements of cloud-top temperatures. Over time, the method shifted from subjective human analysis to automated computer programs to reduce bias, with agencies like the National Hurricane Center utilizing these estimates for forecasting.

@@ -1,0 +1,9 @@
+A laptop heat pipe is a sealed copper tube containing a small amount of liquid refrigerant (usually water) and a vacuum. It exploits a continuous phase-change cycle to transfer heat far more efficiently than solid copper alone.
+
+At the hot end, the evaporator section sits in direct thermal contact with the GPU die through a thermal pad. Heat from the GPU boils the refrigerant, turning it into vapor. Because the pipe is under vacuum, the liquid boils at a very low temperature—often below 40°C. The vapor, now carrying latent heat, rushes toward the cooler end of the pipe.
+
+At the condenser section near the fins, the vapor hits the cooler copper walls, condenses back into liquid, and releases its stored heat into the metal. From there, a fan blows air across the fins to dissipate that heat into the environment.
+
+The condensed liquid then returns to the evaporator via capillary action. A wick structure—typically a fine copper mesh or sintered powder—lines the inner wall of the pipe. This wick draws the liquid back against gravity through tiny pores, completing the loop.
+
+This passive-recirculation design means heat travels from the GPU to the fins at nearly constant temperature with minimal loss, allowing compact laptops

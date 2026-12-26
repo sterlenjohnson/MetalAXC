@@ -1,0 +1,10 @@
+PROBE 'a prime number."""\n    if n < ' -> '2:\n        return False\n    if n == '
+PROBE 'The year was 19' -> '99. I was 16 years old and had'
+PROBE 'x = [1, 2, 3]\ny = x[0] + ' -> '1\nprint(y)\nprint(x)\nprint(x'
+PROBE 'The capital of France is' -> ' Paris. The capital of Italy is Rome. The capital of'
+CHAT '```python\ndef is_prime(n):\n    if n < 2:\n        return False\n    if n == 2:\n        return True\n    if n % 2 == 0:\n        return False\n    for i in range(3, int(n**0.5) + 1, 2):\n        if n % i == 0:\n            return False\n    return True\n```'
+AV_n24_cacheoff 2k 1 pp None tg None vram 8154 jct 104 paused None W None ok 0 watchdog Remote end closed connection without response
+AV_fit_cacheauto 2k 1 pp 114.1 tg 1.66 vram 7915 jct 100 paused 27 W 26 ok 1 AV_fit_cacheauto
+AV_fit_cacheauto 2k 2 pp None tg None vram 7915 jct 105 paused None W None ok 0 watchdog Remote end closed connection without response
+AV_n24_cacheon 2k 1 pp 165.6 tg 2.81 vram 8159 jct 98 paused 5 W 30 ok 1 AV_n24_cacheon
+AV_n24_cacheon 2k 2 pp None tg None vram 8159 jct 103 paused None W None ok 0 watchdog Remote end closed connection without response

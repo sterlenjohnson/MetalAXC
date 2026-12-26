@@ -1,0 +1,32 @@
+From bd17ddb18bae4b3d91ced3d94662a02e8dd276b4 Mon Sep 17 00:00:00 2001
+From: Sterlen <sterlenjohnson6@gmail.com>
+Date: Sat, 5 Dec 2026 18:55:37 -0600
+Subject: [PATCH] vulkan: opt-in density gate for the MUL_MAT_VEC_ID path
+ (GGML_VK_MMVID_DENSITY=1, from #27332)
+
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index b2cf86bbe..e44229a72 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -9914,7 +9914,13 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
+ static bool ggml_vk_use_mul_mat_vec_id(const ggml_tensor * dst) {
+     const ggml_tensor * src0 = dst->src[0];
+     const ggml_tensor * ids = dst->src[2];
+-    return ids->ne[1] <= 8 && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type));
++    // GGML_VK_MMVID_DENSITY=1: keep the vector path past 8 tokens while the routed density is low (from PR #27332)
++    static const bool density_gate = getenv("GGML_VK_MMVID_DENSITY") != nullptr;
++    bool vec = ids->ne[1] <= 8;
++    if (density_gate && !vec) {
++        vec = ids->ne[1] * ids->ne[0] <= 2 * src0->ne[2] && ids->ne[1] <= 64;
++    }
++    return vec && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type));
+ }
+ 
+ bool ggml_vk_use_mul_mat_vec_id(const struct ggml_cgraph * cgraph, int node_idx) {
+-- 
+2.56.0
+

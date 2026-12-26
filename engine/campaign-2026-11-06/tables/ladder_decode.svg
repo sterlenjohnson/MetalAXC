@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360" font-family="sans-serif" font-size="12"><rect width="640" height="360" fill="white"/><text x="320.0" y="22" text-anchor="middle" font-size="14">decode tok/s vs prompt length (fork, 35 W cap)</text>
+<line x1="60" x2="620" y1="310.0" y2="310.0" stroke="#ddd"/><text x="54" y="314.0" text-anchor="end">0</text>
+<line x1="60" x2="620" y1="256.0" y2="256.0" stroke="#ddd"/><text x="54" y="260.0" text-anchor="end">5</text>
+<line x1="60" x2="620" y1="202.0" y2="202.0" stroke="#ddd"/><text x="54" y="206.0" text-anchor="end">11</text>
+<line x1="60" x2="620" y1="148.00000000000003" y2="148.00000000000003" stroke="#ddd"/><text x="54" y="152.00000000000003" text-anchor="end">16</text>
+<line x1="60" x2="620" y1="94.0" y2="94.0" stroke="#ddd"/><text x="54" y="98.0" text-anchor="end">22</text>
+<line x1="60" x2="620" y1="40.0" y2="40.0" stroke="#ddd"/><text x="54" y="44.0" text-anchor="end">27</text>
+<text x="60.0" y="328" text-anchor="middle">2k</text>
+<text x="172.0" y="328" text-anchor="middle">8k</text>
+<text x="284.0" y="328" text-anchor="middle">16k</text>
+<text x="396.0" y="328" text-anchor="middle">32k</text>
+<text x="508.0" y="328" text-anchor="middle">64k</text>
+<text x="620.0" y="328" text-anchor="middle">128k</text>
+<text x="14" y="180.0" transform="rotate(-90 14 180.0)" text-anchor="middle">decode tok/s</text><text x="320.0" y="352" text-anchor="middle">prompt length (tokens, approx)</text>
+<polyline fill="none" stroke="#1f4fa3" stroke-width="2" points="60.0,64.54545454545459 172.0,101.35194646148517 284.0,77.98884201932236 396.0,109.30107992429396 508.0,123.93015747349673 620.0,139.56122663565853"/>
+<circle cx="60.0" cy="64.54545454545459" r="3" fill="#1f4fa3"/>
+<circle cx="172.0" cy="101.35194646148517" r="3" fill="#1f4fa3"/>
+<circle cx="284.0" cy="77.98884201932236" r="3" fill="#1f4fa3"/>
+<circle cx="396.0" cy="109.30107992429396" r="3" fill="#1f4fa3"/>
+<circle cx="508.0" cy="123.93015747349673" r="3" fill="#1f4fa3"/>
+<circle cx="620.0" cy="139.56122663565853" r="3" fill="#1f4fa3"/>
+<rect x="430" y="36" width="10" height="10" fill="#1f4fa3"/><text x="445" y="45">Qwen IQ3_XXS</text>
+<polyline fill="none" stroke="#c4531b" stroke-width="2" points="60.0,135.88725738814188 172.0,137.65744257103626 284.0,144.2204876359183 396.0,146.47496876507628 508.0,147.6773587006272 620.0,180.8432810895731"/>
+<circle cx="60.0" cy="135.88725738814188" r="3" fill="#c4531b"/>
+<circle cx="172.0" cy="137.65744257103626" r="3" fill="#c4531b"/>
+<circle cx="284.0" cy="144.2204876359183" r="3" fill="#c4531b"/>
+<circle cx="396.0" cy="146.47496876507628" r="3" fill="#c4531b"/>
+<circle cx="508.0" cy="147.6773587006272" r="3" fill="#c4531b"/>
+<circle cx="620.0" cy="180.8432810895731" r="3" fill="#c4531b"/>
+<rect x="430" y="52" width="10" height="10" fill="#c4531b"/><text x="445" y="61">Flint IQ3_XXS</text>
+</svg>

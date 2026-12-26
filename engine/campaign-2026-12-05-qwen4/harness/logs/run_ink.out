@@ -1,0 +1,497 @@
+=== stage INKFIT 20:51:37
+INK_upm_n2_2051 d2k_a 1 pp 43.8 tg 15.33 vram 7939 jct 87 paused 0 W 27 ok 1 INK_upm_n2_2051
+INK_upm_n2_2051 d2k_b 1 pp 47.5 tg 10.16 vram 7939 jct 95 paused 15 W 25 ok 1 INK_upm_n2_2051
+INK_upm_n2_2051 d2k_c 1 pp 40.6 tg 12.71 vram 7939 jct 95 paused 30 W 24 ok 1 INK_upm_n2_2051
+INK_upm_n2_2051 2k 1 pp 44.5 tg 12.97 vram 7939 jct 94 paused 10 W 26 ok 1 INK_upm_n2_2051
+INK_upm_n2_2051 2k 2 pp 46.6 tg 13.52 vram 7939 jct 94 paused 5 W 27 ok 1 INK_upm_n2_2051
+INK_upm_n2_2051 2k 3 pp 48.6 tg 16.09 vram 7939 jct 92 paused 0 W 28 ok 1 INK_upm_n2_2051
+INK_upm_n2_2051 8k 1 pp 47.9 tg 16.85 vram 7939 jct 89 paused 0 W 27 ok 1 INK_upm_n2_2051
+INK_upm_n2_2051 8k 2 pp 47.9 tg 14.74 vram 7939 jct 89 paused 0 W 28 ok 1 INK_upm_n2_2051
+INK_upm_n4_2103 d2k_a 1 pp 176.8 tg 20.95 vram 7968 jct 91 paused 0 W 33 ok 1 INK_upm_n4_2103
+INK_upm_n4_2103 d2k_b 1 pp 153.5 tg 18.7 vram 7968 jct 95 paused 6 W 27 ok 1 INK_upm_n4_2103
+INK_upm_n4_2103 d2k_c 1 pp 151.7 tg 19.94 vram 7969 jct 96 paused 9 W 28 ok 1 INK_upm_n4_2103
+INK_upm_n4_2103 2k 1 pp 136.0 tg 19.21 vram 7969 jct 98 paused 8 W 27 ok 1 INK_upm_n4_2103
+INK_upm_n4_2103 2k 2 pp 133.7 tg 19.34 vram 7969 jct 96 paused 8 W 27 ok 1 INK_upm_n4_2103
+INK_upm_n4_2103 2k 3 pp 144.3 tg 20.33 vram 7969 jct 98 paused 7 W 29 ok 1 INK_upm_n4_2103
+INK_upm_n4_2103 8k 1 pp 148.9 tg 19.44 vram 7969 jct 98 paused 26 W 28 ok 1 INK_upm_n4_2103
+INK_upm_n4_2103 8k 2 pp 148.6 tg 19.71 vram 7969 jct 98 paused 26 W 28 ok 1 INK_upm_n4_2103
+INK_upm_n6_2108 d2k_a 1 pp 172.8 tg 17.29 vram 7477 jct 92 paused 0 W 30 ok 1 INK_upm_n6_2108
+INK_upm_n6_2108 d2k_b 1 pp 162.9 tg 17.44 vram 7477 jct 95 paused 5 W 28 ok 1 INK_upm_n6_2108
+INK_upm_n6_2108 d2k_c 1 pp 145.6 tg 17.04 vram 7478 jct 98 paused 9 W 26 ok 1 INK_upm_n6_2108
+INK_upm_n6_2108 2k 1 pp 139.8 tg 16.74 vram 7478 jct 99 paused 7 W 26 ok 1 INK_upm_n6_2108
+INK_upm_n6_2108 2k 2 pp 141.0 tg 17.12 vram 7478 jct 98 paused 7 W 27 ok 1 INK_upm_n6_2108
+INK_upm_n6_2108 2k 3 pp 131.6 tg 17.28 vram 7478 jct 97 paused 8 W 27 ok 1 INK_upm_n6_2108
+INK_upm_n6_2108 8k 1 pp 145.7 tg 16.9 vram 7478 jct 98 paused 26 W 27 ok 1 INK_upm_n6_2108
+INK_upm_n6_2108 8k 2 pp 140.3 tg 18.53 vram 7478 jct 98 paused 28 W 27 ok 1 INK_upm_n6_2108
+INK_upm_n9_2113 d2k_a 1 pp 152.9 tg 13.63 vram 7402 jct 94 paused 1 W 27 ok 1 INK_upm_n9_2113
+INK_upm_n9_2113 d2k_b 1 pp 111.2 tg 10.48 vram 7402 jct 101 paused 16 W 21 ok 1 INK_upm_n9_2113
+INK_upm_n9_2113 d2k_c 1 pp 62.1 tg 10.39 vram 7402 jct 99 paused 19 W 24 ok 1 INK_upm_n9_2113
+INK_upm_n9_2113 2k 1 pp 58.8 tg 13.44 vram 7402 jct 99 paused 16 W 21 ok 1 INK_upm_n9_2113
+INK_upm_n9_2113 2k 2 pp 66.8 tg 13.78 vram 7402 jct 99 paused 11 W 24 ok 1 INK_upm_n9_2113
+INK_upm_n9_2113 2k 3 pp 66.3 tg 13.96 vram 7402 jct 98 paused 11 W 23 ok 1 INK_upm_n9_2113
+INK_upm_n9_2113 8k 1 pp 72.0 tg 12.23 vram 7402 jct 100 paused 25 W 26 ok 1 INK_upm_n9_2113
+INK_upm_n9_2113 8k 2 pp 72.8 tg 13.83 vram 7402 jct 99 paused 26 W 27 ok 1 INK_upm_n9_2113
+=== stage BUILD:q4h 21:22:07
+BUILD /home/sterl/llama.cpp-q4h rc 0
+=== stage INKLV 21:33:54
+INKLV_upm_n4_2133 2k 1 pp 174.2 tg 21.21 vram 7969 jct 93 paused 1 W 38 ok 1 INKLV_upm_n4_2133
+=== stage BUILD:q4h2 21:34:42
+BUILD /home/sterl/llama.cpp-q4h2 rc 0
+=== stage BUILD:q4v 21:41:39
+BUILD /home/sterl/llama.cpp-q4v rc 0
+=== stage HIPB 21:46:15
+Terminated                 python3 stages.py ${s/:/ }
+=== stage HIPB 21:53:03
+HIPB_ink_upm_2153 d2k_a 1 pp 176.9 tg 21.08 vram 7969 jct 90 paused 0 W 33 ok 1 HIPB_ink_upm_2153
+HIPB_ink_upm_2153 d2k_b 1 pp 165.6 tg 19.12 vram 7969 jct 95 paused 5 W 30 ok 1 HIPB_ink_upm_2153
+HIPB_ink_upm_2153 d2k_c 1 pp 158.1 tg 18.64 vram 7969 jct 97 paused 8 W 28 ok 1 HIPB_ink_upm_2153
+HIPB_ink_upm_2153 2k 1 pp 144.7 tg 20.04 vram 7969 jct 97 paused 7 W 28 ok 1 HIPB_ink_upm_2153
+HIPB_ink_upm_2153 2k 2 pp 144.6 tg 19.55 vram 7969 jct 98 paused 7 W 29 ok 1 HIPB_ink_upm_2153
+HIPB_ink_upm_2153 2k 3 pp 145.2 tg 19.34 vram 7969 jct 97 paused 7 W 28 ok 1 HIPB_ink_upm_2153
+HIPB_ink_upm_2153 8k 1 pp 146.2 tg 19.62 vram 7969 jct 97 paused 27 W 27 ok 1 HIPB_ink_upm_2153
+HIPB_ink_upm_2153 8k 2 pp 145.8 tg 18.67 vram 7969 jct 96 paused 27 W 26 ok 1 HIPB_ink_upm_2153
+HIPB_ink_uph_2157 load None pp None tg None vram None jct None paused None W None ok 0 server failed to start HIPB_ink_uph_2157
+HIPB_ink_uph12_2158 load None pp None tg None vram None jct None paused None W None ok 0 server failed to start HIPB_ink_uph12_2158
+HIPB_iq2xs_upm_2159 d2k_a 1 pp 384.0 tg 18.1 vram 7243 jct 86 paused 0 W 23 ok 1 HIPB_iq2xs_upm_2159
+HIPB_iq2xs_upm_2159 d2k_b 1 pp 258.2 tg 18.18 vram 7248 jct 95 paused 3 W 25 ok 1 HIPB_iq2xs_upm_2159
+HIPB_iq2xs_upm_2159 d2k_c 1 pp 208.5 tg 15.91 vram 7255 jct 99 paused 7 W 22 ok 1 HIPB_iq2xs_upm_2159
+HIPB_iq2xs_upm_2159 2k 1 pp None tg None vram 7255 jct 104 paused None W None ok 0 watchdog Remote end closed connection without response
+HIPB_iq2xs_uph_2200 d2k_a 1 pp 165.9 tg 11.85 vram 7777 jct 96 paused 15 W 30 ok 1 HIPB_iq2xs_uph_2200
+HIPB_iq2xs_uph_2200 d2k_b 1 pp 68.8 tg 8.09 vram 7893 jct 100 paused 41 W 27 ok 1 HIPB_iq2xs_uph_2200
+HIPB_iq2xs_uph_2200 d2k_c 1 pp 67.6 tg 7.56 vram 8029 jct 99 paused 47 W 27 ok 1 HIPB_iq2xs_uph_2200
+HIPB_iq2xs_uph_2200 2k 1 pp 67.3 tg 24.34 vram 8030 jct 100 paused 23 W 30 ok 1 HIPB_iq2xs_uph_2200
+HIPB_iq2xs_uph_2200 2k 2 pp 57.4 tg 24.16 vram 8030 jct 100 paused 28 W 28 ok 1 HIPB_iq2xs_uph_2200
+HIPB_iq2xs_uph_2200 2k 3 pp 59.0 tg 24.33 vram 8030 jct 100 paused 27 W 28 ok 1 HIPB_iq2xs_uph_2200
+HIPB_iq2xs_uph_2200 8k 1 pp None tg None vram 8030 jct 103 paused None W None ok 0 watchdog Remote end closed connection without response
+HIPB_iq2xs_uph12_2207 d2k_a 1 pp 428.7 tg 25.99 vram 7665 jct 92 paused 0 W 34 ok 1 HIPB_iq2xs_uph12_2207
+HIPB_iq2xs_uph12_2207 d2k_b 1 pp 118.7 tg 10.25 vram 7781 jct 98 paused 27 W 27 ok 1 HIPB_iq2xs_uph12_2207
+HIPB_iq2xs_uph12_2207 d2k_c 1 pp 102.5 tg 9.47 vram 7918 jct 97 paused 33 W 26 ok 1 HIPB_iq2xs_uph12_2207
+HIPB_iq2xs_uph12_2207 2k 1 pp 109.2 tg 25.67 vram 7918 jct 98 paused 15 W 27 ok 1 HIPB_iq2xs_uph12_2207
+HIPB_iq2xs_uph12_2207 2k 2 pp 106.3 tg 25.57 vram 7918 jct 98 paused 15 W 26 ok 1 HIPB_iq2xs_uph12_2207
+HIPB_iq2xs_uph12_2207 2k 3 pp 100.9 tg 25.76 vram 7918 jct 97 paused 16 W 27 ok 1 HIPB_iq2xs_uph12_2207
+HIPB_iq2xs_uph12_2207 8k 1 pp 128.2 tg 24.79 vram 7918 jct 99 paused 45 W 27 ok 1 HIPB_iq2xs_uph12_2207
+HIPB_iq2xs_uph12_2207 8k 2 pp 140.5 tg 25.07 vram 7918 jct 99 paused 40 W 27 ok 1 HIPB_iq2xs_uph12_2207
+=== stage INKSPEC:4 22:13:38
+SPEC_upm_none_ink_n4_2213 edit 1 tg 18.79 draft 0 accepted 0
+SPEC_upm_none_ink_n4_2213 edit 2 tg 18.91 draft 0 accepted 0
+SPEC_upm_none_ink_n4_2213 summary 1 tg 21.54 draft 0 accepted 0
+SPEC_upm_none_ink_n4_2213 summary 2 tg 19.23 draft 0 accepted 0
+SPEC_upm_none_ink_n4_2213 prose 1 tg 18.22 draft 0 accepted 0
+SPEC_upm_none_ink_n4_2213 prose 2 tg 18.21 draft 0 accepted 0
+SPEC_upm_ds3_ink_n4_2216 edit 1 tg 7.85 draft 245 accepted 173
+SPEC_upm_ds3_ink_n4_2216 edit 2 tg 9.28 draft 231 accepted 177
+SPEC_upm_ds3_ink_n4_2216 summary 1 tg 7.96 draft 270 accepted 165
+SPEC_upm_ds3_ink_n4_2216 summary 2 tg 7.62 draft 285 accepted 160
+SPEC_upm_ds3_ink_n4_2216 prose 1 tg 5.98 draft 369 accepted 132
+SPEC_upm_ds3_ink_n4_2216 prose 2 tg 5.97 draft 369 accepted 132
+SPEC_upm_ds5p6_ink_n4_2221 edit 1 tg 18.48 draft 0 accepted 0
+SPEC_upm_ds5p6_ink_n4_2221 edit 2 tg 18.4 draft 0 accepted 0
+SPEC_upm_ds5p6_ink_n4_2221 summary 1 tg 18.67 draft 0 accepted 0
+SPEC_upm_ds5p6_ink_n4_2221 summary 2 tg 18.97 draft 0 accepted 0
+SPEC_upm_ds5p6_ink_n4_2221 prose 1 tg 18.81 draft 0 accepted 0
+SPEC_upm_ds5p6_ink_n4_2221 prose 2 tg 19.29 draft 0 accepted 0
+SPEC_upm_ink_suffix_ink_n4_2223 edit 1 tg 29.22 draft 186 accepted 186
+SPEC_upm_ink_suffix_ink_n4_2223 edit 2 tg 20.54 draft 224 accepted 125
+SPEC_upm_ink_suffix_ink_n4_2223 summary 1 tg 18.34 draft 0 accepted 0
+SPEC_upm_ink_suffix_ink_n4_2223 summary 2 tg 15.68 draft 64 accepted 7
+SPEC_upm_ink_suffix_ink_n4_2223 prose 1 tg 18.05 draft 0 accepted 0
+SPEC_upm_ink_suffix_ink_n4_2223 prose 2 tg 19.49 draft 64 accepted 47
+=== stage HIPB2 22:26:08
+HIPB2_iq2xs_uph12_n26_ub1024_2226 d2k_a 1 pp 339.0 tg 10.47 vram 6757 jct 93 paused 14 W 28 ok 1 HIPB2_iq2xs_uph12_n26_ub1024_2226
+HIPB2_iq2xs_uph12_n26_ub1024_2226 d2k_b 1 pp 114.7 tg 9.29 vram 6757 jct 98 paused 28 W 27 ok 1 HIPB2_iq2xs_uph12_n26_ub1024_2226
+HIPB2_iq2xs_uph12_n26_ub1024_2226 d2k_c 1 pp 95.6 tg 8.45 vram 6757 jct 98 paused 36 W 25 ok 1 HIPB2_iq2xs_uph12_n26_ub1024_2226
+HIPB2_iq2xs_uph12_n26_ub1024_2226 2k 1 pp 94.7 tg 24.95 vram 6758 jct 96 paused 16 W 26 ok 1 HIPB2_iq2xs_uph12_n26_ub1024_2226
+HIPB2_iq2xs_uph12_n26_ub1024_2226 2k 2 pp 96.5 tg 24.71 vram 6758 jct 95 paused 16 W 25 ok 1 HIPB2_iq2xs_uph12_n26_ub1024_2226
+HIPB2_iq2xs_uph12_n26_ub1024_2226 2k 3 pp 96.4 tg 24.67 vram 6758 jct 98 paused 16 W 25 ok 1 HIPB2_iq2xs_uph12_n26_ub1024_2226
+HIPB2_iq2xs_uph12_n26_ub1024_2226 8k 1 pp 109.7 tg 23.3 vram 6758 jct 98 paused 50 W 26 ok 1 HIPB2_iq2xs_uph12_n26_ub1024_2226
+HIPB2_iq2xs_uph12_n26_ub1024_2226 8k 2 pp 115.2 tg 24.23 vram 6758 jct 97 paused 47 W 26 ok 1 HIPB2_iq2xs_uph12_n26_ub1024_2226
+HIPB2_iq2xs_uph12_n25_ub2048_2232 d2k_a 1 pp 425.9 tg 14.34 vram 7437 jct 93 paused 7 W 30 ok 1 HIPB2_iq2xs_uph12_n25_ub2048_2232
+HIPB2_iq2xs_uph12_n25_ub2048_2232 d2k_b 1 pp 148.8 tg 9.84 vram 7553 jct 99 paused 23 W 26 ok 1 HIPB2_iq2xs_uph12_n25_ub2048_2232
+HIPB2_iq2xs_uph12_n25_ub2048_2232 d2k_c 1 pp 93.4 tg 9.17 vram 7690 jct 97 paused 35 W 25 ok 1 HIPB2_iq2xs_uph12_n25_ub2048_2232
+HIPB2_iq2xs_uph12_n25_ub2048_2232 2k 1 pp 108.5 tg 23.55 vram 7690 jct 99 paused 15 W 26 ok 1 HIPB2_iq2xs_uph12_n25_ub2048_2232
+HIPB2_iq2xs_uph12_n25_ub2048_2232 2k 2 pp 97.1 tg 23.74 vram 7690 jct 96 paused 17 W 26 ok 1 HIPB2_iq2xs_uph12_n25_ub2048_2232
+HIPB2_iq2xs_uph12_n25_ub2048_2232 2k 3 pp 107.5 tg 22.7 vram 7690 jct 96 paused 15 W 26 ok 1 HIPB2_iq2xs_uph12_n25_ub2048_2232
+HIPB2_iq2xs_uph12_n25_ub2048_2232 8k 1 pp 126.7 tg 22.75 vram 7690 jct 99 paused 45 W 27 ok 1 HIPB2_iq2xs_uph12_n25_ub2048_2232
+HIPB2_iq2xs_uph12_n25_ub2048_2232 8k 2 pp 129.0 tg 21.96 vram 7690 jct 99 paused 44 W 27 ok 1 HIPB2_iq2xs_uph12_n25_ub2048_2232
+HIPB2_iq2xs_uph12_n26_ub2048_2238 d2k_a 1 pp 422.5 tg 13.4 vram 7175 jct 93 paused 8 W 29 ok 1 HIPB2_iq2xs_uph12_n26_ub2048_2238
+HIPB2_iq2xs_uph12_n26_ub2048_2238 d2k_b 1 pp 140.3 tg 9.38 vram 7291 jct 96 paused 25 W 27 ok 1 HIPB2_iq2xs_uph12_n26_ub2048_2238
+HIPB2_iq2xs_uph12_n26_ub2048_2238 d2k_c 1 pp 99.0 tg 9.33 vram 7428 jct 95 paused 34 W 26 ok 1 HIPB2_iq2xs_uph12_n26_ub2048_2238
+HIPB2_iq2xs_uph12_n26_ub2048_2238 2k 1 pp 100.4 tg 24.31 vram 7428 jct 96 paused 16 W 26 ok 1 HIPB2_iq2xs_uph12_n26_ub2048_2238
+HIPB2_iq2xs_uph12_n26_ub2048_2238 2k 2 pp 101.6 tg 25.17 vram 7428 jct 96 paused 16 W 26 ok 1 HIPB2_iq2xs_uph12_n26_ub2048_2238
+HIPB2_iq2xs_uph12_n26_ub2048_2238 2k 3 pp 101.1 tg 25.15 vram 7428 jct 96 paused 16 W 27 ok 1 HIPB2_iq2xs_uph12_n26_ub2048_2238
+HIPB2_iq2xs_uph12_n26_ub2048_2238 8k 1 pp 124.1 tg 22.84 vram 7428 jct 97 paused 46 W 26 ok 1 HIPB2_iq2xs_uph12_n26_ub2048_2238
+HIPB2_iq2xs_uph12_n26_ub2048_2238 8k 2 pp 124.6 tg 24.05 vram 7428 jct 98 paused 45 W 27 ok 1 HIPB2_iq2xs_uph12_n26_ub2048_2238
+HIPB2_iq2xs_upm_n24_2244 d2k_a 1 pp 381.8 tg 17.54 vram 7240 jct 87 paused 0 W 24 ok 1 HIPB2_iq2xs_upm_n24_2244
+HIPB2_iq2xs_upm_n24_2244 d2k_b 1 pp 256.8 tg 18.02 vram 7245 jct 98 paused 3 W 24 ok 1 HIPB2_iq2xs_upm_n24_2244
+HIPB2_iq2xs_upm_n24_2244 d2k_c 1 pp 194.5 tg 14.84 vram 7252 jct 101 paused 9 W 21 ok 1 HIPB2_iq2xs_upm_n24_2244
+HIPB2_iq2xs_upm_n24_2244 2k 1 pp 196.6 tg 16.9 vram 7252 jct 101 paused 6 W 22 ok 1 HIPB2_iq2xs_upm_n24_2244
+HIPB2_iq2xs_upm_n24_2244 2k 2 pp 218.8 tg 19.1 vram 7252 jct 101 paused 5 W 23 ok 1 HIPB2_iq2xs_upm_n24_2244
+HIPB2_iq2xs_upm_n24_2244 2k 3 pp 245.5 tg 17.82 vram 7252 jct 100 paused 4 W 25 ok 1 HIPB2_iq2xs_upm_n24_2244
+HIPB2_iq2xs_upm_n24_2244 8k 1 pp 234.5 tg 19.18 vram 7268 jct 101 paused 16 W 27 ok 1 HIPB2_iq2xs_upm_n24_2244
+HIPB2_iq2xs_upm_n24_2244 8k 2 pp 243.5 tg 19.19 vram 7268 jct 97 paused 15 W 25 ok 1 HIPB2_iq2xs_upm_n24_2244
+HIPB2_ink_uph12_n6_2249 d2k_a 1 pp 252.8 tg 10.0 vram 7800 jct 95 paused 15 W 35 ok 1 HIPB2_ink_uph12_n6_2249
+HIPB2_ink_uph12_n6_2249 d2k_b 1 pp 124.1 tg 8.3 vram 7800 jct 102 paused 32 W 28 ok 1 HIPB2_ink_uph12_n6_2249
+HIPB2_ink_uph12_n6_2249 d2k_c 1 pp 95.2 tg 7.12 vram 7800 jct 102 paused 50 W 27 ok 1 HIPB2_ink_uph12_n6_2249
+HIPB2_ink_uph12_n6_2249 2k 1 pp None tg None vram 7800 jct 104 paused None W None ok 0 watchdog Remote end closed connection without response
+HIPB2_ink_uph12_n8_2251 d2k_a 1 pp 290.7 tg 10.75 vram 7836 jct 93 paused 11 W 31 ok 1 HIPB2_ink_uph12_n8_2251
+HIPB2_ink_uph12_n8_2251 d2k_b 1 pp 95.8 tg 6.54 vram 7836 jct 101 paused 42 W 27 ok 1 HIPB2_ink_uph12_n8_2251
+HIPB2_ink_uph12_n8_2251 d2k_c 1 pp 89.8 tg 6.07 vram 7836 jct 100 paused 54 W 26 ok 1 HIPB2_ink_uph12_n8_2251
+HIPB2_ink_uph12_n8_2251 2k 1 pp 93.5 tg 19.59 vram 7836 jct 100 paused 18 W 28 ok 1 HIPB2_ink_uph12_n8_2251
+HIPB2_ink_uph12_n8_2251 2k 2 pp 72.1 tg 19.72 vram 7836 jct 101 paused 24 W 26 ok 1 HIPB2_ink_uph12_n8_2251
+HIPB2_ink_uph12_n8_2251 2k 3 pp 72.0 tg 19.53 vram 7836 jct 101 paused 24 W 27 ok 1 HIPB2_ink_uph12_n8_2251
+HIPB2_ink_uph12_n8_2251 8k 1 pp 91.0 tg 6.07 vram 7836 jct 100 paused 78 W 28 ok 1 HIPB2_ink_uph12_n8_2251
+HIPB2_ink_uph12_n8_2251 8k 2 pp 99.0 tg 18.73 vram 7836 jct 100 paused 64 W 29 ok 1 HIPB2_ink_uph12_n8_2251
+HIPB2_iq2xs_uph_n26_2300 d2k_a 1 pp 135.9 tg 10.78 vram 6869 jct 95 paused 17 W 29 ok 1 HIPB2_iq2xs_uph_n26_2300
+HIPB2_iq2xs_uph_n26_2300 d2k_b 1 pp 55.9 tg 7.78 vram 6869 jct 98 paused 46 W 27 ok 1 HIPB2_iq2xs_uph_n26_2300
+HIPB2_iq2xs_uph_n26_2300 d2k_c 1 pp 60.2 tg 7.32 vram 6869 jct 97 paused 50 W 26 ok 1 HIPB2_iq2xs_uph_n26_2300
+HIPB2_iq2xs_uph_n26_2300 2k 1 pp 61.3 tg 23.84 vram 6870 jct 96 paused 24 W 28 ok 1 HIPB2_iq2xs_uph_n26_2300
+HIPB2_iq2xs_uph_n26_2300 2k 2 pp 54.2 tg 24.04 vram 6870 jct 98 paused 29 W 28 ok 1 HIPB2_iq2xs_uph_n26_2300
+HIPB2_iq2xs_uph_n26_2300 2k 3 pp 54.2 tg 22.91 vram 6870 jct 99 paused 29 W 27 ok 1 HIPB2_iq2xs_uph_n26_2300
+HIPB2_iq2xs_uph_n26_2300 8k 1 pp 49.6 tg 22.38 vram 6870 jct 100 paused 115 W 28 ok 1 HIPB2_iq2xs_uph_n26_2300
+HIPB2_iq2xs_uph_n26_2300 8k 2 pp 50.3 tg 22.4 vram 6870 jct 100 paused 113 W 28 ok 1 HIPB2_iq2xs_uph_n26_2300
+=== stage HIPQ 23:11:51
+HIPQ_iq2xs_uph12_prose ppl:ppl_prose.txt PPL 5.7191 +/-0.22258
+HIPQ_iq2xs_uph12_docs ppl:ppl_docs.txt PPL 5.6575 +/-0.21475
+HIPQ_iq2xs_uph12_code ppl:ppl_code.txt PPL 1.7856 +/-0.04334
+HIPQ_iq2xs_uph12_code code0 1 pp 45.1 tg 25.07 vram 6147 jct 83 paused 0 W 30 ok 1 
+HIPQ_iq2xs_uph12_code code1 1 pp 63.0 tg 25.02 vram 6149 jct 91 paused 0 W 31 ok 1 
+HIPQ_iq2xs_uph12_code code2 1 pp 61.0 tg 7.84 vram 6149 jct 93 paused 14 W 25 ok 1 
+HIPQ_iq2xs_uph12_code code3 1 pp 64.2 tg 10.37 vram 6150 jct 94 paused 9 W 26 ok 1 
+HIPQ_iq2xs_uph12_code code4 1 pp 60.2 tg 6.24 vram 6150 jct 94 paused 19 W 24 ok 1 
+HIPQ_iq2xs_uph12_code code5 1 pp 56.5 tg 6.53 vram 6150 jct 94 paused 18 W 25 ok 1 
+HIPQ_iq2xs_uph12_code code pass 6/6
+HIPQ_ink_uph12_prose ppl:ppl_prose.txt PPL 7.1480 +/-0.28280
+HIPQ_ink_uph12_docs ppl:ppl_docs.txt PPL 4.7033 +/-0.17540
+HIPQ_ink_uph12_code ppl:ppl_code.txt PPL 1.7395 +/-0.04096
+HIPQ_ink_uph12_code code0 1 pp 37.4 tg 21.68 vram 6982 jct 85 paused 0 W 31 ok 1 
+HIPQ_ink_uph12_code code1 1 pp 44.6 tg 12.87 vram 6984 jct 94 paused 5 W 29 ok 1 
+HIPQ_ink_uph12_code code2 1 pp 44.9 tg 7.82 vram 6984 jct 94 paused 13 W 26 ok 1 
+HIPQ_ink_uph12_code code3 1 pp 45.7 tg 5.82 vram 6984 jct 94 paused 20 W 25 ok 1 
+HIPQ_ink_uph12_code code4 1 pp 47.4 tg 7.45 vram 6984 jct 94 paused 14 W 26 ok 1 
+HIPQ_ink_uph12_code code5 1 pp 40.8 tg 5.81 vram 6984 jct 94 paused 20 W 25 ok 1 
+HIPQ_ink_uph12_code code pass 6/6
+=== stage PLV 23:30:47
+perf level profile_standard
+sclk 0: 300Mhz * 1: 1145Mhz  
+PLV_iq2xs_upm_profile_standard_2330 d2k_a 1 pp 148.7 tg 12.12 vram 7242 jct 83 paused 0 W 21 ok 1 PLV_iq2xs_upm_profile_standard_2330
+PLV_iq2xs_upm_profile_standard_2330 d2k_b 1 pp 158.5 tg 12.39 vram 7247 jct 88 paused 0 W 22 ok 1 PLV_iq2xs_upm_profile_standard_2330
+PLV_iq2xs_upm_profile_standard_2330 d2k_c 1 pp 152.7 tg 12.38 vram 7254 jct 92 paused 0 W 23 ok 1 PLV_iq2xs_upm_profile_standard_2330
+PLV_iq2xs_upm_profile_standard_2330 2k 1 pp 94.5 tg 12.1 vram 7254 jct 94 paused 9 W 21 ok 1 PLV_iq2xs_upm_profile_standard_2330
+PLV_iq2xs_upm_profile_standard_2330 2k 2 pp 164.7 tg 12.47 vram 7254 jct 88 paused 0 W 23 ok 1 PLV_iq2xs_upm_profile_standard_2330
+PLV_iq2xs_upm_profile_standard_2330 2k 3 pp 164.7 tg 12.65 vram 7254 jct 88 paused 0 W 23 ok 1 PLV_iq2xs_upm_profile_standard_2330
+PLV_iq2xs_upm_profile_standard_2330 8k 1 pp 154.2 tg 11.79 vram 7270 jct 87 paused 0 W 23 ok 1 PLV_iq2xs_upm_profile_standard_2330
+PLV_iq2xs_upm_profile_standard_2330 8k 2 pp 153.9 tg 12.13 vram 7270 jct 84 paused 0 W 23 ok 1 PLV_iq2xs_upm_profile_standard_2330
+PLV_iq2xs_uph12_profile_standard_2336 d2k_a 1 pp 145.9 tg 10.96 vram 7175 jct 89 paused 0 W 21 ok 1 PLV_iq2xs_uph12_profile_standard_2336
+PLV_iq2xs_uph12_profile_standard_2336 d2k_b 1 pp 151.3 tg 7.33 vram 7291 jct 93 paused 11 W 21 ok 1 PLV_iq2xs_uph12_profile_standard_2336
+PLV_iq2xs_uph12_profile_standard_2336 d2k_c 1 pp 149.0 tg 8.3 vram 7428 jct 91 paused 0 W 21 ok 1 PLV_iq2xs_uph12_profile_standard_2336
+PLV_iq2xs_uph12_profile_standard_2336 2k 1 pp 147.3 tg 8.48 vram 7428 jct 87 paused 0 W 21 ok 1 PLV_iq2xs_uph12_profile_standard_2336
+PLV_iq2xs_uph12_profile_standard_2336 2k 2 pp 152.8 tg 8.77 vram 7428 jct 86 paused 0 W 21 ok 1 PLV_iq2xs_uph12_profile_standard_2336
+PLV_iq2xs_uph12_profile_standard_2336 2k 3 pp 150.5 tg 8.23 vram 7428 jct 86 paused 0 W 21 ok 1 PLV_iq2xs_uph12_profile_standard_2336
+PLV_iq2xs_uph12_profile_standard_2336 8k 1 pp 144.6 tg 8.3 vram 7428 jct 85 paused 0 W 22 ok 1 PLV_iq2xs_uph12_profile_standard_2336
+PLV_iq2xs_uph12_profile_standard_2336 8k 2 pp 144.9 tg 7.46 vram 7428 jct 85 paused 0 W 22 ok 1 PLV_iq2xs_uph12_profile_standard_2336
+perf level auto
+sclk 0: 300Mhz  1: 1145Mhz * 
+PLV_iq2xs_upm_auto_2342 d2k_a 1 pp 380.9 tg 18.16 vram 7240 jct 87 paused 0 W 25 ok 1 PLV_iq2xs_upm_auto_2342
+PLV_iq2xs_upm_auto_2342 d2k_b 1 pp 257.5 tg 17.7 vram 7245 jct 96 paused 3 W 25 ok 1 PLV_iq2xs_upm_auto_2342
+PLV_iq2xs_upm_auto_2342 d2k_c 1 pp 189.8 tg 16.02 vram 7252 jct 102 paused 8 W 25 ok 1 PLV_iq2xs_upm_auto_2342
+PLV_iq2xs_upm_auto_2342 2k 1 pp None tg None vram 7252 jct 104 paused None W None ok 0 watchdog Remote end closed connection without response
+PLV_iq2xs_uph12_auto_2345 d2k_a 1 pp 421.8 tg 14.8 vram 7175 jct 93 paused 7 W 31 ok 1 PLV_iq2xs_uph12_auto_2345
+PLV_iq2xs_uph12_auto_2345 d2k_b 1 pp 114.5 tg 9.71 vram 7291 jct 98 paused 28 W 26 ok 1 PLV_iq2xs_uph12_auto_2345
+PLV_iq2xs_uph12_auto_2345 d2k_c 1 pp 99.5 tg 11.57 vram 7428 jct 95 paused 25 W 26 ok 1 PLV_iq2xs_uph12_auto_2345
+PLV_iq2xs_uph12_auto_2345 2k 1 pp 140.0 tg 12.48 vram 7428 jct 95 paused 10 W 27 ok 1 PLV_iq2xs_uph12_auto_2345
+PLV_iq2xs_uph12_auto_2345 2k 2 pp 220.5 tg 12.66 vram 7428 jct 97 paused 5 W 30 ok 1 PLV_iq2xs_uph12_auto_2345
+PLV_iq2xs_uph12_auto_2345 2k 3 pp 246.2 tg 12.69 vram 7428 jct 96 paused 4 W 31 ok 1 PLV_iq2xs_uph12_auto_2345
+PLV_iq2xs_uph12_auto_2345 8k 1 pp 250.0 tg 12.21 vram 7428 jct 98 paused 15 W 33 ok 1 PLV_iq2xs_uph12_auto_2345
+PLV_iq2xs_uph12_auto_2345 8k 2 pp 251.6 tg 12.1 vram 7428 jct 97 paused 15 W 31 ok 1 PLV_iq2xs_uph12_auto_2345
+perf level high
+sclk 0: 300Mhz  1: 1145Mhz * 
+PLV_iq2xs_upm_high_2349 d2k_a 1 pp 392.6 tg 26.5 vram 7240 jct 86 paused 0 W 27 ok 1 PLV_iq2xs_upm_high_2349
+PLV_iq2xs_upm_high_2349 d2k_b 1 pp 262.2 tg 24.28 vram 7245 jct 96 paused 4 W 27 ok 1 PLV_iq2xs_upm_high_2349
+PLV_iq2xs_upm_high_2349 d2k_c 1 pp 213.1 tg 20.28 vram 7252 jct 100 paused 8 W 22 ok 1 PLV_iq2xs_upm_high_2349
+PLV_iq2xs_upm_high_2349 2k 1 pp 244.5 tg 26.16 vram 7252 jct 100 paused 6 W 20 ok 1 PLV_iq2xs_upm_high_2349
+PLV_iq2xs_upm_high_2349 2k 2 pp 247.3 tg 15.95 vram 7252 jct 100 paused 4 W 25 ok 1 PLV_iq2xs_upm_high_2349
+PLV_iq2xs_upm_high_2349 2k 3 pp 237.2 tg 10.55 vram 7252 jct 98 paused 4 W 25 ok 1 PLV_iq2xs_upm_high_2349
+PLV_iq2xs_upm_high_2349 8k 1 pp 269.4 tg 11.15 vram 7268 jct 96 paused 11 W 28 ok 1 PLV_iq2xs_upm_high_2349
+PLV_iq2xs_upm_high_2349 8k 2 pp 310.6 tg 10.67 vram 7268 jct 96 paused 8 W 28 ok 1 PLV_iq2xs_upm_high_2349
+PLV_iq2xs_uph12_high_2353 d2k_a 1 pp 421.4 tg 25.11 vram 7175 jct 92 paused 0 W 33 ok 1 PLV_iq2xs_uph12_high_2353
+PLV_iq2xs_uph12_high_2353 d2k_b 1 pp 95.5 tg 14.61 vram 7291 jct 96 paused 15 W 27 ok 1 PLV_iq2xs_uph12_high_2353
+PLV_iq2xs_uph12_high_2353 d2k_c 1 pp 176.3 tg 12.53 vram 7428 jct 95 paused 7 W 27 ok 1 PLV_iq2xs_uph12_high_2353
+PLV_iq2xs_uph12_high_2353 2k 1 pp 261.9 tg 12.45 vram 7428 jct 97 paused 3 W 28 ok 1 PLV_iq2xs_uph12_high_2353
+PLV_iq2xs_uph12_high_2353 2k 2 pp 284.1 tg 12.64 vram 7428 jct 95 paused 3 W 30 ok 1 PLV_iq2xs_uph12_high_2353
+PLV_iq2xs_uph12_high_2353 2k 3 pp 280.8 tg 12.64 vram 7428 jct 94 paused 3 W 31 ok 1 PLV_iq2xs_uph12_high_2353
+PLV_iq2xs_uph12_high_2353 8k 1 pp 267.7 tg 12.07 vram 7428 jct 95 paused 13 W 31 ok 1 PLV_iq2xs_uph12_high_2353
+PLV_iq2xs_uph12_high_2353 8k 2 pp 261.6 tg 12.44 vram 7428 jct 95 paused 13 W 31 ok 1 PLV_iq2xs_uph12_high_2353
+perf level low
+sclk 0: 300Mhz * 1: 1145Mhz  
+PLV_iq2xs_upm_low_2357 d2k_a 1 pp 148.1 tg 11.85 vram 7240 jct 81 paused 0 W 17 ok 1 PLV_iq2xs_upm_low_2357
+PLV_iq2xs_upm_low_2357 d2k_b 1 pp 157.3 tg 11.95 vram 7245 jct 86 paused 0 W 19 ok 1 PLV_iq2xs_upm_low_2357
+PLV_iq2xs_upm_low_2357 d2k_c 1 pp 151.4 tg 8.57 vram 7252 jct 87 paused 0 W 18 ok 1 PLV_iq2xs_upm_low_2357
+PLV_iq2xs_upm_low_2357 2k 1 pp 159.9 tg 11.81 vram 7252 jct 80 paused 0 W 19 ok 1 PLV_iq2xs_upm_low_2357
+PLV_iq2xs_upm_low_2357 2k 2 pp 163.5 tg 10.39 vram 7252 jct 81 paused 0 W 20 ok 1 PLV_iq2xs_upm_low_2357
+PLV_iq2xs_upm_low_2357 2k 3 pp 162.1 tg 12.19 vram 7252 jct 80 paused 0 W 21 ok 1 PLV_iq2xs_upm_low_2357
+PLV_iq2xs_upm_low_2357 8k 1 pp 153.9 tg 11.95 vram 7268 jct 81 paused 0 W 20 ok 1 PLV_iq2xs_upm_low_2357
+PLV_iq2xs_upm_low_2357 8k 2 pp 154.4 tg 11.83 vram 7268 jct 78 paused 0 W 21 ok 1 PLV_iq2xs_upm_low_2357
+PLV_iq2xs_uph12_low_0002 d2k_a 1 pp 146.0 tg 10.84 vram 7175 jct 86 paused 0 W 18 ok 1 PLV_iq2xs_uph12_low_0002
+PLV_iq2xs_uph12_low_0002 d2k_b 1 pp 151.4 tg 9.24 vram 7291 jct 89 paused 0 W 20 ok 1 PLV_iq2xs_uph12_low_0002
+PLV_iq2xs_uph12_low_0002 d2k_c 1 pp 141.9 tg 8.21 vram 7428 jct 83 paused 0 W 18 ok 1 PLV_iq2xs_uph12_low_0002
+PLV_iq2xs_uph12_low_0002 2k 1 pp 147.2 tg 8.84 vram 7428 jct 81 paused 0 W 19 ok 1 PLV_iq2xs_uph12_low_0002
+PLV_iq2xs_uph12_low_0002 2k 2 pp 150.5 tg 7.68 vram 7428 jct 80 paused 0 W 19 ok 1 PLV_iq2xs_uph12_low_0002
+PLV_iq2xs_uph12_low_0002 2k 3 pp 149.5 tg 8.94 vram 7428 jct 80 paused 0 W 19 ok 1 PLV_iq2xs_uph12_low_0002
+PLV_iq2xs_uph12_low_0002 8k 1 pp 144.2 tg 7.98 vram 7428 jct 81 paused 0 W 19 ok 1 PLV_iq2xs_uph12_low_0002
+PLV_iq2xs_uph12_low_0002 8k 2 pp 144.5 tg 7.72 vram 7428 jct 81 paused 0 W 19 ok 1 PLV_iq2xs_uph12_low_0002
+restored [' 0 BOOTUP_DEFAULT*:'] auto
+=== stage BUILD:q4h2 00:07:58
+BUILD /home/sterl/llama.cpp-q4h2 rc 0
+=== stage HIPK:26 00:08:10
+HIPK_iq2xs_uph12_n26_base_0008 d2k_a 1 pp 421.0 tg 25.21 vram 7175 jct 91 paused 0 W 36 ok 1 HIPK_iq2xs_uph12_n26_base_0008
+HIPK_iq2xs_uph12_n26_base_0008 d2k_b 1 pp 51.0 tg 14.87 vram 7291 jct 93 paused 7 W 24 ok 1 HIPK_iq2xs_uph12_n26_base_0008
+HIPK_iq2xs_uph12_n26_base_0008 d2k_c 1 pp 122.3 tg 9.69 vram 7428 jct 96 paused 29 W 26 ok 1 HIPK_iq2xs_uph12_n26_base_0008
+HIPK_iq2xs_uph12_n26_base_0008 2k 1 pp 105.5 tg 25.14 vram 7428 jct 98 paused 15 W 27 ok 1 HIPK_iq2xs_uph12_n26_base_0008
+HIPK_iq2xs_uph12_n26_base_0008 2k 2 pp 106.7 tg 14.4 vram 7428 jct 96 paused 15 W 26 ok 1 HIPK_iq2xs_uph12_n26_base_0008
+HIPK_iq2xs_uph12_n26_base_0008 2k 3 pp 181.8 tg 12.67 vram 7428 jct 96 paused 7 W 29 ok 1 HIPK_iq2xs_uph12_n26_base_0008
+HIPK_iq2xs_uph12_n26_base_0008 8k 1 pp 250.3 tg 12.11 vram 7428 jct 97 paused 15 W 30 ok 1 HIPK_iq2xs_uph12_n26_base_0008
+HIPK_iq2xs_uph12_n26_base_0008 8k 2 pp 260.6 tg 11.89 vram 7428 jct 97 paused 14 W 33 ok 1 HIPK_iq2xs_uph12_n26_base_0008
+HIPK_iq2xs_uph12_n26_pool1k_0013 d2k_a 1 pp 422.0 tg 24.55 vram 7175 jct 91 paused 0 W 32 ok 1 HIPK_iq2xs_uph12_n26_pool1k_0013
+HIPK_iq2xs_uph12_n26_pool1k_0013 d2k_b 1 pp 115.9 tg 12.03 vram 7291 jct 98 paused 20 W 26 ok 1 HIPK_iq2xs_uph12_n26_pool1k_0013
+HIPK_iq2xs_uph12_n26_pool1k_0013 d2k_c 1 pp 138.0 tg 11.78 vram 7428 jct 96 paused 10 W 27 ok 1 HIPK_iq2xs_uph12_n26_pool1k_0013
+HIPK_iq2xs_uph12_n26_pool1k_0013 2k 1 pp 271.1 tg 11.76 vram 7428 jct 94 paused 3 W 27 ok 1 HIPK_iq2xs_uph12_n26_pool1k_0013
+HIPK_iq2xs_uph12_n26_pool1k_0013 2k 2 pp 298.2 tg 11.81 vram 7428 jct 95 paused 3 W 32 ok 1 HIPK_iq2xs_uph12_n26_pool1k_0013
+HIPK_iq2xs_uph12_n26_pool1k_0013 2k 3 pp 294.4 tg 11.69 vram 7428 jct 94 paused 3 W 35 ok 1 HIPK_iq2xs_uph12_n26_pool1k_0013
+HIPK_iq2xs_uph12_n26_pool1k_0013 8k 1 pp 272.1 tg 11.42 vram 7428 jct 98 paused 13 W 33 ok 1 HIPK_iq2xs_uph12_n26_pool1k_0013
+HIPK_iq2xs_uph12_n26_pool1k_0013 8k 2 pp 273.5 tg 11.42 vram 7428 jct 96 paused 12 W 32 ok 1 HIPK_iq2xs_uph12_n26_pool1k_0013
+HIPK_iq2xs_uph12_n26_nograph_0017 d2k_a 1 pp 422.7 tg 25.32 vram 7162 jct 92 paused 0 W 51 ok 1 HIPK_iq2xs_uph12_n26_nograph_0017
+HIPK_iq2xs_uph12_n26_nograph_0017 d2k_b 1 pp 95.0 tg 14.77 vram 7278 jct 96 paused 15 W 27 ok 1 HIPK_iq2xs_uph12_n26_nograph_0017
+HIPK_iq2xs_uph12_n26_nograph_0017 d2k_c 1 pp 209.5 tg 11.66 vram 7414 jct 98 paused 5 W 28 ok 1 HIPK_iq2xs_uph12_n26_nograph_0017
+HIPK_iq2xs_uph12_n26_nograph_0017 2k 1 pp 325.9 tg 12.31 vram 7415 jct 97 paused 2 W 32 ok 1 HIPK_iq2xs_uph12_n26_nograph_0017
+HIPK_iq2xs_uph12_n26_nograph_0017 2k 2 pp 285.6 tg 12.43 vram 7415 jct 95 paused 3 W 29 ok 1 HIPK_iq2xs_uph12_n26_nograph_0017
+HIPK_iq2xs_uph12_n26_nograph_0017 2k 3 pp 285.9 tg 12.42 vram 7415 jct 95 paused 3 W 30 ok 1 HIPK_iq2xs_uph12_n26_nograph_0017
+HIPK_iq2xs_uph12_n26_nograph_0017 8k 1 pp 268.8 tg 12.14 vram 7415 jct 96 paused 13 W 32 ok 1 HIPK_iq2xs_uph12_n26_nograph_0017
+HIPK_iq2xs_uph12_n26_nograph_0017 8k 2 pp 260.7 tg 12.15 vram 7415 jct 97 paused 14 W 32 ok 1 HIPK_iq2xs_uph12_n26_nograph_0017
+HIPK_iq2xs_uph12_n26_f16kv_0021 d2k_a 1 pp 422.1 tg 14.49 vram 7538 jct 93 paused 7 W 40 ok 1 HIPK_iq2xs_uph12_n26_f16kv_0021
+HIPK_iq2xs_uph12_n26_f16kv_0021 d2k_b 1 pp 147.3 tg 12.12 vram 7654 jct 97 paused 8 W 27 ok 1 HIPK_iq2xs_uph12_n26_f16kv_0021
+HIPK_iq2xs_uph12_n26_f16kv_0021 d2k_c 1 pp 256.0 tg 12.65 vram 7791 jct 95 paused 3 W 27 ok 1 HIPK_iq2xs_uph12_n26_f16kv_0021
+HIPK_iq2xs_uph12_n26_f16kv_0021 2k 1 pp 294.4 tg 12.72 vram 7791 jct 97 paused 2 W 29 ok 1 HIPK_iq2xs_uph12_n26_f16kv_0021
+HIPK_iq2xs_uph12_n26_f16kv_0021 2k 2 pp 326.6 tg 12.74 vram 7791 jct 96 paused 2 W 31 ok 1 HIPK_iq2xs_uph12_n26_f16kv_0021
+HIPK_iq2xs_uph12_n26_f16kv_0021 2k 3 pp 279.4 tg 12.66 vram 7791 jct 95 paused 3 W 30 ok 1 HIPK_iq2xs_uph12_n26_f16kv_0021
+HIPK_iq2xs_uph12_n26_f16kv_0021 8k 1 pp 267.9 tg 12.34 vram 7791 jct 97 paused 13 W 34 ok 1 HIPK_iq2xs_uph12_n26_f16kv_0021
+HIPK_iq2xs_uph12_n26_f16kv_0021 8k 2 pp 269.4 tg 12.22 vram 7791 jct 98 paused 13 W 34 ok 1 HIPK_iq2xs_uph12_n26_f16kv_0021
+HIPK_iq2xs_uph12_n26_base_0025 d2k_a 1 pp 44.8 tg 23.44 vram 7175 jct 90 paused 0 W 23 ok 1 HIPK_iq2xs_uph12_n26_base_0025
+HIPK_iq2xs_uph12_n26_base_0025 d2k_b 1 pp 130.7 tg 9.45 vram 7291 jct 95 paused 26 W 27 ok 1 HIPK_iq2xs_uph12_n26_base_0025
+HIPK_iq2xs_uph12_n26_base_0025 d2k_c 1 pp 114.6 tg 13.11 vram 7428 jct 96 paused 14 W 27 ok 1 HIPK_iq2xs_uph12_n26_base_0025
+HIPK_iq2xs_uph12_n26_base_0025 2k 1 pp 184.5 tg 10.66 vram 7428 jct 97 paused 7 W 28 ok 1 HIPK_iq2xs_uph12_n26_base_0025
+HIPK_iq2xs_uph12_n26_base_0025 2k 2 pp 279.1 tg 10.84 vram 7428 jct 97 paused 3 W 29 ok 1 HIPK_iq2xs_uph12_n26_base_0025
+HIPK_iq2xs_uph12_n26_base_0025 2k 3 pp 240.7 tg 10.99 vram 7428 jct 95 paused 4 W 27 ok 1 HIPK_iq2xs_uph12_n26_base_0025
+HIPK_iq2xs_uph12_n26_base_0025 8k 1 pp 256.5 tg 10.48 vram 7428 jct 97 paused 14 W 31 ok 1 HIPK_iq2xs_uph12_n26_base_0025
+HIPK_iq2xs_uph12_n26_base_0025 8k 2 pp 268.6 tg 10.47 vram 7428 jct 97 paused 13 W 30 ok 1 HIPK_iq2xs_uph12_n26_base_0025
+HIPK_ink_uph12_n5_small_0030 d2k_a 1 pp 306.6 tg 13.24 vram 8150 jct 94 paused 8 W 38 ok 1 HIPK_ink_uph12_n5_small_0030
+HIPK_ink_uph12_n5_small_0030 d2k_b 1 pp 128.4 tg 16.42 vram 8150 jct 102 paused 13 W 32 ok 1 HIPK_ink_uph12_n5_small_0030
+HIPK_ink_uph12_n5_small_0030 d2k_c 1 pp 160.8 tg 16.31 vram 8150 jct 102 paused 14 W 33 ok 1 HIPK_ink_uph12_n5_small_0030
+HIPK_ink_uph12_n5_small_0030 2k 1 pp 150.6 tg 16.03 vram 8150 jct 101 paused 11 W 32 ok 1 HIPK_ink_uph12_n5_small_0030
+HIPK_ink_uph12_n5_small_0030 2k 2 pp 152.9 tg 16.18 vram 8150 jct 101 paused 11 W 33 ok 1 HIPK_ink_uph12_n5_small_0030
+HIPK_ink_uph12_n5_small_0030 2k 3 pp 163.8 tg 16.17 vram 8150 jct 101 paused 10 W 33 ok 1 HIPK_ink_uph12_n5_small_0030
+HIPK_ink_uph12_n5_small_0030 8k 1 pp 156.6 tg 15.51 vram 8150 jct 100 paused 43 W 34 ok 1 HIPK_ink_uph12_n5_small_0030
+HIPK_ink_uph12_n5_small_0030 8k 2 pp 157.0 tg 15.39 vram 8150 jct 101 paused 42 W 34 ok 1 HIPK_ink_uph12_n5_small_0030
+HIPK_ink_uph12_n4_small_0035 load None pp None tg None vram None jct None paused None W None ok 0 server failed to start HIPK_ink_uph12_n4_small_0035
+=== stage INKCX:4 00:36:59
+INKCX_upm_n4_0036 2k 1 pp 46.4 tg 13.74 vram 7792 jct 81 paused 0 W 25 ok 1 INKCX_upm_n4_0036
+INKCX_upm_n4_0036 8k 1 pp 47.8 tg 13.12 vram 7792 jct 83 paused 0 W 27 ok 1 INKCX_upm_n4_0036
+INKCX_upm_n4_0036 32k 1 pp 44.3 tg 12.3 vram 7792 jct 86 paused 0 W 28 ok 1 INKCX_upm_n4_0036
+INKCX_upm_n4_0036 64k 1 pp 40.7 tg 12.06 vram 7792 jct 89 paused 0 W 28 ok 1 INKCX_upm_n4_0036
+=== stage INKQ:4 01:20:30
+INKQ_upm_n4_prose ppl:ppl_prose.txt PPL 7.2738 +/-0.28617
+INKQ_upm_n4_docs ppl:ppl_docs.txt PPL 4.7822 +/-0.17873
+INKQ_upm_n4_code ppl:ppl_code.txt PPL 1.7455 +/-0.04099
+INKQ_upm_n4_code code0 1 pp 9.9 tg 21.79 vram 7505 jct 81 paused 0 W 25 ok 1 
+INKQ_upm_n4_code code1 1 pp 34.5 tg 19.72 vram 7505 jct 84 paused 0 W 31 ok 1 
+INKQ_upm_n4_code code2 1 pp 38.7 tg 20.8 vram 7505 jct 86 paused 0 W 27 ok 1 
+INKQ_upm_n4_code code3 1 pp 45.5 tg 19.26 vram 7505 jct 90 paused 0 W 31 ok 1 
+INKQ_upm_n4_code code4 1 pp 41.7 tg 19.53 vram 7505 jct 89 paused 0 W 34 ok 1 
+INKQ_upm_n4_code code5 1 pp 33.4 tg 19.56 vram 7505 jct 89 paused 0 W 31 ok 1 
+INKQ_upm_n4_code code pass 6/6
+=== stage OTL 01:26:12
+OTL_ink_5_18_19_0126 d2k_a 1 pp 174.4 tg 24.27 vram 7879 jct 91 paused 0 W 37 ok 1 OTL_ink_5_18_19_0126
+OTL_ink_5_18_19_0126 d2k_b 1 pp 150.5 tg 20.17 vram 7879 jct 96 paused 8 W 29 ok 1 OTL_ink_5_18_19_0126
+OTL_ink_5_18_19_0126 d2k_c 1 pp 154.4 tg 18.6 vram 7880 jct 98 paused 11 W 29 ok 1 OTL_ink_5_18_19_0126
+OTL_ink_5_18_19_0126 2k 1 pp 133.2 tg 17.48 vram 7880 jct 99 paused 9 W 26 ok 1 OTL_ink_5_18_19_0126
+OTL_ink_5_18_19_0126 2k 2 pp 136.4 tg 22.8 vram 7880 jct 97 paused 8 W 28 ok 1 OTL_ink_5_18_19_0126
+OTL_ink_5_18_19_0126 2k 3 pp 132.3 tg 23.17 vram 7880 jct 98 paused 8 W 27 ok 1 OTL_ink_5_18_19_0126
+OTL_ink_5_18_19_0126 8k 1 pp 142.8 tg 23.92 vram 7880 jct 98 paused 27 W 27 ok 1 OTL_ink_5_18_19_0126
+OTL_ink_5_18_19_0126 8k 2 pp 148.9 tg 23.54 vram 7880 jct 98 paused 25 W 27 ok 1 OTL_ink_5_18_19_0126
+OTL_ink_18_19_0130 d2k_a 1 pp 176.1 tg 23.56 vram 8032 jct 92 paused 0 W 35 ok 1 OTL_ink_18_19_0130
+OTL_ink_18_19_0130 d2k_b 1 pp 159.7 tg 22.17 vram 8045 jct 96 paused 6 W 31 ok 1 OTL_ink_18_19_0130
+OTL_ink_18_19_0130 d2k_c 1 pp 151.0 tg 20.33 vram 8052 jct 98 paused 12 W 30 ok 1 OTL_ink_18_19_0130
+OTL_ink_18_19_0130 2k 1 pp 139.5 tg 23.15 vram 8052 jct 98 paused 7 W 29 ok 1 OTL_ink_18_19_0130
+OTL_ink_18_19_0130 2k 2 pp 140.5 tg 22.06 vram 8052 jct 98 paused 7 W 28 ok 1 OTL_ink_18_19_0130
+OTL_ink_18_19_0130 2k 3 pp 132.3 tg 20.28 vram 8052 jct 96 paused 8 W 26 ok 1 OTL_ink_18_19_0130
+OTL_ink_18_19_0130 8k 1 pp 157.1 tg 17.86 vram 8052 jct 101 paused 33 W 29 ok 1 OTL_ink_18_19_0130
+OTL_ink_18_19_0130 8k 2 pp 152.3 tg 23.16 vram 8052 jct 100 paused 34 W 29 ok 1 OTL_ink_18_19_0130
+OTL_ink_n4_ref_0135 d2k_a 1 pp 163.9 tg 18.23 vram 7968 jct 93 paused 1 W 31 ok 1 OTL_ink_n4_ref_0135
+OTL_ink_n4_ref_0135 d2k_b 1 pp 164.8 tg 18.39 vram 7968 jct 95 paused 5 W 29 ok 1 OTL_ink_n4_ref_0135
+OTL_ink_n4_ref_0135 d2k_c 1 pp 150.5 tg 18.95 vram 7969 jct 96 paused 9 W 28 ok 1 OTL_ink_n4_ref_0135
+OTL_ink_n4_ref_0135 2k 1 pp 145.0 tg 19.86 vram 7969 jct 97 paused 7 W 27 ok 1 OTL_ink_n4_ref_0135
+OTL_ink_n4_ref_0135 2k 2 pp 145.4 tg 20.78 vram 7969 jct 97 paused 7 W 28 ok 1 OTL_ink_n4_ref_0135
+OTL_ink_n4_ref_0135 2k 3 pp 144.6 tg 18.73 vram 7969 jct 98 paused 7 W 27 ok 1 OTL_ink_n4_ref_0135
+OTL_ink_n4_ref_0135 8k 1 pp 145.6 tg 19.75 vram 7969 jct 98 paused 27 W 27 ok 1 OTL_ink_n4_ref_0135
+OTL_ink_n4_ref_0135 8k 2 pp 145.7 tg 18.95 vram 7969 jct 97 paused 27 W 27 ok 1 OTL_ink_n4_ref_0135
+OTL_q4_18_39_0140 d2k_a 1 pp 362.1 tg 18.06 vram 7831 jct 86 paused 0 W 25 ok 1 OTL_q4_18_39_0140
+OTL_q4_18_39_0140 d2k_b 1 pp 254.6 tg 18.08 vram 7837 jct 96 paused 3 W 25 ok 1 OTL_q4_18_39_0140
+OTL_q4_18_39_0140 d2k_c 1 pp None tg None vram 7844 jct 103 paused None W None ok 0 watchdog Remote end closed connection without response
+OTL_q4_n24_ref_0141 d2k_a 1 pp 376.7 tg 17.7 vram 7846 jct 88 paused 0 W 25 ok 1 OTL_q4_n24_ref_0141
+OTL_q4_n24_ref_0141 d2k_b 1 pp 224.2 tg 15.9 vram 7851 jct 97 paused 6 W 24 ok 1 OTL_q4_n24_ref_0141
+OTL_q4_n24_ref_0141 d2k_c 1 pp 209.9 tg 14.91 vram 7858 jct 101 paused 8 W 21 ok 1 OTL_q4_n24_ref_0141
+OTL_q4_n24_ref_0141 2k 1 pp 192.9 tg 18.57 vram 7858 jct 102 paused 6 W 22 ok 1 OTL_q4_n24_ref_0141
+OTL_q4_n24_ref_0141 2k 2 pp 242.0 tg 17.89 vram 7858 jct 101 paused 4 W 25 ok 1 OTL_q4_n24_ref_0141
+OTL_q4_n24_ref_0141 2k 3 pp 242.6 tg 10.97 vram 7858 jct 100 paused 4 W 22 ok 1 OTL_q4_n24_ref_0141
+OTL_q4_n24_ref_0141 8k 1 pp 247.0 tg 17.34 vram 7874 jct 98 paused 13 W 26 ok 1 OTL_q4_n24_ref_0141
+OTL_q4_n24_ref_0141 8k 2 pp 249.9 tg 18.57 vram 7874 jct 96 paused 13 W 27 ok 1 OTL_q4_n24_ref_0141
+=== stage VTILE 01:45:09
+VTILE_ink_upm_r0_0145 2k 1 pp 163.8 tg 20.08 vram 7968 jct 93 paused 2 W 33 ok 1 VTILE_ink_upm_r0_0145
+VTILE_ink_upm_r0_0145 2k 2 pp 163.7 tg 20.51 vram 7968 jct 96 paused 5 W 32 ok 1 VTILE_ink_upm_r0_0145
+VTILE_ink_upm_r0_0145 2k 3 pp 152.2 tg 18.82 vram 7968 jct 98 paused 6 W 28 ok 1 VTILE_ink_upm_r0_0145
+VTILE_ink_upm_r0_0145 8k 1 pp 151.7 tg 18.86 vram 7969 jct 96 paused 25 W 26 ok 1 VTILE_ink_upm_r0_0145
+VTILE_ink_upm_r0_0145 8k 2 pp 152.0 tg 18.57 vram 7969 jct 97 paused 25 W 27 ok 1 VTILE_ink_upm_r0_0145
+VTILE_ink_upv_r0_0148 2k 1 pp 175.4 tg 18.93 vram 7977 jct 93 paused 1 W 33 ok 1 VTILE_ink_upv_r0_0148
+VTILE_ink_upv_r0_0148 2k 2 pp 160.7 tg 20.02 vram 7977 jct 96 paused 5 W 30 ok 1 VTILE_ink_upv_r0_0148
+VTILE_ink_upv_r0_0148 2k 3 pp 153.2 tg 21.26 vram 7977 jct 95 paused 6 W 28 ok 1 VTILE_ink_upv_r0_0148
+VTILE_ink_upv_r0_0148 8k 1 pp 151.9 tg 18.71 vram 8001 jct 97 paused 25 W 27 ok 1 VTILE_ink_upv_r0_0148
+VTILE_ink_upv_r0_0148 8k 2 pp 149.9 tg 19.13 vram 8001 jct 96 paused 26 W 27 ok 1 VTILE_ink_upv_r0_0148
+VTILE_ink_upvL_r0_0151 2k 1 pp 181.1 tg 19.66 vram 7981 jct 92 paused 0 W 34 ok 1 VTILE_ink_upvL_r0_0151
+VTILE_ink_upvL_r0_0151 2k 2 pp 163.5 tg 19.89 vram 7981 jct 94 paused 5 W 30 ok 1 VTILE_ink_upvL_r0_0151
+VTILE_ink_upvL_r0_0151 2k 3 pp 152.0 tg 19.48 vram 7981 jct 95 paused 6 W 26 ok 1 VTILE_ink_upvL_r0_0151
+VTILE_ink_upvL_r0_0151 8k 1 pp 151.9 tg 17.82 vram 8004 jct 96 paused 25 W 27 ok 1 VTILE_ink_upvL_r0_0151
+VTILE_ink_upvL_r0_0151 8k 2 pp 152.7 tg 17.94 vram 8004 jct 97 paused 25 W 27 ok 1 VTILE_ink_upvL_r0_0151
+VTILE_iq2xs_upm_r0_0154 2k 1 pp 431.4 tg 16.65 vram 7253 jct 89 paused 0 W 31 ok 1 VTILE_iq2xs_upm_r0_0154
+VTILE_iq2xs_upm_r0_0154 2k 2 pp 391.7 tg 19.33 vram 7253 jct 95 paused 1 W 31 ok 1 VTILE_iq2xs_upm_r0_0154
+VTILE_iq2xs_upm_r0_0154 2k 3 pp 329.1 tg 19.52 vram 7253 jct 97 paused 2 W 30 ok 1 VTILE_iq2xs_upm_r0_0154
+VTILE_iq2xs_upm_r0_0154 8k 1 pp 276.4 tg 16.83 vram 7270 jct 96 paused 11 W 29 ok 1 VTILE_iq2xs_upm_r0_0154
+VTILE_iq2xs_upm_r0_0154 8k 2 pp 279.6 tg 17.88 vram 7270 jct 97 paused 11 W 28 ok 1 VTILE_iq2xs_upm_r0_0154
+VTILE_iq2xs_upv_r0_0156 2k 1 pp 428.1 tg 15.61 vram 7250 jct 91 paused 0 W 30 ok 1 VTILE_iq2xs_upv_r0_0156
+VTILE_iq2xs_upv_r0_0156 2k 2 pp 394.1 tg 17.91 vram 7250 jct 95 paused 1 W 31 ok 1 VTILE_iq2xs_upv_r0_0156
+VTILE_iq2xs_upv_r0_0156 2k 3 pp 247.1 tg 18.47 vram 7250 jct 95 paused 4 W 25 ok 1 VTILE_iq2xs_upv_r0_0156
+VTILE_iq2xs_upv_r0_0156 8k 1 pp 277.3 tg 16.73 vram 7267 jct 96 paused 11 W 27 ok 1 VTILE_iq2xs_upv_r0_0156
+VTILE_iq2xs_upv_r0_0156 8k 2 pp 261.0 tg 18.25 vram 7267 jct 96 paused 13 W 28 ok 1 VTILE_iq2xs_upv_r0_0156
+VTILE_iq2xs_upvL_r0_0159 2k 1 pp 387.0 tg 15.45 vram 7250 jct 87 paused 0 W 24 ok 1 VTILE_iq2xs_upvL_r0_0159
+VTILE_iq2xs_upvL_r0_0159 2k 2 pp 358.7 tg 18.44 vram 7250 jct 93 paused 1 W 27 ok 1 VTILE_iq2xs_upvL_r0_0159
+VTILE_iq2xs_upvL_r0_0159 2k 3 pp 302.6 tg 19.1 vram 7250 jct 96 paused 2 W 30 ok 1 VTILE_iq2xs_upvL_r0_0159
+VTILE_iq2xs_upvL_r0_0159 8k 1 pp 279.7 tg 17.99 vram 7268 jct 96 paused 9 W 29 ok 1 VTILE_iq2xs_upvL_r0_0159
+VTILE_iq2xs_upvL_r0_0159 8k 2 pp 275.0 tg 18.6 vram 7268 jct 96 paused 10 W 28 ok 1 VTILE_iq2xs_upvL_r0_0159
+=== stage LOOP 02:01:04
+LOOP_upm_n4_l2_0201 d2k_a 1 pp 213.1 tg 25.7 vram 7826 jct 91 paused 0 W 27 ok 1 LOOP_upm_n4_l2_0201
+LOOP_upm_n4_l2_0201 d2k_b 1 pp 215.9 tg 28.52 vram 7826 jct 96 paused 4 W 32 ok 1 LOOP_upm_n4_l2_0201
+LOOP_upm_n4_l2_0201 d2k_c 1 pp 195.9 tg 25.17 vram 7826 jct 99 paused 7 W 29 ok 1 LOOP_upm_n4_l2_0201
+LOOP_upm_n4_l2_0201 2k 1 pp 178.6 tg 29.01 vram 7826 jct 98 paused 6 W 27 ok 1 LOOP_upm_n4_l2_0201
+LOOP_upm_n4_l2_0201 2k 2 pp 194.9 tg 26.87 vram 7826 jct 99 paused 5 W 27 ok 1 LOOP_upm_n4_l2_0201
+LOOP_upm_n4_l2_0201 2k 3 pp 196.4 tg 25.29 vram 7826 jct 99 paused 5 W 26 ok 1 LOOP_upm_n4_l2_0201
+LOOP_upm_n4_l2_0201 8k 1 pp 191.5 tg 24.48 vram 7826 jct 98 paused 21 W 26 ok 1 LOOP_upm_n4_l2_0201
+LOOP_upm_n4_l2_0201 8k 2 pp 198.9 tg 24.34 vram 7826 jct 97 paused 19 W 27 ok 1 LOOP_upm_n4_l2_0201
+LOOP_upm_n2_l2_0204 d2k_a 1 pp 63.4 tg 21.73 vram 7939 jct 84 paused 0 W 26 ok 1 LOOP_upm_n2_l2_0204
+LOOP_upm_n2_l2_0204 d2k_b 1 pp 70.3 tg 22.59 vram 7939 jct 87 paused 0 W 29 ok 1 LOOP_upm_n2_l2_0204
+LOOP_upm_n2_l2_0204 d2k_c 1 pp 69.3 tg 20.9 vram 7939 jct 87 paused 0 W 28 ok 1 LOOP_upm_n2_l2_0204
+LOOP_upm_n2_l2_0204 2k 1 pp 68.8 tg 22.51 vram 7939 jct 88 paused 0 W 28 ok 1 LOOP_upm_n2_l2_0204
+LOOP_upm_n2_l2_0204 2k 2 pp 68.8 tg 23.4 vram 7939 jct 87 paused 0 W 29 ok 1 LOOP_upm_n2_l2_0204
+LOOP_upm_n2_l2_0204 2k 3 pp 68.9 tg 22.35 vram 7939 jct 88 paused 0 W 29 ok 1 LOOP_upm_n2_l2_0204
+LOOP_upm_n2_l2_0204 8k 1 pp 67.8 tg 22.58 vram 7939 jct 87 paused 0 W 27 ok 1 LOOP_upm_n2_l2_0204
+LOOP_upm_n2_l2_0204 8k 2 pp 67.8 tg 23.41 vram 7939 jct 88 paused 0 W 28 ok 1 LOOP_upm_n2_l2_0204
+LOOPQ_upm_n4_l2_prose ppl:ppl_prose.txt PPL 14.2439 +/-0.60380
+LOOPQ_upm_n4_l2_docs ppl:ppl_docs.txt PPL 9.0564 +/-0.35536
+LOOPQ_upm_n4_l2_code ppl:ppl_code.txt PPL 3.0810 +/-0.08449
+LOOPQ_upm_n4_l2_code code0 1 pp 10.5 tg 28.9 vram 7505 jct 79 paused 0 W 19 ok 1 
+LOOPQ_upm_n4_l2_code code1 1 pp 46.0 tg 31.04 vram 7505 jct 85 paused 0 W 30 ok 1 
+LOOPQ_upm_n4_l2_code code2 1 pp 51.9 tg 28.98 vram 7505 jct 87 paused 0 W 27 ok 1 
+LOOPQ_upm_n4_l2_code code3 1 pp 58.1 tg 27.99 vram 7505 jct 89 paused 0 W 31 ok 1 
+LOOPQ_upm_n4_l2_code code4 1 pp 54.4 tg 29.21 vram 7505 jct 92 paused 0 W 30 ok 1 
+LOOPQ_upm_n4_l2_code code5 1 pp 45.1 tg 24.25 vram 7505 jct 93 paused 1 W 28 ok 1 
+LOOPQ_upm_n4_l2_code code pass 1/6
+=== stage EXP6 02:17:54
+EXP6_iq2xs_0217 d2k_a 1 pp 405.1 tg 20.24 vram 7041 jct 89 paused 0 W 27 ok 1 EXP6_iq2xs_0217
+EXP6_iq2xs_0217 d2k_b 1 pp 264.2 tg 18.12 vram 7046 jct 96 paused 5 W 24 ok 1 EXP6_iq2xs_0217
+EXP6_iq2xs_0217 d2k_c 1 pp 240.2 tg 15.63 vram 7053 jct 99 paused 8 W 22 ok 1 EXP6_iq2xs_0217
+EXP6_iq2xs_0217 2k 1 pp 250.6 tg 20.76 vram 7053 jct 101 paused 4 W 24 ok 1 EXP6_iq2xs_0217
+EXP6_iq2xs_0217 2k 2 pp 254.0 tg 20.53 vram 7053 jct 102 paused 4 W 24 ok 1 EXP6_iq2xs_0217
+EXP6_iq2xs_0217 2k 3 pp 254.8 tg 20.8 vram 7053 jct 100 paused 4 W 26 ok 1 EXP6_iq2xs_0217
+EXP6_iq2xs_0217 8k 1 pp 248.1 tg 17.91 vram 7069 jct 100 paused 14 W 26 ok 1 EXP6_iq2xs_0217
+EXP6_iq2xs_0217 8k 2 pp 260.2 tg 19.97 vram 7069 jct 97 paused 13 W 26 ok 1 EXP6_iq2xs_0217
+EXP6Q_iq2xs_prose ppl:ppl_prose.txt PPL 6.1235 +/-0.24312
+EXP6Q_iq2xs_docs ppl:ppl_docs.txt PPL 5.9069 +/-0.22699
+EXP6Q_iq2xs_code ppl:ppl_code.txt PPL 1.8056 +/-0.04423
+EXP6Q_iq2xs_code code0 1 pp 21.7 tg 20.49 vram 6602 jct 81 paused 0 W 20 ok 1 
+EXP6Q_iq2xs_code code1 1 pp 41.8 tg 20.68 vram 6602 jct 86 paused 0 W 23 ok 1 
+EXP6Q_iq2xs_code code2 1 pp 39.1 tg 20.62 vram 6602 jct 91 paused 0 W 25 ok 1 
+EXP6Q_iq2xs_code code3 1 pp 19.8 tg 19.9 vram 6602 jct 93 paused 1 W 26 ok 1 
+EXP6Q_iq2xs_code code4 1 pp 40.3 tg 16.47 vram 6602 jct 93 paused 2 W 23 ok 1 
+EXP6Q_iq2xs_code code5 1 pp 9.0 tg 13.83 vram 6602 jct 94 paused 6 W 18 ok 1 
+EXP6Q_iq2xs_code code pass 6/6
+EXP6_ink_0225 d2k_a 1 pp 182.0 tg 23.52 vram 7951 jct 91 paused 0 W 34 ok 1 EXP6_ink_0225
+EXP6_ink_0225 d2k_b 1 pp 167.7 tg 22.12 vram 7951 jct 96 paused 5 W 30 ok 1 EXP6_ink_0225
+EXP6_ink_0225 d2k_c 1 pp 149.0 tg 20.67 vram 7952 jct 98 paused 9 W 30 ok 1 EXP6_ink_0225
+EXP6_ink_0225 2k 1 pp 154.4 tg 23.69 vram 7952 jct 98 paused 6 W 28 ok 1 EXP6_ink_0225
+EXP6_ink_0225 2k 2 pp 146.4 tg 20.94 vram 7952 jct 97 paused 7 W 26 ok 1 EXP6_ink_0225
+EXP6_ink_0225 2k 3 pp 145.5 tg 21.13 vram 7952 jct 97 paused 7 W 28 ok 1 EXP6_ink_0225
+EXP6_ink_0225 8k 1 pp 156.9 tg 21.9 vram 7952 jct 96 paused 23 W 28 ok 1 EXP6_ink_0225
+EXP6_ink_0225 8k 2 pp 157.1 tg 21.0 vram 7952 jct 97 paused 23 W 28 ok 1 EXP6_ink_0225
+EXP6Q_ink_prose ppl:ppl_prose.txt PPL 7.4722 +/-0.29924
+EXP6Q_ink_docs ppl:ppl_docs.txt PPL 4.8488 +/-0.18348
+EXP6Q_ink_code ppl:ppl_code.txt PPL 1.7623 +/-0.04236
+EXP6Q_ink_code code0 1 pp 10.1 tg 26.39 vram 7505 jct 82 paused 0 W 24 ok 1 
+EXP6Q_ink_code code1 1 pp 37.4 tg 25.02 vram 7505 jct 85 paused 0 W 35 ok 1 
+EXP6Q_ink_code code2 1 pp 42.8 tg 25.85 vram 7505 jct 88 paused 0 W 30 ok 1 
+EXP6Q_ink_code code3 1 pp 49.0 tg 25.09 vram 7505 jct 90 paused 0 W 32 ok 1 
+EXP6Q_ink_code code4 1 pp 45.8 tg 23.4 vram 7505 jct 92 paused 0 W 32 ok 1 
+EXP6Q_ink_code code5 1 pp 15.0 tg 22.65 vram 7505 jct 94 paused 1 W 30 ok 1 
+EXP6Q_ink_code code pass 6/6
+=== stage OMB 02:35:51
+SPEC_upd_suffix_omb32_0235 edit 1 tg 40.29 draft 224 accepted 217
+SPEC_upd_suffix_omb32_0235 edit 2 tg 64.69 draft 251 accepted 251
+SPEC_upd_suffix_omb32_0235 summary 1 tg 17.79 draft 0 accepted 0
+SPEC_upd_suffix_omb32_0235 summary 2 tg 14.14 draft 118 accepted 9
+SPEC_upd_suffix_omb32_0235 prose 1 tg 13.44 draft 0 accepted 0
+SPEC_upd_suffix_omb32_0235 prose 2 tg 10.97 draft 128 accepted 18
+OMB_upd_32_0237 2k 1 pp 423.7 tg 15.78 vram 7855 jct 91 paused 0 W 32 ok 1 OMB_upd_32_0237
+OMB_upd_32_0237 2k 2 pp 384.0 tg 18.89 vram 7855 jct 96 paused 1 W 32 ok 1 OMB_upd_32_0237
+SPEC_upd_suffix_omb128_0238 edit 1 tg 39.79 draft 224 accepted 217
+SPEC_upd_suffix_omb128_0238 edit 2 tg 59.32 draft 251 accepted 251
+SPEC_upd_suffix_omb128_0238 summary 1 tg 17.63 draft 0 accepted 0
+SPEC_upd_suffix_omb128_0238 summary 2 tg 13.73 draft 119 accepted 8
+SPEC_upd_suffix_omb128_0238 prose 1 tg 13.55 draft 0 accepted 0
+SPEC_upd_suffix_omb128_0238 prose 2 tg 9.42 draft 192 accepted 18
+OMB_upd_128_0241 2k 1 pp 424.4 tg 15.89 vram 7854 jct 89 paused 0 W 30 ok 1 OMB_upd_128_0241
+OMB_upd_128_0241 2k 2 pp 386.2 tg 18.41 vram 7854 jct 94 paused 1 W 29 ok 1 OMB_upd_128_0241
+SPEC_upd_suffix_omb32_0242 edit 1 tg 40.47 draft 224 accepted 217
+SPEC_upd_suffix_omb32_0242 edit 2 tg 64.54 draft 251 accepted 251
+SPEC_upd_suffix_omb32_0242 summary 1 tg 17.08 draft 0 accepted 0
+SPEC_upd_suffix_omb32_0242 summary 2 tg 14.11 draft 118 accepted 9
+SPEC_upd_suffix_omb32_0242 prose 1 tg 12.28 draft 0 accepted 0
+SPEC_upd_suffix_omb32_0242 prose 2 tg 9.76 draft 128 accepted 18
+OMB_upd_32_0244 2k 1 pp 425.9 tg 16.52 vram 7855 jct 89 paused 0 W 30 ok 1 OMB_upd_32_0244
+OMB_upd_32_0244 2k 2 pp 386.9 tg 18.34 vram 7855 jct 95 paused 1 W 31 ok 1 OMB_upd_32_0244
+SPEC_upd_suffix_omb128_0245 edit 1 tg 39.09 draft 224 accepted 217
+SPEC_upd_suffix_omb128_0245 edit 2 tg 59.42 draft 251 accepted 251
+SPEC_upd_suffix_omb128_0245 summary 1 tg 17.74 draft 0 accepted 0
+SPEC_upd_suffix_omb128_0245 summary 2 tg 15.51 draft 119 accepted 8
+SPEC_upd_suffix_omb128_0245 prose 1 tg 12.25 draft 0 accepted 0
+SPEC_upd_suffix_omb128_0245 prose 2 tg 8.81 draft 192 accepted 18
+OMB_upd_128_0247 2k 1 pp 424.5 tg 16.55 vram 7854 jct 87 paused 0 W 32 ok 1 OMB_upd_128_0247
+OMB_upd_128_0247 2k 2 pp 387.5 tg 18.33 vram 7854 jct 94 paused 1 W 31 ok 1 OMB_upd_128_0247
+=== stage BEST 02:48:13
+perf level high
+BEST_iq2xs_upd_64k_0248 d2k_a 1 pp 394.2 tg 24.88 vram 8019 jct 88 paused 0 W 29 ok 1 BEST_iq2xs_upd_64k_0248
+BEST_iq2xs_upd_64k_0248 d2k_b 1 pp 260.2 tg 19.77 vram 8024 jct 97 paused 6 W 24 ok 1 BEST_iq2xs_upd_64k_0248
+BEST_iq2xs_upd_64k_0248 d2k_c 1 pp 238.8 tg 17.15 vram 8031 jct 100 paused 9 W 23 ok 1 BEST_iq2xs_upd_64k_0248
+BEST_iq2xs_upd_64k_0248 2k 1 pp 218.9 tg 26.5 vram 8031 jct 100 paused 5 W 25 ok 1 BEST_iq2xs_upd_64k_0248
+BEST_iq2xs_upd_64k_0248 8k 1 pp 235.1 tg 24.74 vram 8047 jct 101 paused 16 W 26 ok 1 BEST_iq2xs_upd_64k_0248
+BEST_iq2xs_upd_64k_0248 16k 1 pp 247.9 tg 12.9 vram 8083 jct 98 paused 30 W 27 ok 1 BEST_iq2xs_upd_64k_0248
+BEST_iq2xs_upd_64k_0248 32k 1 pp None tg None vram 8095 jct 96 paused None W None ok 0 HTTP Error 500: Internal Server Error
+BEST_iq2xs_upd_128k_0252 100k 1 pp 164.3 tg 6.73 vram 7979 jct 97 paused 179 W 31 ok 1 BEST_iq2xs_upd_128k_0252
+BEST_iq2xs_upd_128k_0252 124k 1 pp 158.3 tg 8.23 vram 8026 jct 96 paused 216 W 31 ok 1 BEST_iq2xs_upd_128k_0252
+BEST_ink_upm_64k_0316 d2k_a 1 pp 86.9 tg 15.81 vram 8077 jct 89 paused 0 W 23 ok 1 BEST_ink_upm_64k_0316
+BEST_ink_upm_64k_0316 d2k_b 1 pp 220.3 tg 13.94 vram 8077 jct 92 paused 0 W 28 ok 1 BEST_ink_upm_64k_0316
+BEST_ink_upm_64k_0316 d2k_c 1 pp 184.1 tg 13.83 vram 8077 jct 94 paused 3 W 29 ok 1 BEST_ink_upm_64k_0316
+BEST_ink_upm_64k_0316 2k 1 pp 160.4 tg 13.51 vram 8077 jct 93 paused 4 W 30 ok 1 BEST_ink_upm_64k_0316
+BEST_ink_upm_64k_0316 8k 1 pp 159.2 tg 13.51 vram 8078 jct 95 paused 19 W 30 ok 1 BEST_ink_upm_64k_0316
+BEST_ink_upm_64k_0316 16k 1 pp 144.5 tg 13.14 vram 8078 jct 95 paused 51 W 27 ok 1 BEST_ink_upm_64k_0316
+BEST_ink_upm_64k_0316 32k 1 pp 130.4 tg 12.98 vram 8078 jct 98 paused 111 W 28 ok 1 BEST_ink_upm_64k_0316
+BEST_ink_upm_64k_0316 64k 1 pp 105.9 tg 12.43 vram 8078 jct 98 paused 279 W 26 ok 1 BEST_ink_upm_64k_0316
+BEST_ink_upm_128k_0336 100k 1 pp 39.8 tg 7.51 vram 7819 jct 91 paused 0 W 30 ok 1 BEST_ink_upm_128k_0336
+BEST_ink_upm_128k_0336 124k 1 pp 37.8 tg 7.37 vram 7819 jct 92 paused 0 W 30 ok 1 BEST_ink_upm_128k_0336
+restored [' 0 BOOTUP_DEFAULT*:'] auto
+=== queue done 05:16:06

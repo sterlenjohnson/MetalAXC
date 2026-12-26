@@ -1,0 +1,26 @@
+    result = []
+    for item in xs:
+        if isinstance(item, list):
+            result.extend(item)
+        else:
+            result.append(item)
+    return result
+
+
+def deep_flatten(xs: list) -> list:
+    """Flatten a nested list of arbitrary depth."""
+    result = []
+    for item in xs:
+        if isinstance(item, list):
+            result.extend(deep_flatten(item))
+        else:
+            result.append(item)
+    return result
+
+
+def group_by(xs: list, key_fn) -> dict:
+    """Group elements by a key function."""
+    groups = {}
+    for item in xs:
+        key = key_fn(item)
+        if key not in groups:

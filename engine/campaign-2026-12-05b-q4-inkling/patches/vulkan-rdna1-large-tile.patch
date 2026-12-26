@@ -1,0 +1,27 @@
+From 086874366f3c57fae6837d17ac2d455b32126fc4 Mon Sep 17 00:00:00 2001
+From: Sterlen <sterlenjohnson6@gmail.com>
+Date: Sat, 5 Dec 2026 21:31:49 -0600
+Subject: [PATCH] vulkan: opt-in large tile on RDNA1
+ (GGML_VK_RDNA1_LARGE_TILE=1), extends #33784
+
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 1f87df20c..79854dcf2 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -5991,7 +5991,8 @@ vk_device ggml_vk_get_device(size_t idx) {
+             device->mul_mat_id_s_int[i] = device->mul_mat_id_s[i];
+ 
+             // GCN has no cooperative matrices, but the large tile still halves the shared memory traffic per MAC compared to the medium tile.
+-            if (device->architecture == AMD_GCN && device->driver_id != vk::DriverId::eAmdProprietary) {
++            // GGML_VK_RDNA1_LARGE_TILE=1: also on RDNA1 without coopmat (opt-in)
++            if ((device->architecture == AMD_GCN || (device->architecture == AMD_RDNA1 && getenv("GGML_VK_RDNA1_LARGE_TILE"))) && device->driver_id != vk::DriverId::eAmdProprietary) {
+                 const bool large_tile = ggml_vk_gcn_large_tile_type((ggml_type) i);
+                 device->mul_mat_l[i]     = large_tile;
+                 device->mul_mat_l_int[i] = large_tile;
+-- 
+2.56.0
+

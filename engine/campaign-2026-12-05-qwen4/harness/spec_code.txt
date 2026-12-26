@@ -1,0 +1,45 @@
+and m.read_cap() != w: m.set_cap(w)
+    return m.read_cap()
+def cool(maxwait=900):
+    t0 = time.time()
+    while time.time() - t0 < maxwait:
+        if rd(H + '/temp1_input') // 1000 <= 65 and rd(H + '/temp2_input') // 1000 <= 68: return
+        time.sleep(10)
+def busy():
+    for p in glob.glob('/proc/[0-9]*/comm'):
+        try:
+            if open(p).read().strip() in ('llama-server', 'llama-perplexity', 'inferssd-server', 'llama-cli', 'llama-bench'): return p
+        except Exception: pass
+    return None
+def append(rows):
+    new = not os.path.exists(RESULTS)
+    with open(RESULTS, 'a', newline='') as f:
+        w = csv.DictWriter(f, FIELDS); 
+        if new: w.writeheader()
+        for r in rows: w.writerow({k: r.get(k, '') for k in FIELDS})
+def deadline():
+    return int(open(os.path.join(CAMP, 'deadline.epoch')).read())
+def port_for(tag): return 20000 + int(hashlib.md5(tag.encode()).hexdigest(), 16) % 9000
+GOV_HI = int(os.environ.get("GOV_HI", 93)); GOV_LO = int(os.environ.get("GOV_LO", 83))
+class Watch:
+    """peak junction/VRAM, kill at jmax, and a duty-cycle governor: pause the server process group at GOV_HI, resume at GOV_LO"""
+    def __init__(self, proc, jmax, gov=True):
+        self.proc, self.jmax, self.j, self.v, self.stop, self.killed, self.gov = proc, jmax, 0, 0, False, False, gov
+        self.paused = 0.0; self.t_pause = None; self.jsum = 0; self.n = 0; self.wsum = 0
+    def mark(self): self.j = 0; self.paused = 0.0; self.jsum = 0; self.n = 0; self.wsum = 0
+    def cur_paused(self): return self.paused + (time.time() - self.t_pause if self.t_pause else 0)
+    def run(self):
+        while not self.stop:
+            j = rd(H + '/temp2_input') // 1000
+            self.j = max(self.j, j); self.v = max(self.v, rd(DEV + '/mem_info_vram_used') >> 20)
+            self.jsum += j; self.n += 1; self.wsum += rd(H + '/power1_average') / 1e6
+            if j >= self.jmax and not self.killed:
+                self.killed = True
+                try: os.killpg(self.proc.pid, signal.SIGKILL)
+                except Exception: pass
+            elif self.gov and not self.killed:
+                try:
+                    if self.t_pause is None and j >= GOV_HI: os.killpg(self.proc.pid, signal.SIGSTOP); self.t_pause = time.time()
+                    elif self.t_pause is not None and j <= GOV_LO: os.killpg(self.proc.pid, signal.SIGCONT); self.paused += time.time() - self.t_pause; self.t_pause = None
+                except Exception: pass
+            time.sleep(1)

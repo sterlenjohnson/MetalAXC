@@ -1,0 +1,7 @@
+=== stage BEST2 05:16:31
+perf level high
+BEST2_iq2xs_upd_64k_0516 2k 1 pp 241.3 tg 7.73 vram 7583 jct 72 paused 0 W 18 ok 1 BEST2_iq2xs_upd_64k_0516
+BEST2_iq2xs_upd_64k_0516 32k 1 pp 265.7 tg 9.75 vram 7640 jct 97 paused 21 W 35 ok 1 BEST2_iq2xs_upd_64k_0516
+BEST2_iq2xs_upd_64k_0516 64k 1 pp 210.5 tg 9.57 vram 7697 jct 97 paused 84 W 32 ok 1 BEST2_iq2xs_upd_64k_0516
+restored [' 0 BOOTUP_DEFAULT*:'] auto
+=== queue done 05:24:45

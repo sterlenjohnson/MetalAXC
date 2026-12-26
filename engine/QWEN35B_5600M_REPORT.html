@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Qwen3.6-35B on the Radeon Pro 5600M</title>
+<style>
+  :root { --bg:#fbfbfa; --fg:#1d1d1b; --muted:#66655f; --line:#dcdad2; --card:#fff; --good:#17663a; --goodbg:#e4f3ea; --bad:#9b2c2c; --accent:#1f4fa3; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#161615; --fg:#ecebe6; --muted:#a2a095; --line:#34332f; --card:#1d1d1b; --good:#6fd39a; --goodbg:#17301f; --bad:#e58a8a; --accent:#8db2f0; }
+  }
+  body { background:var(--bg); color:var(--fg); font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif; margin:0; padding:24px 16px 64px; }
+  main { max-width:880px; margin:0 auto; }
+  h1 { font-size:1.7rem; margin:0 0 4px; }
+  h2 { font-size:1.2rem; margin:36px 0 8px; border-bottom:1px solid var(--line); padding-bottom:4px; }
+  p.sub { color:var(--muted); margin:0 0 20px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:14px 16px; margin:14px 0; }
+  .card.win { border-color:var(--good); background:var(--goodbg); }
+  table { border-collapse:collapse; width:100%; font-size:.92rem; }
+  .scroll { overflow-x:auto; }
+  th, td { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); white-space:nowrap; }
+  th { color:var(--muted); font-weight:600; }
+  td.n, th.n { text-align:right; font-variant-numeric:tabular-nums; }
+  tr.best td { background:var(--goodbg); font-weight:600; }
+  tr.bad td { color:var(--bad); }
+  code, pre { font:.85rem ui-monospace,SFMono-Regular,Menlo,monospace; }
+  pre { background:var(--card); border:1px solid var(--line); border-radius:6px; padding:12px; overflow-x:auto; }
+  .bar { display:inline-block; height:10px; background:var(--accent); border-radius:2px; vertical-align:middle; }
+  ul { padding-left:1.2rem; }
+  .muted { color:var(--muted); }
+</style>
+</head>
+<body>
+<main>
+<h1>Qwen3.6-35B-A3B on the Radeon Pro 5600M</h1>
+<p class="sub">Avalon (HIP/ROCm, RDNA1 patch) versus the repo's Vulkan build, 128k context, same model and prompt. Fedora 44 on a T2 MacBook Pro, 8 GB VRAM, 15 GiB RAM.</p>
+
+<div class="card win">
+<strong>Best overall: Vulkan, <code>--n-cpu-moe 24 --load-mode none</code>, q4_0 KV, batch 1024.</strong><br>
+Prefill about <strong>245 tok/s</strong>, decode about <strong>18.4 tok/s</strong>, 508 MiB VRAM free, about 6.6 GB RAM available. It is reproducible across two runs. It has twice the prefill of the best Avalon config at a decode speed within about 15% of it.
+</div>
+
+<h2>Test setup</h2>
+<ul>
+  <li>Model: <code>Qwen3.6-35B-A3B-MTP-UD-IQ3_XXS.gguf</code>, same file for every row.</li>
+  <li>Prompt: 9,607 tokens of repeated text, <code>cache_prompt</code> off, 32 to 96 generated tokens, context set to 131072.</li>
+  <li>VRAM is the peak of <code>mem_info_vram_used</code> sampled once a second during the run, against 8176 MiB total. RAM available is from <code>free</code> right after the response.</li>
+  <li>Single runs, warm machine, not the repo's controlled protocol (AC power, cooled to 65 &deg;C, 3+ repetitions). The repo treats differences under 20% as unresolved; the headline differences below are larger than that, except where noted.</li>
+</ul>
+
+<h2>Results</h2>
+<div class="scroll">
+<table>
+<thead><tr><th>Backend</th><th>Config</th><th class="n">Prefill tok/s</th><th class="n">Decode tok/s</th><th class="n">VRAM free MiB</th><th class="n">RAM avail MiB</th></tr></thead>
+<tbody>
+<tr class="best"><td>Vulkan</td><td>ncmoe 24, load-mode none, ub 1024, q4_0 KV (C)</td><td class="n">244.4</td><td class="n">18.7</td><td class="n">508</td><td class="n">6,699</td></tr>
+<tr class="best"><td>Vulkan</td><td>same, repeat (C2)</td><td class="n">245.6</td><td class="n">18.2</td><td class="n">508</td><td class="n">6,517</td></tr>
+<tr><td>Vulkan</td><td>ncmoe 24, load-mode none, ub 512 (E)</td><td class="n">186.3</td><td class="n">19.7</td><td class="n">663</td><td class="n">6,631</td></tr>
+<tr><td>Vulkan</td><td>ncmoe 26, load-mode none, GPU cache 640 MiB</td><td class="n">237.7</td><td class="n">12.5</td><td class="n">419</td><td class="n">6,148</td></tr>
+<tr><td>Vulkan</td><td>ncmoe 30, load-mode none, GPU cache 640 MiB</td><td class="n">223.3</td><td class="n">9.6</td><td class="n">1,520</td><td class="n">5,019</td></tr>
+<tr><td>Vulkan</td><td>ncmoe 26, mmap, GPU cache 640 MiB (B)</td><td class="n">224.1</td><td class="n">10.3</td><td class="n">419</td><td class="n">13,372</td></tr>
+<tr><td>Vulkan</td><td>ncmoe 30, mmap, GPU cache 1200 MiB (A)</td><td class="n">212.2</td><td class="n">10.1</td><td class="n">959</td><td class="n">13,339</td></tr>
+<tr><td>Vulkan</td><td>ncmoe 30, mmap, no cache, q8_0 KV</td><td class="n">151.7</td><td class="n">16.2</td><td class="n">1,654</td><td class="n">13,517</td></tr>
+<tr class="bad"><td>Vulkan</td><td>ncmoe 22, load-mode none (D)</td><td class="n">110.5</td><td class="n">10.9</td><td class="n">481</td><td class="n">6,489</td></tr>
+<tr><td>Avalon HIP</td><td>ncmoe 30, cache off, q8_0 KV (best)</td><td class="n">120.0</td><td class="n">21.4</td><td class="n">865</td><td class="n">13,644</td></tr>
+<tr><td>Avalon HIP</td><td>ncmoe 26, cache off, q4_0 KV</td><td class="n">106.5</td><td class="n">21.2</td><td class="n">408</td><td class="n">13,672</td></tr>
+<tr><td>Avalon HIP</td><td>ncmoe 30, batch 1024</td><td class="n">107.9</td><td class="n">18.0</td><td class="n">705</td><td class="n">13,702</td></tr>
+<tr><td>Avalon HIP</td><td>ncmoe 30, batch 2048</td><td class="n">108.7</td><td class="n">18.0</td><td class="n">253</td><td class="n">13,134</td></tr>
+<tr><td>Avalon HIP</td><td>ncmoe 30, 12 batch threads</td><td class="n">94.4</td><td class="n">20.4</td><td class="n">865</td><td class="n">13,677</td></tr>
+<tr class="bad"><td>Avalon HIP</td><td>ncmoe 24, q4_0 KV (VRAM full)</td><td class="n">110.6</td><td class="n">11.4</td><td class="n">14</td><td class="n">13,628</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>Prefill at a glance</h2>
+<p>
+<span class="bar" style="width:245px"></span> 245 &nbsp;Vulkan ncmoe 24, pinned<br>
+<span class="bar" style="width:224px"></span> 224 &nbsp;Vulkan ncmoe 26, mmap<br>
+<span class="bar" style="width:186px"></span> 186 &nbsp;Vulkan ncmoe 24, batch 512<br>
+<span class="bar" style="width:120px"></span> 120 &nbsp;Avalon HIP ncmoe 30<br>
+</p>
+
+<h2>What the runs show</h2>
+<ul>
+  <li><strong>The pinned buffer is the CPU-side experts.</strong> With <code>--load-mode none</code> it is roughly 8 GB; the page cache then has far less room (about 6.5 GB RAM available, against 13.5 GB with mmap).</li>
+  <li><strong>The smaller buffer was the right idea, but the lever was fewer CPU layers, not a smaller cache.</strong> Moving from 26 to 24 CPU expert layers, with no GPU cache, raised decode from 12.5 to about 18.4 tok/s and kept prefill at about 245. Putting VRAM into the GPU expert cache instead (<code>--moe-cache-mib</code>) gave about 10 tok/s decode in all the variants tried.</li>
+  <li><strong>mmap loses prefill; pinning loses RAM.</strong> mmap kept 13 GB of RAM available but the pinned config is faster at prefill.</li>
+  <li><strong>There is a cliff at 22.</strong> At <code>--n-cpu-moe 22</code> both numbers halved (110 / 10.9) with 481 MiB VRAM free. I did not diagnose it; the log shows only that automatic fitting was skipped.</li>
+  <li><strong>Batch size:</strong> on Vulkan, 1024 beats 512 for prefill (245 against 186). On Avalon, bigger batches did nothing.</li>
+  <li><strong>Avalon's expert cache</strong> (<code>--moe-cache on</code>) never won on this card: about 20 tok/s with the cache running, against 27.6 without, and it hung in two runs. Enabling it needs <code>GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB=128</code> and <code>GGML_CUDA_MOE_Q8_FUSED=0</code>. MTP speculative decoding was also a loss (13.0 against 26.1, 4% acceptance).</li>
+</ul>
+
+<h2>Trade-offs</h2>
+<div class="scroll">
+<table>
+<thead><tr><th>You want</th><th>Use</th></tr></thead>
+<tbody>
+<tr><td>Long prompts, documents, code review</td><td>Vulkan, ncmoe 24, load-mode none (245 tok/s prefill)</td></tr>
+<tr><td>Short chat, most RAM left for other apps</td><td>Avalon HIP, ncmoe 30, q8_0 KV (21.4 decode, 13.6 GB RAM available)</td></tr>
+<tr><td>Both, no compromise</td><td>Not found; Vulkan ncmoe 24 comes closest</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>Commands</h2>
+<p>Vulkan, best:</p>
+<pre>GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1 ~/llama.cpp/build-vulkan/bin/llama-server \
+  -m ~/models/Qwen3.6-35B-A3B-MTP-UD-IQ3_XXS.gguf \
+  -ngl 99 -fa on -c 131072 -ctk q4_0 -ctv q4_0 \
+  -ncmoe 24 --load-mode none -t 8 -b 1024 -ub 1024 \
+  --host 127.0.0.1 --port 8080</pre>
+<p>Avalon HIP, best for decode:</p>
+<pre>HSA_OVERRIDE_GFX_VERSION=10.1.0 ~/Projects/Avalon/build-gfx1010/bin/llama-server \
+  -m ~/models/Qwen3.6-35B-A3B-MTP-UD-IQ3_XXS.gguf \
+  -ngl 99 -fa on -c 131072 -ctk q8_0 -ctv q8_0 \
+  -ncmoe 30 --moe-cache off -t 8 --host 127.0.0.1 --port 8080</pre>
+
+<h2>Not covered</h2>
+<ul>
+  <li>The prompt reached 9.6k tokens, not the full 131k. Decode falls with depth; the repo's controlled ladder shows 23.7 at 2k and 18.2 at 128k on Vulkan.</li>
+  <li>No thermal control or repetitions beyond the one repeat of the winner.</li>
+  <li>The repo's own 35B file may be a different quant from the IQ3_XXS used here.</li>
+  <li>The Qwen3.8 Coder IQ1_M model is not part of this report; it runs at about 1 tok/s on <code>/completion</code>.</li>
+</ul>
+</main>
+</body>
+</html>

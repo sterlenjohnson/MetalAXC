@@ -1,0 +1,26 @@
+    result = []
+    for item in xs:
+        if isinstance(item, list):
+            result.extend(item)
+        else:
+            result.append(item)
+    return result
+
+
+def deep_flatten(xs: list) -> list:
+    """Flatten a nested list of arbitrary depth."""
+    result = []
+    for item in xs:
+        if isinstance(item, list):
+            result.extend(deep_flatten(item))
+        else:
+            result.append(item)
+    return result
+
+
+def transpose(matrix: list) -> list:
+    """Transpose a 2D matrix (swap rows and columns)."""
+    if not matrix or not matrix[0]:
+        return []
+    rows = len(matrix)
+    cols = len

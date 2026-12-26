@@ -1,0 +1,104 @@
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index 3c199520b..372eaeb49 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -1138,6 +1138,13 @@ void launch_fattn(
+     const dim3 block_dim(warp_size, nwarps, 1);
+     int max_blocks_per_sm = 1; // Max. number of active blocks limited by occupancy.
+     CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, fattn_kernel, block_dim.x * block_dim.y * block_dim.z, nbytes_shared));
++#if defined(GGML_USE_HIP)
++    if (max_blocks_per_sm <= 0 && GGML_CUDA_CC_IS_RDNA1(cc)) {
++        // The HIP runtime reports 0 for a launchable kernel on RDNA1 (256 threads, 256 VGPRs, 33 KiB LDS on gfx1010):
++        // run one block per SM, which is all the estimate is used to bound.
++        max_blocks_per_sm = 1;
++    }
++#endif // defined(GGML_USE_HIP)
+     GGML_ASSERT(max_blocks_per_sm > 0);
+     int parallel_blocks = max_blocks_per_sm;
+ 
+diff --git a/ggml/src/ggml-cuda/moe-cache.cu b/ggml/src/ggml-cuda/moe-cache.cu
+index d8094563e..78dd99eeb 100644
+--- a/ggml/src/ggml-cuda/moe-cache.cu
++++ b/ggml/src/ggml-cuda/moe-cache.cu
+@@ -6572,6 +6572,9 @@ static moe_hosted_layer * moe_hosted_register(moe_hosted_state & st, moe_cache_d
+         layer->down_pool_index = layer->pool_index;
+         if (layer->pool_index < 0 || moe_cache_pool_of(device, up_w->data) != layer->pool_index ||
+             moe_cache_pool_of(device, down_w->data) != layer->pool_index) {
++            fprintf(stderr, "hosted_register: pools gate %d up %d down %d (types %s %s %s)\n", layer->pool_index,
++                moe_cache_pool_of(device, up_w->data), moe_cache_pool_of(device, down_w->data),
++                ggml_type_name(gate_w->type), ggml_type_name(up_w->type), ggml_type_name(down_w->type));
+             return nullptr;
+         }
+         const moe_cache_pool & pool = *device.pools[layer->pool_index];
+@@ -6579,6 +6582,10 @@ static moe_hosted_layer * moe_hosted_register(moe_hosted_state & st, moe_cache_d
+         if (pool.role_bytes[MOE_ROLE_UP] != (size_t) (up_w->nb[1]*up_w->ne[1]) ||
+             pool.role_bytes[MOE_ROLE_GATE] != (size_t) (gate_w->nb[1]*gate_w->ne[1]) ||
+             pool.role_bytes[MOE_ROLE_DOWN] != (size_t) (down_w->nb[1]*down_w->ne[1])) {
++            fprintf(stderr, "hosted_register: role bytes pool up %zu gate %zu down %zu vs tensors up %zu gate %zu down %zu (types %s %s %s)\n",
++                pool.role_bytes[MOE_ROLE_UP], pool.role_bytes[MOE_ROLE_GATE], pool.role_bytes[MOE_ROLE_DOWN],
++                (size_t) (up_w->nb[1]*up_w->ne[1]), (size_t) (gate_w->nb[1]*gate_w->ne[1]), (size_t) (down_w->nb[1]*down_w->ne[1]),
++                ggml_type_name(gate_w->type), ggml_type_name(up_w->type), ggml_type_name(down_w->type));
+             return nullptr;
+         }
+         layer->base = device.pools[layer->pool_index]->gpu_base;
+@@ -6722,9 +6729,11 @@ static moe_sgate_args moe_sgate_find(ggml_backend_cuda_context & ctx, const ggml
+     return {};
+ }
+ 
++static int moe_hosted_dbg(int line) { fprintf(stderr, "hosted_block: rejected at moe-cache.cu:%d\n", line); return -1; }
++
+ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+     if (i + 3 >= cgraph->n_nodes) {
+-        return -1;
++        return moe_hosted_dbg(__LINE__);
+     }
+     ggml_tensor * n0 = cgraph->nodes[i];
+     ggml_tensor * n1 = cgraph->nodes[i + 1];
+@@ -6732,12 +6741,12 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
+     ggml_tensor * down = cgraph->nodes[i + 3];
+     if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0 ||
+         n0->op != GGML_OP_MUL_MAT_ID || n1->op != GGML_OP_MUL_MAT_ID || down->op != GGML_OP_MUL_MAT_ID) {
+-        return -1;
++        return moe_hosted_dbg(__LINE__);
+     }
+     ggml_tensor * gate = glu->src[0];
+     ggml_tensor * up = glu->src[1];
+     if (!((gate == n0 && up == n1) || (gate == n1 && up == n0)) || down->src[1] != glu) {
+-        return -1;
++        return moe_hosted_dbg(__LINE__);
+     }
+     const ggml_tensor * act = gate->src[1];
+     const ggml_tensor * ids = gate->src[2];
+@@ -6747,10 +6756,10 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
+     if (up->src[1] != act || up->src[2] != ids || down->src[2] != ids || rows > moe_hosted_rows_max ||
+         act->type != GGML_TYPE_F32 || act->ne[1] != 1 || !ggml_is_contiguous(act) || !ggml_is_contiguous(glu) ||
+         !ggml_is_contiguous(down) || gate->src[0]->type != up->src[0]->type) {
+-        return -1;
++        return moe_hosted_dbg(__LINE__);
+     }
+     if (g_session_stack.empty() || !g_session_stack.back().active) {
+-        return -1;
++        return moe_hosted_dbg(__LINE__);
+     }
+     moe_cache_session & session = *g_session_stack.back().active;
+     moe_cache_device * device = nullptr;
+@@ -6760,16 +6769,16 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
+         }
+     }
+     if (!device) {
+-        return -1;
++        return moe_hosted_dbg(__LINE__);
+     }
+     moe_hosted_state * st = moe_hosted_state_for(session, *device);
+     if (!st) {
+-        return -1;
++        return moe_hosted_dbg(__LINE__);
+     }
+     int slot = -1;
+     moe_hosted_layer * layer = moe_hosted_register(*st, *device, gate->src[0], up->src[0], down->src[0], n_used, slot);
+     if (!layer) {
+-        return -1;
++        return moe_hosted_dbg(__LINE__);
+     }
+ 
+     cudaStream_t stream = ctx.stream();

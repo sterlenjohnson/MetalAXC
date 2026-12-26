@@ -1,0 +1,44 @@
+=== stage L 24 11:48:58
+L_upf_n24_ub2048 2k 1 pp 357.3 tg 15.27 vram 7855 jct 89 paused 1 W 31 ok 1 L_upf_n24_ub2048
+L_upf_n24_ub2048 2k 2 pp 325.8 tg 19.0 vram 7855 jct 92 paused 2 W 27 ok 1 L_upf_n24_ub2048
+L_upf_n24_ub2048 2k 3 pp 243.1 tg 18.35 vram 7855 jct 92 paused 4 W 21 ok 1 L_upf_n24_ub2048
+L_upf_n24_ub2048 8k 1 pp 232.7 tg 17.56 vram 7872 jct 93 paused 15 W 26 ok 1 L_upf_n24_ub2048
+L_upf_n24_ub2048 8k 2 pp 236.5 tg 19.33 vram 7872 jct 92 paused 15 W 25 ok 1 L_upf_n24_ub2048
+L_upf_n24_ub2048 16k 1 pp 221.1 tg 16.85 vram 7908 jct 92 paused 33 W 26 ok 1 L_upf_n24_ub2048
+L_upf_n24_ub2048 16k 2 pp 219.0 tg 17.02 vram 7908 jct 94 paused 35 W 26 ok 1 L_upf_n24_ub2048
+L_upf_n24_ub2048 32k 1 pp 195.2 tg 16.36 vram 7968 jct 93 paused 77 W 26 ok 1 L_upf_n24_ub2048
+L_upf_n24_ub2048 64k 1 pp 146.1 tg 10.26 vram 8086 jct 94 paused 162 W 24 ok 1 L_upf_n24_ub2048
+L_upf_n24_ub2048_c100k 100k 1 pp 100.4 tg 4.27 vram 8132 jct 95 paused 264 W 24 ok 1 L_upf_n24_ub2048_c100k
+L_upf_n24_ub2048_128k 128k 1 pp None tg None vram 8129 jct 93 paused None W None ok 0 HTTP Error 500: Internal Server Error
+L_upf_n24_ub1024_128k 128k 1 pp 133.7 tg 13.69 vram 8026 jct 93 paused 376 W 27 ok 1 L_upf_n24_ub1024_128k
+=== stage L0 12:52:28
+L_up_n24_ub1024 2k 1 pp 314.8 tg 16.66 vram 7737 jct 91 paused 1 W 30 ok 1 L_up_n24_ub1024
+L_up_n24_ub1024 2k 2 pp 194.5 tg 17.47 vram 7737 jct 93 paused 5 W 24 ok 1 L_up_n24_ub1024
+L_up_n24_ub1024 2k 3 pp 193.9 tg 17.15 vram 7737 jct 94 paused 5 W 22 ok 1 L_up_n24_ub1024
+L_up_n24_ub1024 8k 1 pp 180.1 tg 16.14 vram 7746 jct 96 paused 20 W 24 ok 1 L_up_n24_ub1024
+L_up_n24_ub1024 8k 2 pp 181.5 tg 16.36 vram 7746 jct 95 paused 20 W 24 ok 1 L_up_n24_ub1024
+L_up_n24_ub1024 16k 1 pp 178.6 tg 15.9 vram 7764 jct 95 paused 42 W 25 ok 1 L_up_n24_ub1024
+L_up_n24_ub1024 16k 2 pp 182.3 tg 15.8 vram 7764 jct 93 paused 40 W 26 ok 1 L_up_n24_ub1024
+L_up_n24_ub1024 32k 1 pp 139.2 tg 16.66 vram 7794 jct 93 paused 60 W 23 ok 1 L_up_n24_ub1024
+=== stage SUB2 13:02:18
+SUB2_upf_n24_ub2048_nps30_1302 d2k_a 1 pp 310.2 tg 15.68 vram 7844 jct 90 paused 3 W 22 ok 1 SUB2_upf_n24_ub2048_nps30_1302
+SUB2_upf_n24_ub2048_nps30_1302 d2k_b 1 pp 198.8 tg 11.82 vram 7849 jct 98 paused 13 W 18 ok 1 SUB2_upf_n24_ub2048_nps30_1302
+SUB2_upf_n24_ub2048_nps30_1302 d2k_c 1 pp 151.8 tg 11.47 vram 7855 jct 98 paused 17 W 18 ok 1 SUB2_upf_n24_ub2048_nps30_1302
+SUB2_upf_n24_ub2048_nps30_1302 2k 1 pp 215.4 tg 17.84 vram 7855 jct 98 paused 5 W 23 ok 1 SUB2_upf_n24_ub2048_nps30_1302
+SUB2_upf_n24_ub2048_nps30_1302 2k 2 pp 218.2 tg 18.5 vram 7855 jct 98 paused 5 W 24 ok 1 SUB2_upf_n24_ub2048_nps30_1302
+SUB2_upf_n24_ub2048_nps100_1304 d2k_a 1 pp 310.6 tg 17.09 vram 7844 jct 91 paused 1 W 24 ok 1 SUB2_upf_n24_ub2048_nps100_1304
+SUB2_upf_n24_ub2048_nps100_1304 d2k_b 1 pp 177.8 tg 12.24 vram 7849 jct 97 paused 12 W 19 ok 1 SUB2_upf_n24_ub2048_nps100_1304
+SUB2_upf_n24_ub2048_nps100_1304 d2k_c 1 pp 177.5 tg 12.46 vram 7855 jct 99 paused 13 W 19 ok 1 SUB2_upf_n24_ub2048_nps100_1304
+SUB2_upf_n24_ub2048_nps100_1304 2k 1 pp 240.2 tg 17.29 vram 7855 jct 98 paused 4 W 24 ok 1 SUB2_upf_n24_ub2048_nps100_1304
+SUB2_upf_n24_ub2048_nps100_1304 2k 2 pp 216.3 tg 18.22 vram 7855 jct 97 paused 5 W 22 ok 1 SUB2_upf_n24_ub2048_nps100_1304
+SUB2_upf_n24_ub2048_nps30_1307 d2k_a 1 pp 312.6 tg 17.15 vram 7844 jct 90 paused 1 W 23 ok 1 SUB2_upf_n24_ub2048_nps30_1307
+SUB2_upf_n24_ub2048_nps30_1307 d2k_b 1 pp 200.4 tg 13.73 vram 7849 jct 97 paused 9 W 21 ok 1 SUB2_upf_n24_ub2048_nps30_1307
+SUB2_upf_n24_ub2048_nps30_1307 d2k_c 1 pp 189.8 tg 12.51 vram 7855 jct 97 paused 13 W 19 ok 1 SUB2_upf_n24_ub2048_nps30_1307
+SUB2_upf_n24_ub2048_nps30_1307 2k 1 pp 215.2 tg 17.73 vram 7855 jct 98 paused 5 W 23 ok 1 SUB2_upf_n24_ub2048_nps30_1307
+SUB2_upf_n24_ub2048_nps30_1307 2k 2 pp 217.1 tg 19.79 vram 7855 jct 97 paused 5 W 24 ok 1 SUB2_upf_n24_ub2048_nps30_1307
+SUB2_upf_n24_ub2048_nps100_1309 d2k_a 1 pp 312.3 tg 17.23 vram 7844 jct 89 paused 1 W 23 ok 1 SUB2_upf_n24_ub2048_nps100_1309
+SUB2_upf_n24_ub2048_nps100_1309 d2k_b 1 pp 198.9 tg 14.19 vram 7849 jct 96 paused 9 W 21 ok 1 SUB2_upf_n24_ub2048_nps100_1309
+SUB2_upf_n24_ub2048_nps100_1309 d2k_c 1 pp 193.0 tg 13.0 vram 7855 jct 98 paused 12 W 19 ok 1 SUB2_upf_n24_ub2048_nps100_1309
+SUB2_upf_n24_ub2048_nps100_1309 2k 1 pp 242.8 tg 14.0 vram 7855 jct 98 paused 5 W 23 ok 1 SUB2_upf_n24_ub2048_nps100_1309
+SUB2_upf_n24_ub2048_nps100_1309 2k 2 pp 244.6 tg 19.94 vram 7855 jct 98 paused 4 W 24 ok 1 SUB2_upf_n24_ub2048_nps100_1309
+=== queue done 13:11:30

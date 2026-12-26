@@ -1,0 +1,49 @@
+From bcbda4a77233c556845df61a938d64eb4b3821da Mon Sep 17 00:00:00 2001
+From: Sterlen <sterlenjohnson6@gmail.com>
+Date: Sat, 5 Dec 2026 21:31:09 -0600
+Subject: [PATCH] hip: native sdot4 / v_dot2 on gfx1011/gfx1012 (Navi 12/14
+ have dot insts; port of #29427 idea), gfx1011 counts as RDNA1
+
+---
+ ggml/src/ggml-cuda/common.cuh    | 4 ++--
+ ggml/src/ggml-cuda/vendors/hip.h | 2 +-
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index 08b0d07e9..4294bf5f5 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -812,7 +812,7 @@ static __device__ __forceinline__ uint32_t __hgt2_mask(const half2 a, const half
+ 
+ static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, int c) {
+ #if defined(GGML_USE_HIP)
+-#if defined(CDNA) || defined(RDNA2) || defined(__gfx906__)
++#if defined(CDNA) || defined(RDNA2) || defined(__gfx906__) || defined(__gfx1011__) || defined(__gfx1012__)
+     c = __builtin_amdgcn_sdot4(a, b, c, false);
+ #elif defined(RDNA3) || defined(RDNA4_M) || defined(RDNA4)
+     c = __builtin_amdgcn_sudot4( true, a, true, b, c, false);
+@@ -859,7 +859,7 @@ static __device__ __forceinline__ void ggml_cuda_mad(float & acc, const float2 v
+     acc += v.y*u.y;
+ }
+ 
+-#if defined(GGML_USE_HIP) && (defined(RDNA2) || defined(RDNA3) || defined(RDNA4_M) || defined(RDNA4) || defined(__gfx906__) || defined(CDNA))
++#if defined(GGML_USE_HIP) && (defined(RDNA2) || defined(RDNA3) || defined(RDNA4_M) || defined(RDNA4) || defined(__gfx906__) || defined(CDNA) || defined(__gfx1011__) || defined(__gfx1012__))
+ #define V_DOT2_F32_F16_AVAILABLE
+ #endif // defined(GGML_USE_HIP) && (defined(RDNA2) || defined(RDNA3) || defined(RDNA4_M) || defined(RDNA4) || defined(__gfx906__) || defined(CDNA))
+ 
+diff --git a/ggml/src/ggml-cuda/vendors/hip.h b/ggml/src/ggml-cuda/vendors/hip.h
+index e4382db86..0ae2bef45 100644
+--- a/ggml/src/ggml-cuda/vendors/hip.h
++++ b/ggml/src/ggml-cuda/vendors/hip.h
+@@ -240,7 +240,7 @@ typedef uint64_t ggml_cuda_thread_mask_t;
+ #define RDNA2
+ #endif
+ 
+-#if defined(__gfx1010__) || defined(__gfx1012__) || defined(__gfx1013__)
++#if defined(__gfx1010__) || defined(__gfx1011__) || defined(__gfx1012__) || defined(__gfx1013__)
+ #define RDNA1
+ #endif // defined(__gfx1010__) || defined(__gfx1012__) || defined(__gfx1013__)
+ 
+-- 
+2.56.0
+

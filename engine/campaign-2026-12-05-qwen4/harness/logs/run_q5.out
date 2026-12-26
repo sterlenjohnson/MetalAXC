@@ -1,0 +1,28 @@
+=== stage SPEC2 17:04:23
+SPEC_ups_suffix+mtp2_1704 edit 1 tg 36.17 draft 249 accepted 237
+SPEC_ups_suffix+mtp2_1704 edit 2 tg 61.71 draft 251 accepted 251
+SPEC_ups_suffix+mtp2_1704 summary 1 tg 20.17 draft 226 accepted 141
+SPEC_ups_suffix+mtp2_1704 summary 2 tg 12.61 draft 359 accepted 121
+SPEC_ups_suffix+mtp2_1704 prose 1 tg 13.44 draft 240 accepted 134
+SPEC_ups_suffix+mtp2_1704 prose 2 tg 11.92 draft 337 accepted 148
+perf level high
+SPEC_upf_none_high_1706 edit 1 tg 24.48 draft 0 accepted 0
+SPEC_upf_none_high_1706 edit 2 tg 14.31 draft 0 accepted 0
+SPEC_upf_none_high_1706 summary 1 tg 15.75 draft 0 accepted 0
+SPEC_upf_none_high_1706 summary 2 tg 12.99 draft 0 accepted 0
+SPEC_upf_none_high_1706 prose 1 tg 12.13 draft 0 accepted 0
+SPEC_upf_none_high_1706 prose 2 tg 12.2 draft 0 accepted 0
+SPEC_upf_mtp2_high_1708 edit 1 tg 28.1 draft 185 accepted 162
+SPEC_upf_mtp2_high_1708 edit 2 tg 23.59 draft 185 accepted 162
+SPEC_upf_mtp2_high_1708 summary 1 tg 17.36 draft 226 accepted 141
+SPEC_upf_mtp2_high_1708 summary 2 tg 15.37 draft 226 accepted 141
+SPEC_upf_mtp2_high_1708 prose 1 tg 13.8 draft 240 accepted 134
+SPEC_upf_mtp2_high_1708 prose 2 tg 14.96 draft 240 accepted 134
+SPEC_ups_suffix+mtp2_high_1711 edit 1 tg 40.83 draft 249 accepted 237
+SPEC_ups_suffix+mtp2_high_1711 edit 2 tg 65.73 draft 251 accepted 251
+SPEC_ups_suffix+mtp2_high_1711 summary 1 tg 21.37 draft 226 accepted 141
+SPEC_ups_suffix+mtp2_high_1711 summary 2 tg 13.85 draft 359 accepted 121
+SPEC_ups_suffix+mtp2_high_1711 prose 1 tg 13.73 draft 240 accepted 134
+SPEC_ups_suffix+mtp2_high_1711 prose 2 tg 14.41 draft 337 accepted 148
+restored [' 0 BOOTUP_DEFAULT*:'] auto
+=== queue done 17:13:35
