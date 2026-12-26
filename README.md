@@ -1,10 +1,9 @@
-# Intel-Mac-llama (monorepo)
+# Intel-Mac-llama
 
-On-device assistant for an Intel Mac (2019 16" / Radeon Pro 5600M, 8 GB VRAM)
-using llama.cpp over **Vulkan/MoltenVK** (Metal is broken on the discrete AMD
-GPU). The **`engine/` is the primary, cross-OS work**; `app/` is a macOS-only
-Swift menubar client.
+Local AI on a 2019 16-inch Intel MacBook Pro (Radeon Pro 5600M, 8 GB of VRAM, 16 GB of RAM).
 
+- **[`sengine/`](sengine/README.md): MetalAXC**, an inference engine written from scratch in
+  C and Metal. On all 17 models compared it is faster here than llama.cpp. **Start here.**
 - **`engine/`** — the llama.cpp build, backend research, and benchmark/smoke tests.
   This is the part that proves the model server works **with no GUI at all**. Run its
   tests to confirm the engine before touching the app.
@@ -20,6 +19,7 @@ Swift menubar client.
 
 ```
 Intel-Mac-llama/                 (this repo)
+├── sengine/                     # MetalAXC, the C and Metal engine
 ├── engine/                      # llama.cpp build + testing (the "engine")
 │   ├── README.md                # backend research, build flags, benchmark results
 │   ├── RESULTS.md               # dated measurements (latest: long-context, Oct 15)
@@ -49,7 +49,7 @@ anything?" check.
 cd engine
 # 1) Build llama.cpp with Vulkan, Metal OFF. See engine/README.md for the full
 #    cmake invocation and the ORNITH_VULKAN_FIX patch. The binary is expected at:
-#       /Users/sterlenjohnson/Projects/llama.cpp/build/bin/llama-server
+#       ~/Projects/llama.cpp/build/bin/llama-server
 # 2) Smoke-test a completion against the server:
 ./test_completion.sh <model.gguf>
 # 3) Full backend benchmark:
@@ -174,7 +174,7 @@ hotkeys that don't require Accessibility permission, and wires up macOS Services
 
 The `llama-server` binary path is currently hardcoded in `app/rust-core/src/main.rs`;
 update it there if your engine build lives somewhere other than
-`/Users/sterlenjohnson/Projects/llama.cpp/build/bin/llama-server`.
+`~/Projects/llama.cpp/build/bin/llama-server`.
 
 ## VRAM invariant
 

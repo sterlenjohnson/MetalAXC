@@ -24,8 +24,7 @@ i9-9880H, 16 GB of RAM and a Radeon Pro 5600M with 8 GB.
   on the models that have a drafter.
 - **Heat is the limit.** Full speed lasts 30 to 40 seconds from a cool start; see [Limits](#limits).
 
-The code and older notes also call it sengine, its name until 2026-12-25 (`build/sengine`
-still works). This page describes 2026-12-26. The reasons and measurements are in
+The code also calls it sengine, its working name. This page describes 2026-12-26. The reasons and measurements are in
 [`DESIGN.md`](DESIGN.md).
 
 ## Speed
@@ -101,31 +100,29 @@ flash attention off (two to three times faster here than on).
 | Dory 2 4B, 4 loops | 391 | 63 | 39.3 | 6.0 |
 
 Long prompts, 16,384 tokens, 64 written, one run each after the same three minutes of rest.
-"Before" is the build of 2026-12-25; empty where that build could not run the model or was not timed.
 
-| Model | reads | before | writes | before |
-|---|---:|---:|---:|---:|
-| OLMoE 7B | 1,265 | 755 | 87.7 | 21.8 |
-| Qwen3.5 2B | 1,638 | 1,324 | 144.2 | 78.1 |
-| LFM2.5 8B | 1,453 | 601 | 136.6 | 109.4 |
-| LFM2.5 24B | 877 | 372 | 86.9 | 54.6 |
-| Cascade 3 30B | 649 | 321 | 53.0 | 38.4 |
-| Qwen3.5 4B | 589 | 427 | 50.2 | 32.1 |
-| Qwen3.6 35B | 583 | 211 | 28.2 | 18.5 |
-| Qwen4 35B | 568 | 554 | 29.2 | 27.0 |
-| gpt-oss 20B | 521 | | 29.0 | |
-| Dory 2 4B, 2 loops | 500 | 438 | 44.0 | 29.3 |
-| Gemma 4 26B | 485 | | 14.6 | |
-| Ornith 1.5 9B | 354 | 318 | 31.7 | 25.2 |
-| Inkling 2 Mini 26B | 299 | | 26.5 | |
-| Bonsai 8B, 1-bit * | 223 | 198 | 26.6 | 16.3 |
-| Bonsai 2 9B * | 210 | | 22.6 | |
-| Bonsai 8B, ternary * | 141 | 154 | 22.0 | 12.6 |
-| Gemma 4 12B * | 112 | 99 | 13.8 | 10.6 |
-| Bonsai 2.5 27B, PTQ1_0 * | 63 | | 3.2 | |
+| Model | reads | writes |
+|---|---:|---:|
+| OLMoE 7B | 1,265 | 87.7 |
+| Qwen3.5 2B | 1,638 | 144.2 |
+| LFM2.5 8B | 1,453 | 136.6 |
+| LFM2.5 24B | 877 | 86.9 |
+| Cascade 3 30B | 649 | 53.0 |
+| Qwen3.5 4B | 589 | 50.2 |
+| Qwen3.6 35B | 583 | 28.2 |
+| Qwen4 35B | 568 | 29.2 |
+| gpt-oss 20B | 521 | 29.0 |
+| Dory 2 4B, 2 loops | 500 | 44.0 |
+| Gemma 4 26B | 485 | 14.6 |
+| Ornith 1.5 9B | 354 | 31.7 |
+| Inkling 2 Mini 26B | 299 | 26.5 |
+| Bonsai 8B, 1-bit * | 223 | 26.6 |
+| Bonsai 2 9B * | 210 | 22.6 |
+| Bonsai 8B, ternary * | 141 | 22.0 |
+| Gemma 4 12B * | 112 | 13.8 |
+| Bonsai 2.5 27B, PTQ1_0 * | 63 | 3.2 |
 
-\* These runs were long enough for macOS to slow the Mac down before they ended (to about a
-third of its CPU speed, except the older Bonsai 8B ternary run), so they show heat as much as the engine.
+\* These runs were long enough for macOS to slow the Mac down before they ended, so they show heat as much as the engine.
 
 Both files of Bonsai 2.5 27B write the same text; the PTQ1_0 file leaves more room for a long
 context. Models too big for the card ran in llama.cpp with the experts of some layers on the CPU
@@ -182,7 +179,7 @@ python3 tools/serve.py MODEL.gguf     # http://127.0.0.1:8090, 131072 tokens of 
 | Anthropic Messages | `http://127.0.0.1:8090` |
 | Ollama | `http://127.0.0.1:8090` |
 
-The model name is `qwen4-35b-a3b`, `dory2-4b` or, for the Qwen3.5 family, the
+The model name is `qwen4-35b-a3b`, `dory2-4b` or, for the others, the
 file's name in small letters without `.gguf`. Any API key works. Add `-nothink` to the name for answers without thinking, for
 example as the small model that writes titles in OpenCode. Only this Mac can
 connect. One request runs at a time, and a chat that continues reuses what was
@@ -329,9 +326,9 @@ was the same.
 - **One GPU.** Only the Radeon Pro 5600M (8 GB) in a Mac with 16 GB of RAM is
   tested. Without a discrete AMD GPU it stops with a message; on another one it
   warns.
-- **Models:** Qwen4-35B-A3B is the main one. Dory 2 and the Qwen3.5
-  family are experimental. The server has no chat format for the other models of the
-  general backend.
+- **Models:** Qwen4-35B-A3B is the main one. The server also has chat formats
+  for the Qwen3.5 and Qwen3.6 family, Gemma 4, Inkling 2 Mini and Dory 2, which are newer and
+  less tested. gpt-oss, OLMoE, LFM2.5, Cascade 3 and Bonsai 8B run from the command line only.
 - **Heat.** Full speed lasts 30 to 40 seconds from a cool start. In long agent
   work expect about a third to a half of the speeds above, and let it cool before
   timing anything.
