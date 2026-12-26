@@ -167,7 +167,9 @@ static bool read_value_body(reader *r, uint32_t type, sg_gguf_value *v, int dept
 
 // Rebuild every shard path from the first one: ...-00001-of-00002.gguf
 static bool split_paths(const char *path, char paths[][PATH_MAX], int *n) {
-    const char *of = strstr(path, "-of-");
+    const char *slash = strrchr(path, '/');
+    const char *base  = slash != NULL ? slash + 1 : path;
+    const char *of    = strstr(base, "-of-");
     if (of == NULL) {
         *n = 1;
         snprintf(paths[0], PATH_MAX, "%s", path);
@@ -176,7 +178,7 @@ static bool split_paths(const char *path, char paths[][PATH_MAX], int *n) {
 
     const char *idx_end   = of;
     const char *idx_start = idx_end;
-    while (idx_start > path && isdigit((unsigned char)idx_start[-1])) {
+    while (idx_start > base && isdigit((unsigned char)idx_start[-1])) {
         idx_start--;
     }
     if (idx_start == idx_end) {
@@ -185,7 +187,7 @@ static bool split_paths(const char *path, char paths[][PATH_MAX], int *n) {
 
     char *endp = NULL;
     long total = strtol(of + 4, &endp, 10);
-    if (endp == of + 4 || total <= 0 || total > SG_GGUF_MAX_SHARDS) {
+    if (endp == of + 4 || strcmp(endp, ".gguf") != 0 || total <= 0 || total > SG_GGUF_MAX_SHARDS) {
         return false;
     }
 
@@ -347,6 +349,9 @@ sg_gguf *sg_gguf_open(const char *path, char *err, size_t errlen) {
         free(g);
         return NULL;
     }
+    for (int i = 0; i < n; i++) {
+        g->shards[i].fd = -1;
+    }
 
     // first pass on shard 0 to learn the tensor count and kv count
     for (int i = 0; i < n; i++) {
@@ -417,10 +422,12 @@ void sg_gguf_close(sg_gguf *g) {
     if (g == NULL) {
         return;
     }
-    for (uint64_t i = 0; i < g->n_kv; i++) {
-        free_value(&g->kv[i].value);
+    if (g->kv != NULL) {
+        for (uint64_t i = 0; i < g->n_kv; i++) {
+            free_value(&g->kv[i].value);
+        }
+        free(g->kv);
     }
-    free(g->kv);
     free(g->tensors);
     if (g->shards != NULL) {
         for (int i = 0; i < g->n_shards; i++) {

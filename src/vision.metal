@@ -146,6 +146,7 @@ kernel void vi_softmax(device half4 *x [[buffer(0)]], constant vi_soft &a [[buff
     const uint n = a.n / 4;
     half4 m4 = -HALF_MAX;
     if (a.pad > 0 && t == (n - 1) % 64) X[n - 1] = select(X[n - 1], half4(-HALF_MAX), uint4(0, 1, 2, 3) + a.pad >= 4);
+    threadgroup_barrier(mem_flags::mem_device);
     // eight reads at once: one at a time a thread mostly waits
     for (uint c = t; c < n; c += 512) {
         half4 v[8];

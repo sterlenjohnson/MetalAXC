@@ -38,7 +38,15 @@ void sg_see_model(const sg_gguf *g, const char *arch, uint32_t n_embd, uint32_t 
     G.dim = n_embd; G.places = !gemma && !ink; G.both = gemma; G.tile = tile;
 }
 void sg_see_encoder(const char *mmproj) { if ((G.u = sg_unified_open(mmproj)) == NULL) G.v = sg_vision_open(mmproj); }
-void sg_see_close(void) { sg_vision_close(G.v); sg_unified_close(G.u); G.v = NULL; G.u = NULL; }
+void sg_see_close(void) {
+    sg_vision_close(G.v); sg_unified_close(G.u); G.v = NULL; G.u = NULL;
+    for (uint32_t i = 0; i < G.n; i++) {
+        free(G.p[i].key); free(G.p[i].file); free(G.p[i].rows);
+    }
+    free(G.p); G.p = NULL; G.n = 0; G.room = 0;
+    free(G.id); G.id = NULL; G.np = 0; G.id_room = 0;
+    G.on = false;
+}
 bool sg_see_on(void) { return G.v != NULL || G.u != NULL; }
 uint64_t sg_see_bytes(void) { return G.v == NULL ? 0 : sg_vision_bytes(G.v); }
 uint32_t sg_see_pad(bool sound) { return sound ? G.pad_sound : G.pad; }
@@ -65,6 +73,7 @@ static bool encode(picture *p) {
 }
 uint32_t sg_see_add(const sg_picture *q, bool sound) {
     if (q->dim != G.dim) die("the projector file belongs to another model");
+    if (q->n == 0 || q->n > PLACE(UINT32_MAX) || q->w == 0 || (uint64_t)q->w * q->h != q->n) die("picture token count out of range");
     picture *p = slot();
     p->w = q->w; p->h = q->h; p->rows = q->rows; p->sound = sound; p->used = ++G.clock;
     return SG_SEE | G.n++ << 13;
@@ -90,17 +99,21 @@ void sg_see_request(char *line, FILE *out) {
     if (ok) {
         *file++ = 0;
         const char *pair = strchr(q, '@');
-        while (i < G.n && (G.p[i].key == NULL || G.p[i].most != most || strcmp(G.p[i].key, q) != 0)) i++;
+        while (i < G.n && (G.p[i].key == NULL || G.p[i].sound != sound || G.p[i].most != most || strcmp(G.p[i].key, q) != 0)) i++;
         if (i == G.n) {
             picture *p = slot();
             p->key = strdup(q); p->file = strdup(file); p->most = most; p->sound = sound; p->pair = pair == NULL ? 0 : 1 + (uint32_t)strtoul(pair + 1, NULL, 10); p->used = ++G.clock;
             if ((ok = encode(p))) G.n++; else { free(p->key); free(p->file); }
-        } else { free(G.p[i].file); G.p[i].file = strdup(file); }
+        } else if (G.p[i].file == NULL || strcmp(G.p[i].file, file) != 0) {
+            free(G.p[i].file); G.p[i].file = strdup(file);
+            free(G.p[i].rows); G.p[i].rows = NULL;
+            ok = encode(&G.p[i]);
+        }
     }
     if (ok) fprintf(out, "S %u %u %u\n", SG_SEE | i << 13, G.p[i].w, G.p[i].h); else fprintf(out, "S 0 0 0\n");
     fflush(out);
 }
-bool sg_see_known(uint32_t id) { return id >= SG_SEE && id < 2 * SG_SEE && NUMBER(id) < G.n && PLACE(id) < G.p[NUMBER(id)].w * G.p[NUMBER(id)].h; }
+bool sg_see_known(uint32_t id) { return id >= SG_SEE && id < 2 * SG_SEE && NUMBER(id) < G.n && G.p[NUMBER(id)].w > 0 && PLACE(id) < G.p[NUMBER(id)].w * G.p[NUMBER(id)].h; }
 
 int sg_see_prompt(const uint32_t *id, uint32_t np, uint32_t *words, uint32_t (*pos)[4], uint32_t n_pos) {
     G.on = false;
@@ -111,7 +124,7 @@ int sg_see_prompt(const uint32_t *id, uint32_t np, uint32_t *words, uint32_t (*p
     uint32_t at = 0;
     for (uint32_t i = 0; i < np || i < n_pos; i++) {
         uint32_t p[3] = { at, at, at };
-        if (i < np && id[i] >= SG_SEE) {
+        if (i < np && sg_see_known(id[i])) {
             const picture *c = &G.p[NUMBER(id[i])];
             const uint32_t k = PLACE(id[i]);
             p[1] += k / c->w; p[2] += k % c->w;
@@ -125,8 +138,8 @@ int sg_see_prompt(const uint32_t *id, uint32_t np, uint32_t *words, uint32_t (*p
 uint32_t sg_see_step(uint32_t pos, uint32_t T, bool *both) {
     *both = false;
     if (!G.on || !G.both) return T;
-#define STILL(i) (G.id[i] >= SG_SEE && !G.p[NUMBER(G.id[i])].sound)
-    if (STILL(pos)) {   // the whole rest of the picture, and nothing else
+#define STILL(i) (sg_see_known(G.id[i]) && !G.p[NUMBER(G.id[i])].sound)
+    if (pos < G.np && STILL(pos)) {   // the whole rest of the picture, and nothing else
         uint32_t n = 1;
         while (pos + n < G.np && G.id[pos + n] == G.id[pos] + n) n++;
         *both = true;
@@ -138,7 +151,7 @@ uint32_t sg_see_step(uint32_t pos, uint32_t T, bool *both) {
 }
 bool sg_see_ready(uint32_t from) {
     uint32_t mark = G.clock;   // used after this: needed now
-    for (uint32_t i = from; G.on && i < G.np; i++) if (G.id[i] >= SG_SEE && (i == from || G.id[i] != G.id[i - 1] + 1)) {
+    for (uint32_t i = from; G.on && i < G.np; i++) if (sg_see_known(G.id[i]) && (i == from || G.id[i] != G.id[i - 1] + 1)) {
         picture *p = &G.p[NUMBER(G.id[i])];
         p->used = ++G.clock;
         if (p->rows == NULL && (p->file == NULL || !sg_see_on() || !encode(p))) return false;
@@ -151,8 +164,9 @@ bool sg_see_ready(uint32_t from) {
     }
 }
 const float *sg_see_row(uint32_t i, uint32_t *more) {
-    if (!G.on || i >= G.np || G.id[i] < SG_SEE) return NULL;
+    if (!G.on || i >= G.np || !sg_see_known(G.id[i])) return NULL;
     const uint32_t id = G.id[i];
+    if (G.p[NUMBER(id)].rows == NULL) return NULL;
     uint32_t n = 1;
     while (i + n < G.np && G.id[i + n] == id + n) n++;
     if (more != NULL) *more = n;

@@ -9,6 +9,7 @@
 #include <dispatch/dispatch.h>
 #include <immintrin.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -119,7 +120,7 @@ bool sg_cpu_row_dot(uint32_t type, const uint8_t *row, const float *x, uint32_t 
 bool sg_cpu_experts(uint32_t n, const uint8_t *const (*w)[3], const sg_expert_geom *g,
                     const float *x, float *out, float *scratch) {
     const uint32_t ff = g->n_ff, ne = g->n_embd;
-    __block bool ok = true;
+    __block _Atomic bool ok = true;
     // gate and up: n experts x 2 projections x ff rows
     const uint32_t t1 = (2 * ff + ROWS_PER_TASK - 1) / ROWS_PER_TASK;
     dispatch_apply((size_t)n * t1, DISPATCH_APPLY_AUTO, ^(size_t task) {
@@ -127,10 +128,11 @@ bool sg_cpu_experts(uint32_t n, const uint8_t *const (*w)[3], const sg_expert_ge
         for (uint32_t r = r0; r < r0 + ROWS_PER_TASK && r < 2 * ff; r++) {
             const uint32_t pj = r < ff ? 0 : 1, row = r % ff;
             if (!sg_cpu_row_dot(g->type[pj], w[e][pj] + (uint64_t)row * g->row_bytes[pj], x, ne,
-                                &scratch[(size_t)e * 2 * ff + r])) ok = false;
+                                &scratch[(size_t)e * 2 * ff + r]))
+                atomic_store_explicit(&ok, false, memory_order_relaxed);
         }
     });
-    if (!ok) return false;
+    if (!atomic_load(&ok)) return false;
     for (uint32_t e = 0; e < n; e++) {
         float *gu = scratch + (size_t)e * 2 * ff;
         for (uint32_t i = 0; i < ff; i++) gu[i] = gu[i] / (1.0f + expf(-gu[i])) * gu[ff + i];
@@ -140,10 +142,11 @@ bool sg_cpu_experts(uint32_t n, const uint8_t *const (*w)[3], const sg_expert_ge
         const uint32_t e = (uint32_t)(task / t2), r0 = (uint32_t)(task % t2) * ROWS_PER_TASK;
         for (uint32_t r = r0; r < r0 + ROWS_PER_TASK && r < ne; r++) {
             if (!sg_cpu_row_dot(g->type[2], w[e][2] + (uint64_t)r * g->row_bytes[2],
-                                scratch + (size_t)e * 2 * ff, ff, &out[(size_t)e * ne + r])) ok = false;
+                                scratch + (size_t)e * 2 * ff, ff, &out[(size_t)e * ne + r]))
+                atomic_store_explicit(&ok, false, memory_order_relaxed);
         }
     });
-    return ok;
+    return atomic_load(&ok);
 }
 
 // ---- bench: metalaxc cpu-expert-bench MODEL ---------------------------------
@@ -188,9 +191,19 @@ int sg_cpu_expert_bench(const sg_model *m) {
         }
         float *out = malloc((size_t)NE * g.n_embd * sizeof(float));
         float *scr = malloc((size_t)NE * 2 * g.n_ff * sizeof(float));
+        if (x == NULL || out == NULL || scr == NULL) {
+            free(x); free(out); free(scr);
+            printf("cpu-expert: out of memory\n");
+            return 1;
+        }
         // oracle: scalar dequant + dot for expert 0
         {
             float *gu = malloc(2 * g.n_ff * sizeof(float)), *ref = malloc(g.n_embd * sizeof(float));
+            if (gu == NULL || ref == NULL) {
+                free(gu); free(ref); free(x); free(out); free(scr);
+                printf("cpu-expert: out of memory\n");
+                return 1;
+            }
             for (int pj = 0; pj < 2; pj++) {
                 sg_matrix mm = { w[0][pj], g.type[pj], g.n_embd, g.n_ff, g.row_bytes[pj] };
                 sg_mv(&mm, x, gu + pj * g.n_ff);
@@ -218,7 +231,7 @@ int sg_cpu_expert_bench(const sg_model *m) {
                 const double dt = now() - t0;
                 if (rep > 2 && dt < best) best = dt;
             }
-            const double bytes = (double)NS[ni] * (2.0 * g.n_ff * g.row_bytes[0] + (double)g.n_embd * g.row_bytes[2]);
+            const double bytes = (double)NS[ni] * ((double)g.n_ff * (g.row_bytes[0] + g.row_bytes[1]) + (double)g.n_embd * g.row_bytes[2]);
             printf("cpu-expert layer %u: %u experts %8.1f us  (%.1f us/expert, %.1f GB/s)\n",
                    il, NS[ni], best * 1e6, best * 1e6 / NS[ni], bytes / best / 1e9);
         }

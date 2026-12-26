@@ -10,7 +10,7 @@
 
 #define DF_MAX_BLOCK 16
 #define DF_FEW       8    // most rows injected without the tile kernels
-#define DF_MAX_TAPS  8
+#define DF_MAX_TAPS  32
 typedef struct df_model df_model;
 
 // NULL and a message on stderr when the file does not fit this trunk.
@@ -20,6 +20,9 @@ uint32_t df_mask(const df_model *d);           // mask token id
 int      df_tap(const df_model *d, uint32_t il);   // column of trunk layer il in the tap, -1: not read
 uint32_t df_window(const df_model *d);
 bool     df_residual(const df_model *d);       // the tap is the input of a layer, not of its attention
+bool     df_is_dspark(const df_model *d);      // DSpark Markov head (with or without RNN/context)
+bool     df_sample_from_anchor(const df_model *d);
+bool     df_has_mask_embd(const df_model *d);
 uint64_t df_vram(const df_model *d);
 // T rows of a layer's attention input (stride in floats) into tap rows 0..
 void df_tap_rows(df_model *d, id<MTLComputeCommandEncoder> enc, int col, id<MTLBuffer> x, uint32_t stride, uint32_t T);
@@ -30,7 +33,7 @@ void df_rewind(df_model *d, uint32_t pos);     // the text goes on from pos, whi
 // Which positions the K/V cache holds. df_inject moves it on when it is
 // encoded: a caller that encodes several versions and commits one of them puts
 // back the mark before each, and sets the one that goes with its choice.
-typedef struct { uint32_t first, next; } df_mark;
+typedef struct { uint32_t first, first_full, next; } df_mark;
 df_mark df_get(const df_model *d);
 void df_set(df_model *d, df_mark m);
 // The two largest of each run of 2048 logits, for T rows [n_vocab]: into out
@@ -51,6 +54,9 @@ id<MTLBuffer> df_logits(const df_model *d);    // f32 [T - 1][n_vocab], to be fi
 bool df_head(df_model *d, id<MTLComputeCommandEncoder> enc, id<MTLBuffer> w, NSUInteger off, uint32_t type, uint64_t row_bytes, uint32_t T);
 // Only the first n token ids are drafted (df_top, df_pick); the rows of df_logits stay n_vocab apart.
 void df_limit(df_model *d, uint32_t n);
+// The token the block starts with, where DSpark's Markov chain begins. The GPU overwrites it
+// with the last draft: set it before the commit of every buffer that holds a df_top.
+void df_anchor(df_model *d, uint32_t last);
 // Matrix products of up to a block of rows by the caller's kernels: gx_mat arguments, the
 // input in the caller's format as pack writes it. mv: nil: not for this format; C: rows a group.
 typedef id<MTLComputePipelineState> (*df_fast_mv)(uint32_t type, uint32_t T, uint32_t *C);

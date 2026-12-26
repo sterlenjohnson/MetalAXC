@@ -27,21 +27,40 @@ do = sys.argv[1] if len(sys.argv) > 1 else ''
 if do == 'start' and len(sys.argv) > 2:
     if ctl('print', f'{where}/{LABEL}').returncode == 0:
         sys.exit('it runs already: service.py stop first')
-    model, rest = os.path.abspath(sys.argv[2]), sys.argv[3:]
+    os.makedirs(os.path.dirname(PLIST), exist_ok=True)
+    model, rest = os.path.abspath(sys.argv[2]), list(sys.argv[3:])
     if not os.path.exists(model):
         sys.exit(f'{model} does not exist')
+    path_flags = {'--mmproj', '--draft', '--bin', '--log', '--engine-log'}
+    for i in range(len(rest) - 1):
+        if rest[i] in path_flags:
+            rest[i + 1] = os.path.abspath(rest[i + 1])
+    env = {k: v for k, v in os.environ.items() if k.startswith(('SG_', 'GX_'))}
+    plist_data = {
+        'Label': LABEL,
+        'ProgramArguments': [sys.executable, os.path.join(here, 'tools', 'serve.py'), model, *rest],
+        'RunAtLoad': True,
+        'KeepAlive': False,
+        'ProcessType': 'Interactive',
+        'WorkingDirectory': here,
+        'StandardOutPath': LOG,
+        'StandardErrorPath': LOG,
+    }
+    if env:
+        plist_data['EnvironmentVariables'] = env
     with open(PLIST, 'wb') as f:
-        plistlib.dump({'Label': LABEL, 'ProgramArguments': [sys.executable, os.path.join(here, 'tools', 'serve.py'), model, *rest], 'RunAtLoad': True,
-                       'KeepAlive': False, 'ProcessType': 'Interactive', 'WorkingDirectory': here, 'StandardOutPath': LOG, 'StandardErrorPath': LOG}, f)
+        plistlib.dump(plist_data, f)
     r = ctl('bootstrap', where, PLIST)
     if r.returncode:
         sys.exit(r.stderr.strip())
     at = os.path.getsize(LOG) if os.path.exists(LOG) else 0
     for _ in range(120):
         time.sleep(1)
-        with open(LOG) as f:
-            f.seek(at if at <= os.path.getsize(LOG) else 0)
-            new = f.read()
+        new = ''
+        if os.path.exists(LOG):
+            with open(LOG) as f:
+                f.seek(at if at <= os.path.getsize(LOG) else 0)
+                new = f.read()
         if 'ready in' in new:
             sys.exit(print(new.strip().splitlines()[-1]))
         if ctl('print', f'{where}/{LABEL}').stdout.find('state = running') < 0:
@@ -55,8 +74,16 @@ elif do == 'status':
     runs = 'state = running' in ctl('print', f'{where}/{LABEL}').stdout
     print('running' if runs else 'not running')
     if runs:
+        port = 8090
         try:
-            print(urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=5).read().decode())
+            with open(PLIST, 'rb') as f:
+                args = plistlib.load(f).get('ProgramArguments') or []
+            if '--port' in args:
+                port = int(args[args.index('--port') + 1])
+        except (OSError, ValueError, IndexError, plistlib.InvalidFileException):
+            pass
+        try:
+            print(urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=5).read().decode())
         except OSError as e:
             print(getattr(e, 'read', lambda: str(e).encode())().decode())
 else:

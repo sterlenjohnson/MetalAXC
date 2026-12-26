@@ -45,9 +45,15 @@ exe = os.path.join(here, 'build', 'metalaxc')
 say('ok' if os.access(exe, os.X_OK) else 'NO', 'engine built' if os.access(exe, os.X_OK) else 'engine not built: run make')
 now = time.time()
 d = '/Library/Logs/DiagnosticReports'
-resets = [f for f in serve.gpu_resets() if now - os.path.getmtime(os.path.join(d, f)) < 86400]
-up = now - int((re.findall(r'sec = (\d+)', sh('sysctl', '-n', 'kern.boottime')) or [0])[0])
-since = [f for f in resets if now - os.path.getmtime(os.path.join(d, f)) < up]
+boot_s = int((re.findall(r'sec = (\d+)', sh('sysctl', '-n', 'kern.boottime')) or [0])[0])
+since = []
+for f in serve.gpu_resets():
+    try:
+        mt = os.path.getmtime(os.path.join(d, f))
+    except OSError:
+        continue
+    if boot_s and mt >= boot_s:
+        since.append(f)
 if since:
     say('?', f'macOS reset the GPU {len(since)} times since the last start of this Mac: restart it before a long run')
 else:
@@ -57,13 +63,21 @@ say('ok' if heat <= 100 else '?', f'heat level {heat}' + ('' if heat <= 100 else
 with socket.socket() as s:
     used = s.connect_ex(('127.0.0.1', 8090)) == 0
 say('?' if used else 'ok', 'port 8090 ' + ('is in use: serve.py may be running already' if used else 'is free'))
+CLI_ONLY = {'gpt-oss', 'olmoe', 'lfm2', 'lfm2moe'}
 for m in sys.argv[1:]:
     try:
         arch = serve.read_vocab(m)[0]
         size = sum(os.path.getsize(os.path.join(os.path.dirname(m) or '.', f)) for f in os.listdir(os.path.dirname(m) or '.')
                    if f == os.path.basename(m) or re.sub(r'-\d+-of-', '-of-', f) == re.sub(r'-\d+-of-', '-of-', os.path.basename(m))) / 1e9
         say('ok', f'model: {arch}, {size:.1f} GB' + (' (experimental)' if arch == 'dory2' else ''))
-    except (OSError, SystemExit, Exception) as e:
+    except SystemExit as e:
+        msg = str(e)
+        hit = next((a for a in CLI_ONLY if f'no chat format for {a} ' in msg), None)
+        if hit:
+            say('ok', f'model: {hit} (CLI only: metalaxc run)')
+        else:
+            say('NO', f'model {m}: {e}')
+    except (OSError, Exception) as e:
         say('NO', f'model {m}: {e}')
 say('ok' if shutil.disk_usage(here).free > 20e9 else '?', f'disk: {shutil.disk_usage(here).free / 1e9:.0f} GB free')
 print('not ready' if bad else 'ready')

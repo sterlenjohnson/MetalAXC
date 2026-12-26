@@ -262,6 +262,13 @@ static int cmd_tok(const char *path, int argc, char **argv) {
 
     size_t n = 0;
     uint32_t *ids = sg_tokenizer_encode(t, text, len, special, &n);
+    if (ids == NULL) {
+        fprintf(stderr, "metalaxc: tokenization failed\n");
+        free(owned);
+        sg_tokenizer_free(t);
+        sg_gguf_close(g);
+        return 1;
+    }
     printf("tokens (%zu):", n);
     for (size_t i = 0; i < n; i++) {
         printf(" %u", ids[i]);
@@ -270,6 +277,14 @@ static int cmd_tok(const char *path, int argc, char **argv) {
 
     size_t dlen = 0;
     char *dec = sg_tokenizer_decode(t, ids, n, false, &dlen);
+    if (dec == NULL) {
+        fprintf(stderr, "metalaxc: detokenization failed\n");
+        free(ids);
+        free(owned);
+        sg_tokenizer_free(t);
+        sg_gguf_close(g);
+        return 1;
+    }
     printf("decoded (%zu bytes): %.*s\n", dlen, (int)dlen, dec);
 
     if (roundtrip) {
@@ -346,9 +361,13 @@ static int cmd_model(const char *path) {
             printf("    blk %2u: %8.2f / %5.3f\n", il, (double)b / 1048576.0,
                    (double)b / 1048576.0 / h->n_expert);
         }
-        printf("    total %.3f GiB, per-expert min %.3f max %.3f MiB\n",
-               (double)tot / 1073741824.0, (double)mn / 1048576.0 / h->n_expert,
-               (double)mx / 1048576.0 / h->n_expert);
+        if (tot > 0 && h->n_expert > 0) {
+            printf("    total %.3f GiB, per-expert min %.3f max %.3f MiB\n",
+                   (double)tot / 1073741824.0, (double)mn / 1048576.0 / h->n_expert,
+                   (double)mx / 1048576.0 / h->n_expert);
+        } else {
+            printf("    total 0.000 GiB (no expert tensors)\n");
+        }
     }
 
     // context budget: full-attention KV + indexer cells + fixed SSM state
@@ -433,7 +452,7 @@ static int cmd_metal_slabs(const char *path, int argc, char **argv) {
     size_t n_oracle = 0;
     if (oracle_str != NULL) {
         uint32_t *ids = parse_ids(oracle_str, &n_oracle);
-        if (ids == NULL || n_oracle > MAX_IDS) { free(ids); return usage(); }
+        if (ids == NULL || n_oracle > MAX_IDS) { free(ids); sg_gguf_close(g); return usage(); }
         memcpy(oracle, ids, n_oracle * sizeof(uint32_t));
         free(ids);
     }
@@ -441,12 +460,17 @@ static int cmd_metal_slabs(const char *path, int argc, char **argv) {
     size_t n_prompt = 0;
     if (prompt_str != NULL) {
         uint32_t *ids = parse_ids(prompt_str, &n_prompt);
-        if (ids == NULL || n_prompt == 0 || n_prompt > MAX_IDS) { free(ids); return usage(); }
+        if (ids == NULL || n_prompt == 0 || n_prompt > MAX_IDS) { free(ids); sg_gguf_close(g); return usage(); }
         memcpy(prompt, ids, n_prompt * sizeof(uint32_t));
         free(ids);
     }
+    if (oracle_str != NULL && n_oracle != n_gen) {
+        fprintf(stderr, "metalaxc: --oracle has %zu tokens, expected %u\n", n_oracle, n_gen);
+        sg_gguf_close(g);
+        return 1;
+    }
     const int rc = sg_metal_slabs(&m, headroom_mb, wave_test, n_gen,
-                                  n_oracle == n_gen ? oracle : NULL, ub,
+                                  oracle_str != NULL ? oracle : NULL, ub,
                                   n_prompt ? prompt : NULL, (uint32_t)n_prompt);
     sg_gguf_close(g);
     return rc;
@@ -779,12 +803,18 @@ static int cmd_ppl(const char *path, int argc, char **argv) {
                 }
                 const double lse = (double)mx + log(sum);
                 const double lp = lse - (double)logits[ids[start + i + 1]];
-                fprintf(stderr, "LP %u %u %.6f\n", i, ids[start + i + 1], lp);                nll += lp;
+                nll += lp;
                 count++;
             }
         }
-        fprintf(stderr, "chunk %llu: running ppl %.5f\n",
-                (unsigned long long)chunks, exp(nll / (double)count));
+        if (count > 0) {
+            fprintf(stderr, "chunk %llu: running ppl %.5f\n",
+                    (unsigned long long)chunks, exp(nll / (double)count));
+        }
+    }
+    if (count == 0) {
+        fprintf(stderr, "metalaxc: need at least 2 tokens per chunk to score perplexity\n");
+        goto done;
     }
     printf("chunks %llu, scored %llu tokens, PPL = %.6f\n",
            (unsigned long long)chunks, (unsigned long long)count, exp(nll / (double)count));

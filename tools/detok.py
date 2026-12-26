@@ -32,7 +32,7 @@ byte = {chr(b): b for b in plain}
 byte.update({chr(256 + i): b for i, b in enumerate(b for b in range(256) if b not in plain)})
 out = b''
 for i in map(int, open(sys.argv[2]).read().split()):
-    if vocab[i] == '<|im_end|>':
+    if vocab[i] in ('<|im_end|>', '<|endoftext|>'):
         break
     out += bytes(byte[c] for c in vocab[i]) if all(c in byte for c in vocab[i]) else vocab[i].encode()
 print(out.decode('utf8', 'replace'))

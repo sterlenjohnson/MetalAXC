@@ -103,10 +103,12 @@ static vi_w later(const sg_vision *v, const char *base, uint32_t n_in, uint32_t 
     snprintf(a, sizeof(a), "%s.weight", base); snprintf(b, sizeof(b), "%s.bias", base);
     vi_w w = { .t = sg_gguf_find_tensor(v->g, a), .n_in = n_in, .n_out = n_out, .ws = stride(n_in) };
     if (w.t == NULL || sg_gguf_tensor_nelements(w.t) != (uint64_t)n_in * n_out || w.t->dims[0] != n_in || sg_gguf_tensor_data(v->g, w.t) == NULL) die(a, "missing or of an unexpected size");
-    if (n_in % 32 != 0 && w.t->type != SG_GGML_TYPE_F16 && w.t->type != SG_GGML_TYPE_F32 && w.t->type != SG_GGML_TYPE_BF16) die(a, "unexpected row length");
+    uint32_t bs = 1, bb = 0;
+    if (!sg_ggml_type_traits(w.t->type, &bs, &bb) || bs == 0 || bs > 256) die(a, "unsupported type");
+    if (n_in % bs != 0) die(a, "unexpected row length");
     if (n_in % 4 != 0 || n_out % 4 != 0) die(a, "size is not a multiple of 4");
     float probe[256];
-    if (!sg_dequant_row(w.t->type, sg_gguf_tensor_data(v->g, w.t), probe, 32)) die(a, "unsupported type");
+    if (!sg_dequant_row(w.t->type, sg_gguf_tensor_data(v->g, w.t), probe, bs)) die(a, "unsupported type");
     if (v->kind == QWEN || sg_gguf_find_tensor(v->g, b) != NULL) w.b = vec(v, b, n_out);
     return w;
 }
@@ -312,6 +314,7 @@ static uint8_t *decode(const char *path, uint32_t *w, uint32_t *h) {   // turned
 // one direction of Pillow's bicubic resize: line i of the result from lines (or columns) of the source
 static double cubic(double x) { x = fabs(x); return x < 1 ? (1.5 * x - 2.5) * x * x + 1 : x < 2 ? ((-0.5 * x + 2.5) * x - 4) * x + 2 : 0; }
 static uint8_t *resize1(const uint8_t *s, uint32_t w, uint32_t h, uint32_t to, bool across) {
+    if (to == 0) to = 1;
     const uint32_t from = across ? w : h, W = across ? to : w, H = across ? h : to;
     const double sc = (double)from / to, fs = sc < 1 ? 1 : sc, sup = 2 * fs;
     uint8_t *d = malloc((size_t)W * H * 3);
@@ -350,6 +353,7 @@ static void fit(uint32_t w, uint32_t h, uint32_t f, uint32_t least, uint32_t mos
 }
 // Gemma 4: as large as `most` tokens allow, small pictures too (get_aspect_ratio_preserving_size of its processor)
 static void fill(uint32_t w, uint32_t h, uint32_t f, uint32_t most, uint32_t *W, uint32_t *H) {
+    if (most == 0) most = 1;
     const double z = sqrt((double)most * f * f / ((double)w * h));
     uint32_t a = (uint32_t)floor(z * w / f), b = (uint32_t)floor(z * h / f);
     if (a == 0) { a = 1; b = MIN(MAX(1u, h / w), most); }
@@ -609,8 +613,9 @@ static bool film(const char *path, uint32_t most, uint32_t side, bool gemma) {
 uint32_t sg_film(const char *path, uint32_t most, uint32_t side, bool gemma, double *at, uint32_t room) { @autoreleasepool {
     if (!film(path, most, side, gemma)) return 0;
     const uint32_t n = gemma ? F.n : (F.n + 1) / 2;
-    for (uint32_t k = 0; k < n && k < room; k++) at[k] = gemma ? F.at[k] / F.fps : (F.at[2 * k] + F.at[MIN(2 * k + 1, F.n - 1)]) / F.fps / 2;
-    return n;
+    const uint32_t ret = n < room ? n : room;
+    for (uint32_t k = 0; k < ret; k++) at[k] = gemma ? F.at[k] / F.fps : (F.at[2 * k] + F.at[MIN(2 * k + 1, F.n - 1)]) / F.fps / 2;
+    return ret;
 } }
 uint8_t *sg_film_frame(const char *path, uint32_t most, uint32_t side, bool gemma, uint32_t i, uint32_t *W, uint32_t *H) { @autoreleasepool {
     uint32_t w, h;

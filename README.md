@@ -342,8 +342,8 @@ was the same.
   tested. Without a discrete AMD GPU it stops with a message; on another one it
   warns.
 - **Models:** Qwen4-35B-A3B is the main one. The server also has chat formats
-  for the Qwen3.5 and Qwen3.6 family, Gemma 4, Inkling 2 Mini and Dory 2, which are newer and
-  less tested. gpt-oss, OLMoE, LFM2.5, Cascade 3 and Bonsai 8B run from the command line only.
+  for the Qwen3.5 and Qwen3.6 family, Gemma 4, Inkling 2 Mini, Dory 2 and Cascade 3, which are
+  newer and less tested. gpt-oss, OLMoE, LFM2.5 and Bonsai 8B run from the command line only.
 - **Heat.** Full speed lasts 30 to 40 seconds from a cool start. In long agent
   work expect about a third to a half of the speeds above, and let it cool before
   timing anything.
@@ -353,6 +353,9 @@ was the same.
   FAIL" and exits with 1 even when all went well, because `ask.sh` passes
   placeholder reference tokens.
 - **Qwen4 drafts only with DFlash 2.** Its own MTP head is slower here.
+- **Gemma 4 26B gains nothing from drafts.** Its DFlash and DFlash 2 drafters load with `run --draft`
+  and the text stays right, but half its experts are in system memory and every drafted token reads
+  its own: two tokens take twice as long as one. The server does not offer it.
 
 ## Tests
 
@@ -360,6 +363,7 @@ was the same.
 make test            # n-gram cache, and the server against a stand-in engine; no GPU or model
 make test-model MODEL=file.gguf   # a real model: saved answers, tools, two conversations, restart
 make test-kvq        # 8-bit and 4-bit attention memory
+make test-dspark     # DSpark drafters against the CPU
 make bench-attn      # attention kernels
 make bench-select    # block selection for long contexts, checked against a CPU sort
 make test-dequant    # weight formats against ggml (needs a llama.cpp build)

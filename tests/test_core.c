@@ -4,9 +4,11 @@
 #include "cpu.h"
 #include "dequant.h"
 #include "gguf.h"
+#include "serve_io.h"
 #include "slab.h"
 #include "tokenizer.h"
 
+#include <fcntl.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -337,10 +339,98 @@ static void test_gguf_and_tokenizer(void) {
     unlink(path);
 }
 
+// One shard of a model: a tensor of 4 floats, all of them v.
+static void write_shard(const char *path, const char *name, float v) {
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL, "create %s", path);
+    if (f == NULL) return;
+    wr_u32(f, 0x46554747u);
+    wr_u32(f, 3);
+    wr_u64(f, 1);
+    wr_u64(f, 0);
+    wr_cstr(f, name);
+    wr_u32(f, 1);
+    wr_u64(f, 4);
+    wr_u32(f, SG_GGML_TYPE_F32);
+    wr_u64(f, 0);
+    while (ftell(f) % 32 != 0) fputc(0, f);
+    for (int i = 0; i < 4; i++) fwrite(&v, sizeof(v), 1, f);
+    fclose(f);
+}
+
+static void test_sampler_and_safety(void) {
+    // 1. sg_slab_take alignment wraparound must fail cleanly.
+    sg_slab sl = { .size = 1024, .used = UINT64_MAX - 8 };
+    uint64_t off = 99;
+    CHECK(!sg_slab_take(&sl, 16, 16, &off), "slab alignment wraparound rejected");
+    CHECK(sl.used == UINT64_MAX - 8 && off == 99, "slab state unchanged on wraparound");
+
+    // 2. shards in a directory whose own name has -of- in it
+    char err[256] = "", dir[] = "/tmp/sengine-1-of-2-XXXXXX", part[2][64];
+    CHECK(mkdtemp(dir) != NULL, "mkdtemp");
+    for (uint32_t i = 0; i < 2; i++) {
+        snprintf(part[i], sizeof(part[i]), "%s/m-%05u-of-00002.gguf", dir, i + 1);
+        write_shard(part[i], i == 0 ? "first.weight" : "second.weight", (float)(i + 1));
+    }
+    sg_gguf *g = sg_gguf_open(part[0], err, sizeof(err));
+    CHECK(g != NULL, "two shards: %s", err);
+    if (g != NULL) {
+        const sg_gguf_tensor_info *a = sg_gguf_find_tensor(g, "first.weight"), *b = sg_gguf_find_tensor(g, "second.weight");
+        CHECK(sg_gguf_n_tensors(g) == 2 && a != NULL && b != NULL, "the tensors of both shards");
+        const float *fa = a ? sg_gguf_tensor_data(g, a) : NULL, *fb = b ? sg_gguf_tensor_data(g, b) : NULL;
+        CHECK(fa != NULL && fa[0] == 1.0f && fb != NULL && fb[0] == 2.0f, "each from its own shard");
+        sg_gguf_close(g);
+    }
+
+    // With the first shard gone the open fails before the second was tried, and
+    // must close only what it opened: descriptor 0 is ours, whatever stdin was.
+    unlink(part[0]);
+    const int was = dup(0), null = open("/dev/null", O_RDONLY);
+    CHECK(null == 0 || dup2(null, 0) == 0, "descriptor 0");
+    CHECK(sg_gguf_open(part[0], err, sizeof(err)) == NULL && strstr(err, part[0]) != NULL, "missing shard: %s", err);
+    CHECK(fcntl(0, F_GETFD) != -1, "descriptor 0 is still open");
+    if (null > 0) close(null);
+    if (was >= 0) { dup2(was, 0); close(was); } else close(0);
+    unlink(part[1]);
+    rmdir(dir);
+
+    // 3. sg_sv_sample edge cases: n==0, rng==0, greedy, top_k==0 (>64), top_k==100.
+    uint64_t rng = 0;
+    float dummy = 1.0f;
+    CHECK(sg_sv_sample(&dummy, 0, 1.0, 0.9, 0, &rng) == 0, "sample n==0 safe");
+
+    float lg[128];
+    for (uint32_t i = 0; i < 128; i++) lg[i] = (float)i * 0.01f; // max at 127
+    CHECK(sg_sv_sample(lg, 128, 0.0, 1.0, 0, &rng) == 127, "greedy argmax");
+
+    // With flat logits over 128 tokens and top_k==0, sampling must be able to pick indices < 64.
+    for (uint32_t i = 0; i < 128; i++) lg[i] = 0.0f;
+    rng = 0;
+    bool saw_low = false, saw_high = false;
+    for (int trial = 0; trial < 200; trial++) {
+        const uint32_t tok = sg_sv_sample(lg, 128, 1.0, 1.0, 0, &rng);
+        CHECK(tok < 128, "top_k=0 token in bounds");
+        if (tok < 64) saw_low = true;
+        else saw_high = true;
+    }
+    CHECK(saw_low && saw_high, "top_k=0 covers full vocab past 64");
+
+    // With top_k==100 and flat logits, token 27..127 (or 0..99) should be sampled.
+    saw_low = saw_high = false;
+    for (int trial = 0; trial < 200; trial++) {
+        const uint32_t tok = sg_sv_sample(lg, 128, 1.0, 1.0, 100, &rng);
+        CHECK(tok < 128, "top_k=100 token in bounds");
+        if (tok < 64) saw_low = true;
+        else saw_high = true;
+    }
+    CHECK(saw_low && saw_high, "top_k=100 covers > 64");
+}
+
 int main(void) {
     test_slab();
     test_cpu_and_dequant();
     test_gguf_and_tokenizer();
+    test_sampler_and_safety();
     if (failures == 0) printf("test_core: OK\n");
     return failures == 0 ? 0 : 1;
 }

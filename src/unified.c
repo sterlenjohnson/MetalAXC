@@ -12,9 +12,15 @@
 
 #define LEAST 70u              // tokens of a picture, as Google trained it
 #define MOST 1120u
-#define SOUND_SECONDS 1200u
+#define SOUND_SECONDS 320u   // <= 8000 tokens at 25 tok/s, within see.c's 13-bit token offset (8191)
 
-struct sg_unified { sg_gguf *g; uint32_t side, dim, wide, grid, chunk; };   // side: pixels of a token's side; wide: of the picture rows; chunk: samples of a sound token
+struct sg_unified {
+    sg_gguf *g;
+    uint32_t side, dim, wide, grid, chunk;   // side: pixels of a token's side; wide: of the picture rows; chunk: samples of a sound token
+    bool     img_loaded, aud_loaded;
+    float   *pn1_w, *pn1_b, *pe_w, *pe_b, *pn2_w, *pn2_b, *pos_w, *pn3_w, *pn3_b, *mm_w;
+    float   *aud_w;
+};
 
 static double now_s(void) { struct timeval t; gettimeofday(&t, NULL); return (double)t.tv_sec + (double)t.tv_usec * 1e-6; }
 static void die(const char *what, const char *why) { fprintf(stderr, "projector: %s: %s\n", what, why); exit(1); }
@@ -45,7 +51,15 @@ sg_unified *sg_unified_open(const char *path) {
     if ((uint64_t)u->side * u->side * 3 != e->dims[0] || p->dims[0] != u->wide || a->dims[1] != u->dim || u->chunk == 0) die(path, "unexpected sizes");
     return u;
 }
-void sg_unified_close(sg_unified *u) { if (u != NULL) { sg_gguf_close(u->g); free(u); } }
+void sg_unified_close(sg_unified *u) {
+    if (u == NULL) return;
+    free(u->pn1_w); free(u->pn1_b); free(u->pe_w); free(u->pe_b);
+    free(u->pn2_w); free(u->pn2_b); free(u->pos_w);
+    free(u->pn3_w); free(u->pn3_b); free(u->mm_w);
+    free(u->aud_w);
+    sg_gguf_close(u->g);
+    free(u);
+}
 // y = LayerNorm(y) * w + b, or y / rms(y)
 static void layernorm(float *y, uint32_t n, uint32_t rows, const float *w, const float *b) {
     for (uint32_t r = 0; r < rows; r++, y += n) {
@@ -64,15 +78,29 @@ static void rmsnorm(float *y, uint32_t n, uint32_t rows) {
         q = 1.0f / sqrtf(q + 1e-6f); vDSP_vsmul(y, 1, &q, y, 1, n);
     }
 }
-static float *times(const sg_unified *u, const char *name, const float *x, uint32_t rows, uint32_t n, uint32_t m) {
-    float *w = tensor(u, name, (uint64_t)n * m), *y = malloc((size_t)rows * m * 4);
+static float *sgemm_cached(const float *w, const char *name, const float *x, uint32_t rows, uint32_t n, uint32_t m) {
+    float *y = malloc((size_t)rows * m * 4);
     if (y == NULL) die(name, "out of memory");
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int)rows, (int)m, (int)n, 1, x, (int)n, w, (int)n, 0, y, (int)m);
 #pragma clang diagnostic pop
-    free(w);
     return y;
+}
+static void ensure_img_weights(sg_unified *u) {
+    if (u->img_loaded) return;
+    const uint32_t p = u->side, in = p * p * 3, n = u->wide;
+    u->pn1_w = tensor(u, "v.patch_norm.1.weight", in);
+    u->pn1_b = tensor(u, "v.patch_norm.1.bias", in);
+    u->pe_w  = tensor(u, "v.patch_embd.weight", (uint64_t)in * n);
+    u->pe_b  = tensor(u, "v.patch_embd.bias", n);
+    u->pn2_w = tensor(u, "v.patch_norm.2.weight", n);
+    u->pn2_b = tensor(u, "v.patch_norm.2.bias", n);
+    u->pos_w = tensor(u, "v.position_embd.weight", (uint64_t)n * u->grid * 2);
+    u->pn3_w = tensor(u, "v.patch_norm.3.weight", n);
+    u->pn3_b = tensor(u, "v.patch_norm.3.bias", n);
+    u->mm_w  = tensor(u, "mm.input_projection.weight", (uint64_t)n * u->dim);
+    u->img_loaded = true;
 }
 static bool from_pixels(sg_unified *u, uint8_t *px, uint32_t W, uint32_t H, double t0, sg_picture *out) {   // takes px
     if (px == NULL) return false;
@@ -81,30 +109,25 @@ static bool from_pixels(sg_unified *u, uint8_t *px, uint32_t W, uint32_t H, doub
     const double t1 = now_s();
     const uint32_t w = W / p, h = H / p, T = w * h;
     if (w > u->grid || h > u->grid) { free(px); return false; }
-    float *x = malloc((size_t)T * in * 4), *nw, *nb;
+    ensure_img_weights(u);
+    float *x = malloc((size_t)T * in * 4);
     if (x == NULL) die(path, "out of memory");
     for (uint32_t t = 0; t < T; t++) for (uint32_t c = 0; c < 3; c++) for (uint32_t j = 0; j < p; j++) for (uint32_t i = 0; i < p; i++)
         x[((size_t)t * 3 + c) * p * p + j * p + i] = (float)px[(((size_t)(t / w) * p + j) * W + (t % w) * p + i) * 3 + c] / 255.0f;
     free(px);
-    nw = tensor(u, "v.patch_norm.1.weight", in); nb = tensor(u, "v.patch_norm.1.bias", in);
-    layernorm(x, in, T, nw, nb); free(nw); free(nb);
-    float *y = times(u, "v.patch_embd.weight", x, T, in, n), *b = tensor(u, "v.patch_embd.bias", n);
+    layernorm(x, in, T, u->pn1_w, u->pn1_b);
+    float *y = sgemm_cached(u->pe_w, "v.patch_embd.weight", x, T, in, n);
     free(x);
-    for (uint32_t t = 0; t < T; t++) vDSP_vadd(y + (size_t)t * n, 1, b, 1, y + (size_t)t * n, 1, n);
-    free(b);
-    nw = tensor(u, "v.patch_norm.2.weight", n); nb = tensor(u, "v.patch_norm.2.bias", n);
-    layernorm(y, n, T, nw, nb); free(nw); free(nb);
-    float *at = tensor(u, "v.position_embd.weight", (uint64_t)n * u->grid * 2);   // one table for the column, one for the row
+    for (uint32_t t = 0; t < T; t++) vDSP_vadd(y + (size_t)t * n, 1, u->pe_b, 1, y + (size_t)t * n, 1, n);
+    layernorm(y, n, T, u->pn2_w, u->pn2_b);
     for (uint32_t t = 0; t < T; t++) {
         float *r = y + (size_t)t * n;
-        vDSP_vadd(r, 1, at + (size_t)(t % w) * n, 1, r, 1, n);
-        vDSP_vadd(r, 1, at + ((size_t)u->grid + t / w) * n, 1, r, 1, n);
+        vDSP_vadd(r, 1, u->pos_w + (size_t)(t % w) * n, 1, r, 1, n);
+        vDSP_vadd(r, 1, u->pos_w + ((size_t)u->grid + t / w) * n, 1, r, 1, n);
     }
-    free(at);
-    nw = tensor(u, "v.patch_norm.3.weight", n); nb = tensor(u, "v.patch_norm.3.bias", n);
-    layernorm(y, n, T, nw, nb); free(nw); free(nb);
+    layernorm(y, n, T, u->pn3_w, u->pn3_b);
     rmsnorm(y, n, T);
-    out->rows = times(u, "mm.input_projection.weight", y, T, n, u->dim);
+    out->rows = sgemm_cached(u->mm_w, "mm.input_projection.weight", y, T, n, u->dim);
     free(y);
     out->w = w; out->h = h; out->n = T; out->dim = u->dim; out->prep_s = t1 - t0; out->encode_s = now_s() - t1;
     return true;
@@ -149,8 +172,12 @@ bool sg_unified_sound(sg_unified *u, const char *path, sg_picture *out) {
     if ((size_t)T * u->chunk > room && (x = realloc(x, (size_t)T * u->chunk * 4)) == NULL) die(path, "out of memory");
     memset(x + n, 0, ((size_t)T * u->chunk - n) * 4);
     const double t1 = now_s();
+    if (!u->aud_loaded) {
+        u->aud_w = tensor(u, "mm.a.input_projection.weight", (uint64_t)u->chunk * u->dim);
+        u->aud_loaded = true;
+    }
     rmsnorm(x, u->chunk, T);
-    out->rows = times(u, "mm.a.input_projection.weight", x, T, u->chunk, u->dim);
+    out->rows = sgemm_cached(u->aud_w, "mm.a.input_projection.weight", x, T, u->chunk, u->dim);
     free(x);
     out->w = T; out->h = 1; out->n = T; out->dim = u->dim; out->prep_s = t1 - t0; out->encode_s = now_s() - t1;
     return true;

@@ -22,8 +22,10 @@ import base64
 import binascii
 import codecs
 import collections
+import copy
 import hashlib
 import json
+import math
 import os
 import re
 import select
@@ -49,6 +51,7 @@ ID = {}     # marks: text -> id
 SWITCH = {}   # token of an answer -> what follows it: reasoning, text, a call or nothing to show (none)
 ENDS = ()   # tokens that end an answer
 EFFORT = 'high'   # for requests that name none
+ARCH = ''   # current loaded architecture
 KEEP_THINKING = False   # Qwen3.5 family: the model's template shows it the reasoning of all its turns (Ornith), not only after the last question
 
 
@@ -80,7 +83,7 @@ class Pictures:
             end = '.m4a'
         elif data[4:8] in (b'ftyp', b'moov', b'mdat', b'wide', b'free') and data[8:12] not in (b'heic', b'heix', b'mif1', b'msf1', b'avif'):
             end = '.mov' if data[4:12] != b'ftyp' + data[8:12] or data[8:12] == b'qt  ' else '.mp4'
-        elif not data.startswith((b'\x89PNG', b'\xff\xd8\xff', b'GIF8', b'RIFF', b'BM', b'II*\0', b'MM\0*')) and data[4:8] != b'ftyp':
+        elif not data.startswith((b'\x89PNG', b'\xff\xd8\xff', b'GIF8', b'BM', b'II*\0', b'MM\0*')) and not (data[:4] == b'RIFF' and data[8:12] == b'WEBP') and data[4:8] != b'ftyp':
             raise Bad('not a file this server can read (pictures: PNG, JPEG, WebP, GIF, HEIC, TIFF or BMP; videos: MP4 or MOV; sound: WAV, MP3, M4A, FLAC or AIFF)')
         key = hashlib.sha256(data).hexdigest()
         with self.lock:
@@ -108,7 +111,7 @@ def picture(src):
     elif re.match('[a-z]+://', src[:16]):
         raise Bad('send the picture itself (a data: address), this server does not fetch from the web')
     try:
-        return PICTURES.add(base64.b64decode(src, validate=True))
+        return PICTURES.add(base64.b64decode(''.join(src.split()), validate=True))
     except binascii.Error:
         raise Bad('the picture is not valid base64') from None
 
@@ -116,13 +119,30 @@ def picture(src):
 # ---- the model file: token texts ---------------------------------------------
 def read_vocab(path):
     """The architecture and the bytes of every token; sets the ids of the marks."""
-    global IM_START, IM_END, END_TEXT, THINK, END_THINK, CALL, END_CALL, KEEP_THINKING, ENDS, EFFORT
+    global IM_START, IM_END, END_TEXT, THINK, END_THINK, CALL, END_CALL, KEEP_THINKING, ENDS, EFFORT, ARCH
+    ID.clear()
+    SWITCH.clear()
+    EFFORT = 'high'
     arch = items = None
     template = b''
     size = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
     with open(path, 'rb') as f:
         def string():
             return f.read(struct.unpack('<Q', f.read(8))[0])
+
+        def skip_val(k):
+            if k == 8:
+                string()
+            elif k == 9:
+                it, cnt = struct.unpack('<IQ', f.read(12))
+                if it in (8, 9):
+                    for _ in range(cnt):
+                        skip_val(it)
+                else:
+                    f.seek(size[it] * cnt, 1)
+            else:
+                f.seek(size[k], 1)
+
         f.read(8)
         _, n_keys = struct.unpack('<QQ', f.read(16))
         for _ in range(n_keys):
@@ -130,7 +150,7 @@ def read_vocab(path):
             if kind == 8:
                 v = string()
                 if key == b'general.architecture':
-                    arch = v.decode()
+                    arch = v.decode('utf8', 'replace')
                 elif key == b'tokenizer.chat_template':
                     template = v
             elif kind == 9:
@@ -138,13 +158,17 @@ def read_vocab(path):
                 if item == 8:
                     texts = [string() for _ in range(n)]
                     if key == b'tokenizer.ggml.tokens':
-                        items = [t.decode('utf8') for t in texts]
+                        items = [t.decode('utf8', 'replace') for t in texts]
+                elif item == 9:
+                    for _ in range(n):
+                        skip_val(9)
                 else:
                     f.seek(size[item] * n, 1)
             else:
                 f.seek(size[kind], 1)
     if items is None:
         raise SystemExit('no tokens in ' + path)
+    ARCH = arch or ''
     KEEP_THINKING = b'<think>' in template and b'> ns.last_query_index' not in template
     plain = [*range(33, 127), *range(161, 173), *range(174, 256)]
     byte = {chr(b): b for b in plain}
@@ -221,7 +245,7 @@ class Engine:
     def __init__(self, binary, model, ctx, err_path, slots=1):
         self.cmd, self.ctx, self.err_path, self.slots = [binary, 'serve', model], ctx, err_path, slots
         self.turns = Turns()
-        self.p, self.starts = None, []
+        self.p, self.starts, self.started_once = None, [], False
         self.down = None   # why the engine stays off
         self.ids = collections.OrderedDict()   # text -> token ids
         self.resets = gpu_resets()
@@ -238,14 +262,17 @@ class Engine:
         if len(self.starts) > self.RETRIES:
             self.down = f'the engine failed {len(self.starts)} times within an hour and stays off. See {self.err_path}, then start serve.py again'
             raise RuntimeError(self.down)
-        if self.starts:
-            print(f'serve: starting the engine again ({len(self.starts)} of {self.RETRIES})', file=sys.stderr, flush=True)
-            time.sleep(15 * len(self.starts))   # its memory goes back, and watch() hears of a GPU reset
+        if self.started_once:
+            n_try = max(len(self.starts), 1)
+            print(f'serve: starting the engine again ({n_try} of {self.RETRIES})', file=sys.stderr, flush=True)
+            time.sleep(15 * n_try)   # its memory goes back, and watch() hears of a GPU reset
             if self.down:
                 raise RuntimeError(self.down)
         self.starts.append(time.time())
-        self.p = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(self.err_path, 'a'),
-                                  env=dict(os.environ, SG_CTX=str(self.ctx), SG_SLOTS=str(self.slots)))
+        self.started_once = True
+        with open(self.err_path, 'a') as err_f:
+            self.p = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err_f,
+                                      env=dict(os.environ, SG_CTX=str(self.ctx), SG_SLOTS=str(self.slots)))
         ctx = int(self.read('READY')[1])
         if ctx < self.ctx:
             print(f'serve: {ctx} tokens per conversation, more do not fit in VRAM', file=sys.stderr, flush=True)
@@ -261,7 +288,10 @@ class Engine:
                 print(f'serve: {self.down}', file=sys.stderr, flush=True)
                 p = self.p
                 if p is not None:
-                    p.kill()
+                    try:
+                        p.kill()
+                    except OSError:
+                        pass
 
     def state(self):
         return 'off' if self.down else 'ready' if self.p is not None and self.p.poll() is None else 'not loaded'
@@ -291,13 +321,24 @@ class Engine:
 
     def fail(self, why):
         p, self.p = self.p, None
-        p.kill()
-        p.wait()
+        if p is not None:
+            try:
+                p.kill()
+                p.wait()
+            except OSError:
+                pass
+            for pipe in (p.stdin, p.stdout):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
         time.sleep(1.5)   # a GPU reset shows up in watch()
         raise RuntimeError(self.down or f'the engine stopped ({why}). It starts again with the next request: send this one again')
 
     def picture(self, key):
-        file = PICTURES.files.get(key)
+        with PICTURES.lock:
+            file = PICTURES.files.get(key)
         if file is None:
             raise Bad('too many pictures in one request')
         if file.endswith(('.mov', '.mp4')):
@@ -305,7 +346,7 @@ class Engine:
             at = self.read('M')[1:]
             if not at:
                 raise Bad('a video cannot be read')
-            if HEAR:   # Gemma 4: single frames, each after its time
+            if ARCH == 'gemma4':   # Gemma 4: single frames, each after its time
                 return [t for k, s in enumerate(at) for t in (*self.encode(f'{" " if k else ""}{int(float(s)) // 60:02d}:{int(float(s)) % 60:02d} '), *self.rows(PICTURES.video, f'{key}@{k}', file))]
             return [t for k, s in enumerate(at) for t in (*self.encode(f'<{float(s):.1f} seconds>'), *self.rows(PICTURES.video, f'{key}@{k}', file))]
         if file.endswith(('.wav', '.mp3', '.flac', '.aiff', '.m4a')):
@@ -508,8 +549,8 @@ def dory_tool(f):
         out += f'\n<parameter>\n<name>{name}</name>'
         if 'type' in x:
             out += f'\n<type>{jinja_str(x["type"])}</type>'
-        if 'description' in x:
-            out += f'\n<description>{x["description"].strip()}</description>'
+        if 'description' in x and x['description'] is not None:
+            out += f'\n<description>{str(x["description"]).strip()}</description>'
         if 'enum' in x:
             out += f'\n<enum>{dumps(x["enum"])}</enum>'
         out += extra_keys(x, ('name', 'type', 'description', 'enum')) + '\n</parameter>'
@@ -568,6 +609,50 @@ def render_dory2(engine, req, said):
                 ids += [CALL] + enc(call_text(c['name'], c['args'])) + [END_CALL] + enc('\n')
         ids += [IM_END] + enc('\n')
     head = [THINK, END_THINK] if req['effort'] == 'off' else [THINK] + enc('\n')
+    return ids + [IM_START] + enc('assistant\n') + head, head
+
+
+def render_nemotron(engine, req, said):
+    """Cascade 3 / Nemotron-H template: keeps reasoning in history, tool results use role 'tool'."""
+    enc = engine.encode
+    ms = order_tools(req['messages'])
+    system = []
+    while ms and ms[0]['role'] == 'system':
+        system.append(ms.pop(0)['content'])
+    system = '\n'.join(system)
+    ids = []
+    if system or req['tools']:
+        ids = [IM_START]
+        text = 'system\n' + system
+        if req['tools']:
+            text += ('\n\n' if system else '') + '# Tools\n\nYou have access to the following functions:\n\n<tools>'
+            ids += call_rules(enc, text + ''.join(dory_tool(t['function']) for t in req['tools']) + '\n</tools>')
+        else:
+            ids += enc(text)
+        ids += [IM_END] + enc('\n')
+    for i, m in enumerate(ms):
+        if m['role'] == 'tool':
+            first, end = i == 0 or ms[i - 1]['role'] != 'tool', i + 1 == len(ms) or ms[i + 1]['role'] != 'tool'
+            ids += ([IM_START] + enc('tool\n') if first else []) + enc('<tool_response>\n' + m['content'] + '\n</tool_response>\n')
+            ids += [IM_END] + enc('\n') if end else []
+            continue
+        if m['role'] != 'assistant':
+            ids += [IM_START] + enc(m['role'] + '\n' + m['content']) + [IM_END] + enc('\n')
+            continue
+        ids += [IM_START] + enc('assistant\n')
+        reasoning = (m.get('reasoning') or '').strip()
+        raw = said.get(turn_key(reasoning, m['content'], m['calls']))
+        if raw is None and not reasoning and (m['content'].strip() or m['calls']):
+            raw = said.get(turn_key(None, m['content'], m['calls']))
+        if raw is not None:
+            ids += raw
+        else:
+            text = m['content'].strip()
+            ids += [THINK] + (enc(reasoning) if reasoning else []) + [END_THINK] + enc(text + ('\n' if m['calls'] else ''))
+            for c in m['calls']:
+                ids += [CALL] + enc(call_text(c['name'], c['args'])) + [END_CALL] + enc('\n')
+        ids += [IM_END] + enc('\n')
+    head = [THINK, END_THINK] if req['effort'] == 'off' else [THINK]
     return ids + [IM_START] + enc('assistant\n') + head, head
 
 
@@ -673,13 +758,14 @@ def gemma_tool(f):
     q, p = ID['<|"|>'], f.get('parameters')
     out = ['declaration:' + f['name'] + '{description:', q, f.get('description') or '', q]
     if p:
-        out.append(',parameters:{')
+        parts = []
         if p.get('properties'):
-            out += ['properties:{', *gemma_props(p['properties']), '},']
+            parts.append(['properties:{', *gemma_props(p['properties']), '}'])
         if p.get('required'):
-            out += ['required:[', *gemma_join([q, r, q] for r in p['required']), '],']
+            parts.append(['required:[', *gemma_join([q, r, q] for r in p['required']), ']'])
         if p.get('type'):
-            out += ['type:', q, p['type'].upper(), q, '}']
+            parts.append(['type:', q, p['type'].upper(), q])
+        out += [',parameters:{', *gemma_join(parts), '}']
     return [ID['<|tool>'], *out, '}', ID['<tool|>']]
 
 
@@ -720,10 +806,10 @@ def render_gemma4(engine, req, said):
                 out += [THINK, 'thought\n' + reasoning + '\n', END_THINK]
             for c in m['calls']:
                 out += [CALL, 'call:' + c['name'] + '{', *gemma_join([k2 + ':', *gemma_value(v, False)] for k2, v in by_key(c['args'])), '}', END_CALL]
-        names = {c['id']: c['name'] for c in m['calls']}
+        names = {c['id']: c['name'] for c in m['calls'] if c.get('id') is not None}
         answers = ms[i + 1:k] if m['calls'] else []
         for n, r in enumerate(answers):
-            name = names.get(r.get('call_id')) or (m['calls'][n]['name'] if n < len(m['calls']) else 'unknown')
+            name = names.get(r.get('call_id')) or r.get('name') or (m['calls'][n]['name'] if n < len(m['calls']) else 'unknown')
             out += [ID['<|tool_response>'], 'response:' + name + '{value:', q, r['content'], q, '}', ID['<tool_response|>']]
         out.append(text)
         i, before = k if answers else i + 1, 'assistant'
@@ -764,14 +850,18 @@ def render_inkling2(engine, req, said):
         specs = [{'description': f.get('description') or '', 'name': f['name'], 'parameters': f.get('parameters') or {}, 'type': 'function'} for f in (t['function'] for t in req['tools'])]
         ids += [ID['<|message_system|>']] + enc('tool_declare') + [ID['<|content_xml|>']] + enc(json.dumps(specs, sort_keys=True, **short)) + [end]
     effort = [ID['<|message_system|>'], text] + enc('Thinking effort level: ' + {'off': '0', 'low': '0.2', 'high': '0.9', 'xhigh': '0.99'}[req['effort']]) + [end]
-    names = {c['id']: c['name'] for m in ms for c in m.get('calls') or []}
+    names = {c['id']: c['name'] for m in ms for c in m.get('calls') or [] if c.get('id') is not None}
+    last_calls = []
+    tool_idx = 0
     for m in ms:
         if not told and m['role'] != 'system':
             ids, told = ids + effort, True
         if m['role'] != 'assistant':
             head = [ID[{'user': '<|message_user|>', 'system': '<|message_system|>', 'tool': '<|message_tool|>'}[m['role']]]]
             if m['role'] == 'tool':
-                head += enc(names.get(m.get('call_id')) or '')
+                tname = names.get(m.get('call_id')) or m.get('name') or (last_calls[tool_idx]['name'] if tool_idx < len(last_calls) else '')
+                tool_idx += 1
+                head += enc(tname)
             parts = PICTURES.cut.split(m['content']) if PICTURES is not None else [m['content']]   # a picture is a message of its own
             for i, part in enumerate(parts):
                 if i % 2:
@@ -793,6 +883,8 @@ def render_inkling2(engine, req, said):
                 args = ','.join(json.dumps(k, ensure_ascii=False) + ':' + json.dumps(v, **short) for k, v in sorted(c['args'].items()))
                 raw += me + enc(c['name']) + [CALL] + enc('{"name":' + json.dumps(c['name'], ensure_ascii=False) + ',"args":{' + args + '}}') + [end]
         ids += raw + [ID['<|content_model_end_sampling|>']]
+        last_calls = m.get('calls') or []
+        tool_idx = 0
     # its template lets it begin by itself, and then it thinks a little even at effort 0
     head = [] if req['effort'] != 'off' else [ID['<|message_model|>']] if req['tools'] else [ID['<|message_model|>'], text]
     return (ids if told else ids + effort) + head, head
@@ -802,8 +894,14 @@ def gemma_args(text):
     """The arguments of a call in Gemma 4's notation: {key:<|"|>text<|"|>,n:3,list:[..]}"""
     at, Q = 0, '<|"|>'
 
+    def skip_ws():
+        nonlocal at
+        while at < len(text) and text[at] in ' \t\n\r':
+            at += 1
+
     def value(ends):
         nonlocal at
+        skip_ws()
         if text.startswith(Q, at):
             end = text.find(Q, at + len(Q))
             end = len(text) if end < 0 else end
@@ -817,6 +915,7 @@ def gemma_args(text):
             v = []
             while at < len(text) and text[at] != ']':
                 v.append(value(',]'))
+                skip_ws()
                 at += text[at:at + 1] == ','
             at += 1
             return v
@@ -833,6 +932,9 @@ def gemma_args(text):
         nonlocal at
         v = {}
         while at < len(text) and text[at] != '}':
+            skip_ws()
+            if at >= len(text) or text[at] == '}':
+                break
             if text.startswith(Q, at):
                 k = value(':')
             else:
@@ -842,7 +944,7 @@ def gemma_args(text):
                 k, at = text[at:end].strip(), end
             at += 1
             v[k] = value(',}')
-            while at < len(text) and text[at] in ', \n':
+            while at < len(text) and text[at] in ', \t\n\r':
                 at += 1
         at += 1
         return v
@@ -852,11 +954,15 @@ def gemma_args(text):
 # architecture -> its format, model name (None: the file's), name for Ollama, temperature, top_p, top_k
 FORMATS = {
     'qwen4exp': (render_qwen4, 'qwen4-35b-a3b', '35B', 0.7, 0.95, 20),
+    'qwen3': (render_qwen35, None, '', 0.6, 0.95, 20),
     'qwen35': (render_qwen35, None, '', 0.6, 0.95, 20),
     'qwen35moe': (render_qwen35, None, '', 0.6, 0.95, 20),   # Qwen3.6 35B, the same format
     'gemma4': (render_gemma4, None, '', 1.0, 0.95, 64),
+    'inkling2': (render_inkling2, None, '', 1.0, 1.0, 0),
     'inkling2_loop': (render_inkling2, None, '', 1.0, 1.0, 0),
     'dory2': (render_dory2, 'dory2-4b', '4B', 1.0, 0.95, 0),
+    'nemotron_h': (render_nemotron, None, '', 0.6, 0.95, 0),
+    'nemotron_h_moe': (render_nemotron, None, '', 0.6, 0.95, 0),
 }
 
 
@@ -870,7 +976,10 @@ def parse_call(text, tools):
     if '<|message_model|>' in ID:
         try:
             c = json.loads(text)
-            return {'id': 'call_' + uuid.uuid4().hex[:24], 'name': c['name'], 'args': c.get('args') or {}}
+            if not isinstance(c, dict) or not isinstance(c.get('name'), str):
+                return None
+            args = c.get('args')
+            return {'id': 'call_' + uuid.uuid4().hex[:24], 'name': c['name'], 'args': args if isinstance(args, dict) else {}}
         except (ValueError, KeyError, TypeError):
             return None
     m = re.match(r'\s*call:([^{\s]+)\{(.*)\}\s*$', text, re.S) if CALL == ID.get('<|tool_call>') else None
@@ -901,6 +1010,7 @@ class Server:
         self.format, _, self.size, self.temp, self.top_p, self.top_k = FORMATS[arch]
         self.said = collections.OrderedDict()      # an answer -> its tokens
         self.responses = collections.OrderedDict()  # Responses API: id -> messages so far
+        self.resp_lock = threading.Lock()
 
     def remember(self, raw, reasoning, content, calls):
         for r in (reasoning.strip(), None):   # None: for clients that do not send the thinking back
@@ -921,12 +1031,12 @@ class Server:
             ids, head = self.format(self.engine, req, self.said)
             if len(ids) + 64 > self.engine.ctx:
                 raise Bad(f'the request ({len(ids)} tokens) exceeds the available context size ({self.engine.ctx} tokens)')
-            yield ('ready',)
+            yield 'ready', len(ids)
             utf8 = codecs.getincrementaldecoder('utf8')('replace')
             mode = next((SWITCH[t] for t in reversed(head) if t in SWITCH), 'none' if 'none' in SWITCH.values() else 'text')
             title = ''   # Gemma 4 opens its thinking with this word
             said = {'reasoning': '', 'text': ''}
-            raw, calls, call, held, start, n_think, stopped = list(head), [], b'', '', 0, 0, False
+            raw, calls, call, held, start, n_think, stopped, matched_stop, clean = list(head), [], b'', '', 0, 0, False, None, False
             stops = req['stop']
             keep = max(map(len, stops), default=1) - 1
             it = self.engine.share(me, ids, req['max'], *(d if v is None else v for v, d in ((req['temp'], self.temp), (req['top_p'], self.top_p), (req['top_k'], self.top_k))), seed=req['seed'])
@@ -934,18 +1044,21 @@ class Server:
 
             def say(piece, last=False):
                 """The part of held + piece that can go out: no white space at the ends, no stop text."""
-                nonlocal held, stopped, title
+                nonlocal held, stopped, title, matched_stop
                 held += piece
                 if title and mode == 'reasoning':
                     if len(held) < len(title) and title.startswith(held) and not last:
                         return ''
                     held, title = held.removeprefix(title), ''
-                if not said[mode]:
-                    held = held.lstrip()
-                if mode == 'text':
-                    at = min((i for i in (held.find(s) for s in stops) if i >= 0), default=-1)
-                    if at >= 0:
+                if mode == 'text' and stops:
+                    hits = [(i, s) for s in stops if (i := held.find(s)) >= 0]
+                    if hits:
+                        at, matched_stop = min(hits, key=lambda x: x[0])
                         held, stopped, last = held[:at], True, True
+                if not said[mode] and not stopped:
+                    if stops and any(s.startswith(held) for s in stops if s) and not last:
+                        return ''
+                    held = held.lstrip()
                 n = len(held.rstrip())
                 if not last and mode == 'text':
                     n = min(n, len(held) - keep)
@@ -967,6 +1080,10 @@ class Server:
                         raw.append(t)
                         if len(raw) % 32 == 0 and looping(raw[len(head):]):
                             print('serve: the model repeats itself, answer ended', file=sys.stderr, flush=True)
+                            if mode not in ('call', 'none'):
+                                s = say(utf8.decode(b'', True), True)
+                                if s:
+                                    yield mode, s
                             stopped = True
                             break
                         n_think += mode == 'reasoning'
@@ -977,10 +1094,13 @@ class Server:
                                 calls.append(c)
                                 yield 'call', c
                             else:   # not a call after all: show it
-                                s = say((self.vocab[CALL] + call + self.vocab[END_CALL]).decode('utf8', 'replace'))
+                                s = say((self.vocab[CALL] + call + self.vocab[END_CALL]).decode('utf8', 'replace'), True)
                                 if s:
                                     yield mode, s
+                                if stopped:
+                                    break
                             mode = SWITCH[t]
+                            call = b''
                         elif t in SWITCH and mode != 'call':
                             s = say(utf8.decode(b'', True), True) if mode != 'none' else ''
                             if s:
@@ -997,16 +1117,25 @@ class Server:
                                 yield mode, s
                             if stopped:
                                 break
-                if mode not in ('call', 'none') and not stopped:
+                if mode == 'call' and call and not stopped:
+                    mode = 'text'
+                    s = say((self.vocab[CALL] + call).decode('utf8', 'replace'), True)
+                    if s:
+                        yield mode, s
+                    call = b''
+                elif mode not in ('call', 'none') and not stopped:
                     s = say(utf8.decode(b'', True), True)
                     if s:
                         yield mode, s
+                clean = end is not None
             finally:
                 it.close()
-                self.remember(raw, said['reasoning'], said['text'], calls)
+                if clean and (said['reasoning'] or said['text'] or calls):
+                    self.remember(raw, said['reasoning'], said['text'], calls)
                 e = end or ('end', 'stopped', 0, len(raw) - len(head), 0, 0)
                 info = {'reason': 'calls' if calls and e[1] == 'stop' else 'stop' if stopped else e[1], 'prompt': len(ids),
-                        'cached': start, 'out': e[3], 'thinking': n_think, 'prompt_s': e[4], 'decode_s': e[5], 'calls': len(calls)}
+                        'cached': start, 'out': e[3], 'thinking': n_think, 'prompt_s': e[4], 'decode_s': e[5], 'calls': len(calls),
+                        'stop_sequence': matched_stop}
                 if self.log:
                     row = dict(info, api=api, slot=getattr(self.engine, 'slot', 0), at=round(t_in, 2), wait_s=round(time.time() - t_in - e[4] - e[5], 2),
                                pp=round((len(ids) - start) / e[4], 1) if e[4] else None,
@@ -1019,19 +1148,24 @@ class Server:
 
 
 # ---- the APIs: request -> our form ----------------------------------------------
+def plain(s):
+    """A client's text without the character that marks our pictures."""
+    return (s or '').replace(Pictures.MARK, '')
+
+
 def text_of(content):
     if content is None:
         return ''
     if isinstance(content, str):
-        return content
+        return plain(content)
     out = ''
     for c in content:
         if isinstance(c, str):
-            out += c
+            out += plain(c)
         elif c.get('type') in ('text', 'input_text', 'output_text'):
-            out += c.get('text') or ''
+            out += plain(c.get('text'))
         elif c.get('type') in ('refusal',):
-            out += c.get('refusal') or ''
+            out += plain(c.get('refusal'))
         elif c.get('type') in ('image_url', 'input_image'):   # OpenAI chat, Responses
             u = c.get('image_url')
             out += picture(u.get('url') if isinstance(u, dict) else u)
@@ -1070,17 +1204,39 @@ def effort_of(e):
     return {None: EFFORT, 'none': 'off', 'off': 'off', 'minimal': 'low', 'low': 'low', 'medium': 'high', 'high': 'high'}.get(e, 'xhigh')
 
 
-def request(messages, body, effort, max_new, tools=(), stop=None):
+def effort_on(e):
+    return effort_of(e) if e is not None else (EFFORT if EFFORT != 'off' else 'high')
+
+
+def request(messages, body, effort, max_new, tools=(), stop=None, model=None):
     def num(key, default, kind=int):
         v = body.get(key)
-        return default if v is None else kind(v)
+        if v is None:
+            return default
+        x = kind(v)
+        if kind is float and not math.isfinite(x):
+            raise Bad(f'{key} must be finite')
+        return x
     if not messages:
         raise Bad('no messages')
-    if str(body.get('model')).removesuffix(':latest').endswith('-nothink'):
+    mname = body.get('model') if model is None else model
+    if str(mname).removesuffix(':latest').endswith('-nothink'):
         effort = 'off'
+    temp = num('temperature', None, float)
+    top_p = num('top_p', None, float)
+    top_k = num('top_k', None, int)
+    max_i = int(max_new or 0)
+    if temp is not None and temp < 0:
+        raise Bad('temperature must be >= 0')
+    if top_p is not None and not (0 < top_p <= 1):
+        raise Bad('top_p must be in (0, 1]')
+    if top_k is not None and top_k < 0:
+        raise Bad('top_k must be >= 0')
+    if max_i < 0:
+        raise Bad('max_tokens must be >= 0')
     stop = [stop] if isinstance(stop, str) else [s for s in stop or [] if s]
-    return {'messages': messages, 'tools': list(tools), 'effort': effort, 'max': int(max_new or 0), 'stop': stop,
-            'temp': num('temperature', None, float), 'top_p': num('top_p', None, float), 'top_k': num('top_k', None, int),   # None: the model's own
+    return {'messages': messages, 'tools': list(tools), 'effort': effort, 'max': max_i, 'stop': stop,
+            'temp': temp, 'top_p': top_p, 'top_k': top_k,   # None: the model's own
             'seed': int(num('seed', time.time_ns() % 2**32))}
 
 
@@ -1105,7 +1261,8 @@ def from_openai(b):
         else:
             ms.append(msg(m.get('role'), text_of(m.get('content'))))
     kw = b.get('chat_template_kwargs') or {}
-    effort = effort_of(b.get('reasoning_effort') or kw.get('reasoning_effort'))
+    raw_eff = b.get('reasoning_effort') or kw.get('reasoning_effort')
+    effort = effort_on(raw_eff) if kw.get('enable_thinking') is True else effort_of(raw_eff)
     if kw.get('enable_thinking') is False:
         effort = 'off'
     tools = [] if b.get('tool_choice') == 'none' else func_tools(b.get('tools'))
@@ -1136,7 +1293,8 @@ def from_anthropic(b):
         elif text:
             ms.append(msg(m.get('role'), text_of(text)))
     think = (b.get('thinking') or {}).get('type', 'disabled')
-    effort = 'off' if think == 'disabled' else effort_of((b.get('output_config') or {}).get('effort'))
+    raw_eff = (b.get('output_config') or {}).get('effort')
+    effort = 'off' if think == 'disabled' else effort_on(raw_eff) if think == 'enabled' else effort_of(raw_eff)
     tools = [{'type': 'function', 'function': {'name': t['name'], 'description': t.get('description', ''), 'parameters': t['input_schema']}}
              for t in b.get('tools') or [] if 'input_schema' in t]
     if (b.get('tool_choice') or {}).get('type') == 'none':
@@ -1147,9 +1305,10 @@ def from_anthropic(b):
 def from_responses(b, server):
     ms = []
     if b.get('previous_response_id'):
-        if b['previous_response_id'] not in server.responses:
-            raise Bad('previous_response_id is not known here (only the latest are kept)')
-        ms = list(server.responses[b['previous_response_id']])
+        with server.resp_lock:
+            if b['previous_response_id'] not in server.responses:
+                raise Bad('previous_response_id is not known here (only the latest are kept)')
+            ms = copy.deepcopy(server.responses[b['previous_response_id']])
     items = b.get('input') or []
     if isinstance(items, str):
         items = [{'role': 'user', 'content': items}]
@@ -1175,7 +1334,7 @@ def from_responses(b, server):
             raise Bad(f'input items of type {kind} are not supported')
     history = ms
     if b.get('instructions'):
-        ms = [msg('system', b['instructions'])] + ms
+        ms = [msg('system', text_of(b['instructions']))] + ms
     tools = [] if b.get('tool_choice') == 'none' else func_tools(b.get('tools'))
     return request(ms, b, effort_of((b.get('reasoning') or {}).get('effort')), b.get('max_output_tokens'), tools), history
 
@@ -1185,20 +1344,29 @@ def from_ollama(b, chat):
         ms = []
         for m in b.get('messages') or []:
             seen = ''.join(picture(i) for i in m.get('images') or [])
+            content = plain(m.get('content'))
             if m.get('role') == 'assistant':
-                calls = [{'id': None, 'name': c['function']['name'], 'args': args_of(c['function'].get('arguments'))}
+                calls = [{'id': c.get('id'), 'name': c['function']['name'], 'args': args_of(c['function'].get('arguments'))}
                          for c in m.get('tool_calls') or []]
-                ms.append(msg('assistant', m.get('content') or '', reasoning=m.get('thinking'), calls=calls))
+                ms.append(msg('assistant', content, reasoning=m.get('thinking'), calls=calls))
+            elif m.get('role') == 'tool':
+                ms.append(msg('tool', seen + content, call_id=m.get('tool_call_id'), name=m.get('tool_name')))
             else:
-                ms.append(msg(m.get('role'), seen + (m.get('content') or '')))
+                ms.append(msg(m.get('role'), seen + content))
     else:
         seen = ''.join(picture(i) for i in b.get('images') or [])
-        ms = ([msg('system', b['system'])] if b.get('system') else []) + [msg('user', seen + (b.get('prompt') or ''))]
+        prompt = plain(b.get('prompt'))
+        ms = ([msg('system', plain(b['system']))] if b.get('system') else []) + [msg('user', seen + prompt)]
     o = b.get('options') or {}
     think = b.get('think')
-    effort = 'off' if think is False else effort_of(think if isinstance(think, str) else None)
+    if think is False:
+        effort = 'off'
+    elif think is True:
+        effort = effort_on(None)
+    else:
+        effort = effort_of(think if isinstance(think, str) else None)
     n = o.get('num_predict')
-    return request(ms, o, effort, n if n and n > 0 else 0, func_tools(b.get('tools')), o.get('stop'))
+    return request(ms, o, effort, n if n and n > 0 else 0, func_tools(b.get('tools')), o.get('stop'), model=b.get('model'))
 
 
 # ---- the APIs: our events -> answer -----------------------------------------------
@@ -1258,7 +1426,8 @@ def out_anthropic(events, body, name):
             yield 'content_block_stop', {'index': len(blocks) - 1}
     for e in events:
         if e[0] == 'ready':
-            yield 'message_start', {'message': dict(base, content=[], usage={'input_tokens': 0, 'output_tokens': 0})}
+            in_tok = e[1] if len(e) > 1 else 0
+            yield 'message_start', {'message': dict(base, content=[], usage={'input_tokens': in_tok, 'output_tokens': 0})}
         elif e[0] == 'wait':
             yield 'ping', {}
         elif e[0] in ('reasoning', 'text'):
@@ -1279,12 +1448,13 @@ def out_anthropic(events, body, name):
         else:
             i = e[1]
             yield from close()
-            why = {'calls': 'tool_use', 'length': 'max_tokens'}.get(i['reason'], 'end_turn')
+            stop_seq = i.get('stop_sequence')
+            why = 'stop_sequence' if stop_seq is not None else {'calls': 'tool_use', 'length': 'max_tokens'}.get(i['reason'], 'end_turn')
             usage = {'input_tokens': i['prompt'] - i['cached'], 'cache_read_input_tokens': i['cached'], 'cache_creation_input_tokens': 0,
                      'output_tokens': i['out']}
-            yield 'message_delta', {'delta': {'stop_reason': why, 'stop_sequence': None}, 'usage': usage}
+            yield 'message_delta', {'delta': {'stop_reason': why, 'stop_sequence': stop_seq}, 'usage': usage}
             yield 'message_stop', {}
-            yield 'full', dict(base, content=blocks, stop_reason=why, usage=usage)
+            yield 'full', dict(base, content=blocks, stop_reason=why, stop_sequence=stop_seq, usage=usage)
 
 
 def out_responses(events, body, name, server, history):
@@ -1355,9 +1525,10 @@ def out_responses(events, body, name, server, history):
             if cut:
                 done['incomplete_details'] = {'reason': 'max_output_tokens'}
             if body.get('store') is not False:
-                server.responses[rid] = history + [msg('assistant', text['text'], reasoning=text['reasoning'], calls=calls)]
-                while len(server.responses) > 64:
-                    server.responses.popitem(last=False)
+                with server.resp_lock:
+                    server.responses[rid] = history + [msg('assistant', text['text'], reasoning=text['reasoning'], calls=calls)]
+                    while len(server.responses) > 64:
+                        server.responses.popitem(last=False)
             yield ev('response.incomplete' if cut else 'response.completed', response=done)
             yield 'full', done
 
@@ -1384,6 +1555,8 @@ def out_ollama(events, body, name, chat):
             c = {'function': {'name': e[1]['name'], 'arguments': e[1]['args']}}
             calls.append(c)
             yield None, row({'tool_calls': [c]})
+        elif e[0] == 'wait':   # these lines have no comments: an empty piece tells the client we are alive
+            yield None, row()
         elif e[0] == 'end':
             i = e[1]
             ns = lambda s: int(s * 1e9)
@@ -1431,7 +1604,11 @@ class Handler(BaseHTTPRequestHandler):
     def allowed(self):
         """Web pages must not reach the model: no foreign Origin, and no foreign name for this machine."""
         origin, host = self.headers.get('Origin'), self.headers.get('Host') or ''
-        if (origin and urlsplit(origin).hostname not in LOCAL) or urlsplit('//' + host).hostname not in LOCAL:
+        try:
+            ok = (not origin or urlsplit(origin).hostname in LOCAL) and urlsplit('//' + host).hostname in LOCAL
+        except ValueError:
+            ok = False
+        if not ok:
             self.refuse(403, 'only programs on this machine')
             return False
         return True
@@ -1466,6 +1643,8 @@ class Handler(BaseHTTPRequestHandler):
             self.refuse(404, 'not found')
 
     def do_HEAD(self):
+        if not self.allowed():
+            return
         self.send_response(200)
         self.end_headers()
 
@@ -1475,8 +1654,20 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path.rstrip('/')
         sv, started = self.sv, False
         try:
+            te = (self.headers.get('Transfer-Encoding') or '').lower()
+            cl_hdr = self.headers.get('Content-Length')
+            if 'chunked' in te and cl_hdr is None:
+                return self.refuse(411, 'Content-Length is required')
             try:
-                b = json.loads(self.rfile.read(int(self.headers.get('Content-Length') or 0)) or b'{}')
+                cl = int(cl_hdr or 0)
+            except ValueError:
+                return self.refuse(400, 'invalid Content-Length')
+            if cl < 0:
+                return self.refuse(400, 'invalid Content-Length')
+            if cl > 64 * 1024 * 1024:
+                return self.refuse(413, 'request body too large')
+            try:
+                b = json.loads(self.rfile.read(cl) or b'{}')
                 if not isinstance(b, dict):
                     raise ValueError
             except ValueError:
@@ -1538,6 +1729,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.flush()
                 if started and path.endswith('/chat/completions'):
                     self.wfile.write(b'data: [DONE]\n\n')
+                    self.wfile.flush()
             finally:
                 out.close()
                 self.close_connection = True
@@ -1546,8 +1738,19 @@ class Handler(BaseHTTPRequestHandler):
         except Bad as e:
             if not started:
                 return self.refuse(400, str(e))
-            err = {'type': 'error', 'error': {'type': 'invalid_request_error', 'message': str(e)}}   # queued: the status is out
-            self.wfile.write((f'event: error\ndata: {dumps(err)}\n\n' if form == 'sse' else dumps({'error': str(e)}) + '\n').encode())
+            err_kind = 'invalid_request_error'
+            try:
+                if form == 'lines':
+                    msg_b = (dumps({'error': str(e)}) + '\n').encode()
+                elif path.endswith('/chat/completions'):
+                    msg_b = f'data: {dumps({"error": {"message": str(e), "type": err_kind, "code": 400}})}\n\n'.encode()
+                else:
+                    err = {'type': 'error', 'error': {'type': err_kind, 'message': str(e)}}
+                    msg_b = f'event: error\ndata: {dumps(err)}\n\n'.encode()
+                self.wfile.write(msg_b)
+                self.wfile.flush()
+            except OSError:
+                self.close_connection = True
         except (KeyError, TypeError, AttributeError, ValueError) as e:
             if started:
                 raise
@@ -1557,7 +1760,11 @@ class Handler(BaseHTTPRequestHandler):
             if not started:
                 return self.refuse(503, str(e))
             err = {'type': 'error', 'error': {'type': 'api_error', 'message': str(e)}}   # never a silent end
-            self.wfile.write((f'event: error\ndata: {dumps(err)}\n\n' if form == 'sse' else dumps({'error': str(e)}) + '\n').encode())
+            try:
+                self.wfile.write((f'event: error\ndata: {dumps(err)}\n\n' if form == 'sse' else dumps({'error': str(e)}) + '\n').encode())
+                self.wfile.flush()
+            except OSError:
+                self.close_connection = True
 
 
 def main():
@@ -1569,7 +1776,7 @@ def main():
     a.add_argument('--slots', type=int, default=1, help='conversations kept at once (Qwen4), for several agents; slots x ctx <= 131072 fits in 8 GB')
     a.add_argument('--name', help='what the model is called in the APIs')
     a.add_argument('--loops', type=int, default=2, help='Dory 2: passes through the middle layers, 1 (fastest) to 4 (most accurate); 2 is what NVIDIA suggests to start with')
-    a.add_argument('--draft', help='Qwen4 and Qwen3.5 family: a DFlash 2 drafter (GGUF) made for this model, or a DFlash one except for Qwen4')
+    a.add_argument('--draft', help='Qwen4, Qwen3.5 family, or Inkling 2: a DFlash/DFlash 2/DSpark drafter (GGUF) made for this model')
     a.add_argument('--mmproj', help='Qwen4, the Qwen3.5 family, Gemma 4 and Inkling 2: the model\'s encoder for pictures, and for sound if it has one (GGUF, "mmproj"); it takes about 0.35 GB of VRAM while it reads a picture')
     a.add_argument('--image-tokens', type=int, help='most tokens a picture is read with, 64 to 2304 (Gemma 4: 70 to 512); one is 32 x 32 pixels (Gemma 4: 48 x 48)')
     a.add_argument('--video-tokens', type=int, default=4096, help='most tokens a video is read with, 128 to 24576; two frames take at least 64 (Gemma 4: 32 frames of 70)')
@@ -1583,12 +1790,12 @@ def main():
     if arch == 'dory2':
         os.environ['GX_LOOPS'] = str(o.loops)
     if o.draft:
-        if arch not in ('qwen35', 'qwen4exp'):
-            a.error('--draft needs Qwen4 or a model of the Qwen3.5 family')
-        os.environ['SG_DRAFT' if arch == 'qwen35' else 'SG_DFLASH'] = o.draft
+        if arch not in ('qwen35', 'qwen35moe', 'qwen4exp', 'inkling2', 'inkling2_loop'):
+            a.error('--draft needs Qwen4, Inkling 2, or a model of the Qwen3.5 family')
+        os.environ['SG_DRAFT' if arch != 'qwen4exp' else 'SG_DFLASH'] = o.draft
     if o.mmproj:
         global PICTURES
-        if arch not in ('qwen35', 'qwen35moe', 'qwen4exp', 'gemma4', 'inkling2_loop') or len(SEE) != 2:
+        if arch not in ('qwen35', 'qwen35moe', 'qwen4exp', 'gemma4', 'inkling2', 'inkling2_loop') or len(SEE) != 2:
             a.error('--mmproj needs Qwen4, Gemma 4, Inkling 2 or a model of the Qwen3.5 family')
         if o.image_tokens is None:
             o.image_tokens = 280 if arch == 'gemma4' else 1024   # Gemma's own default
