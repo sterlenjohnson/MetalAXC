@@ -1558,7 +1558,7 @@ kernel void gx_mvx(device const uchar *wt [[buffer(0)]], device const float *x [
                    device float *y [[buffer(2)]], constant gx_mat &w [[buffer(3)]], device const uint *ids [[buffer(4)]],
                    device const uchar *ap [[buffer(5)]], constant ulong &stride [[buffer(6)]], device const uchar *hp [[buffer(7)]], device const uint *at [[buffer(8)]], device const float *sc [[buffer(9)]],
                    uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    gx_mv_rows<4>(gx_expert1(wt, hp, ap, at, ids[tg.y], stride), w.flags & 1 ? x : x + tg.y * w.xs, y + tg.y * w.ys, w, tg.x * 4, lane, w.flags & 2 ? sc[ids[tg.y]] : 1.0f);
+    gx_mv_rows<4>(gx_expert1(wt, hp, ap, at, ids[tg.y], stride), x + (w.flags & 1 ? tg.y / w.T : tg.y) * w.xs, y + tg.y * w.ys, w, tg.x * 4, lane, w.flags & 2 ? sc[ids[tg.y]] : 1.0f);
 }
 kernel void gx_mvdw(device const uchar *wt [[buffer(0)]], device const uint4 *x [[buffer(1)]], device float *y [[buffer(2)]], constant gx_mat &w [[buffer(3)]],
                     uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
@@ -1575,7 +1575,7 @@ kernel void gx_mvxd(device const uchar *wt [[buffer(0)]], device const uint4 *x 
                     device float *y [[buffer(2)]], constant gx_mat &w [[buffer(3)]], device const uint *ids [[buffer(4)]],
                     device const uchar *ap [[buffer(5)]], constant ulong &stride [[buffer(6)]], device const uchar *hp [[buffer(7)]], device const uint *at [[buffer(8)]], device const float *sc [[buffer(9)]],
                     uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    gx_mvd_rows<1>(gx_expert1(wt, hp, ap, at, ids[tg.y], stride), w.flags & 1 ? x : x + tg.y * (w.n_in / 32 * 3), y + tg.y * w.ys, w, tg.x * 4, 0, lane, w.flags & 2 ? sc[ids[tg.y]] : 1.0f);
+    gx_mvd_rows<1>(gx_expert1(wt, hp, ap, at, ids[tg.y], stride), x + (w.flags & 1 ? tg.y / w.T : tg.y) * (w.n_in / 32 * 3), y + tg.y * w.ys, w, tg.x * 4, 0, lane, w.flags & 2 ? sc[ids[tg.y]] : 1.0f);
 }
 // The expert's activation between its matrices, a thread per (4 dims, chosen
 // expert): gate and up rows, with a bias for each expert if there is one.

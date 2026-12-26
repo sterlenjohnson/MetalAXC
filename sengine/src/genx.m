@@ -2002,41 +2002,46 @@ static void xdot(const gx_w *w, gx_ref sc, id<MTLBuffer> x, uint32_t rows, id<MT
 }
 static uint64_t G_bo_off = UINT64_MAX;   // set around xmul: the cold experts are in the small buffer (bounce)
 static id<MTLBuffer> G_bo_rec, G_bo_at;
+// One token, or one and its drafts: each chosen expert of each token is a product of its own,
+// row i for S.moe_ids[i]. Few tokens share an expert, and gx_mvx reads RAM much faster than gx_mmx.
+static bool few(uint32_t T) { return T == 1 || G_sp.step; }
 static void xmul(const gx_w *w, gx_ref sc, id<MTLBuffer> x, id<MTLBuffer> y, uint32_t T, bool gather, NSUInteger ind) {
-    const gx_mat_args a = margs(w, T, gather ? nst() : w->n_in, w->n_out, gather | (sc.buf ? 2u : 0));   // gathered rows are S.nrm's
+    const bool f = few(T);
+    const uint32_t np = T * M.n_used;   // products when f
+    const gx_mat_args a = margs(w, f ? M.n_used : T, gather ? nst() : w->n_in, w->n_out, gather | (sc.buf ? 2u : 0));   // gathered rows are S.nrm's
     const bool same = x_same || px_new;
     x_same = px_new = false;
     if (!same) G_px.x = NULL;
-    id<MTLComputePipelineState> dot = T == 1 ? mvd_of(w->l.type, MVD_X) : nil;
-    if (dot != nil && !mvd_pack(x, 0, w->n_in, w->n_in, gather ? 1 : M.n_used, same)) dot = nil;
-    [E setComputePipelineState:dot ? dot : P(T == 1 ? P_MVX : P_MMX, w->l.type)];
+    id<MTLComputePipelineState> dot = f ? mvd_of(w->l.type, MVD_X) : nil;
+    if (dot != nil && !mvd_pack(x, 0, gather && T > 1 ? nst() : w->n_in, w->n_in, gather ? T : np, same)) dot = nil;
+    [E setComputePipelineState:dot ? dot : P(f ? P_MVX : P_MMX, w->l.type)];
     [E setBuffer:w->r.buf offset:w->r.off atIndex:0]; [E setBuffer:dot ? S.pack : x offset:0 atIndex:1]; [E setBuffer:y offset:0 atIndex:2];
     [E setBytes:&a length:sizeof(a) atIndex:3]; [E setBytes:&w->stride length:8 atIndex:6];
     [E setBuffer:sc.buf ? sc.buf : x offset:sc.off atIndex:9];
     [E setBuffer:w->at offset:0 atIndex:8];
-    if (w->host && T > 1) [E setBuffer:S.stage offset:w->stage atIndex:7];
+    if (w->host && !f) [E setBuffer:S.stage offset:w->stage atIndex:7];
     else if (G_bo_off != UINT64_MAX) { [E setBuffer:G_bo_rec offset:G_bo_off atIndex:7]; [E setBuffer:G_bo_at offset:0 atIndex:8]; }
     else [E setBuffer:w->host ? w->host : w->r.buf offset:0 atIndex:7];
-    if (T == 1) {
+    if (f) {
         [E setBuffer:S.moe_ids offset:0 atIndex:4]; [E setBuffer:w->ap ? w->ap : w->r.buf offset:w->apo atIndex:5];
-        [E dispatchThreadgroups:sz((w->n_out + 3) / 4, M.n_used, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+        [E dispatchThreadgroups:sz((w->n_out + 3) / 4, np, 1) threadsPerThreadgroup:sz(32, 1, 1)];
     } else {
         [E setBuffer:S.tiles offset:0 atIndex:4]; [E setBuffer:S.tok offset:0 atIndex:5];
         [E dispatchThreadgroupsWithIndirectBuffer:S.ind indirectBufferOffset:ind threadsPerThreadgroup:sz(64, 1, 1)];
     }
     if (TP.on) {
         char l[64];
-        snprintf(l, sizeof(l), "%s %s %ux%u", dot ? "mvxd" : T == 1 ? "mvx" : "mmx", sg_ggml_type_name(w->l.type), w->n_in, w->n_out);
-        tp(l, T == 1 ? (double)w->stride * M.n_used : 2.0 * w->n_in * w->n_out * T * M.n_used);
+        snprintf(l, sizeof(l), "%s %s %ux%u", dot ? "mvxd" : f ? "mvx" : "mmx", sg_ggml_type_name(w->l.type), w->n_in, w->n_out);
+        tp(l, f ? (double)w->stride * np : 2.0 * w->n_in * w->n_out * T * M.n_used);
     }
 }
 // One submission can map about 5.75 GiB of RAM, and two that map different parts
 // throw each other's out: 15 to 18 ms each time. When the experts in RAM are more
 // than that, the layers with the most of them do without the mapping when one
-// token is written: the GPU stops after the router, the CPU copies the few cold
+// token is written, or one and its drafts: the GPU stops after the router, the CPU copies the few cold
 // experts of the token into a small buffer, and the GPU goes on.
 #define GX_MAPPED (5120ull << 20)
-static struct { bool set, on[GX_MAXL]; uint64_t v; uint32_t n, cold[64]; id<MTLSharedEvent> ev; MTLSharedEventListener *ls; id<MTLBuffer> ids, at, rec; } G_bo;
+static struct { bool set, on[GX_MAXL]; uint64_t v; uint32_t n, most, cold[GX_SPEC * 16]; id<MTLSharedEvent> ev; MTLSharedEventListener *ls; id<MTLBuffer> ids, at, rec; } G_bo;
 static void bounce_open(void) {
     G_bo.set = true;
     uint64_t host = embd_host() ? M.embd.stride : 0, rec = 0;
@@ -2056,20 +2061,23 @@ static void bounce_open(void) {
     if (G_bo.n == 0) return;
     G_bo.ev = [G_dev newSharedEvent];
     G_bo.ls = [[MTLSharedEventListener alloc] initWithDispatchQueue:dispatch_queue_create("experts", dispatch_queue_attr_make_with_qos_class(NULL, QOS_CLASS_USER_INTERACTIVE, 0))];
-    G_bo.ids = [G_dev newBufferWithLength:M.n_used * 4 options:MTLResourceStorageModeShared];
+    G_bo.most = M.n_used * (G_sp.d != NULL ? GX_SPEC : 1);   // experts a step can use
+    if (G_bo.most > sizeof(G_bo.cold) / 4) die("experts", "too many a token");
+    G_bo.ids = [G_dev newBufferWithLength:G_bo.most * 4 options:MTLResourceStorageModeShared];
     G_bo.at = [G_dev newBufferWithLength:M.n_exp * 4 options:MTLResourceStorageModeShared];
-    G_bo.rec = [G_dev newBufferWithLength:rec * M.n_used options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+    G_bo.rec = [G_dev newBufferWithLength:rec * G_bo.most options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
     if (G_bo.ev == nil || G_bo.ls == nil || G_bo.ids == nil || G_bo.at == nil || G_bo.rec == nil) die("experts", "out of memory");
 }
 // Where matrix k's copies start in the small buffer.
 static uint64_t bounce_off(const gx_layer *L, int k) {
     const uint64_t u = (L->up.stride + 255) & ~255ull, d = (L->down.stride + 255) & ~255ull;
-    return M.n_used * (k == 0 ? 0 : k == 1 ? u : u + d);
+    return G_bo.most * (k == 0 ? 0 : k == 1 ? u : u + d);
 }
-static void bounce_fill(const gx_layer *L) {
+static void bounce_fill(const gx_layer *L, uint32_t T) {
     const uint32_t *ids = G_bo.ids.contents, *at = L->up.at.contents;
     uint32_t *to = G_bo.at.contents, n = 0;
-    for (uint32_t i = 0; i < M.n_used; i++) if (at[ids[i]] >> 31) { to[ids[i]] = n | 0x80000000u; G_bo.cold[n++] = at[ids[i]] & 0x7fffffffu; } else to[ids[i]] = at[ids[i]];
+    uint8_t seen[256] = { 0 };
+    for (uint32_t i = 0; i < T * M.n_used; i++) if (seen[ids[i]]++) continue; else if (at[ids[i]] >> 31) { to[ids[i]] = n | 0x80000000u; G_bo.cold[n++] = at[ids[i]] & 0x7fffffffu; } else to[ids[i]] = at[ids[i]];
     if (n) dispatch_apply(n * 2, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t j) {   // halves of an expert
         const gx_w *ws[3] = { &L->up, &L->down, &L->gate };
         const uint32_t c = (uint32_t)j / 2;
@@ -2079,14 +2087,14 @@ static void bounce_fill(const gx_layer *L) {
         }
     });
 }
-static void bounce(const gx_layer *L) {
+static void bounce(const gx_layer *L, uint32_t T) {
     [E endEncoding];
     id<MTLBlitCommandEncoder> bl = [G_cb blitCommandEncoder];
-    [bl copyFromBuffer:S.moe_ids sourceOffset:0 toBuffer:G_bo.ids destinationOffset:0 size:M.n_used * 4];
+    [bl copyFromBuffer:S.moe_ids sourceOffset:0 toBuffer:G_bo.ids destinationOffset:0 size:T * M.n_used * 4];
     [bl endEncoding];
     const uint64_t v = G_bo.v + 1;
     G_bo.v += 2;
-    [G_bo.ev notifyListener:G_bo.ls atValue:v block:^(id<MTLSharedEvent> ev, uint64_t at) { (void)at; bounce_fill(L); ev.signaledValue = v + 1; }];
+    [G_bo.ev notifyListener:G_bo.ls atValue:v block:^(id<MTLSharedEvent> ev, uint64_t at) { (void)at; bounce_fill(L, T); ev.signaledValue = v + 1; }];
     [G_cb encodeSignalEvent:G_bo.ev value:v]; [G_cb encodeWaitForEvent:G_bo.ev value:v + 1];
     E = [G_cb computeCommandEncoder];
 }
@@ -2140,7 +2148,14 @@ static void ffn_moe(const gx_layer *L, uint32_t T) {
     [E dispatchThreadgroups:sz(T, 1, 1) threadsPerThreadgroup:sz(32, 1, 1)];
     gx_xd_args da;
     bool xd = false;
-    if (T > 1) {
+    static id<MTLBuffer> in_order;   // the rows of few() as slots
+    if (T > 1 && few(T) && in_order == nil) {
+        in_order = [G_dev newBufferWithLength:GX_SPEC * M.n_used * 4 options:MTLResourceStorageModeShared];
+        if (in_order == nil) die("experts", "out of memory");
+        for (uint32_t i = 0; i < GX_SPEC * M.n_used; i++) ((uint32_t *)in_order.contents)[i] = i;
+    }
+    id<MTLBuffer> slot = few(T) && T > 1 ? in_order : S.slot;
+    if (!few(T)) {
         [E setComputePipelineState:P(P_COUNT, 0)];
         [E setBuffer:S.moe_ids offset:0 atIndex:0]; [E setBuffer:S.cnt offset:0 atIndex:1]; [E setBuffer:S.slot offset:0 atIndex:2];
         grid(T * M.n_used, 1);
@@ -2167,8 +2182,8 @@ static void ffn_moe(const gx_layer *L, uint32_t T) {
         grid(T * M.n_used, 1);
     }
     tp("route + lists", 0);
-    const bool bo = T == 1 && G_bo.on[L - M.L];
-    if (bo) { bounce(L); G_bo_rec = G_bo.rec; G_bo_at = G_bo.at; tp("cold experts by the CPU", 0); }
+    const bool bo = few(T) && G_bo.on[L - M.L];
+    if (bo) { bounce(L, T); G_bo_rec = G_bo.rec; G_bo_at = G_bo.at; tp("cold experts by the CPU", 0); }
     const gx_ref one = { nil, 0 };
     if (L->beside) rmsw_to(S.x, L->exp_norm, 1, S.nrm, n, nst(), T, T == 1 ? &L->up : NULL);
     else SAME;   // the router's x
@@ -2180,7 +2195,7 @@ static void ffn_moe(const gx_layer *L, uint32_t T) {
         const gx_xact_args xa = { ff, T, L->joined ? 2 * ff : ff, L->joined ? 2 * ff : ff, ff, (uint32_t)M.act, L->xbias };
         [E setComputePipelineState:P(P_XACT, 0)];
         [E setBuffer:L->joined ? S.b : S.a offset:0 atIndex:0]; [E setBuffer:S.b offset:L->joined ? (NSUInteger)ff * 4 : 0 atIndex:1]; [E setBuffer:S.a offset:0 atIndex:2];
-        [E setBytes:&xa length:sizeof(xa) atIndex:3]; [E setBuffer:S.moe_ids offset:0 atIndex:4]; [E setBuffer:S.slot offset:0 atIndex:5];
+        [E setBytes:&xa length:sizeof(xa) atIndex:3]; [E setBuffer:S.moe_ids offset:0 atIndex:4]; [E setBuffer:slot offset:0 atIndex:5];
         [E setBuffer:L->xbias ? L->gate_b.buf : S.a offset:L->xbias ? L->gate_b.off : 0 atIndex:6]; [E setBuffer:L->xbias ? L->up_b.buf : S.a offset:L->xbias ? L->up_b.off : 0 atIndex:7];
         grid(ff / 4, T * M.n_used);
         tp("expert activation", 0);
@@ -2195,7 +2210,7 @@ static void ffn_moe(const gx_layer *L, uint32_t T) {
     if (early) { early_cut(1, -1); early_copy(after, 1); }
     G_bo_off = UINT64_MAX;
     [E setComputePipelineState:P(P_COMB, 0)];
-    [E setBuffer:S.c offset:0 atIndex:0]; [E setBuffer:S.slot offset:0 atIndex:1]; [E setBuffer:S.moe_w offset:0 atIndex:2];
+    [E setBuffer:S.c offset:0 atIndex:0]; [E setBuffer:slot offset:0 atIndex:1]; [E setBuffer:S.moe_w offset:0 atIndex:2];
     [E setBuffer:S.f offset:0 atIndex:3]; [E setBytes:&a length:sizeof(a) atIndex:4];
     [E setBuffer:S.moe_ids offset:0 atIndex:5]; [E setBuffer:L->xbias ? L->down_b.buf : S.c offset:L->xbias ? L->down_b.off : 0 atIndex:6];
     grid(n / 4, T);
@@ -2488,7 +2503,7 @@ static id<MTLCommandBuffer> gx_encode(id<MTLBuffer> ids, uint32_t idx0, uint32_t
         // one submission can hold about 5.75 GiB of host memory resident
         // and one with seconds of work risks the GPU watchdog, above all on a hot GPU
         const uint64_t pr = L->mix == MIX_ATTN ? (uint64_t)T * pos0 : 0;
-        const uint64_t hl = (T == 1 && G_bo.on[il]) || G_early.on ? 0 : L->host_bytes;
+        const uint64_t hl = (few(T) && G_bo.on[il]) || G_early.on ? 0 : L->host_bytes;
         if (hostb + hl > GX_HOST_CB || (pairs > 0 && pairs + pr > 64ull << 20) || (T > 512 && il && il % 10 == 0)) { [E endEncoding]; submit(G_cb); G_cb = [G_q commandBuffer]; E = [G_cb computeCommandEncoder]; hostb = pairs = 0; }
         hostb += hl; pairs += pr;
         const int tap = G_sp.d != NULL && !G_sp.off ? df_tap(G_sp.d, il) : -1;
@@ -2910,8 +2925,14 @@ typedef uint32_t (*spec_pick)(uint32_t row, void *u);   // the token after a row
 // one expected to give the most tokens a second.
 static uint32_t spec_step(uint32_t last, uint32_t pos, uint32_t most, spec_pick pick, void *u, uint32_t *out) {
     static const double shape[GX_SPEC + 1] = { 0, 0.68, 0.77, 0.96, 1, 1.25, 1.28, 1.58, 1.62 };   // a step of T tokens next to one of 4
+    // Experts in RAM: every token reads its own, so a step costs as much as its tokens one by one
+    // (Gemma 4 26B: 49, 96 and 144 ms for 1, 2 and 3), and a draft can save next to nothing.
+    static bool ram;
     static int fix = -1, trace;
-    if (fix < 0) { fix = getenv("GX_SPEC_T") ? atoi(getenv("GX_SPEC_T")) : 0; trace = getenv("GX_SPEC_TRACE") != NULL; }
+    if (fix < 0) {
+        for (uint32_t il = 0; il < M.n_layer; il++) ram |= M.L[il].moe && M.L[il].host_bytes;
+        fix = getenv("GX_SPEC_T") ? atoi(getenv("GX_SPEC_T")) : 0; trace = getenv("GX_SPEC_TRACE") != NULL;
+    }
     uint32_t *ids = G_sp.ids.contents, *blk = ids + GX_SPEC, draft[DF_MAX_BLOCK];
     const uint32_t *top = G_sp.top.contents, nd = G_sp.nd < most ? G_sp.nd : most - 1;
     float pr[DF_MAX_BLOCK];
@@ -2940,7 +2961,7 @@ static uint32_t spec_step(uint32_t last, uint32_t pos, uint32_t most, spec_pick 
     double sum = 1, p = 1, best = 0;
     for (uint32_t t = 1; t <= nd + 1; t++) {   // t - 1 drafts
         if (t > 1) sum += p *= pr[t - 2] * fmin(1, G_sp.came / G_sp.hoped);
-        const double v = sum / (G_sp.dcost + G_sp.unit * shape[t]);
+        const double v = sum / (G_sp.dcost + G_sp.unit * (ram ? 0.25 * t : shape[t]));
         if (v > best) { best = v; T = t; }
     }
     if (fix) T = (uint32_t)fix < nd + 1 ? (uint32_t)fix : nd + 1;
@@ -2963,7 +2984,7 @@ static uint32_t spec_step(uint32_t last, uint32_t pos, uint32_t most, spec_pick 
         fprintf(stderr, "\n");
     }
     for (uint32_t i = 0; i <= a && i + 1 < T; i++) { G_sp.hoped = 0.97 * G_sp.hoped + pr[i]; G_sp.came = 0.97 * G_sp.came + (i < a); }
-    if (nd > 0) { G_sp.unit += 0.2 * ((tc - tb) / shape[T] - G_sp.unit); G_sp.dcost += 0.2 * (tb - ta - G_sp.dcost); }
+    if (nd > 0) { G_sp.unit += 0.2 * ((tc - tb) / (ram ? 0.25 * T : shape[T]) - G_sp.unit); G_sp.dcost += 0.2 * (tb - ta - G_sp.dcost); }
     G_sp_n.steps++; G_sp_n.tried += T - 1; G_sp_n.kept += a; G_sp_n.t_draft += tb - ta; G_sp_n.t_step += tc - tb;
     return a + 1;
 }
@@ -2977,8 +2998,10 @@ static void spec_report(void) {
 static void gx_run_spec(uint32_t np, uint32_t ng, double *tg) {
     uint32_t *oid = S.out_id.contents, pos = np, got = 0;
     const double t0 = now_s();
-    while (got < ng) @autoreleasepool {
+    follow(0, np);
+    for (uint32_t moved = 0; got < ng;) @autoreleasepool {
         uint32_t out[GX_SPEC];
+        if (got - moved >= GX_MOVE) { follow(0.8f, 0); moved = got; }
         const uint32_t n = spec_step(oid[got], pos, GX_SPEC, NULL, NULL, out);
         pos += n;
         for (uint32_t i = 0; i < n && got < ng; i++) oid[++got] = out[i];
@@ -2986,6 +3009,7 @@ static void gx_run_spec(uint32_t np, uint32_t ng, double *tg) {
     spec_flush(pos);
     *tg = now_s() - t0;
     spec_report();
+    if (G_mv.moved) printf("genx: %u experts moved to VRAM in %.2f s\n", G_mv.moved, G_mv.t);
 }
 
 // recurrent state and usage counts back to zero; KV rows are overwritten in place

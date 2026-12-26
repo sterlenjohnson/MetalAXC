@@ -106,21 +106,40 @@ static NSUInteger df_base(df_load *l, const char *name, uint64_t n) {
     if (p != NULL) memcpy(p, sg_gguf_tensor_data(l->d->g, t), n * 16);
     return at;
 }
+// A row of fp16 as Q8_0; other files have these matrices in 4 bits.
+static void df_q8_row(const uint8_t *src, uint8_t *dst, uint32_t n) {
+    for (uint32_t b = 0; b < n / 32; b++, src += 64, dst += 34) {
+        float v[32], m = 0;
+        sg_dequant_row(SG_GGML_TYPE_F16, src, v, 32);
+        for (int i = 0; i < 32; i++) m = fmaxf(m, fabsf(v[i]));
+        const __fp16 d = (__fp16)(m / 127);
+        memcpy(dst, &d, 2);
+        const float s = d;
+        for (int i = 0; i < 32; i++) ((int8_t *)dst)[2 + i] = (int8_t)(s > 0 ? fmaxf(-127, fminf(127, rintf(v[i] / s))) : 0);
+    }
+}
 static df_w df_matrix(df_load *l, const char *name, uint32_t n_in, uint32_t n_out) {
     df_w w = { 0 };
     const sg_gguf_tensor_info *t = df_info(l, name, n_in, n_out);
     gx_layout lay;
     if (t == NULL) return w;
-    if (t->type >= 64 || !gx_layout_of(t->type, n_in, &lay)) { l->ok = df_fail(name, "weight format not supported"); return w; }
-    w.type = t->type;
-    l->d->types |= 1ull << t->type;
+    const bool f16 = t->type == SG_GGML_TYPE_F16;
+    const uint32_t type = f16 ? SG_GGML_TYPE_Q8_0 : t->type;
+    if (type >= 64 || !gx_layout_of(type, n_in, &lay)) { l->ok = df_fail(name, "weight format not supported"); return w; }
+    w.type = type;
+    l->d->types |= 1ull << type;
     w.m = (df_mat){ n_in, n_out, 0, 0, 0, lay.row_bytes, lay.off_b, lay.off_s, lay.off_d, 0 };
     uint8_t *p;
     w.off = df_put(l, (uint64_t)lay.row_bytes * n_out, &p);
     if (p != NULL) {
         const uint8_t *src = sg_gguf_tensor_data(l->d->g, t);
         const uint64_t rb = sg_gguf_tensor_nbytes(t) / n_out;
-        dispatch_apply(n_out, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t r) { gx_repack_row(&lay, src + r * rb, p + r * lay.row_bytes); });
+        dispatch_apply(n_out, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t r) {
+            if (!f16) { gx_repack_row(&lay, src + r * rb, p + r * lay.row_bytes); return; }
+            uint8_t q[n_in / 32 * 34];
+            df_q8_row(src + r * rb, q, n_in);
+            gx_repack_row(&lay, q, p + r * lay.row_bytes);
+        });
         if (l->d->mv[w.type] == nil && !df_mv_ps(l->d, w.type)) l->ok = false;
         if (l->d->mm[w.type] == nil) l->d->mm[w.type] = df_ps(l->d, "gx_mm_l", w.type);
         if (l->d->mm[w.type] == nil) l->ok = false;

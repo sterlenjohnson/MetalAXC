@@ -338,6 +338,9 @@ was the same.
   FAIL" and exits with 1 even when all went well, because `ask.sh` passes
   placeholder reference tokens.
 - **Qwen4 drafts only with DFlash 2.** Its own MTP head is slower here.
+- **Gemma 4 26B gains nothing from drafts.** Its DFlash and DFlash 2 drafters load with `run --draft`
+  and the text stays right, but half its experts are in system memory and every drafted token reads
+  its own: two tokens take twice as long as one. The server does not offer it.
 
 ## Tests
 
