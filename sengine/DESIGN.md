@@ -645,9 +645,9 @@ At bf4fcbb, 127 tokens, two runs each, 7.0 GiB:
 | train problem | 3.91, 3.87 s | 3.27, 3.24 s | 1.20x | 3.43 |
 
 A step costs 8-10 ms for the draft and 70-80 ms for the check, and reads
-133-173 of 645-782 experts from host memory. Texts leave plain decode's only at
-near ties (top-two gaps 0.001 and 0.008): the few-token kernels round
-differently. `SG_DFLASH_GAP=1` prints the gaps.
+133-173 of 645-782 experts from host memory. Texts can leave plain decode's at
+near ties: 10g has the cause. `SG_DFLASH_GAP=1` prints the gaps, which are a few tenths
+off themselves.
 
 The nextn block (blk.40) drafts the token after next, as llama.cpp's qwen4exp
 graph_mtp does:
@@ -915,8 +915,20 @@ SG_DFLASH_SPEC=1`, or `--draft` for the server).
   sampled turns differs, always the same one: the batched attention changes kernels at
   `pos0 >= 256`, so a step that crosses position 256 rounds differently there. State
   hashes at every checkpoint before that point are equal. Two chats taking turns and one
-  after the other: identical. Against plain decode the text can differ, as the two use
-  different kernels; the two places looked at had gaps of 0.16 and 0.20.
+  after the other: identical. Against plain decode the text can differ, see next.
+- **Why it differs from plain decode** (2026-12-26). Plain decode runs the experts in
+  `mv_xdot`, which rounds the activations to int8; a drafted step runs them in `few_x`,
+  in float. One prompt, 81 positions up to where the texts split: steps of 1 and of up
+  to 4 tokens give the same logits to the byte, so batching, undo and rejected drafts
+  play no part. Plain decode is 0.146 rms away from them, and at the split it leads with
+  the other token by 0.16 where the drafted step leads with its own by 0.44. With
+  `SG_XDOT=0` plain decode picks the drafted token too (by 0.41), 0.090 rms away; the
+  rest was not traced, the other matrices use different kernels as well. The CPU in
+  fp32 picks the drafted token by only 0.07, so it was a near tie, though neither gap on
+  the GPU showed it: at that position they are off by 0.23 (plain) and 0.37 (drafted).
+  Against the CPU over the 81 positions: plain 0.161 rms, KL 0.0043, 80 same top tokens;
+  drafted 0.132, 0.0027, 81. Over 1120 tokens the 8-bit experts made no measurable
+  difference to the loss (`mv_xdot` in section 8).
 - **What it gains.** Command line, three prompts: 37.6 to 57.2 tok/s. A chat in the
   server gains less: stories are hard to guess (1.6 tokens a step, about even), lists and
   rewrites give 2.5 to 3 tokens a step.
