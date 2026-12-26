@@ -361,6 +361,7 @@ was the same.
 ```sh
 make test            # n-gram cache, and the server against a stand-in engine; no GPU or model
 make test-model MODEL=file.gguf   # a real model: saved answers, tools, two conversations, restart
+make test-accuracy MODEL=qwen4.gguf DRAFT=drafter.gguf   # Qwen4 against saved CPU results, 40 seconds
 make test-kvq        # 8-bit and 4-bit attention memory
 make test-dspark     # DSpark drafters against the CPU
 make bench-attn      # attention kernels

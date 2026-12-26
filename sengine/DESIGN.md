@@ -916,7 +916,8 @@ SG_DFLASH_SPEC=1`, or `--draft` for the server).
   `pos0 >= 256`, so a step that crosses position 256 rounds differently there. State
   hashes at every checkpoint before that point are equal. Two chats taking turns and one
   after the other: identical. Against plain decode the text can differ, see next.
-- **Why it differs from plain decode** (2026-12-26). Plain decode runs the experts in
+- **Why it differs from plain decode** (2026-12-26, before drafted steps had 8-bit
+  experts too, 10m). Plain decode runs the experts in
   `mv_xdot`, which rounds the activations to int8; a drafted step runs them in `few_x`,
   in float. One prompt, 81 positions up to where the texts split: steps of 1 and of up
   to 4 tokens give the same logits to the byte, so batching, undo and rejected drafts
@@ -1141,6 +1142,32 @@ videos and sounds into tokens.
 convolutions and selector, and causal or not per layer. On two models it keeps as many
 drafts as DFlash 2 on the prompt tried: 3.73 and 3.73 tokens a step on Qwen3.5 4B, 3.57 and
 3.38 on Ornith 1.5.
+
+## 10m. A saved accuracy test, and 8-bit experts in drafted steps (2026-12-26)
+
+- **`make test-accuracy MODEL=... DRAFT=...`** compares Qwen4's decode with the CPU's
+  fp32 logits at 170 positions (prose, Python, a question), 40 seconds for plain and
+  drafted steps together. The reference, `tests/qwen4_ref.txt`, holds the 32 best tokens
+  of each position (85 KB). It fails over a mean KL of 0.01; with the experts left out
+  the KL is 9.3.
+- **The CPU reference uses all cores** (`sg_mv`): 2.4 s a token, 15 before.
+- **`few_xdot`** (`SG_FEW_XDOT=0`: `few_x`) runs a drafted step's experts in int8, as
+  `mv_xdot` does for plain decode, checked against the CPU at every start. The experts
+  were 45% of a step. 160 tokens, A B B A: 52.4 and 53.3 -> 49.7 and 49.8 ms a step.
+- **What it costs.** One text, so read small differences with care:
+
+  | | KL | rms | same top token |
+  |---|---:|---:|---:|
+  | plain, int8 (the default) | 0.0057 | 0.290 | 161 of 170 |
+  | plain, float | 0.0056 | 0.272 | 164 |
+  | drafted, int8 (the default) | 0.0080 | 0.288 | 163 |
+  | drafted, float | 0.0051 | 0.283 | 162 |
+
+  A quarter of what int8 adds to the drafted steps' KL comes from one position (0.08 ->
+  0.20). The rounding is the one plain decode already uses.
+- **No gain: more threads for the n-gram rows.** 32,768 cold rows (a 2k prompt) take
+  517 to 762 ms with `dispatch_apply`, 593 to 1,259 with 32 to 128 threads, and over
+  4 s with `madvise`.
 
 ## 11. Milestones
 

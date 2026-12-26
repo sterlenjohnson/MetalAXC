@@ -1459,7 +1459,7 @@ typedef struct {
 
 // One token's experts in int8 (mv_xdot), a pipeline for each matrix type.
 static const uint32_t XD_TYPE[3] = { 17, 22, 18 };
-static id<MTLComputePipelineState> g_xd[3], g_xdpack;
+static id<MTLComputePipelineState> g_xd[3], g_fxd[3], g_xdpack;   // g_fxd: few_xdot, for drafted steps
 static dispatch_group_t g_xd_job;
 
 // The kernel against the CPU: random rows of two experts, the second one read
@@ -1510,6 +1510,67 @@ static bool ml_xd_check(id<MTLDevice> dev, id<MTLComputePipelineState> ps, uint3
     }
     return true;
 }
+typedef struct { uint32_t e, n, slot[4]; uint64_t cap; } ml_few_ent;   // few_ent
+// few_xdot likewise: an entry for each number of slots, in VRAM, from the host
+// with a capture, and from the host without one.
+static bool ml_fxd_check(id<MTLDevice> dev, id<MTLComputePipelineState> ps, uint32_t type) {
+    enum { NI = 2048, NR = 12, AT = 64, NE = 12, NS = 32 };
+    uint32_t bs, bb;
+    if (!sg_ggml_type_traits(type, &bs, &bb) || bs != 256) return false;
+    const uint32_t rb = NI / 256 * bb, rec = AT + rb * NR;
+    const struct { uint32_t n_in, n_out, rb, xs, xd, pad; uint64_t off; } a = { NI, NR, rb, NI, 8, 0, AT };   // 8 slots share an input
+    id<MTLBuffer> w = [dev newBufferWithLength:rec * NE options:0], tmp = [dev newBufferWithLength:rec * NE options:0],
+                  x = [dev newBufferWithLength:NS / 8 * NI * 2 options:0], y = [dev newBufferWithLength:NS * NR * 4 options:0];
+    if (w == nil || tmp == nil || x == nil || y == nil) return false;
+    uint8_t *W = [w contents];
+    arc4random_buf(W, w.length);
+    for (uint32_t e = 0; e < NE; e++)
+        for (uint32_t b = 0; b < NR * NI / 256; b++) {
+            const __fp16 d = (__fp16)((float)(1 + arc4random_uniform(1000)) * 1e-4f);
+            memcpy(W + e * rec + AT + b * bb, &d, 2);
+        }
+    struct { int8_t v[8]; float s; uint32_t z; } *X = [x contents];
+    for (uint32_t i = 0; i < NS / 8 * NI / 8; i++) {
+        for (uint32_t k = 0; k < 8; k++) X[i].v[k] = (int8_t)((int)arc4random_uniform(255) - 127);
+        X[i].s = (float)(1 + arc4random_uniform(1000)) * 1e-4f;
+    }
+    uint64_t tab[NE];
+    ml_few_ent ent[NE];
+    memset(ent, 0, sizeof(ent));
+    for (uint32_t g = 0, at = 0; g < NE; g++) {
+        tab[g] = w.gpuAddress + (uint64_t)(NE - 1 - g) * rec;
+        ent[g].e = g; ent[g].n = 1 + g % 4;
+        ent[g].cap = g < 4 ? 0 : g < 8 ? tmp.gpuAddress + (uint64_t)g * rec : 1;
+        for (uint32_t c = 0; c < ent[g].n; c++, at++) ent[g].slot[c] = at * 9 % NS;   // 30 slots, no two the same
+    }
+    id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:ps];
+    [enc useResource:w usage:MTLResourceUsageRead];
+    [enc setBytes:tab length:sizeof(tab) atIndex:0]; [enc setBuffer:x offset:0 atIndex:1]; [enc setBuffer:y offset:0 atIndex:2];
+    [enc setBytes:&a length:sizeof(a) atIndex:3]; [enc setBytes:ent length:sizeof(ent) atIndex:4]; [enc setBuffer:tmp offset:0 atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake(NE * NR / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    if (cb.status == MTLCommandBufferStatusError) return false;
+    float row[NI];
+    for (uint32_t g = 0; g < NE; g++) {
+        const uint8_t *we = W + (NE - 1 - g) * rec + AT;
+        if (ent[g].cap > 1 && memcmp((const uint8_t *)[tmp contents] + g * rec + AT, we, rb * NR) != 0) return false;
+        for (uint32_t r = 0; r < NR; r++) {
+            if (!sg_dequant_row(type, we + r * rb, row, NI)) return false;
+            for (uint32_t c = 0; c < ent[g].n; c++) {
+                const uint32_t sl = ent[g].slot[c];
+                double f = 0, mag = 0;
+                for (uint32_t i = 0; i < NI; i++) {
+                    const double v = (double)row[i] * X[sl / 8 * (NI / 8) + i / 8].v[i % 8] * X[sl / 8 * (NI / 8) + i / 8].s;
+                    f += v; mag += fabs(v);
+                }
+                if (!(fabs(((const float *)[y contents])[sl * NR + r] - f) <= 1e-5 * mag + 1e-7)) return false;
+            }
+        }
+    }
+    return true;
+}
 static void ml_xd_start(id<MTLDevice> dev, id<MTLLibrary> lib) {
     // the timing experiments that change matvec_group_xr keep it
     if (g_xd_job != nil || (getenv("SG_XDOT") != NULL && atoi(getenv("SG_XDOT")) == 0) || getenv("SG_SKIP_COLD") != NULL ||
@@ -1528,14 +1589,29 @@ static void ml_xd_start(id<MTLDevice> dev, id<MTLLibrary> lib) {
             ml_hold(ps);
             g_xd[i] = ps;
         } });
+    // the drafted steps' kernel (SG_FEW_XDOT=0: few_x)
+    if (getenv("SG_DFLASH") == NULL || (getenv("SG_FEW_XDOT") != NULL && atoi(getenv("SG_FEW_XDOT")) == 0)) return;
+    for (int i = 0; i < 3; i++)
+        dispatch_group_async(g_xd_job, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ @autoreleasepool {
+            char why[160] = "";
+            NSError *err = nil;
+            MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+            [cv setConstantValue:&XD_TYPE[i] type:MTLDataTypeUInt atIndex:60];
+            id<MTLComputePipelineState> ps = sg_dot_load(dev, [lib newFunctionWithName:@"few_xdot" constantValues:cv error:&err], 160, 0, why, sizeof(why));
+            if (ps != nil && !ml_fxd_check(dev, ps, XD_TYPE[i])) { ps = nil; snprintf(why, sizeof(why), "wrong results"); }
+            if (ps == nil) fprintf(stderr, "gen: no 8-bit expert decode in drafted steps for type %u (%s)\n", XD_TYPE[i], why);
+            else sg_prof_name(ps, "few_xdot");
+            ml_hold(ps);
+            g_fxd[i] = ps;
+        } });
 }
-// nil: this matrix goes through matvec_group_xr
-static id<MTLComputePipelineState> ml_xd_pipe(const ml_mat *w, uint64_t proj_off) {
+// nil: this matrix goes through matvec_group_xr (few: few_x)
+static id<MTLComputePipelineState> ml_xd_pipe(const ml_mat *w, uint64_t proj_off, bool few) {
     if (g_xdpack == nil || g_xd_job == nil) return nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ dispatch_group_wait(g_xd_job, DISPATCH_TIME_FOREVER); });
     if (w->n_in % 256 != 0 || w->n_out % 4 != 0 || proj_off % 16 != 0 || w->row_bytes % 4 != 0 || w->row_bytes > 800) return nil;   // 4 rows: XR_STAGE
-    for (int i = 0; i < 3; i++) if (w->type == XD_TYPE[i]) return g_xd[i];
+    for (int i = 0; i < 3; i++) if (w->type == XD_TYPE[i]) return few ? g_fxd[i] : g_xd[i];
     return nil;
 }
 static void ml_xd_pack(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, id<MTLBuffer> z, uint32_t n) {
@@ -6994,7 +7070,7 @@ static void ml_ffn_encode_x(ml_ctx *C, id<MTLComputeCommandEncoder> enc, ml_laye
         }
         const bool r4 = mvr && w->n_out % 4 == 0;
         id<MTLBuffer> x = pass == 2 ? A->eh1 : A->mixed;
-        id<MTLComputePipelineState> xd = C->xd_x != nil ? ml_xd_pipe(w, L->proj_off[pass]) : nil;
+        id<MTLComputePipelineState> xd = C->xd_x != nil ? ml_xd_pipe(w, L->proj_off[pass], false) : nil;
         if (xd != nil) {
             if (pass != 1 || !packed) ml_xd_pack(enc, x, C->xd_x, pass == 2 ? k * ff : n);
             packed = true;
@@ -8507,7 +8583,6 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
 // (ml_few_keep): K/V rows past them are overwritten later; the recurrent
 // states are restored and stepped again over the kept rows.
 #define ML_FEW_AHEAD 8   // layers of a check encoded before its tokens are known
-typedef struct { uint32_t e, n, slot[4]; uint64_t cap; } ml_few_ent;   // few_ent
 typedef struct {
     bool ready;
     uint32_t T;
@@ -8517,6 +8592,7 @@ typedef struct {
     id<MTLBuffer> qkvz[SG_MAX_LAYERS], conv[SG_MAX_LAYERS], decay[SG_MAX_LAYERS], beta[SG_MAX_LAYERS];   // the rows a replay needs
     id<MTLBuffer> idxraw[SG_MAX_LAYERS], pkey;
     id<MTLComputePipelineState> plan, x[32];
+    id<MTLBuffer> xd;   // inputs in int8 for few_xdot
     int64_t prev[8];
     double gpu, gpu1;   // gpu1: the last step alone
     uint64_t n_exp, n_cold;   // distinct experts run, and those read from host memory
@@ -8569,6 +8645,8 @@ static bool ml_few_init(ml_ctx *C, ml_few *F, ml_layer *LS, ml_layer_state *ST) 
     NSError *err = nil;
     id<MTLFunction> f = [g_mm_lib newFunctionWithName:@"few_plan"];
     F->plan = f != nil ? [C->dev newComputePipelineStateWithFunction:f error:&err] : nil;
+    const size_t xw = ml_mixed_stride(h->n_embd), xf = k * h->n_ff_exp;
+    if (xw % 8 == 0 && h->n_ff_exp % 8 == 0) F->xd = ml_alloc_private(C->dev, (size_t)ML_FEW * (xw > xf ? xw : xf) * 2);
     const uint32_t ty[3] = { 17, 18, 22 };
     for (int i = 0; i < 3 && ok; i++) {
         MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
@@ -8601,12 +8679,16 @@ static void ml_few_experts(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_store
     [enc setBytes:&pa length:sizeof(pa) atIndex:4]; [enc setBuffer:F->ind offset:io atIndex:5];
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     ml_tp(enc, "few plan", 0);
+    bool packed = false;   // the token inputs, which gate and up share
     for (int p = 0; p < 3 && skip != 1; p++) {
         const ml_mat *w = &L->geom[p];
+        id<MTLComputePipelineState> xd = F->xd != nil ? ml_xd_pipe(w, L->proj_off[p], true) : nil;
+        if (xd != nil && (p == 2 || !packed)) ml_xd_pack(enc, p == 2 ? B->h1 : B->mixed, F->xd, T * (p == 2 ? k * ff : ml_mixed_stride(n)));
+        if (p < 2) packed |= xd != nil;
         const struct { uint32_t n_in, n_out, rb, xs, xd, pad; uint64_t off; } a = {
             w->n_in, w->n_out, (uint32_t)w->row_bytes, p == 2 ? ff : ml_mixed_stride(n), p == 2 ? 1 : k, 0, L->proj_off[p] };
-        [enc setComputePipelineState:F->x[w->type]];
-        [enc setBuffer:C->xtab offset:xo atIndex:0]; [enc setBuffer:(p == 2 ? B->h1 : B->mixed) offset:0 atIndex:1];
+        [enc setComputePipelineState:xd != nil ? xd : F->x[w->type]];
+        [enc setBuffer:C->xtab offset:xo atIndex:0]; [enc setBuffer:(xd != nil ? F->xd : p == 2 ? B->h1 : B->mixed) offset:0 atIndex:1];
         [enc setBuffer:(p == 0 ? B->h1 : p == 1 ? B->h2 : B->eout) offset:0 atIndex:2]; [enc setBytes:&a length:sizeof(a) atIndex:3];
         [enc setBuffer:F->ents offset:eo atIndex:4]; [enc setBuffer:C->promo_temp offset:0 atIndex:5];
         [enc dispatchThreadgroupsWithIndirectBuffer:F->ind indirectBufferOffset:io + (p == 2 ? 12 : 0) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
@@ -10975,12 +11057,31 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
     static ml_drafts DR;
     if (dspec) {
         if (g_df_n > ML_FEW - 1) g_df_n = ML_FEW - 1;
-        if (!C->onecb || !g_kv_dev || getenv("SG_FREE_RUN") == NULL || !ml_draft_init(C, &DR, LS, ST)) {
-            printf("dflash: SG_DFLASH_SPEC needs SG_ONECB=1 SG_PREFILL_TILE=1 SG_FREE_RUN=1\n");
+        if (!C->onecb || !g_kv_dev || (getenv("SG_FREE_RUN") == NULL && oracle == NULL) || !ml_draft_init(C, &DR, LS, ST)) {
+            printf("dflash: SG_DFLASH_SPEC needs SG_ONECB=1 SG_PREFILL_TILE=1, and SG_FREE_RUN=1 or --oracle\n");
             failures++;
         }
     }
-    if (dspec && failures == 0) {
+    if (dspec && failures == 0 && getenv("SG_FREE_RUN") == NULL) {
+        // the oracle's tokens through drafted steps, nothing drafted; SG_DUMP_LOGITS as below
+        const size_t row = (size_t)h->n_vocab * sizeof(float);
+        FILE *f = getenv("SG_DUMP_LOGITS") != NULL ? fopen(getenv("SG_DUMP_LOGITS"), "wb") : NULL;
+        DR.F.h_logits = [C->dev newBufferWithLength:ML_FEW * row options:MTLResourceStorageModeShared];
+        bool ok = DR.F.h_logits != nil && ml_head_now(C, &H, &A);
+        if (ok && ml_argmax((const float *)[H.logits contents], h->n_vocab) != oracle[0]) mism++;
+        if (ok && f != NULL) ok = fwrite([H.logits contents], row, 1, f) == 1;
+        for (uint32_t i = 0; i + 1 < n_gen && ok;) @autoreleasepool {
+            const uint32_t T = n_gen - 1 - i < ML_FEW ? n_gen - 1 - i : ML_FEW;
+            const float *lg = (const float *)[DR.F.h_logits contents];
+            ok = ml_draft_feed(C, S, LS, ST, &A, &H, &DR, oracle + i, T, pos, prev_tok) >= 0;
+            for (uint32_t t = 0; t < T && ok; t++) mism += ml_argmax(lg + (size_t)t * h->n_vocab, h->n_vocab) != oracle[i + t + 1];
+            if (ok && f != NULL) ok = fwrite(lg, row, T, f) == T;
+            i += T;
+            pos += T;
+        }
+        if (f != NULL && fclose(f) != 0) ok = false;
+        if (!ok) { printf("\ndflash: failed at pos %u\n", pos); failures++; }
+    } else if (dspec && failures == 0) {
         ml_head_now(C, &H, &A);
         uint32_t tok = ml_argmax((const float *)[H.logits contents], h->n_vocab), done = 1;
         ml_tok_out(tok);

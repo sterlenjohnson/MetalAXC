@@ -2,25 +2,39 @@
 
 #include "cpu.h"
 
+#include <dispatch/dispatch.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdlib.h>
 
-bool sg_mv(const sg_matrix *m, const float *x, float *y) {
+static bool mv_rows(const sg_matrix *m, const float *x, float *y, uint32_t from, uint32_t to) {
     float *row = malloc((size_t)m->n_in * sizeof(float));
     if (row == NULL) {
         return false;
     }
     const uint8_t *w = m->data;
-    for (uint32_t o = 0; o < m->n_out; o++) {
-        if (!sg_dequant_row(m->type, w + (size_t)o * m->row_bytes, row, m->n_in)) {
-            free(row);
-            return false;
-        }
-        y[o] = sg_dot(row, x, m->n_in);
+    bool ok = true;
+    for (uint32_t o = from; o < to && ok; o++) {
+        ok = sg_dequant_row(m->type, w + (size_t)o * m->row_bytes, row, m->n_in);
+        if (ok) y[o] = sg_dot(row, x, m->n_in);
     }
     free(row);
-    return true;
+    return ok;
+}
+
+// Rows are independent, so large matrices are shared out to the cores: same bits.
+bool sg_mv(const sg_matrix *m, const float *x, float *y) {
+    enum { PART = 64 };
+    if (m->n_out <= PART || (uint64_t)m->n_in * m->n_out < 1u << 18) {
+        return mv_rows(m, x, y, 0, m->n_out);
+    }
+    __block _Atomic bool ok = true;
+    dispatch_apply((m->n_out + PART - 1) / PART, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        const uint32_t from = (uint32_t)i * PART, to = m->n_out - from < PART ? m->n_out : from + PART;
+        if (!mv_rows(m, x, y, from, to)) atomic_store_explicit(&ok, false, memory_order_relaxed);
+    });
+    return atomic_load(&ok);
 }
 
 void sg_rmsnorm(float *out, const float *x, const float *w, uint32_t n, float eps) {

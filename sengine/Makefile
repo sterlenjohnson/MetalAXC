@@ -79,6 +79,13 @@ build/test_dequant: tests/test_dequant.c src/dequant.c src/dequant.h | build
 test-dequant: build/test_dequant
 	./build/test_dequant
 
+# Qwen4's decode against saved CPU logits: make test-accuracy MODEL=... DRAFT=...
+build/logits_ref: tests/logits_ref.c | build
+	$(CC) $(CFLAGS) -o $@ tests/logits_ref.c
+
+test-accuracy: $(TARGET) build/logits_ref
+	./tests/test_accuracy.sh $(MODEL) $(DRAFT)
+
 # Tests are linked from one object a source: a command with several sources
 # writes the headers of only the last one into its .d file.
 build/test_%.o: tests/test_%.c | build
@@ -169,4 +176,4 @@ clean:
 
 -include $(wildcard build/*.d)
 
-.PHONY: all clean test test-serve test-model test-dequant test-ple-cache test-core test-dspark test-kvq bench-attn bench-select bench-genx
+.PHONY: all clean test test-serve test-accuracy test-model test-dequant test-ple-cache test-core test-dspark test-kvq bench-attn bench-select bench-genx

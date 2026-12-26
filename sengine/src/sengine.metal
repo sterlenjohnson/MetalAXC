@@ -4888,6 +4888,64 @@ kernel void mv_xdot(device const ulong *xtab [[buffer(0)]], device const uint4 *
         if (lane == 0) y[(ulong)g * a.n_out + r0 + r] = -s;
     }
 }
+// few_x in int8: the inputs packed by xd_pack, an expert's rows read once for up to
+// 4 slots. Patched like mv_xdot; 160 fma() without a minus.
+template <uint C, typename P>
+static inline void few_xd_rows(P rows, device const uint4 *x, device float *y, constant few_xargs &a, thread const uint *slot, uint r0, uint lane) {
+    const uint nb = a.n_in / QK_K, bb = xd_type == 17 ? 74 : xd_type == 22 ? 82 : 98;
+    device const uint4 *xp[C];
+    MM_UN for (uint c = 0; c < C; c++) xp[c] = x + (ulong)(slot[c] / a.x_div) * (a.x_stride / 8) + lane;
+    float acc[4][C];   // minus the sums
+    MM_UN for (uint r = 0; r < 4; r++) MM_UN for (uint c = 0; c < C; c++) acc[r][c] = 0.0f;
+    for (uint b = 0; b < nb; b++) {
+        uint4 z[C];
+        MM_UN for (uint c = 0; c < C; c++) z[c] = xp[c][b * 32];
+        MM_UN for (uint r = 0; r < 4; r++) {
+            float2 w;
+            const float sw = xd_w(rows + r * a.rb + b * bb, lane, w);
+            MM_UN for (uint c = 0; c < C; c++) {
+                const float2 xv = as_type<float2>(z[c].xy);
+                float h = fma(w.x, xv.x, 0.0f);
+                h = fma(w.y, xv.y, h);
+                acc[r][c] = fma(-(float(as_type<int>(h)) * sw), as_type<float>(z[c].z), acc[r][c]);
+            }
+        }
+    }
+    MM_UN for (uint r = 0; r < 4; r++) MM_UN for (uint c = 0; c < C; c++) {
+        const float v = simd_sum(acc[r][c]);
+        if (lane == 0) y[(ulong)slot[c] * a.n_out + r0 + r] = -v;
+    }
+}
+kernel void few_xdot(device const ulong *xtab [[buffer(0)]], device const uint4 *x [[buffer(1)]], device float *y [[buffer(2)]],
+                     constant few_xargs &a [[buffer(3)]], device const few_ent *ent [[buffer(4)]], device uchar *tmp [[buffer(5)]],
+                     uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint rg = a.n_out / 4, g = tg / rg, r0 = (tg % rg) * 4;
+    const uint e = ent[g].e, n = ent[g].n;
+    const uint slot[4] = { ent[g].slot[0], ent[g].slot[1], ent[g].slot[2], ent[g].slot[3] };
+    const ulong cap = ent[g].cap, off = a.proj_off + (ulong)r0 * a.rb;
+    device const uchar *base = (device const uchar *)(xtab[e] + off);
+    if (cap == 0) {
+        if (n == 1)      few_xd_rows<1>(base, x, y, a, slot, r0, lane);
+        else if (n == 2) few_xd_rows<2>(base, x, y, a, slot, r0, lane);
+        else if (n == 3) few_xd_rows<3>(base, x, y, a, slot, r0, lane);
+        else             few_xd_rows<4>(base, x, y, a, slot, r0, lane);
+        return;
+    }
+    threadgroup uint4 wst[XR_STAGE / 16];   // from host memory, as few_x
+    device const uint4 *s4 = (device const uint4 *)base;
+    device uint4 *d4 = (device uint4 *)(tmp + (cap > 1 ? cap - (ulong)tmp : 0) + off);
+    for (uint i = lane; i < a.rb / 4; i += 32) {
+        const uint4 v = s4[i];
+        wst[i] = v;
+        if (cap > 1) d4[i] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup const uchar *tb = (threadgroup const uchar *)wst;
+    if (n == 1)      few_xd_rows<1>(tb, x, y, a, slot, r0, lane);
+    else if (n == 2) few_xd_rows<2>(tb, x, y, a, slot, r0, lane);
+    else if (n == 3) few_xd_rows<3>(tb, x, y, a, slot, r0, lane);
+    else             few_xd_rows<4>(tb, x, y, a, slot, r0, lane);
+}
 // 8 activations a thread: int8, and their scale
 kernel void xd_pack(device const float4 *x [[buffer(0)]], device uint4 *z [[buffer(1)]], uint i [[thread_position_in_grid]]) {
     const float4 v0 = x[i * 2], v1 = x[i * 2 + 1], m4 = max(fabs(v0), fabs(v1));

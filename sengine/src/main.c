@@ -752,6 +752,7 @@ static int cmd_ppl(const char *path, int argc, char **argv) {
     sg_forward *f = NULL;
     char *text = NULL;
     uint32_t *ids = NULL;
+    FILE *dump = NULL;
     int rc = 1;
 
     if (!sg_model_init(&m, g, err, sizeof(err))) {
@@ -781,6 +782,11 @@ static int cmd_ppl(const char *path, int argc, char **argv) {
         goto done;
     }
 
+    // SG_DUMP_LOGITS=file: every position's logits (f32), as from metal-slabs
+    if (getenv("SG_DUMP_LOGITS") != NULL && (dump = fopen(getenv("SG_DUMP_LOGITS"), "wb")) == NULL) {
+        fprintf(stderr, "metalaxc: cannot write %s\n", getenv("SG_DUMP_LOGITS"));
+        goto done;
+    }
     double nll = 0.0;
     uint64_t count = 0, chunks = 0;
     for (size_t start = 0; start + n_ctx <= n_tok; start += n_ctx) {
@@ -789,6 +795,10 @@ static int cmd_ppl(const char *path, int argc, char **argv) {
         for (uint32_t i = 0; i < n_ctx; i++) {
             if (!sg_forward_token(f, ids[start + i], i)) {
                 fprintf(stderr, "metalaxc: forward failed\n");
+                goto done;
+            }
+            if (dump != NULL && fwrite(sg_forward_logits(f), sizeof(float), m.hp.n_vocab, dump) != m.hp.n_vocab) {
+                fprintf(stderr, "metalaxc: writing the logits failed\n");
                 goto done;
             }
             if (i + 1 < n_ctx) {
@@ -821,6 +831,7 @@ static int cmd_ppl(const char *path, int argc, char **argv) {
     rc = 0;
 
 done:
+    if (dump != NULL && fclose(dump) != 0) rc = 1;
     free(text);
     free(ids);
     sg_forward_free(f);
