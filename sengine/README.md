@@ -304,6 +304,55 @@ make answers worse. The text can still differ from an undrafted run, because the
 rounding differs slightly. Without a server: `build/metalaxc run MODEL.gguf --draft FILE`.
 The server was tested with Qwen4, Qwen3.6, Qwen3.5 4B and Bonsai 2.5 27B.
 
+## The models and where they come from
+
+Every file used for the numbers in this README, all from Hugging Face. Thanks to the people who
+trained these models, and to those who made and shared the small versions. Each model has its own
+license, on its page.
+
+| Model | Made by | File used (quant) | Quantized and shared by |
+|---|---|---|---|
+| Qwen4 35B-A3B | Qwen (Alibaba) | `UD-IQ2_XS`, two parts | [unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) |
+| Qwen3.6 35B-A3B | Qwen (Alibaba) | `UD-IQ3_XXS`, `UD-IQ2_M` | [unsloth](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) † |
+| Qwen3.5 4B | Qwen (Alibaba) | `Q4_K_M` | [unsloth](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF) |
+| Qwen3.5 2B | Qwen (Alibaba) | `Q4_K_M` | [unsloth](https://huggingface.co/unsloth/Qwen3.5-2B-GGUF) |
+| Gemma 4 26B-A4B | Google | `qat-UD-Q4_K_XL` | [unsloth](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF) |
+| Gemma 4 12B | Google | `qat-UD-Q4_K_XL` | [unsloth](https://huggingface.co/unsloth/gemma-4-12B-it-qat-GGUF) † |
+| gpt-oss 20B | OpenAI | `Q4_K_M` | [unsloth](https://huggingface.co/unsloth/gpt-oss-20b-GGUF) |
+| Inkling 2 Mini 26B | Thinking Machines | `UD-Q2_K_XL` | [unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) |
+| Nemotron Cascade 3 30B-A3B | NVIDIA | `LayerFit-Q2_0`, `LayerFit-Q2_0_M` | [netprojects](https://huggingface.co/netprojects/Nemotron-Labs-Cascade-3-30B-A3B-GGUF) |
+| Nemotron Dory 2 4B | NVIDIA | `Q4_K_M` | [maternion](https://huggingface.co/maternion/Nemotron-Labs-Dory2.0-4B-GGUF) |
+| LFM2.5 24B-A2B | Liquid AI | `UD-IQ2_XXS` | [unsloth](https://huggingface.co/unsloth/LFM2.5-24B-A2B-GGUF) † |
+| LFM2.5 8B-A1B | Liquid AI | `Q5_K_M` | [LiquidAI](https://huggingface.co/LiquidAI/LFM2.5-8B-A1B-GGUF) † |
+| OLMoE 7B (1B-7B-0924) | Ai2 | `Q4_K_M` | [bartowski](https://huggingface.co/bartowski/OLMoE-1B-7B-0924-Instruct-GGUF) † |
+| Ornith 1.5 9B | Ornith AI | `Q4_K_M` ‡ | [ornith-ai](https://huggingface.co/ornith-ai/Ornith-1.5-9B-GGUF) |
+| Bonsai 2.5 27B, ternary | Prism ML | `Q2_0`, `PTQ1_0` | [prism-ml](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-gguf) |
+| Bonsai 2 9B, ternary | Prism ML | `Q2_0` | [prism-ml](https://huggingface.co/prism-ml/Ternary-Bonsai-2-9B-gguf) |
+| Bonsai 8B, ternary | Prism ML | `Q2_0_g64`, `Q2_0` † | [prism-ml](https://huggingface.co/prism-ml/Ternary-Bonsai-8B-gguf) |
+| Bonsai 8B, 1-bit | Prism ML | `Q1_0` | [prism-ml](https://huggingface.co/prism-ml/Bonsai-8B-gguf) † |
+
+† No longer on the test machine: the source is the repository that publishes a file of that name.
+The others match their repository's file by size; Dory 2 is a slightly older upload.
+‡ Some runs used a copy with its output matrix requantized to Q5_K here.
+
+Drafters, the small helper models for `--draft`:
+
+| For | Kind | Trained by | File used | Shared by |
+|---|---|---|---|---|
+| Qwen4 35B-A3B | DFlash 2 | RadixArk | `Q4_K_M` | [gufo-org](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF) |
+| Qwen3.5 4B | DFlash 2 | SpaceB-Lab | `Q4_K_M` | [oneiron-dev](https://huggingface.co/oneiron-dev/Qwen3.5-4B-DFlash2-GGUF) |
+| Ornith 1.5 9B | DFlash 2 | Oneiron | `Q4_K_M` | [oneiron-dev](https://huggingface.co/oneiron-dev/Ornith-1.5-9B-DFlash2-GGUF) |
+| Ornith 1.5 9B | DFlash | Ornith AI | `Q4_K_M` | [aminya](https://huggingface.co/aminya/Ornith-1.5-9B-DFlash-GGUF) |
+| Bonsai 2 9B | DFlash 2 | Prism ML, adapted by ARRANCORE | `Q4_K_M-TQ2_K_Q4_K-DV98304` | [ARRANCORE](https://huggingface.co/ARRANCORE/DFlash2-Ternary-Bonsai-2-9B-llama.cpp) |
+| Gemma 4 26B-A4B | DFlash 2 | Oneiron, from z-lab's DFlash | `Q4_0_D2` | [oneiron-dev](https://huggingface.co/oneiron-dev/gemma-4-26B-A4B-it-DFlash2-GGUF) |
+| Gemma 4 26B-A4B | DFlash | z-lab | `Q4_K_M` | [Anbeeld](https://huggingface.co/Anbeeld/gemma-4-26B-A4B-it-DFlash-GGUF) |
+| Gemma 4 12B | DFlash | z-lab | `Q4_K_M` | [Anbeeld](https://huggingface.co/Anbeeld/gemma4-12B-it-DFlash-GGUF) |
+| Gemma 4 12B | MTP | Google | `Q8_0` | [Janvitos](https://huggingface.co/Janvitos/gemma-4-12B-it-qat-assistant-MTP-Q8_0-GGUF) |
+| Cascade 3 30B-A3B | DFlash 2 | leventct | `Q4_K_M` | [LeVraiCNL](https://huggingface.co/LeVraiCNL/Nemotron-Labs-Cascade-3-30B-A3B-DFlash2-GGUF) |
+| LFM2.5 8B-A1B | DSpark | Liquid AI | `Q4_K_M` | [LiquidAI](https://huggingface.co/LiquidAI/LFM2.5-8B-A1B-DSpark-GGUF) |
+
+The picture and sound encoders (`mmproj` files) come from the same repositories as their models.
+
 ## Where the model lives
 
 | Part | Size | Place |
