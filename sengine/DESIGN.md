@@ -447,8 +447,8 @@ sequential. The record's MoE cache review is the prior art.
   thread. Slower still: k and q as constants (15), blocks of 16 tokens as in arXiv
   2406.06484 (11.7), k and q broadcast between lanes (8.9). 4096-token prompt:
   6.70 s, before 6.80-6.84.
-- While one prompt tile runs, the next tile's PLE rows are gathered from host
-  memory. `SG_PLE_SYNC=1` turns that off; the logits are identical.
+- While one prompt tile runs, the next tile's PLE rows are read from
+  the SSD. `SG_PLE_SYNC=1` turns that off; the logits are identical.
 
 ### genx: the general graph backend (`metalaxc run`)
 
@@ -1193,9 +1193,26 @@ drafts as DFlash 2 on the prompt tried: 3.73 and 3.73 tokens a step on Qwen3.5 4
 
   A quarter of what int8 adds to the drafted steps' KL comes from one position (0.08 ->
   0.20). The rounding is the one plain decode already uses.
-- **No gain: more threads for the n-gram rows.** 32,768 cold rows (a 2k prompt) take
-  517 to 762 ms with `dispatch_apply`, 593 to 1,259 with 32 to 128 threads, and over
-  4 s with `madvise`.
+- **n-gram rows of a prompt: `pread` past the file cache, not the mapped file**
+  (`sg_ple_gather`). More threads on the mapping had not helped (32,768 cold rows: 517 to
+  762 ms with `dispatch_apply`, 593 to 1,259 with 32 to 128 threads): page faults hold each
+  other up. 29,696 random rows of the 38 GiB BF16 table, seconds:
+
+  | Threads | Mapped | Mapped, `MADV_RANDOM` | `pread` | `pread`, `F_NOCACHE` |
+  |---|---|---|---|---|
+  | 12 | 0.53-0.87 | 0.31 | 0.29 | 0.29 |
+  | 24 | 0.44-0.81 | 0.26 | 0.19 | 0.18 |
+  | 48 | 0.59-0.92 | 0.34 | 0.17 | 0.15 |
+  | 96 | 0.79-0.95 | 0.35 | 0.16 | 0.15 |
+
+  A 1,856-token prompt with that table: 3.32 and 3.46 s before, 3.03 and 2.96 s after, the
+  wait for the rows 0.50-0.54 to 0.11-0.12 s, same text. A drafted step's 64 rows go
+  through `dispatch_apply`: 1.0 ms, mapped 2.0, 48 threads 1.6.
+- **BF16 or IQ4_NL n-gram table with UD-IQ2_XS** (38.1 or 10.7 GiB; the rest of the file is
+  the same). Mean loss, 568 tokens of a man page: 2.0276 and 2.0437, paired difference
+  -0.0161 +- 0.0056; 868 tokens of prose and C: 1.8804 and 1.8798, +0.0006 +- 0.0062. With
+  GSQ-RCO IQ3_XXS: 2.1091 and 2.1093, 1.9221 and 1.9172. Decode is as fast with both (31.1
+  and 30.7 ms a token, CPU equally throttled): 299 tokens waited 14 ms for their rows.
 
 ## 11. Milestones
 

@@ -122,6 +122,32 @@ int main(void) {
         CHECK(memcmp(rows[0], want, ROW) == 0, "split row bytes");
     }
 
+    // 4b. the gather of a whole tile: every row, also those across two pages, in
+    //     its place; a row past the end is reported
+    {
+        enum { N = 700 };
+        const uint64_t in_file = 6 * rows_per_page - 1;
+        uint64_t want_rows[N];
+        float *got = malloc(N * ROW);
+        for (uint32_t i = 0; i < N; i++) want_rows[i] = i * 131u % in_file;
+        CHECK(sg_ple_gather_fd(fd, ROW / 2, ROW, 0, want_rows, N, got, ROW / 4), "gather");
+        uint32_t bad = 0;
+        for (uint32_t i = 0; i < N; i++) {
+            uint8_t two[2 * ROW];
+            fill_row(two, want_rows[i]);
+            fill_row(two + ROW, want_rows[i] + 1);
+            bad += memcmp((uint8_t *)got + i * ROW, two + ROW / 2, ROW) != 0;
+        }
+        CHECK(bad == 0, "%u gathered rows are wrong", bad);
+        float few[5 * ROW / 4];
+        CHECK(sg_ple_gather_fd(fd, ROW / 2, ROW, 0, want_rows + 60, 5, few, ROW / 4) &&
+              memcmp(few, (uint8_t *)got + 60 * ROW, sizeof(few)) == 0, "a gather of a few rows");
+        want_rows[N / 2] = 100 * rows_per_page;
+        CHECK(!sg_ple_gather_fd(fd, ROW / 2, ROW, 0, want_rows, N, got, ROW / 4), "a gather past the end must fail");
+        CHECK(!sg_ple_gather_fd(fd, ROW / 2, ROW, 0, want_rows + N / 2 - 2, 5, got, ROW / 4), "a few rows past the end must fail");
+        free(got);
+    }
+
     sg_ple_cache_free(pc);
     fclose(f);
 

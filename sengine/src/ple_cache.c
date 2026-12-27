@@ -13,6 +13,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 
 #define PLE_PAGE 4096u
@@ -72,7 +73,7 @@ struct sg_ple_cache {
     uint64_t req_pages[PLE_MAX_READS];
     uint32_t n_pages_req;
 
-    uint64_t c_req, c_hit, c_read, c_bytes, c_calls, c_row_hit, c_row_miss;
+    uint64_t c_req, c_hit, c_read, c_bytes, c_calls, c_row_hit, c_row_miss, c_wait_ns;
 
     pthread_t       th;
     pthread_mutex_t mu;
@@ -447,8 +448,12 @@ bool sg_ple_prefetch(sg_ple_cache *pc, const sg_hparams *h, uint32_t token,
 
 bool sg_ple_wait(sg_ple_cache *pc, const uint8_t *rows[SG_MAX_PLE_HEADS]) {
     pthread_mutex_lock(&pc->mu);
-    while (pc->seq_done != pc->seq_req) {
-        pthread_cond_wait(&pc->cv, &pc->mu);
+    if (pc->seq_done != pc->seq_req) {
+        const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        while (pc->seq_done != pc->seq_req) {
+            pthread_cond_wait(&pc->cv, &pc->mu);
+        }
+        pc->c_wait_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
     }
     const bool ok = !pc->io_error;
     pthread_mutex_unlock(&pc->mu);
@@ -574,6 +579,91 @@ sg_ple_cache *sg_ple_cache_for_model(const sg_model *m, uint32_t n_pages,
     return sg_ple_cache_init(path, off, row_bytes, t->type, n_pages, err, errlen);
 }
 
+// ---- a whole tile's rows ---------------------------------------------------
+
+// Rows of the 38 GiB table, ms (mapped file / dispatch_apply / 48 threads):
+// 64 rows 2.0 / 1.0 / 1.6, 1024: 23 / 9.3 / 8.3, 29,696: 450+ / - / 150.
+#define PLE_GATHER_THREADS 48
+#define PLE_GATHER_STEP 16
+#define PLE_GATHER_FEW 512   // up to here (drafted steps) dispatch_apply
+
+typedef struct {
+    int fd;
+    uint64_t base_off, row_bytes;
+    uint32_t type, dim;
+    const uint64_t *rows;
+    size_t n;
+    float *dst;
+    atomic_size_t next;
+    atomic_bool failed;
+} ple_gather;
+
+// Row i, through buf: two pages, page aligned, as a row can end in the next one.
+static void ple_gather_row(ple_gather *g, size_t i, uint8_t *buf) {
+    const uint64_t off = g->base_off + g->rows[i] * g->row_bytes, page = off - off % PLE_PAGE;
+    const size_t need = (size_t)(off - page + g->row_bytes), len = need > PLE_PAGE ? 2 * PLE_PAGE : PLE_PAGE;
+    size_t got = 0;
+    while (got < need) {   // the file can end after the row
+        const ssize_t r = pread(g->fd, buf + got, len - got, (off_t)(page + got));
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    if (got < need || !sg_dequant_row(g->type, buf + (off - page), g->dst + i * g->dim, g->dim)) {
+        atomic_store(&g->failed, true);
+    }
+}
+
+static void *ple_gather_work(void *arg) {
+    ple_gather *g = arg;
+    _Alignas(PLE_PAGE) uint8_t buf[2 * PLE_PAGE];
+    while (!atomic_load_explicit(&g->failed, memory_order_relaxed)) {
+        const size_t from = atomic_fetch_add(&g->next, PLE_GATHER_STEP);
+        if (from >= g->n) break;
+        for (size_t i = from; i < from + PLE_GATHER_STEP && i < g->n; i++) ple_gather_row(g, i, buf);
+    }
+    return NULL;
+}
+
+bool sg_ple_gather_fd(int fd, uint64_t base_off, uint64_t row_bytes, uint32_t type,
+                      const uint64_t *rows, size_t n, float *dst, uint32_t dim) {
+    if (row_bytes == 0 || row_bytes > PLE_MAX_ROW_BYTES) return false;
+    ple_gather g = { .fd = fd, .base_off = base_off, .row_bytes = row_bytes, .type = type, .dim = dim,
+                     .rows = rows, .n = n, .dst = dst };
+    if (n <= PLE_GATHER_FEW) {
+        ple_gather *const pg = &g;
+        dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+            _Alignas(PLE_PAGE) uint8_t buf[2 * PLE_PAGE];
+            ple_gather_row(pg, i, buf);
+        });
+        return !atomic_load(&g.failed);
+    }
+    pthread_t th[PLE_GATHER_THREADS];
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
+    uint32_t n_th = 0;
+    while (n_th < PLE_GATHER_THREADS - 1 && pthread_create(&th[n_th], &attr, ple_gather_work, &g) == 0) n_th++;
+    pthread_attr_destroy(&attr);
+    ple_gather_work(&g);   // also when no thread could be started
+    for (uint32_t i = 0; i < n_th; i++) pthread_join(th[i], NULL);
+    return !atomic_load(&g.failed);
+}
+
+bool sg_ple_gather(const sg_model *m, const uint64_t *rows, size_t n, float *dst, uint32_t dim) {
+    const sg_gguf_tensor_info *t = sg_model_find(m, "per_layer_token_embd.weight");
+    if (t == NULL || t->n_dims < 2 || t->dims[1] == 0) return false;
+    const char *path = sg_gguf_shard_path(m->g, t->shard);
+    const uint64_t off = sg_gguf_tensor_file_offset(m->g, t), nbytes = sg_gguf_tensor_nbytes(t);
+    if (path == NULL || off == UINT64_MAX || nbytes == 0 || nbytes == UINT64_MAX) return false;
+    const int fd = open(path, O_RDONLY);
+    if (fd < 0) return false;
+    (void)fcntl(fd, F_NOCACHE, 1);
+    const bool ok = sg_ple_gather_fd(fd, off, nbytes / t->dims[1], t->type, rows, n, dst, dim);
+    close(fd);
+    return ok;
+}
+
 void sg_ple_cache_free(sg_ple_cache *pc) {
     if (pc == NULL) {
         return;
@@ -602,6 +692,7 @@ void sg_ple_cache_stats(const sg_ple_cache *pc, sg_ple_stats *st) {
     st->read = pc->c_read;
     st->bytes = pc->c_bytes;
     st->calls = pc->c_calls;
+    st->wait = (double)pc->c_wait_ns * 1e-9;
     st->row_hit = pc->c_row_hit;
     st->row_miss = pc->c_row_miss;
     pthread_mutex_unlock((pthread_mutex_t *)&pc->mu);

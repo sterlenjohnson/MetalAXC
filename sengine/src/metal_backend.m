@@ -5748,8 +5748,8 @@ static void ml_t_attn(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, 
 
 // PLE rows for the whole tile: the n-gram contexts advance token by token
 // (prev_tok is shifted exactly as ml_ple does), then all T * n_heads rows are
-// dequantized from the mapped table in parallel - the gather is random 4 KiB
-// reads across a 10.7 GiB table, so concurrency is what hides SSD latency.
+// read and dequantized (sg_ple_gather): random 4 KiB reads across a table of 11
+// to 38 GiB, so concurrency is what hides SSD latency.
 static bool ml_t_ple_gather(ml_ctx *C, ml_layer *L, ml_tile *B, const uint32_t *tokens, uint32_t T,
                             int64_t *prev_tok) {
     const sg_hparams *h = C->h;
@@ -5775,17 +5775,9 @@ static bool ml_t_ple_gather(ml_ctx *C, ml_layer *L, ml_tile *B, const uint32_t *
                 rows[(size_t)t * nhd + hi] = mixv % h->ple_head_vocab[hi] + h->ple_head_offsets[hi];
         }
     }
-    float *dst = (float *)[B->ple_sh contents];
-    __block _Atomic bool ok = true;
-    const size_t nr = (size_t)T * nhd;
-    dispatch_apply(64, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t w) {
-        for (size_t i = w; i < nr; i += 64) {
-            if (!sg_dequant_row(L->ple_type, L->ple_tab + (size_t)rows[i] * L->ple_row_bytes, dst + i * hd, hd))
-                atomic_store_explicit(&ok, false, memory_order_relaxed);
-        }
-    });
+    const bool ok = sg_ple_gather(C->m, rows, (size_t)T * nhd, (float *)[B->ple_sh contents], hd);
     free(rows);
-    return atomic_load(&ok);
+    return ok;
 }
 
 // PLE for the tile (writes into B->res), before the layer's SSM mixer.
@@ -11522,7 +11514,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
     const uint64_t page_lookups = ps.req;
     printf("gen: ple %llu rows (%llu row hits, %llu row misses, %.1f%% hit), "
            "%llu page lookups (%llu page hits, %.1f%% hit), %llu page reads "
-           "(%.2f MiB) in %llu preadv\n",
+           "(%.2f MiB) in %llu preadv, waited %.3f s\n",
            (unsigned long long)(ps.row_hit + ps.row_miss),
            (unsigned long long)ps.row_hit, (unsigned long long)ps.row_miss,
            (ps.row_hit + ps.row_miss)
@@ -11530,7 +11522,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
            (unsigned long long)page_lookups, (unsigned long long)ps.hit,
            page_lookups ? 100.0 * (double)ps.hit / (double)page_lookups : 0.0,
            (unsigned long long)ps.read, (double)ps.bytes / 1048576.0,
-           (unsigned long long)ps.calls);
+           (unsigned long long)ps.calls, ps.wait);
     const uint64_t assigns = S->pre_assign, groups = S->pre_groups;
     printf("gen: prefill %llu assignments in %llu expert groups, %llu groups resident in "
            "VRAM (%.1f%%), %.2f GiB staged H2D, %.2f GiB D2H\n",

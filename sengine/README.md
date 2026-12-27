@@ -343,11 +343,16 @@ of the larger files predicted the next token measurably better:
 | Qwen4 file | tok/s | Loss, man page | Loss, prose and code |
 |---|---|---|---|
 | `UD-IQ2_XS` | 37 | 2.044 | 1.880 |
+| `UD-IQ2_XS` with the BF16 n-gram table | 37 | 2.028 | 1.880 |
 | `GSQ-RCO-IQ3_XXS` | 19 | 2.109 | 1.922 |
 | `UD-IQ4_XS` | 6.5 | 2.063 | 1.892 |
 
-GSQ-RCO's own 41 GB n-gram table (BF16) gave the same loss as unsloth's 11.5 GB one. As a server it
-needs `SG_TILE=1024` and `--ctx 8192`. The experts of `UD-IQ4_XS` do not fit in VRAM and RAM
+The BF16 n-gram table is ISTA-DASLab's `ngram/Qwen4-35B-A3B-ngram-BF16.gguf`, 41 GB instead of the
+11.5 GB of unsloth's (IQ4_NL), and works with either model: put it, or a link to it, next to the first
+part under the second part's name (`...-00002-of-00002.gguf`). With `UD-IQ2_XS` it lowered the loss
+on the man page by 0.016 ± 0.006 and changed nothing on prose and code; with GSQ-RCO it changed
+nothing on either. Speed is the same: a 1,856-token prompt takes 3.0 s. It is worth it only with disk
+space to spare. As a server GSQ-RCO needs `SG_TILE=1024` and `--ctx 8192`. The experts of `UD-IQ4_XS` do not fit in VRAM and RAM
 together: 6 GiB of them stay on the SSD and are read when used, and a drafter does not work with it.
 
 Drafters, the small helper models for `--draft`:
