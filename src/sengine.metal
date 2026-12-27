@@ -170,6 +170,62 @@ static inline void iq3_xxs_sub(device const uchar *p, uint i, thread float *out)
     }
 }
 
+// ---- IQ2_XXS (16), IQ3_S (21), IQ4_XS (23), IQ1_M (29): decoded to small integers ----
+static inline uint iqn_u16(device const uchar *p) { return *(device const ushort *)p; }
+static inline uint iqn_u16(threadgroup const uchar *p) { return *(threadgroup const ushort *)p; }
+static inline uint neg4(uint g, uint s) {   // the 4 bytes of g, negated where s has a bit
+    const uint b = mul24(s, 0x204081u) & 0x01010101u;
+    return (g ^ ((b << 8) - b)) + b;
+}
+static inline bool iqn_is(uint type) { return type == 16 || type == 21 || type == 23 || type == 29; }
+static inline uint iq_bb(uint type) {   // bytes for 256 weights
+    return type == 17 ? 74 : type == 22 ? 82 : type == 18 ? 98 : type == 16 ? 66 : type == 21 ? 110 : type == 23 ? 136 : 56;
+}
+static inline uint iq4_4(uint x) {   // the low 4 bits of 4 bytes, looked up in the IQ4_NL table
+    return as_type<uint>(char4(kvalues_iq4nl[x & 15u], kvalues_iq4nl[(x >> 8) & 15u], kvalues_iq4nl[(x >> 16) & 15u], kvalues_iq4nl[(x >> 24) & 15u]));
+}
+static inline uint iq1_4(uint x) {   // 4 x 2 bits to 4 bytes
+    x = (x | (x << 12)) & 0x000F000Fu;
+    return (x | (x << 6)) & 0x03030303u;
+}
+// weights lane * 8 .. + 7 of a block as int8 in g, their scale returned
+template <typename P> static inline float iqn_w(uint type, P p, uint lane, thread uint2 &g) {
+    const uint i = lane >> 2, l = lane & 3;
+    if (type == 16) {
+        P q = p + 2 + 8 * i;
+        const uint a = iqn_u16(q + 4) | (iqn_u16(q + 6) << 16), s7 = (a >> (7 * l)) & 127u, s = s7 | ((popcount(s7) & 1u) << 7);
+        const uint2 v = as_type<uint2>(iq2xxs_grid[q[l]]);
+        g = uint2(neg4(v.x, s & 15), neg4(v.y, s >> 4));
+        return float(as_type<half>(ushort(iqn_u16(p)))) * (0.5f + float(a >> 28)) * 0.25f;
+    }
+    if (type == 21) {
+        const uint h = p[66 + i] >> (2 * l), s = p[74 + lane], sc = (p[106 + (i >> 1)] >> (4 * (i & 1))) & 15u;
+        g = uint2(neg4(iq3s_grid[uint(p[2 + 2 * lane]) | ((h & 1u) << 8)], s & 15),
+                  neg4(iq3s_grid[uint(p[3 + 2 * lane]) | ((h & 2u) << 7)], s >> 4));
+        return float(as_type<half>(ushort(iqn_u16(p)))) * float(1 + 2 * sc);
+    }
+    if (type == 23) {
+        P q = p + 8 + 16 * i + 8 * (l & 1);   // 16 bytes: the low halves are the first 16 weights
+        const uint hi = l < 2 ? 0u : 4u;
+        g = uint2(iq4_4((iqn_u16(q) | (iqn_u16(q + 2) << 16)) >> hi), iq4_4((iqn_u16(q + 4) | (iqn_u16(q + 6) << 16)) >> hi));
+        const uint sc = ((uint(p[4 + (i >> 1)]) >> (4 * (i & 1))) & 15u) | (((iqn_u16(p + 2) >> (2 * i)) & 3u) << 4);
+        return float(as_type<half>(ushort(iqn_u16(p)))) * float(int(sc) - 32);
+    }
+    // IQ1_M: -1, 0, 1 plus or minus 1/8, in eighths; the fp16 scale is in the
+    // top bits of the four words of 3-bit scales
+    const uint c0 = iqn_u16(p + 48), c1 = iqn_u16(p + 50), c2 = iqn_u16(p + 52), c3 = iqn_u16(p + 54);
+    const uint d = (c0 >> 12) | ((c1 >> 12) << 4) | ((c2 >> 12) << 8) | ((c3 >> 12) << 12);
+    const uint h = p[32 + (lane >> 1)] >> (4 * (l & 1)), c = i < 4 ? (i < 2 ? c0 : c1) : (i < 6 ? c2 : c3);
+    const uint v = iq1s_grid2[uint(p[lane]) | ((h & 7u) << 8)], k = (h & 8u) ? 0x09090909u : 0x07070707u;
+    g = uint2(((iq1_4(v & 255u) * 8u + 0x80808080u) - k) ^ 0x80808080u, ((iq1_4(v >> 8) * 8u + 0x80808080u) - k) ^ 0x80808080u);
+    return float(as_type<half>(ushort(d))) * float(2 * ((c >> (6 * (i & 1) + 3 * (l >> 1))) & 7u) + 1) * 0.125f;
+}
+template <typename P> static inline void iqn_w8(uint type, P p, uint lane, thread float4 &w0, thread float4 &w1) {
+    uint2 g;
+    const float f = iqn_w(type, p, lane, g);
+    w0 = f * float4(as_type<char4>(g.x)); w1 = f * float4(as_type<char4>(g.y));
+}
+
 // Decodes `block_elems` values of one block into out.
 static inline void decode_block(uint type, device const uchar *p, uint block_elems, thread float *out) {
     switch (type) {
@@ -1151,7 +1207,7 @@ constant bool skip_cold = is_function_constant_defined(skip_cold_c) ? skip_cold_
 // matvec_group_xr stages cold rows in threadgroup memory (off: function constant 4 = false)
 constant bool xr_stage_c [[function_constant(4)]];
 constant bool xr_stage = is_function_constant_defined(xr_stage_c) ? xr_stage_c : true;
-#define XR_STAGE 3200   // bytes: 4 rows of a 2048-wide IQ3_XXS row (784 B) fit
+#define XR_STAGE 4352   // bytes: 4 rows of a 2048-wide IQ4_XS row (1088 B)
 
 static inline float mv_acc(uint type, device const uchar *p, device const float *x,
                            uint n_in, uint lane, uint b0, uint bstep) {
@@ -1224,6 +1280,13 @@ static inline float mv_acc(uint type, device const uchar *p, device const float 
             else if (type == 22) acc += iq2_s_dot8(q, lane * 8, x0, x1);
             else if (type == 13) acc += q5_K_dot8(q, lane * 8, x0, x1);
             else                 acc += q6_K_dot8(q, lane * 8, x0, x1);
+        }
+    } else if (iqn_is(type)) {
+        for (uint b = b0; b < n_in / QK_K; b += bstep) {
+            device const float4 *x4 = (device const float4 *)(x + b * QK_K + lane * 8);
+            float4 w0, w1;
+            iqn_w8(type, p + (ulong)b * iq_bb(type), lane, w0, w1);
+            acc += dot(w0, x4[0]) + dot(w1, x4[1]);
         }
     } else if (type == 17) {
         const uint nb = n_in / QK_K;
@@ -2461,6 +2524,12 @@ constant uint mm_exp = is_function_constant_defined(mm_exp_c) ? mm_exp_c : 0;
 
 // 8 consecutive weights of one row starting at column k0 (k0 % 8 == 0)
 static inline void deq8(uint type, device const uchar *row, uint k0, thread float *v) {
+    if (iqn_is(type)) {
+        float4 w0, w1;
+        iqn_w8(type, row + (ulong)(k0 / QK_K) * iq_bb(type), (k0 % QK_K) / 8, w0, w1);
+        for (uint j = 0; j < 4; j++) { v[j] = w0[j]; v[4 + j] = w1[j]; }
+        return;
+    }
     if (rp_is(type)) {
         const uint t = type & 0xffu;
         const rp_chunk c = rp_load(t, row, (type >> 8) * 8, k0 / 32);
@@ -3167,6 +3236,18 @@ kernel void mm_fp(device const half4 *z     [[buffer(0)]],
 // The 8-bit path (src/dotpatch.c): weights and activations as int8 with one
 // scale per 32 values, multiplied by the GPU's own dot instruction.
 typedef struct { uint n_in, n_out, T, row, srow, y_stride, gather, pad; } dot_args;   // row: bytes, srow: scales a row
+// Rows lie in panels of 64: block 0 of all 64 rows, 32 bytes each, then block 1. So the lanes of a
+// wave read neighbouring bytes; with whole rows every lane read a cache line of its own, which cost
+// a sixth of the speed. An expert's rows are rounded up to whole panels. Activations of the expert
+// path lie row after row instead (gather & 2): its tokens come from a list.
+static inline ulong dot_row(uint r, uint row) { return (ulong)(r & ~63u) * (row / 16) + (r & 63) * 2; }   // in uint4, a block is 128 on
+static inline ulong dot_scale(uint r, uint srow) { return (ulong)(r & ~63u) * srow + (r & 63); }          // a block is 64 on
+static inline uint dot_rows(uint n) { return (n + 63) & ~63u; }
+// The products start at the bits of this float, so that their sum is a float already, that much too large:
+// one multiply-add takes it off again and scales. Exact, as a weight's scale has two spare bits.
+constant uint DOT_BASE = 0x4b400000u;   // 12582912
+static inline float dot_even(float s) { return as_type<float>(as_type<uint>(s) & ~3u); }
+static inline uint dot_at(uint r, uint n) { return (r >> 2 & 1) * (n / 2) + (r >> 3) * 4 + (r & 3); }   // row r of n in threadgroup memory: fours without a bank conflict
 
 static inline float dot_pack(thread const float4 *v, thread uint4 *o) {
     float4 m4 = 0.0f;
@@ -3185,8 +3266,8 @@ kernel void dot_w(device const uchar *w [[buffer(0)]], device uint4 *z [[buffer(
     deq16h(mm_ty(a.type), row, g.x * 32 + 16, h + 4);
     float4 v[8]; uint4 o[2];
     MM_UN for (uint i = 0; i < 8; i++) v[i] = float4(h[i]);
-    zs[(ulong)g.y * d.srow + g.x] = dot_pack(v, o);
-    device uint4 *q = z + (ulong)g.y * (d.row / 16) + g.x * 2;
+    zs[dot_scale(g.y, d.srow) + g.x * 64] = dot_even(dot_pack(v, o));
+    device uint4 *q = z + dot_row(g.y, d.row) + g.x * 128;
     q[0] = o[0]; q[1] = o[1];
 }
 
@@ -3195,14 +3276,14 @@ typedef struct { ulong addr; uint t0, cnt; } dot_group;   // mm_group
 kernel void dot_wg(device const dot_group *grp [[buffer(0)]], device uint4 *z [[buffer(1)]], constant mm_args &a [[buffer(2)]],
                    constant dot_args &d [[buffer(3)]], device float *zs [[buffer(4)]], uint3 g [[thread_position_in_grid]]) {
     device const uchar *row = (device const uchar *)grp[g.z].addr + (ulong)g.y * a.row_bytes;
-    const ulong at = (ulong)g.z * d.n_out + g.y;
+    const uint at = g.z * dot_rows(d.n_out) + g.y;
     half4 h[8];
     deq16h(mm_ty(a.type), row, g.x * 32, h);
     deq16h(mm_ty(a.type), row, g.x * 32 + 16, h + 4);
     float4 v[8]; uint4 o[2];
     MM_UN for (uint i = 0; i < 8; i++) v[i] = float4(h[i]);
-    zs[at * d.srow + g.x] = dot_pack(v, o);
-    device uint4 *q = z + at * (d.row / 16) + g.x * 2;
+    zs[dot_scale(at, d.srow) + g.x * 64] = dot_even(dot_pack(v, o));
+    device uint4 *q = z + dot_row(at, d.row) + g.x * 128;
     q[0] = o[0]; q[1] = o[1];
 }
 
@@ -3212,53 +3293,55 @@ kernel void dot_x(device const float *x [[buffer(0)]], device uint4 *z [[buffer(
     device const float4 *p = (device const float4 *)(x + (ulong)g.y * x_stride) + g.x * 8;
     float4 v[8]; uint4 o[2];
     MM_UN for (uint i = 0; i < 8; i++) v[i] = p[i];
-    zs[(ulong)g.y * d.srow + g.x] = dot_pack(v, o);
-    device uint4 *q = z + (ulong)g.y * (d.row / 16) + g.x * 2;
+    const bool flat = d.gather & 2;
+    zs[flat ? (ulong)g.y * d.srow + g.x : dot_scale(g.y, d.srow) + g.x * 64] = dot_pack(v, o);
+    device uint4 *q = z + (flat ? (ulong)g.y * (d.row / 16) + g.x * 2 : dot_row(g.y, d.row) + g.x * 128);
     q[0] = o[0]; q[1] = o[1];
 }
 
 // 64 rows x 64 tokens, 64 threads with 8 x 8 outputs each. NEVER run this as
 // compiled: the fma() calls work on packed int8 and only mean something once
-// sg_dot_patch has turned all 512 of them into dot products. The scaling step
-// subtracts, so its sign bit tells it apart.
+// sg_dot_patch has turned all 512 of them into dot products. The two scaling
+// steps subtract, so their sign bit tells them apart.
 kernel void mm_dot(device const uint4 *w [[buffer(0)]], device const uint4 *x [[buffer(1)]], device float *y [[buffer(2)]],
                    constant dot_args &a [[buffer(3)]], device const float *ws [[buffer(4)]], device const float *xs [[buffer(5)]],
                    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float lw[64 * 9], lx[64 * 9], sw[64], sx[64];
-    const uint r0 = tg.x * 64, t0 = tg.y * 64, tr = (tid & 7) * 8, tt = (tid >> 3) * 8;
-    const uint rr = min(r0 + tid, a.n_out - 1), rt = min(t0 + tid, a.T - 1), nb = a.n_in / 32;
-    device const uint4 *wp = w + (ulong)rr * (a.row / 16), *xp = x + (ulong)rt * (a.row / 16);
-    device const float *wsp = ws + (ulong)rr * a.srow, *xsp = xs + (ulong)rt * a.srow;
-    float acc[8][8];   // minus the sum
+    threadgroup float4 lw[8 * 16], lx[8 * 16], sw[16], sx[16];
+    const uint r0 = tg.x * 64, t0 = tg.y * 64, tr = tid & 7, tt = tid >> 3, nb = a.n_in / 32, hf = tid & 1;
+    device const uint4 *wp = w + dot_row(r0, a.row) + tid, *xp = x + dot_row(t0, a.row) + tid;   // a thread stages half a block of rows tid / 2 and 32 + tid / 2
+    device const float *wsp = ws + dot_scale(r0, a.srow) + tid, *xsp = xs + dot_scale(t0, a.srow) + tid;
+    float acc[8][8];
     MM_UN for (uint j = 0; j < 8; j++) MM_UN for (uint i = 0; i < 8; i++) acc[j][i] = 0.0f;
     for (uint b = 0; b < nb; b++) {
         float4 vw[2], vx[2];
-        MM_UN for (uint i = 0; i < 2; i++) { vw[i] = as_type<float4>(wp[b * 2 + i]); vx[i] = as_type<float4>(xp[b * 2 + i]); }
-        const float s0 = wsp[b], s1 = xsp[b];
-        MM_UN for (uint i = 0; i < 8; i++) lw[tid * 9 + i] = vw[i / 4][i & 3];
-        MM_UN for (uint i = 0; i < 8; i++) lx[tid * 9 + i] = vx[i / 4][i & 3];
-        sw[tid] = s0; sx[tid] = s1;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        threadgroup const float *wq = lw + tr * 9, *xq = lx + tt * 9;
-        float h[8][8];
-        MM_UN for (uint j = 0; j < 8; j++) MM_UN for (uint i = 0; i < 8; i++) h[j][i] = 0.0f;
-        MM_UN for (uint k = 0; k < 8; k++) {
-            float wv[8], xv[8];
-            MM_UN for (uint i = 0; i < 8; i++) wv[i] = wq[i * 9 + k];
-            MM_UN for (uint j = 0; j < 8; j++) xv[j] = xq[j * 9 + k];
-            MM_UN for (uint j = 0; j < 8; j++) MM_UN for (uint i = 0; i < 8; i++) h[j][i] = fma(wv[i], xv[j], h[j][i]);
+        MM_UN for (uint q = 0; q < 2; q++) { vw[q] = as_type<float4>(wp[b * 128 + q * 64]); vx[q] = as_type<float4>(xp[b * 128 + q * 64]); }
+        const float s0 = wsp[b * 64], s1 = xsp[b * 64];
+        MM_UN for (uint q = 0; q < 2; q++) {
+            const uint at = hf * 256 + dot_at(tid / 2 + q * 32, 64);
+            MM_UN for (uint i = 0; i < 4; i++) { ((threadgroup float *)lw)[i * 64 + at] = vw[q][i]; ((threadgroup float *)lx)[i * 64 + at] = vx[q][i]; }
         }
-        float cw[8], cx[8];
-        MM_UN for (uint i = 0; i < 8; i++) { cw[i] = sw[tr + i]; cx[i] = sx[tt + i]; }
+        ((threadgroup float *)sw)[dot_at(tid, 64)] = s0; ((threadgroup float *)sx)[dot_at(tid, 64)] = s1;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // A real loop, one of its steps for all 64 sums: unrolled, the compiler makes one sum after the
+        // other, eight products that wait for each other, and needs 220 registers in place of 168.
+        const float base = as_type<float>(DOT_BASE | a.T >> 31);   // not a constant to the compiler
+        float h[8][8];
+        MM_UN for (uint j = 0; j < 8; j++) MM_UN for (uint i = 0; i < 8; i++) h[j][i] = base;
+        _Pragma("clang loop unroll(disable)") for (uint k = 0; k < 8; k++) {
+            const float4 w0 = lw[k * 16 + tr], w1 = lw[k * 16 + 8 + tr], x0 = lx[k * 16 + tt], x1 = lx[k * 16 + 8 + tt];
+            MM_UN for (uint j = 0; j < 8; j++) { const float xv = j < 4 ? x0[j & 3] : x1[j & 3];
+                MM_UN for (uint i = 0; i < 8; i++) h[j][i] = fma(i < 4 ? w0[i & 3] : w1[i & 3], xv, h[j][i]); }
+        }
+        const float4 cw[2] = { sw[tr], sw[8 + tr] }, cx[2] = { sx[tt], sx[8 + tt] }, cb[2] = { cw[0] * base, cw[1] * base };
         MM_UN for (uint j = 0; j < 8; j++) MM_UN for (uint i = 0; i < 8; i++) {
-            const float p = float(as_type<int>(h[j][i])) * cw[i];
-            acc[j][i] = fma(-p, cx[j], acc[j][i]);
+            const float p = fma(-h[j][i], cw[i / 4][i & 3], cb[i / 4][i & 3]);   // minus the sum
+            acc[j][i] = fma(-p, cx[j / 4][j & 3], acc[j][i]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    MM_UN for (uint j = 0; j < 8; j++) if (t0 + tt + j < a.T) {
-        device float *o = y + (ulong)(t0 + tt + j) * a.y_stride + r0 + tr;
-        MM_UN for (uint i = 0; i < 8; i++) if (r0 + tr + i < a.n_out) o[i] = -acc[j][i];
+    MM_UN for (uint j = 0; j < 8; j++) if (t0 + tt * 8 + j < a.T) {
+        device float *o = y + (ulong)(t0 + tt * 8 + j) * a.y_stride + r0 + tr * 8;
+        MM_UN for (uint i = 0; i < 8; i++) if (r0 + tr * 8 + i < a.n_out) o[i] = acc[j][i];
     }
 }
 
@@ -3270,48 +3353,49 @@ kernel void mm_dotg(device const uint4 *w [[buffer(0)]], device const uint4 *x [
                     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     const uint first = grp[tg.z].t0, cnt = grp[tg.z].cnt;
     if (tg.y * 32 >= cnt) return;
-    threadgroup float lw[128 * 9], lx[32 * 9], sw[128], sx[32];
-    const uint r0 = tg.x * 128, t0 = tg.y * 32, tr = (tid % 16) * 8, tt = (tid / 16) * 8, nb = a.n_in / 32;
-    // a thread stages two rows and half a token. Written with these arrays it
-    // runs at 6.0 TFLOP/s, with separate variables for the two rows at 4.3.
+    threadgroup float4 lw[8 * 32], lx[8 * 8], sw[32], sx[8];
+    const uint r0 = tg.x * 128, t0 = tg.y * 32, tr = tid % 16, tt = tid / 16, nb = a.n_in / 32, hf = tid & 1;
+    // a thread stages half a block of four rows and of one token
     device const uint4 *wp[2]; device const float *wsp[2];
     MM_UN for (uint q = 0; q < 2; q++) {
-        const ulong r = (ulong)tg.z * a.n_out + min(r0 + tid * 2 + q, a.n_out - 1);
-        wp[q] = w + r * (a.row / 16); wsp[q] = ws + r * a.srow;
+        const uint r = tg.z * dot_rows(a.n_out) + min(r0 + q * 64, (a.n_out - 1) & ~63u);
+        wp[q] = w + dot_row(r, a.row) + tid; wsp[q] = ws + dot_scale(r, a.srow) + tid;
     }
-    const uint hf = tid & 1, rt = first + min(t0 + tid / 2, cnt - 1), xt = a.gather ? tok_idx[rt] : rt;
+    const uint rt = first + min(t0 + tid / 2, cnt - 1), xt = a.gather & 1 ? tok_idx[rt] : rt;
     device const uint4 *xp = x + (ulong)xt * (a.row / 16) + hf;
     device const float *xsp = xs + (ulong)xt * a.srow;
-    float acc[8][8];   // minus the sum
+    float acc[8][8];
     MM_UN for (uint j = 0; j < 8; j++) MM_UN for (uint i = 0; i < 8; i++) acc[j][i] = 0.0f;
     for (uint b = 0; b < nb; b++) {
-        float4 vw[2][2]; float s0[2];
-        MM_UN for (uint q = 0; q < 2; q++) { vw[q][0] = as_type<float4>(wp[q][b * 2]); vw[q][1] = as_type<float4>(wp[q][b * 2 + 1]); s0[q] = wsp[q][b]; }
+        float4 vw[4]; float s0[2];
+        MM_UN for (uint q = 0; q < 4; q++) vw[q] = as_type<float4>(wp[q / 2][b * 128 + (q & 1) * 64]);
+        MM_UN for (uint q = 0; q < 2; q++) s0[q] = wsp[q][b * 64];
         const float4 vx = as_type<float4>(xp[b * 2]); const float s1 = xsp[b];
-        MM_UN for (uint i = 0; i < 4; i++) lx[tid / 2 * 9 + hf * 4 + i] = vx[i];
-        if (hf == 0) sx[tid / 2] = s1;
-        MM_UN for (uint q = 0; q < 2; q++) { MM_UN for (uint i = 0; i < 8; i++) lw[(tid * 2 + q) * 9 + i] = vw[q][i / 4][i & 3]; sw[tid * 2 + q] = s0[q]; }
+        MM_UN for (uint i = 0; i < 4; i++) ((threadgroup float *)lx)[(hf * 4 + i) * 32 + dot_at(tid / 2, 32)] = vx[i];
+        if (hf == 0) ((threadgroup float *)sx)[dot_at(tid / 2, 32)] = s1;
+        MM_UN for (uint q = 0; q < 4; q++) MM_UN for (uint i = 0; i < 4; i++) ((threadgroup float *)lw)[(hf * 4 + i) * 128 + dot_at(tid / 2 + q * 32, 128)] = vw[q][i];
+        MM_UN for (uint q = 0; q < 2; q++) ((threadgroup float *)sw)[dot_at(tid + q * 64, 128)] = s0[q];
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        threadgroup const float *wq = lw + tr * 9, *xq = lx + tt * 9;
+        // A real loop, one of its steps for all 64 sums: unrolled, the compiler makes one sum after the
+        // other, eight products that wait for each other, and needs 220 registers in place of 168.
+        const float base = as_type<float>(DOT_BASE | a.T >> 31);   // not a constant to the compiler
         float h[8][8];
-        MM_UN for (uint j = 0; j < 8; j++) MM_UN for (uint i = 0; i < 8; i++) h[j][i] = 0.0f;
-        MM_UN for (uint k = 0; k < 8; k++) {
-            float wv[8], xv[8];
-            MM_UN for (uint i = 0; i < 8; i++) wv[i] = wq[i * 9 + k];
-            MM_UN for (uint j = 0; j < 8; j++) xv[j] = xq[j * 9 + k];
-            MM_UN for (uint j = 0; j < 8; j++) MM_UN for (uint i = 0; i < 8; i++) h[j][i] = fma(wv[i], xv[j], h[j][i]);
+        MM_UN for (uint j = 0; j < 8; j++) MM_UN for (uint i = 0; i < 8; i++) h[j][i] = base;
+        _Pragma("clang loop unroll(disable)") for (uint k = 0; k < 8; k++) {
+            const float4 w0 = lw[k * 32 + tr], w1 = lw[k * 32 + 16 + tr], x0 = lx[k * 8 + tt], x1 = lx[k * 8 + 4 + tt];
+            MM_UN for (uint j = 0; j < 8; j++) { const float xv = j < 4 ? x0[j & 3] : x1[j & 3];
+                MM_UN for (uint i = 0; i < 8; i++) h[j][i] = fma(i < 4 ? w0[i & 3] : w1[i & 3], xv, h[j][i]); }
         }
-        float cw[8], cx[8];
-        MM_UN for (uint i = 0; i < 8; i++) { cw[i] = sw[tr + i]; cx[i] = sx[tt + i]; }
+        const float4 cw[2] = { sw[tr], sw[16 + tr] }, cx[2] = { sx[tt], sx[4 + tt] }, cb[2] = { cw[0] * base, cw[1] * base };
         MM_UN for (uint j = 0; j < 8; j++) MM_UN for (uint i = 0; i < 8; i++) {
-            const float p = float(as_type<int>(h[j][i])) * cw[i];
-            acc[j][i] = fma(-p, cx[j], acc[j][i]);
+            const float p = fma(-h[j][i], cw[i / 4][i & 3], cb[i / 4][i & 3]);   // minus the sum
+            acc[j][i] = fma(-p, cx[j / 4][j & 3], acc[j][i]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    MM_UN for (uint j = 0; j < 8; j++) if (t0 + tt + j < cnt) {
-        device float *o = y + (ulong)(first + t0 + tt + j) * a.y_stride + r0 + tr;
-        MM_UN for (uint i = 0; i < 8; i++) if (r0 + tr + i < a.n_out) o[i] = -acc[j][i];
+    MM_UN for (uint j = 0; j < 8; j++) if (t0 + tt * 8 + j < cnt) {
+        device float *o = y + (ulong)(first + t0 + tt * 8 + j) * a.y_stride + r0 + tr * 8;
+        MM_UN for (uint i = 0; i < 8; i++) if (r0 + tr * 8 + i < a.n_out) o[i] = acc[j][i];
     }
 }
 
@@ -4098,29 +4182,51 @@ kernel void t_idx_select(device const uint *score [[buffer(0)]], device uint *bl
 // the blocks above it go to threadgroup memory in block order, and the exact
 // selection runs there. A sample that misjudges falls back to every score.
 #define SEL_KEEP 2048
-static inline uint sel_rank(threadgroup const uint *x, uint n, uint rank, threadgroup uint *red,
-                            uint tid, uint lane, uint warp) {   // largest v with count(x >= v) >= rank
-    uint lo = 0, hi = 0x7f800001u;
-    for (uint it = 0; it < 31; it++) {
-        const uint mid = lo + (hi - lo) / 2;
-        uint c = 0;
-        for (uint i = tid; i < n; i += 256) c += x[i] >= mid ? 1 : 0;
-        c = simd_sum(c);
-        if (lane == 0) red[warp] = c;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint tot = 0;
-        for (uint w = 0; w < 8; w++) tot += red[w];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tot >= rank) lo = mid; else hi = mid;
-    }
-    return lo;
+// Sums over a group of 256: every thread's v before this one, and all of them.
+static inline uint sel_before(uint v, threadgroup uint *red, uint lane, uint warp, thread uint &all) {
+    const uint b = simd_prefix_exclusive_sum(v);
+    if (lane == 31) red[warp] = b + v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint o = b;
+    all = 0;
+    for (uint w = 0; w < 8; w++) { o += w < warp ? red[w] : 0; all += red[w]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return o;
 }
+// The largest v with count(x >= v) >= rank, 8 ways a step. COUNT(m0, m1) adds up in c0 and c1 how
+// many of the thread's x reach each of the 8 values. count(x >= lo) >= rank > count(x >= hi) holds throughout.
+#define SEL_SEARCH(LO, RANK, STEPS, COUNT) { \
+    uint hi_ = 0x7f800001u; \
+    for (uint it_ = 0; it_ < STEPS; it_++) { \
+        const uint s_ = (hi_ - LO + 7) / 8; \
+        const uint4 m0 = LO + s_ * uint4(1, 2, 3, 4), m1 = LO + s_ * uint4(5, 6, 7, 8); \
+        uint4 c0 = 0, c1 = 0; \
+        COUNT \
+        c0 = simd_sum(c0); c1 = simd_sum(c1); \
+        if (lane == 0) { red4[warp * 2] = c0; red4[warp * 2 + 1] = c1; } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        c0 = 0; c1 = 0; \
+        for (uint w = 0; w < 8; w++) { c0 += red4[w * 2]; c1 += red4[w * 2 + 1]; } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        const uint4 y0 = select(uint4(0), uint4(1), c0 >= (RANK)), y1 = select(uint4(0), uint4(1), c1 >= (RANK)); \
+        LO += s_ * (y0.x + y0.y + y0.z + y0.w + y1.x + y1.y + y1.z + y1.w); \
+        hi_ = min(hi_, LO + s_); \
+    } }
+#define SEL_ADD(V) { const uint v_ = V; c0 += select(uint4(0), uint4(1), v_ >= m0); c1 += select(uint4(0), uint4(1), v_ >= m1); }
+// 8 rows of 32 neighbouring scores at once, a lane one of each: a load for each lane from
+// a place of its own, or one load after the other, is mostly waiting. 0 past the last block.
+#define SEL_ROWS 8
+static inline void sel_load(device const uint *sc, uint p, uint n, thread uint *x) {   // p: the lane's score in the first row
+    for (uint j = 0; j < SEL_ROWS; j++) x[j] = sc[min(p + j * 32, n - 1)];
+    for (uint j = 0; j < SEL_ROWS; j++) x[j] = p + j * 32 < n ? x[j] : 0;
+}
+static inline uint sel_mask(bool on) { return (uint)(ulong)(simd_vote::vote_t)simd_ballot(on); }
 kernel void t_idx_select_few(device const uint *score [[buffer(0)]], device uint *blk [[buffer(1)]],
                              constant sel_args &a [[buffer(2)]], uint t [[threadgroup_position_in_grid]],
                              uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                              uint warp [[simdgroup_index_in_threadgroup]], uint nw [[simdgroups_per_threadgroup]]) {
-    threadgroup uint red[8], cnt[256], val[SEL_KEEP];
-    threadgroup uint idx[SEL_KEEP];
+    threadgroup uint red[8], val[SEL_KEEP], idx[SEL_KEEP];
+    threadgroup uint4 red4[16];
     if (nw != 8) return;
     const uint n_pool = (a.pos0 + t) / a.ratio, n_top = min(a.n_top, n_pool);
     device const uint *sc = score + (ulong)t * a.stride;
@@ -4129,76 +4235,83 @@ kernel void t_idx_select_few(device const uint *score [[buffer(0)]], device uint
     uint cut = 0;
     if (step > 1) {
         const uint ns = n_pool / step, want = n_top / step;
-        for (uint i = tid; i < ns; i += 256) val[i] = sc[i * step];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        cut = sel_rank(val, ns, min(ns, want + 4 * (uint)sqrt((float)want) + 4), red, tid, lane, warp);
+        uint x[SEL_KEEP / 256];
+        for (uint i = 0; i < SEL_KEEP / 256; i++) x[i] = sc[min(tid + i * 256, ns - 1) * step];
+        const uint rank = min(ns, want + 4 * (uint)sqrt((float)want) + 4);
+        SEL_SEARCH(cut, rank, 6, for (uint i = 0; i < SEL_KEEP / 256; i++) if (tid + i * 256 < ns) SEL_ADD(x[i]))
     }
-    // one run of blocks per thread, a multiple of 4
-    const uint run = (n_pool + 1023) / 1024 * 4;
-    const uint p0 = min(tid * run, n_pool), p1 = min(p0 + run, n_pool);
-    uint c = 0;
-    for (uint p = p0; p + 4 <= p1; p += 4) {
-        const uint4 v = *(device const packed_uint4 *)(sc + p);
-        const uint4 on = select(uint4(0), uint4(1), v >= cut);
-        c += on.x + on.y + on.z + on.w;
+    // a run of rows for each simdgroup
+    const uint run = (n_pool + SEL_ROWS * 256 - 1) / (SEL_ROWS * 256) * (SEL_ROWS * 32);
+    const uint p0 = min(warp * run, n_pool), p1 = min(p0 + run, n_pool);
+    uint x[SEL_ROWS], c = 0, n, o = 0;
+    for (uint p = p0; p < p1; p += SEL_ROWS * 32) {
+        sel_load(sc, p + lane, p1, x);
+        for (uint j = 0; j < SEL_ROWS; j++) c += x[j] >= cut && p + lane + j * 32 < p1 ? 1 : 0;
     }
-    for (uint p = p0 + ((p1 - p0) & ~3u); p < p1; p++) {
-        c += sc[p] >= cut ? 1 : 0;
-    }
-    cnt[tid] = c;
+    c = simd_sum(c);
+    if (lane == 0) red[warp] = c;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint o = 0, n = 0;
-    for (uint i = 0; i < 256; i++) { o += i < tid ? cnt[i] : 0; n += cnt[i]; }
+    n = 0;
+    for (uint w = 0; w < 8; w++) { o += w < warp ? red[w] : 0; n += red[w]; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const bool few = n >= n_top && n <= SEL_KEEP;
     uint lo = 0;
     if (few) {
-        for (uint p = p0; p < p1 && c > 0; p++) {
-            const uint v = sc[p];
-            if (v >= cut) { val[o] = v; idx[o] = p; o++; c--; }
+        for (uint p = p0; p < p1; p += SEL_ROWS * 32) {
+            sel_load(sc, p + lane, p1, x);
+            for (uint j = 0; j < SEL_ROWS; j++) {
+                const bool on = x[j] >= cut && p + lane + j * 32 < p1;
+                const uint m = sel_mask(on), at = o + popcount(m & ((1u << lane) - 1));
+                if (on) { val[at] = x[j]; idx[at] = p + lane + j * 32; }
+                o += popcount(m);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        lo = sel_rank(val, n, n_top, red, tid, lane, warp);
+        SEL_SEARCH(lo, n_top, 11, for (uint i = tid; i < n; i += 256) SEL_ADD(val[i]))
     } else {
-        uint hi = 0x7f800001u;
-        for (uint it = 0; it < 31; it++) {
-            const uint mid = lo + (hi - lo) / 2;
-            uint k = 0;
-            for (uint p = p0; p < p1; p++) k += sc[p] >= mid ? 1 : 0;
-            k = simd_sum(k);
-            if (lane == 0) red[warp] = k;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            uint tot = 0;
-            for (uint w = 0; w < 8; w++) tot += red[w];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tot >= n_top) lo = mid; else hi = mid;
+        SEL_SEARCH(lo, n_top, 11, for (uint p = p0; p < p1; p += SEL_ROWS * 32) {
+            sel_load(sc, p + lane, p1, x);
+            for (uint j = 0; j < SEL_ROWS; j++) if (p + lane + j * 32 < p1) SEL_ADD(x[j])
+        })
+    }
+    // the ones above lo, and of those equal to it the first ones
+    uint gt = 0, eq = 0, gtot, etot;
+    if (few) {
+        const uint r = (n + 255) / 256, q0 = min(tid * r, n), q1 = min(q0 + r, n);
+        for (uint q = q0; q < q1; q++) { gt += val[q] > lo ? 1 : 0; eq += val[q] == lo ? 1 : 0; }
+        const uint gb = sel_before(gt, red, lane, warp, gtot), eb = sel_before(eq, red, lane, warp, etot);
+        const uint need = n_top - gtot;
+        uint take = need > eb ? min(need - eb, eq) : 0;
+        o = gb + min(eb, need);
+        for (uint q = q0; q < q1; q++) {
+            if (val[q] > lo) bt[o++] = idx[q];
+            else if (val[q] == lo && take > 0) { bt[o++] = idx[q]; take--; }
         }
-    }
-    const uint r = few ? (n + 255) / 256 : run, m = few ? n : n_pool;
-    const uint q0 = min(tid * r, m), q1 = min(q0 + r, m);
-    uint gt = 0, eq = 0;
-    for (uint q = q0; q < q1; q++) {
-        const uint v = few ? val[q] : sc[q];
-        gt += v > lo ? 1 : 0; eq += v == lo ? 1 : 0;
-    }
-    const uint g1 = simd_sum(gt);
-    if (lane == 0) red[warp] = g1;
-    cnt[tid] = eq;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint gtot = 0, before = 0;
-    for (uint w = 0; w < 8; w++) gtot += red[w];
-    for (uint i = 0; i < tid; i++) before += cnt[i];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint need = n_top - gtot;                          // ties to take, lowest index first
-    uint take = need > before ? min(need - before, eq) : 0;
-    cnt[tid] = gt + take;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    o = 0;
-    for (uint i = 0; i < tid; i++) o += cnt[i];
-    for (uint q = q0; q < q1; q++) {
-        const uint v = few ? val[q] : sc[q], p = few ? idx[q] : q;
-        if (v > lo) bt[o++] = p;
-        else if (v == lo && take > 0) { bt[o++] = p; take--; }
+    } else {
+        for (uint p = p0; p < p1; p += SEL_ROWS * 32) {
+            sel_load(sc, p + lane, p1, x);
+            for (uint j = 0; j < SEL_ROWS; j++) if (p + lane + j * 32 < p1) { gt += x[j] > lo ? 1 : 0; eq += x[j] == lo ? 1 : 0; }
+        }
+        gt = simd_sum(gt); eq = simd_sum(eq);
+        if (lane == 0) { red4[warp].x = gt; red4[warp].y = eq; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint gb = 0, eb = 0;
+        gtot = 0;
+        for (uint w = 0; w < 8; w++) { gtot += red4[w].x; if (w < warp) { gb += red4[w].x; eb += red4[w].y; } }
+        const uint need = n_top - gtot;
+        o = gb + min(eb, need);
+        for (uint p = p0; p < p1; p += SEL_ROWS * 32) {
+            sel_load(sc, p + lane, p1, x);
+            for (uint j = 0; j < SEL_ROWS; j++) {
+                const uint me = p + lane + j * 32;
+                const uint e = sel_mask(me < p1 && x[j] == lo);
+                const bool on = me < p1 && (x[j] > lo || (x[j] == lo && eb + popcount(e & ((1u << lane) - 1)) < need));
+                const uint m = sel_mask(on);
+                if (on) bt[o + popcount(m & ((1u << lane) - 1))] = me;
+                o += popcount(m);
+                eb += popcount(e);
+            }
+        }
     }
 }
 
@@ -4723,6 +4836,7 @@ static inline float few_half(threadgroup const uchar *p) { return float(*(thread
 template <typename P>
 static inline void few_w8(P p, uint i, thread float4 &w0, thread float4 &w1) {
     const uint ib32 = i >> 5, l = (i & 31) >> 3;
+    if (iqn_is(few_type)) { iqn_w8(few_type, p, i >> 3, w0, w1); return; }
     uint g0, g1, s; float db = few_half(p);
     if (few_type == 18) {
         P ss = p + 2 + QK_K / 4 + 4 * ib32;
@@ -4752,7 +4866,7 @@ static inline void few_w8(P p, uint i, thread float4 &w0, thread float4 &w1) {
 typedef struct { uint n_in, n_out, rb, x_stride, x_div, pad; ulong proj_off; } few_xargs;
 template <uint C, typename P>
 static inline void few_rows(P rows, device const float *x, device float *y, constant few_xargs &a, thread const uint *slot, uint r0, uint lane) {
-    const uint bb = few_type == 17 ? 74 : few_type == 22 ? 82 : 98;
+    const uint bb = iq_bb(few_type);
     device const float4 *xp[C];
 #pragma clang loop unroll(full)
     for (uint c = 0; c < C; c++) xp[c] = (device const float4 *)(x + (ulong)(slot[c] / a.x_div) * a.x_stride) + lane * 2;
@@ -4820,15 +4934,12 @@ kernel void few_x(device const ulong *xtab [[buffer(0)]], device const float *x 
 constant uint xd_type [[function_constant(60)]];
 static inline uint rd16(device const uchar *p) { return *(device const ushort *)p; }
 static inline uint rd16(threadgroup const uchar *p) { return *(threadgroup const ushort *)p; }
-static inline uint neg4(uint g, uint s) {   // the 4 bytes of g, negated where s has a bit
-    const uint b = mul24(s, 0x204081u) & 0x01010101u;
-    return (g ^ ((b << 8) - b)) + b;
-}
 // weights lane * 8 .. + 7 of a block: int8 in w, their scale returned
 template <typename P> static inline float xd_w(P p, uint lane, thread float2 &w) {
     const uint i = lane >> 2, l = lane & 3;
-    const float d = float(as_type<half>(ushort(rd16(p))));
     uint2 g; uint s; float f;
+    if (iqn_is(xd_type)) { f = iqn_w(xd_type, p, lane, g); w = as_type<float2>(g); return f; }
+    const float d = float(as_type<half>(ushort(rd16(p))));
     if (xd_type == 17) {   // IQ2_XS
         const uint q = rd16(p + 2 + lane * 2), sc = p[2 + 64 + i], s7 = q >> 9;
         g = as_type<uint2>(iq2xs_grid[q & 511]);
@@ -4850,7 +4961,7 @@ template <typename P> static inline float xd_w(P p, uint lane, thread float2 &w)
 }
 // acc: minus the sum
 template <typename P> static inline void xd_rows(P base, device const uint4 *x, constant mv_xargs &a, uint lane, thread float *acc) {
-    const uint nb = a.n_in / QK_K, bb = xd_type == 17 ? 74 : xd_type == 22 ? 82 : 98;
+    const uint nb = a.n_in / QK_K, bb = iq_bb(xd_type);
     for (uint b = 0; b < nb; b++) {
         const uint4 z = x[b * 32 + lane];
         const float2 xv = as_type<float2>(z.xy);
@@ -4888,9 +4999,222 @@ kernel void mv_xdot(device const ulong *xtab [[buffer(0)]], device const uint4 *
         if (lane == 0) y[(ulong)g * a.n_out + r0 + r] = -s;
     }
 }
+// few_x in int8: the inputs packed by xd_pack, an expert's rows read once for up to
+// 4 slots. Patched like mv_xdot; 160 fma() without a minus.
+template <uint C, typename P>
+static inline void few_xd_rows(P rows, device const uint4 *x, device float *y, constant few_xargs &a, thread const uint *slot, uint r0, uint lane) {
+    const uint nb = a.n_in / QK_K, bb = iq_bb(xd_type);
+    device const uint4 *xp[C];
+    MM_UN for (uint c = 0; c < C; c++) xp[c] = x + (ulong)(slot[c] / a.x_div) * (a.x_stride / 8) + lane;
+    float acc[4][C];   // minus the sums
+    MM_UN for (uint r = 0; r < 4; r++) MM_UN for (uint c = 0; c < C; c++) acc[r][c] = 0.0f;
+    for (uint b = 0; b < nb; b++) {
+        uint4 z[C];
+        MM_UN for (uint c = 0; c < C; c++) z[c] = xp[c][b * 32];
+        MM_UN for (uint r = 0; r < 4; r++) {
+            float2 w;
+            const float sw = xd_w(rows + r * a.rb + b * bb, lane, w);
+            MM_UN for (uint c = 0; c < C; c++) {
+                const float2 xv = as_type<float2>(z[c].xy);
+                float h = fma(w.x, xv.x, 0.0f);
+                h = fma(w.y, xv.y, h);
+                acc[r][c] = fma(-(float(as_type<int>(h)) * sw), as_type<float>(z[c].z), acc[r][c]);
+            }
+        }
+    }
+    MM_UN for (uint r = 0; r < 4; r++) MM_UN for (uint c = 0; c < C; c++) {
+        const float v = simd_sum(acc[r][c]);
+        if (lane == 0) y[(ulong)slot[c] * a.n_out + r0 + r] = -v;
+    }
+}
+kernel void few_xdot(device const ulong *xtab [[buffer(0)]], device const uint4 *x [[buffer(1)]], device float *y [[buffer(2)]],
+                     constant few_xargs &a [[buffer(3)]], device const few_ent *ent [[buffer(4)]], device uchar *tmp [[buffer(5)]],
+                     uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint rg = a.n_out / 4, g = tg / rg, r0 = (tg % rg) * 4;
+    const uint e = ent[g].e, n = ent[g].n;
+    const uint slot[4] = { ent[g].slot[0], ent[g].slot[1], ent[g].slot[2], ent[g].slot[3] };
+    const ulong cap = ent[g].cap, off = a.proj_off + (ulong)r0 * a.rb;
+    device const uchar *base = (device const uchar *)(xtab[e] + off);
+    if (cap == 0) {
+        if (n == 1)      few_xd_rows<1>(base, x, y, a, slot, r0, lane);
+        else if (n == 2) few_xd_rows<2>(base, x, y, a, slot, r0, lane);
+        else if (n == 3) few_xd_rows<3>(base, x, y, a, slot, r0, lane);
+        else             few_xd_rows<4>(base, x, y, a, slot, r0, lane);
+        return;
+    }
+    threadgroup uint4 wst[XR_STAGE / 16];   // from host memory, as few_x
+    device const uint4 *s4 = (device const uint4 *)base;
+    device uint4 *d4 = (device uint4 *)(tmp + (cap > 1 ? cap - (ulong)tmp : 0) + off);
+    for (uint i = lane; i < a.rb / 4; i += 32) {
+        const uint4 v = s4[i];
+        wst[i] = v;
+        if (cap > 1) d4[i] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup const uchar *tb = (threadgroup const uchar *)wst;
+    if (n == 1)      few_xd_rows<1>(tb, x, y, a, slot, r0, lane);
+    else if (n == 2) few_xd_rows<2>(tb, x, y, a, slot, r0, lane);
+    else if (n == 3) few_xd_rows<3>(tb, x, y, a, slot, r0, lane);
+    else             few_xd_rows<4>(tb, x, y, a, slot, r0, lane);
+}
 // 8 activations a thread: int8, and their scale
 kernel void xd_pack(device const float4 *x [[buffer(0)]], device uint4 *z [[buffer(1)]], uint i [[thread_position_in_grid]]) {
     const float4 v0 = x[i * 2], v1 = x[i * 2 + 1], m4 = max(fabs(v0), fabs(v1));
     const float m = max(max(m4.x, m4.y), max(m4.z, m4.w)), inv = m > 0.0f ? 127.0f / m : 0.0f;
     z[i] = uint4(as_type<uint>(char4(rint(v0 * inv))), as_type<uint>(char4(rint(v1 * inv))), as_type<uint>(m / 127.0f), 0);
+}
+
+// ---- one token through a repacked matrix in int8 (SG_RPDOT=0: matvec_rp) ----
+// As gx_mvd of genx.metal: x rounded to int8 with a scale for each 16 values and
+// the sum of the rounded ones for the offsets of Q5_K and Q6_K; the weights stay
+// exact. Patched by sg_dot_patch, never run as compiled: the 32 fma() without a
+// minus are dot products.
+constant bool rpd_inl_c [[function_constant(24)]];   // the kernel rounds x itself
+constant bool rpd_inl = is_function_constant_defined(rpd_inl_c) ? rpd_inl_c : false;
+constant bool rpd_nar_c [[function_constant(25)]];   // rows of 256 weights: 4 x 4 rows a simdgroup
+constant bool rpd_nar = is_function_constant_defined(rpd_nar_c) ? rpd_nar_c : false;
+static inline void rpd_i8(thread const float4 *v, thread uint4 *z, thread float4 &p) {
+    MM_UN for (uint hf = 0; hf < 2; hf++) {
+        float4 m4 = 0.0f, t = 0.0f;
+        MM_UN for (uint i = 0; i < 4; i++) m4 = max(m4, fabs(v[hf * 4 + i]));
+        const float m = max(max(m4.x, m4.y), max(m4.z, m4.w)), s = m * (1.0f / 127.0f), inv = m > 0.0f ? fast::exp2(-fast::log2(s)) : 0.0f;   // a division would bring multiply-adds of its own
+        MM_UN for (uint i = 0; i < 4; i++) { const float4 q = rint(v[hf * 4 + i] * inv); z[hf][i] = as_type<uint>(char4(q)); t += q; }
+        p[hf] = s; p[2 + hf] = -(t.x + t.y + t.z + t.w) * s;
+    }
+}
+kernel void rpd_pack(device const float4 *x [[buffer(0)]], device uint4 *z [[buffer(1)]], uint c [[thread_position_in_grid]]) {
+    float4 v[8], p; uint4 o[2];
+    MM_UN for (uint i = 0; i < 8; i++) v[i] = x[c * 8 + i];
+    rpd_i8(v, o, p);
+    z[c * 3] = o[0]; z[c * 3 + 1] = o[1]; z[c * 3 + 2] = as_type<uint4>(p);
+}
+static inline uint4 rpd_b16(thread const rp_chunk &r, uint hf) {
+    if (rp_t == 208) return hf ? r.b : r.a;
+    const uint4 n = (hf ? r.a >> 4 : r.a) & 0x0F0F0F0Fu;
+    if (rp5(rp_t)) return n | (((uint4(r.h.x) >> (4 * hf + uint4(0, 1, 2, 3))) & 0x01010101u) << 4);
+    return n | (((uint4(r.h[hf]) >> uint4(0, 2, 4, 6)) & 0x03030303u) << 4);
+}
+kernel void mv_rpd(device const uchar *w [[buffer(0)]], device const uint4 *x [[buffer(1)]], device float *y [[buffer(2)]],
+                   constant uint &n_in [[buffer(3)]], constant ulong &row_bytes [[buffer(4)]], threadgroup float *part [[threadgroup(0)]],
+                   uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint r0 = rpd_nar ? tg * 16 + lane / 8 * 4 : tg * 4, nc = n_in / 32;
+    device const uchar *q = w + (ulong)r0 * row_bytes;
+    float acc[4];   // minus the sums
+    MM_UN for (uint r = 0; r < 4; r++) acc[r] = 0.0f;
+    for (uint c = rpd_nar ? lane & 7 : sg * 32 + lane; c < nc; c += 32 * rp_g) {
+        uint4 z[2]; float4 p;
+        if (rpd_inl) {
+            float4 v[8];
+            MM_UN for (uint i = 0; i < 8; i++) v[i] = ((device const float4 *)x)[c * 8 + i];
+            rpd_i8(v, z, p);
+        } else { z[0] = x[c * 3]; z[1] = x[c * 3 + 1]; p = as_type<float4>(x[c * 3 + 2]); }
+        const float2 pc = p.zw * 32.0f;
+        MM_UN for (uint r = 0; r < 4; r++) {
+            const rp_chunk k = rp_load(rp_t, q + r * (uint)row_bytes, nc, c);
+            MM_UN for (uint hf = 0; hf < 2; hf++) {
+                const float4 a = as_type<float4>(rpd_b16(k, hf)), v = as_type<float4>(z[hf]);
+                float h = fma(a.x, v.x, 0.0f);
+                h = fma(a.y, v.y, h); h = fma(a.z, v.z, h); h = fma(a.w, v.w, h);
+                acc[r] = fma(-(float(as_type<int>(h)) * k.s[hf]), p[hf], acc[r]);
+                if (rp6(rp_t)) acc[r] = fma(-k.s[hf], pc[hf], acc[r]);
+                if (rp5(rp_t)) acc[r] = fma(-k.m[hf], p[2 + hf], acc[r]);
+            }
+        }
+    }
+    if (rpd_nar) {
+        MM_UN for (uint r = 0; r < 4; r++) {
+            float s = acc[r];
+            s += simd_shuffle_xor(s, ushort(1)); s += simd_shuffle_xor(s, ushort(2)); s += simd_shuffle_xor(s, ushort(4));
+            if ((lane & 7) == 0) y[r0 + r] = -s;
+        }
+        return;
+    }
+    if (rp_g == 1) {
+        MM_UN for (uint r = 0; r < 4; r++) { const float s = simd_sum(acc[r]); if (lane == 0) y[r0 + r] = -s; }
+        return;
+    }
+    MM_UN for (uint r = 0; r < 4; r++) { const float s = simd_sum(acc[r]); if (lane == 0) part[sg * 4 + r] = s; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && lane < 4) {
+        float s = 0.0f;
+        for (uint g = 0; g < rp_g; g++) s += part[g * 4 + lane];
+        y[r0 + lane] = -s;
+    }
+}
+// The same for the 2 to 4 tokens of a drafted step, which share each read of the weights: as mm_few_rp, x from few_rpx.
+constant uint rpd_c [[function_constant(26)]];   // tokens a group
+kernel void few_rpd(device const uchar *w [[buffer(0)]], device const uint4 *x [[buffer(1)]], device float *y [[buffer(2)]], constant mm_args &a [[buffer(3)]],
+                    threadgroup float4 *part [[threadgroup(0)]],
+                    uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint r0 = rpd_nar ? tg * 16 + lane / 8 * 4 : tg * rp_r, nc = a.n_in / 32;
+    device const uchar *q = w + (ulong)r0 * a.row_bytes;
+    float acc[4][4];   // minus the sums
+    MM_UN for (uint r = 0; r < rp_r; r++) MM_UN for (uint j = 0; j < rpd_c; j++) acc[r][j] = 0.0f;
+    for (uint c = rpd_nar ? lane & 7 : sg * 32 + lane; c < nc; c += 32 * rp_g) {
+        uint4 z[4][2]; float4 p[4];
+        MM_UN for (uint j = 0; j < rpd_c; j++) { device const uint4 *xr = x + (j * nc + c) * 3; z[j][0] = xr[0]; z[j][1] = xr[1]; p[j] = as_type<float4>(xr[2]); }
+        MM_UN for (uint r = 0; r < rp_r; r++) {
+            const rp_chunk k = rp_load(rp_t, q + r * (uint)a.row_bytes, nc, c);
+            MM_UN for (uint hf = 0; hf < 2; hf++) {
+                const float4 b = as_type<float4>(rpd_b16(k, hf));
+                MM_UN for (uint j = 0; j < rpd_c; j++) {
+                    const float4 v = as_type<float4>(z[j][hf]);
+                    const float2 pc = p[j].zw * 32.0f;
+                    float h = fma(b.x, v.x, 0.0f);
+                    h = fma(b.y, v.y, h); h = fma(b.z, v.z, h); h = fma(b.w, v.w, h);
+                    acc[r][j] = fma(-(float(as_type<int>(h)) * k.s[hf]), p[j][hf], acc[r][j]);
+                    if (rp6(rp_t)) acc[r][j] = fma(-k.s[hf], pc[hf], acc[r][j]);
+                    if (rp5(rp_t)) acc[r][j] = fma(-k.m[hf], p[j][2 + hf], acc[r][j]);
+                }
+            }
+        }
+    }
+    if (rpd_nar) {
+        MM_UN for (uint r = 0; r < 4; r++) MM_UN for (uint j = 0; j < rpd_c; j++) {
+            float s = acc[r][j];
+            s += simd_shuffle_xor(s, ushort(1)); s += simd_shuffle_xor(s, ushort(2)); s += simd_shuffle_xor(s, ushort(4));
+            if ((lane & 7) == 0) y[(ulong)j * a.y_stride + r0 + r] = -s;
+        }
+        return;
+    }
+    if (rp_g == 1) {
+        MM_UN for (uint r = 0; r < rp_r; r++) MM_UN for (uint j = 0; j < rpd_c; j++) { const float s = simd_sum(acc[r][j]); if (lane == 0) y[(ulong)j * a.y_stride + r0 + r] = -s; }
+        return;
+    }
+    MM_UN for (uint r = 0; r < rp_r; r++) { float4 s = 0.0f; MM_UN for (uint j = 0; j < rpd_c; j++) s[j] = simd_sum(acc[r][j]); if (lane == 0) part[sg * rp_r + r] = s; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && lane < rp_r) {
+        float4 s = 0.0f;
+        for (uint g = 0; g < rp_g; g++) s += part[g * rp_r + lane];
+        MM_UN for (uint j = 0; j < rpd_c; j++) y[(ulong)j * a.y_stride + r0 + lane] = -s[j];
+    }
+}
+kernel void few_rpx(device const float4 *x [[buffer(0)]], device uint4 *z [[buffer(1)]], constant uint2 &a [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {   // a: x_stride / 4, chunks a row
+    float4 v[8], p; uint4 o[2];
+    MM_UN for (uint i = 0; i < 8; i++) v[i] = x[g.y * a.x + g.x * 8 + i];
+    rpd_i8(v, o, p);
+    device uint4 *q = z + (g.y * a.y + g.x) * 3;
+    q[0] = o[0]; q[1] = o[1]; q[2] = as_type<uint4>(p);
+}
+// y = W x for F32 rows: 4 rows a group, two simdgroups, a lane reads 4 float4 of
+// each row and of x before it computes. 2048 x 256: 8.3 us, 28.7 with matvec_sw,
+// which waits for every read.
+kernel void matvec_f32(device const uchar *w [[buffer(0)]], device const float4 *x [[buffer(1)]], device float *y [[buffer(2)]],
+                       constant uint &n_in [[buffer(3)]], constant ulong &row_bytes [[buffer(4)]], threadgroup float *part [[threadgroup(0)]],
+                       uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    device const uchar *p = w + (ulong)(tg * 4) * row_bytes;
+    float4 acc[4];
+    MM_UN for (uint r = 0; r < 4; r++) acc[r] = 0.0f;
+    for (uint c = (sg * 32 + lane) * 4; c < n_in / 4; c += 32 * 2 * 4) {
+        float4 v[4], q[4][4];
+        MM_UN for (uint i = 0; i < 4; i++) v[i] = x[c + i];
+        MM_UN for (uint r = 0; r < 4; r++) MM_UN for (uint i = 0; i < 4; i++) q[r][i] = ((device const float4 *)(p + r * (uint)row_bytes))[c + i];
+        MM_UN for (uint i = 0; i < 4; i++) MM_UN for (uint r = 0; r < 4; r++) acc[r] = fma(q[r][i], v[i], acc[r]);
+    }
+    MM_UN for (uint r = 0; r < 4; r++) {
+        const float s = simd_sum(acc[r].x + acc[r].y + acc[r].z + acc[r].w);
+        if (lane == 0) part[sg * 4 + r] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && lane < 4) y[tg * 4 + lane] = part[lane] + part[4 + lane];
 }

@@ -2,6 +2,7 @@
 #import <Foundation/Foundation.h>
 #include "dflash.h"
 #include "dequant.h"
+#include "dotmake.h"
 #include "dflash_source.h"
 #include "gguf.h"
 #include "gx_format.h"
@@ -41,6 +42,7 @@ struct df_model {
     uint32_t causal, swa_mask, no_rope;   // bits: per-layer flags
     uint64_t types;   // bits: weight formats in the file
     df_fast_mv fast; df_fast_pack fast_pack;
+    __strong id<MTLComputePipelineState> own[3][64], own_pack;   // df_fast8: 1, 2, 4 rows a group
     float cap;        // logits are squashed into (-cap, cap) before the selector's part (or after Markov bias for f_rnn); 0: not
     float eps, freq, rope[68];   // rope: what each rotary frequency is multiplied by, then the size of the result
     NSUInteger ring_off[DF_LAYERS];
@@ -544,6 +546,85 @@ void df_fast(df_model *d, df_fast_mv mv, df_fast_pack pack) {
     if (n_joint > w) w = n_joint;
     d->z8 = df_buf(d, (uint64_t)w / 32 * 12 * (d->block > DF_FEW ? d->block : DF_FEW), false);
     d->fast = d->z8 != nil ? mv : NULL; d->fast_pack = pack;
+}
+static const uint32_t DF_C[3] = { 1, 2, 4 };
+static int df_kind(uint32_t T) { return T == 1 ? 0 : T == 2 ? 1 : 2; }
+// against df_mv, which is not patched
+static bool df_fast8_check(df_model *d, id<MTLComputePipelineState> ps, uint32_t type, int k) {
+    enum { NI = 2048, NR = 12, NT = 4 };
+    gx_layout l;
+    if (!gx_layout_of(type, NI, &l)) return false;
+    const uint32_t T = DF_C[k];
+    id<MTLBuffer> w = [d->dev newBufferWithLength:(NSUInteger)l.row_bytes * NR options:0], x = [d->dev newBufferWithLength:NI * NT * 2 options:0],
+                  z = [d->dev newBufferWithLength:NI / 32 * 48 * NT options:0], y = [d->dev newBufferWithLength:NR * NT * 8 options:0];
+    if (w == nil || x == nil || z == nil || y == nil) return false;
+    uint8_t *W = w.contents; __fp16 *X = x.contents;
+    arc4random_buf(W, w.length);
+    for (uint32_t i = 0; i < NR; i++)
+        for (uint32_t o = l.off_d; o + 2 <= l.row_bytes; o += 2) {
+            const __fp16 v = (__fp16)((float)(1 + arc4random_uniform(1000)) * 1e-4f);
+            memcpy(W + i * l.row_bytes + o, &v, 2);
+        }
+    for (uint32_t t = 0; t < NT; t++) for (uint32_t i = 0; i < NI; i++)   // whole numbers up to 127 a run: 8 bits lose nothing
+        X[i / 4 * 16 + t * 4 + i % 4] = (__fp16)((i % 16 == 0 ? 127.0f : (float)arc4random_uniform(255) - 127.0f) / (float)(1u << (i / 16 + t) % 6));
+    const df_mat m = { NI, NR, T, NI, NR, l.row_bytes, l.off_b, l.off_s, l.off_d, 0 };
+    const uint32_t a[2] = { NI, NI / 32 };
+    id<MTLCommandBuffer> cb = [[d->dev newCommandQueue] commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:d->own_pack];
+    [enc setBuffer:x offset:0 atIndex:0]; [enc setBuffer:z offset:0 atIndex:1]; [enc setBytes:a length:8 atIndex:2];
+    [enc dispatchThreads:sz(NI / 32, T, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+    [enc setComputePipelineState:ps];
+    [enc setBuffer:w offset:0 atIndex:0]; [enc setBuffer:z offset:0 atIndex:1]; [enc setBuffer:y offset:0 atIndex:2]; [enc setBytes:&m length:sizeof(m) atIndex:3];
+    [enc dispatchThreadgroups:sz(NR / 4, 1, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+    [enc setComputePipelineState:d->mv[type]];
+    [enc setBuffer:x offset:0 atIndex:1]; [enc setBuffer:y offset:NR * NT * 4 atIndex:2];
+    [enc dispatchThreadgroups:sz(1, 1, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    if (cb.status == MTLCommandBufferStatusError) return false;
+    const float *Y = y.contents;
+    float big = 0;
+    for (uint32_t i = 0; i < NR * T; i++) big = fmaxf(big, fabsf(Y[NR * NT + i]));
+    for (uint32_t i = 0; i < NR * T; i++) if (!(fabsf(Y[i] - Y[NR * NT + i]) <= 1e-4f * big)) return false;
+    return big > 0;
+}
+static id<MTLComputePipelineState> __strong (*g_own)[64];
+static id<MTLComputePipelineState> own_mv(uint32_t type, uint32_t T, uint32_t *C) {
+    if (T > 4 || type >= 64) return nil;
+    const int k = df_kind(T);
+    *C = DF_C[k];
+    return g_own[k][type];
+}
+static id<MTLComputePipelineState> g_own_pack;
+static void own_pack(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> p, id<MTLBuffer> z, uint32_t n_in, uint32_t rows) {
+    const uint32_t a[2] = { n_in, n_in / 32 };
+    [enc setComputePipelineState:g_own_pack];
+    [enc setBuffer:p offset:0 atIndex:0]; [enc setBuffer:z offset:0 atIndex:1]; [enc setBytes:a length:8 atIndex:2];
+    [enc dispatchThreads:sz(n_in / 32, rows, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+}
+void df_fast8(df_model *d, uint32_t head_type) {
+    NSError *e = nil;
+    id<MTLFunction> f = [d->lib newFunctionWithName:@"gx_mvd_xp" constantValues:[MTLFunctionConstantValues new] error:&e];
+    d->own_pack = f == nil ? nil : [d->dev newComputePipelineStateWithFunction:f error:&e];
+    if (d->own_pack == nil) { df_fail("gx_mvd_xp", e.localizedDescription.UTF8String); return; }
+    const uint64_t types = d->types | (head_type < 64 ? 1ull << head_type : 0);
+    dispatch_apply(3 * 64, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t q) { @autoreleasepool {
+        const size_t k = q / 64;
+        const uint32_t type = q % 64;
+        if (!(types >> type & 1) || type < 2 || type == 20 || type == 23 || type == 39 || type == 40) return;   // not float, not weights through a table
+        MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+        [cv setConstantValue:&type type:MTLDataTypeUInt atIndex:0];
+        char why[160] = "";
+        d->own[k][type] = sg_dot_load(d->dev, [d->lib newFunctionWithName:@[ @"gx_mvd", @"gx_mvd2", @"gx_mvd4" ][k] constantValues:cv error:NULL], 32 * DF_C[k], 0, why, sizeof(why));
+        if (d->own[k][type] == nil) fprintf(stderr, "dflash: no 8-bit kernel for %s, %u rows (%s)\n", sg_ggml_type_name(type), DF_C[k], why);
+    } });
+    for (int k = 0; k < 3; k++) for (uint32_t t = 0; t < 64; t++) {
+        if (d->own[k][t] == nil || ((d->mv[t] != nil || df_mv_ps(d, t)) && df_fast8_check(d, d->own[k][t], t, k))) continue;
+        fprintf(stderr, "dflash: no 8-bit kernel for %s, %u rows (wrong results)\n", sg_ggml_type_name(t), DF_C[k]);
+        d->own[k][t] = nil;
+    }
+    g_own = d->own; g_own_pack = d->own_pack;
+    df_fast(d, own_mv, own_pack);
 }
 void df_rewind(df_model *d, uint32_t pos) {   // rows go up to next; the ring still holds the W before it
     if (pos >= d->next) return;

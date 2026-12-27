@@ -43,6 +43,11 @@ build/genx_source.h: src/genx.metal src/quant_tables.h tools/embed.py | build
 
 build/genx.o: build/msl_source.h build/genx_source.h
 
+build/dattn_source.h: src/dattn.metal tools/embed.py | build
+	python3 tools/embed.py src/dattn.metal /dev/null DA_MSL_SOURCE > $@
+
+build/dattn.o: build/dattn_source.h
+
 # the drafter's kernels use the weight formats of genx.metal
 build/dflash_source.h: src/genx.metal src/dflash.metal src/quant_tables.h tools/embed.py | build
 	cat src/genx.metal src/dflash.metal > build/dflash_all.metal
@@ -55,8 +60,8 @@ build/vision_source.h: src/vision.metal tools/embed.py | build
 
 build/vision.o: build/vision_source.h
 
-# AVX2 + FMA + F16C only in the CPU expert kernels (Haswell and later)
-build/cpu_expert.o: CFLAGS += -mavx2 -mfma -mf16c -O3
+# AVX2 + FMA + F16C only in the CPU expert kernels and the prompt scores (Haswell and later)
+build/cpu_expert.o build/skim.o: CFLAGS += -mavx2 -mfma -mf16c -O3
 
 .PHONY: metallib
 
@@ -79,6 +84,13 @@ build/test_dequant: tests/test_dequant.c src/dequant.c src/dequant.h | build
 test-dequant: build/test_dequant
 	./build/test_dequant
 
+# Qwen4's decode against saved CPU logits: make test-accuracy MODEL=... DRAFT=...
+build/logits_ref: tests/logits_ref.c | build
+	$(CC) $(CFLAGS) -o $@ tests/logits_ref.c
+
+test-accuracy: $(TARGET) build/logits_ref
+	./tests/test_accuracy.sh $(MODEL) $(DRAFT)
+
 # Tests are linked from one object a source: a command with several sources
 # writes the headers of only the last one into its .d file.
 build/test_%.o: tests/test_%.c | build
@@ -95,9 +107,15 @@ test-ple-cache: build/test_ple_cache
 	./build/test_ple_cache
 
 # The reader, tokenizer, slab, dequantizer and sampler: no model file, no GPU.
-CORE_TEST_OBJS := $(addprefix build/,test_core.o slab.o cpu.o dequant.o gguf.o tokenizer.o serve_io.o)
+CORE_TEST_OBJS := $(addprefix build/,test_core.o slab.o cpu.o dequant.o gguf.o tokenizer.o serve_io.o lookup.o)
 build/test_core: $(CORE_TEST_OBJS)
 	$(CC) -o $@ $(CORE_TEST_OBJS) $(LDFLAGS)
+
+build/test_dattn: $(addprefix build/,test_dattn.o dattn.o dotmake.o dotpatch.o)
+	$(CC) -o $@ $^ $(FRAMEWORKS)
+
+test-dattn: build/test_dattn
+	lockf /private/tmp/sengine-gpu.lock ./build/test_dattn
 
 test-core: build/test_core
 	./build/test_core
@@ -112,12 +130,26 @@ build/sengine_inlined.metal: src/sengine.metal src/quant_tables.h | build
 bench-attn: build/bench_attn build/sengine_inlined.metal
 	./build/bench_attn build/sengine_inlined.metal 1 0 17 0 350 0 512 0 509 1003 512 3000
 
+# The 8-bit prompt product alone, checked against the CPU: MACs a clock do not depend on heat.
+build/bench_dot: tests/bench_dot.m src/dotpatch.c src/dotmake.h | build
+	$(CC) -O2 -Wall -Wextra -Wno-deprecated-declarations -fobjc-arc -Isrc -o $@ tests/bench_dot.m src/dotpatch.c $(FRAMEWORKS) -framework IOKit
+
+bench-dot: build/bench_dot build/sengine_inlined.metal
+	lockf /private/tmp/sengine-gpu.lock ./build/bench_dot build/sengine_inlined.metal mm_dot 512 64 64 64
+
+# Joules by kind of work: arithmetic, the card's memory, PCIe, waiting. GPU, no model file; start it cool.
+build/bench_joule: tests/bench_joule.m | build
+	$(CC) -O2 -Wall -Wextra -Wno-deprecated-declarations -fobjc-arc -o $@ $< $(FRAMEWORKS) -framework IOKit
+
+bench-joule: build/bench_joule
+	lockf /private/tmp/sengine-gpu.lock ./build/bench_joule
+
 # Key block selection against a CPU sort: GPU, no model file.
 build/bench_select: tests/bench_select.m | build
 	$(CC) -O2 -Wall -Wextra -fobjc-arc -o $@ $< $(FRAMEWORKS)
 
 bench-select: build/bench_select build/sengine_inlined.metal
-	lockf /private/tmp/sengine-gpu.lock ./build/bench_select build/sengine_inlined.metal 1 2100 16 3000 64 9001 256 30000 256 129000
+	lockf /private/tmp/sengine-gpu.lock ./build/bench_select build/sengine_inlined.metal 1 2100 1 128000 4 30000 16 3000 64 9001 256 30000 256 129000
 
 # Quantized KV rows and the decode attention against the CPU: GPU, no model file.
 build/test_kvq: tests/test_kvq.m | build
@@ -143,7 +175,7 @@ test-serve:
 # DSpark drafters against the CPU, alone (test_dspark) and as the Qwen4 backend calls them
 # (test_draft_backend, which includes metal_backend.m). GPU, small files made by the tests;
 # LFM8 DSpark too if it is there. Exit status 77: no discrete GPU, nothing was tested.
-DSPARK_TEST_OBJS := $(addprefix build/,test_dspark.o dflash.o gx_format.o dequant.o gguf.o cpu.o)
+DSPARK_TEST_OBJS := $(addprefix build/,test_dspark.o dflash.o dotmake.o dotpatch.o gx_format.o dequant.o gguf.o cpu.o)
 build/test_dspark: $(DSPARK_TEST_OBJS)
 	$(CC) -o $@ $(DSPARK_TEST_OBJS) $(LDFLAGS) $(FRAMEWORKS)
 
@@ -157,8 +189,14 @@ test-dspark: build/test_dspark build/test_draft_backend
 	lockf /private/tmp/sengine-gpu.lock ./build/test_dspark
 	lockf /private/tmp/sengine-gpu.lock ./build/test_draft_backend
 
+build/test_skim: tests/test_skim.c build/skim.o
+	$(CC) -O2 -Wall -Wextra -mf16c -o $@ tests/test_skim.c build/skim.o
+
+test-skim: build/test_skim
+	./build/test_skim
+
 # Host-only tests: no model file, no GPU.
-test: test-ple-cache test-core test-serve
+test: test-ple-cache test-core test-serve test-skim
 
 # A real model behind the server: make test-model MODEL=file.gguf
 test-model: $(TARGET)
@@ -169,4 +207,4 @@ clean:
 
 -include $(wildcard build/*.d)
 
-.PHONY: all clean test test-serve test-model test-dequant test-ple-cache test-core test-dspark test-kvq bench-attn bench-select bench-genx
+.PHONY: all clean test test-serve test-accuracy test-model test-dequant test-ple-cache test-core test-skim test-dspark test-kvq bench-attn bench-dot bench-joule bench-select bench-genx

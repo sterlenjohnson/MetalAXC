@@ -358,7 +358,7 @@ sequential. The record's MoE cache review is the prior art.
   The indexer's block scores are an fp32 matrix product (`t_idx_score_mm`). The best
   512 blocks are picked by `t_idx_select_few`: a 2048-score sample gives a
   cutoff, the ~1000 blocks above it are sorted out in threadgroup memory. It
-  reads each score about once, `t_idx_select` (`SG_SEL_OLD=1`) 32 times: 1.8
+  reads each score about once, `t_idx_select` (`SG_SEL_OLD=1`) 32 times: 0.43
   against 65 ms for 256 tokens at 129k (`make bench-select`, checked against a
   CPU sort), and a 2048-token tile there 5.7 against 10.7 s, same tokens. Many
   equal scores at the cutoff fall back to reading every score. `SG_MM_HP=0`, `SG_MMQG_HP=0` and
@@ -394,7 +394,35 @@ sequential. The record's MoE cache review is the prior art.
     1 / 2 / 3 GiB (65 / 166 / 317 second runs), same text. 900 tokens with
     another program taking 4 GiB: swap +0 instead of +631 MB, 32.5 instead of 27.3 s.
   - Drafts, MTP and the self-test keep every record in decode.
-  - `SG_RAM_KEEP=1` turns it off, `SG_RAM_DROP=n` always gives back n chunks (tests).
+  - At most 25 chunks (6.25 GiB, `ML_MAP_CHUNKS`) stay in decode however much memory
+    is free. With 26 or more in use the driver maps them anew for every token: Qwen4
+    GSQ-RCO IQ3_XXS (28 chunks) took 336 ms a token with all of them, 190 without 2,
+    61 without 3, SSD reads and second runs included. Same text each time.
+  - The chunk to give back is the one that leaves every size class the largest part of
+    its records, and at least a fifth of them in RAM: a small class can sit in one chunk.
+  - Experts larger than VRAM and RAM together (`g_ram.base`; Qwen4 UD-IQ4_XS, 16.25 GiB): the
+    same mechanism from the start. 25 chunks are loaded, the rest never: each layer's least
+    used experts (93 of 256) are placed in those. Prompts read them from the file into the
+    staging buffers, short tiles too (`ml_t_from_file`); decode reads and runs again. At first 6.5 tok/s:
+    1.8 second runs and 13 experts a token, 93 of its 153 ms; 12 to 14 since plan 3.7 (10n), on other texts. A size class that would need
+    more than one submission can map is cut in two. No drafts, MTP or self-test.
+    KL 0.0073 against the file's own CPU reference (66 rows, same top token in all).
+    With 1.5 GiB of UD-IQ2_XS's experts left out: same text, every record checked.
+  - `SG_RAM_KEEP=1` turns it off (but for the 25), `SG_RAM_DROP=n` always gives back n chunks (tests).
+- Files with many expert sizes (Qwen4 GSQ-RCO IQ3_XXS: 14 classes, IQ1_M to IQ3_S):
+  - A class is one record size in one set of formats. By size alone, layers 26 and 28
+    shared a class; a missing record's address then pointed at one in another format,
+    which read as NaN, and the router picked expert 4294967295.
+  - One submission per class change would be 30 a token. Layers share a submission until
+    their host chunks exceed 20 (`ml_sub_plan`).
+  - IQ2_XXS, IQ3_S and IQ1_M have 8-bit kernels, checked at start like the others. Dense
+    IQ4_XS is turned into IQ4_NL at load: the same codes, a fp16 scale per 32 weights.
+  - Against the CPU (66 rows): KL 0.0089 plain, 0.0086 drafted.
+  - 120 tokens: 17 tok/s, UD-IQ2_XS 36 in the same conditions. About 40 ms a token and 18
+    for second runs. Drafted 7.2: its steps need all 28 chunks.
+  - Loss on given text, GSQ and UD-IQ2_XS: 1.917 / 1.880 (868 tokens, prose and C) and
+    2.109 / 2.044 (568 tokens of a manual page; paired difference 0.066 +- 0.032). Both
+    with unsloth's IQ4_NL n-gram table.
 - `SG_CTX` sets the context (default: prompt + output rounded up to 512, at
   most 262144). Every reserved position takes VRAM from the expert arena.
 - `SG_SESSION=file` saves the conversation state and resumes from the longest
@@ -419,8 +447,8 @@ sequential. The record's MoE cache review is the prior art.
   thread. Slower still: k and q as constants (15), blocks of 16 tokens as in arXiv
   2406.06484 (11.7), k and q broadcast between lanes (8.9). 4096-token prompt:
   6.70 s, before 6.80-6.84.
-- While one prompt tile runs, the next tile's PLE rows are gathered from host
-  memory. `SG_PLE_SYNC=1` turns that off; the logits are identical.
+- While one prompt tile runs, the next tile's PLE rows are read from
+  the SSD. `SG_PLE_SYNC=1` turns that off; the logits are identical.
 
 ### genx: the general graph backend (`metalaxc run`)
 
@@ -501,8 +529,8 @@ own thermal levels, not by die temperature. Under a long prompt
 `machdep.xcpm.cpu_thermal_level` passes 100 after about a minute, then the GPU
 falls from 50 W to 25-29 W at 80 C. Idling a quarter of the time from there
 keeps it at 38 W while busy: Qwen4, 75k tokens, 400 s against 486-487 s
-(two unpaced runs), pauses included. `SG_PACE=auto` is the default, `SG_PACE=0`
-turns it off. Low power mode does not replace it: switched on after 90 s, with
+(two unpaced runs), pauses included. `SG_PACE=auto` was the default until 2026-12-27
+(see "No more pauses" in 10n). Low power mode does not replace it: switched on after 90 s, with
 pacing off from then on, the level stayed at 143, the GPU at 28-32 W, and the
 prompt took 412 s; with pacing kept on it took 392 s (38 W while busy). Low
 power mode for 80% of an earlier run gave 373 s.
@@ -916,7 +944,8 @@ SG_DFLASH_SPEC=1`, or `--draft` for the server).
   `pos0 >= 256`, so a step that crosses position 256 rounds differently there. State
   hashes at every checkpoint before that point are equal. Two chats taking turns and one
   after the other: identical. Against plain decode the text can differ, see next.
-- **Why it differs from plain decode** (2026-12-26). Plain decode runs the experts in
+- **Why it differs from plain decode** (2026-12-26, before drafted steps had 8-bit
+  experts too, 10m). Plain decode runs the experts in
   `mv_xdot`, which rounds the activations to int8; a drafted step runs them in `few_x`,
   in float. One prompt, 81 positions up to where the texts split: steps of 1 and of up
   to 4 tokens give the same logits to the byte, so batching, undo and rejected drafts
@@ -1104,7 +1133,7 @@ What the measurements say about RDNA1 behind Metal:
 - **No help where the arithmetic is the limit**: reading two chunks of weights at once in `gx_mvd` gains
   nothing, four lose 25%; the 8 reads of `t_attn_pair` (Qwen4) in one go gain 4% of that kernel.
 - **Where it ends.** The 8-bit product runs at 4.5 to 4.9 TMAC/s; larger scale blocks, other
-  staging sizes, other orders and paddings gain nothing. Unpacking weights to int8 moves 330 GB/s,
+  staging sizes, other orders and paddings gain nothing. (It was not the end: 10n.) Unpacking weights to int8 moves 330 GB/s,
   all the VRAM has.
 - **A timer has to be like the engine**: private buffers (a shared one is read over PCIe), the
   same row padding, fast math off, the same threads per group, bursts of 30 ms and more. Each of
@@ -1141,6 +1170,928 @@ videos and sounds into tokens.
 convolutions and selector, and causal or not per layer. On two models it keeps as many
 drafts as DFlash 2 on the prompt tried: 3.73 and 3.73 tokens a step on Qwen3.5 4B, 3.57 and
 3.38 on Ornith 1.5.
+
+## 10m. A saved accuracy test, and 8-bit experts in drafted steps (2026-12-26)
+
+- **`make test-accuracy MODEL=... DRAFT=...`** compares Qwen4's decode with the CPU's
+  fp32 logits at 170 positions (prose, Python, a question), 40 seconds for plain and
+  drafted steps together. The reference, `tests/qwen4_ref.txt`, holds the 32 best tokens
+  of each position (85 KB). It fails over a mean KL of 0.01; with the experts left out
+  the KL is 9.3.
+- **The CPU reference uses all cores** (`sg_mv`): 2.4 s a token, 15 before.
+- **`few_xdot`** (`SG_FEW_XDOT=0`: `few_x`) runs a drafted step's experts in int8, as
+  `mv_xdot` does for plain decode, checked against the CPU at every start. The experts
+  were 45% of a step. 160 tokens, A B B A: 52.4 and 53.3 -> 49.7 and 49.8 ms a step.
+- **What it costs.** One text, so read small differences with care:
+
+  | | KL | rms | same top token |
+  |---|---:|---:|---:|
+  | plain, int8 (the default) | 0.0057 | 0.290 | 161 of 170 |
+  | plain, float | 0.0056 | 0.272 | 164 |
+  | drafted, int8 (the default) | 0.0080 | 0.288 | 163 |
+  | drafted, float | 0.0051 | 0.283 | 162 |
+
+  A quarter of what int8 adds to the drafted steps' KL comes from one position (0.08 ->
+  0.20). The rounding is the one plain decode already uses.
+- **n-gram rows of a prompt: `pread` past the file cache, not the mapped file**
+  (`sg_ple_gather`). More threads on the mapping had not helped (32,768 cold rows: 517 to
+  762 ms with `dispatch_apply`, 593 to 1,259 with 32 to 128 threads): page faults hold each
+  other up. 29,696 random rows of the 38 GiB BF16 table, seconds:
+
+  | Threads | Mapped | Mapped, `MADV_RANDOM` | `pread` | `pread`, `F_NOCACHE` |
+  |---|---|---|---|---|
+  | 12 | 0.53-0.87 | 0.31 | 0.29 | 0.29 |
+  | 24 | 0.44-0.81 | 0.26 | 0.19 | 0.18 |
+  | 48 | 0.59-0.92 | 0.34 | 0.17 | 0.15 |
+  | 96 | 0.79-0.95 | 0.35 | 0.16 | 0.15 |
+
+  A 1,856-token prompt with that table: 3.32 and 3.46 s before, 3.03 and 2.96 s after, the
+  wait for the rows 0.50-0.54 to 0.11-0.12 s, same text. A drafted step's 64 rows go
+  through `dispatch_apply`: 1.0 ms, mapped 2.0, 48 threads 1.6.
+- **BF16 or IQ4_NL n-gram table with UD-IQ2_XS** (38.1 or 10.7 GiB; the rest of the file is
+  the same). Mean loss, 568 tokens of a man page: 2.0276 and 2.0437, paired difference
+  -0.0161 +- 0.0056; 868 tokens of prose and C: 1.8804 and 1.8798, +0.0006 +- 0.0062. With
+  GSQ-RCO IQ3_XXS: 2.1091 and 2.1093, 1.9221 and 1.9172. Decode is as fast with both (31.1
+  and 30.7 ms a token, CPU equally throttled): 299 tokens waited 14 ms for their rows.
+
+## 10n. Past 1,000 tok/s: measuring, and the 8-bit product again (from 2026-12-26)
+
+**The timing script (`tools/abbench.py`).** Two builds or two settings in the
+order A B B A on one model: each run starts at 64 C or less with the CPU's heat
+level at 100 or less, reads 2,000 tokens and writes 128; clock, watts and
+temperature are sampled every second, the text is saved and compared, and runs
+under low power mode or a CPU limit are thrown away. It holds the fans up for
+the test and gives them back. About 25 s a run plus the cooling.
+
+- The same build as A and as B, Qwen3.5 4B: reading 822.2 and 823.4 tok/s,
+  writing 83.74 and 83.61, the same text four times. So 1 % is visible there.
+- Qwen4, one run each: 590 and 606 (2.7 %), 34.1 and 35.3 (3.3 %). It moves
+  experts, and one run a side is not enough: use the four.
+- The card is at its limit of 50 W in all of these, at 970 to 1,110 MHz. A
+  faster kernel that burns more only lowers the clock: work per joule counts.
+
+**Accuracy gates for the general backend (`tests/test_accuracy.sh`,
+`tests/ref/`).** 100 positions of each model against llama.cpp's logits (one
+token at a time, flash attention off), once in a block through the 8-bit prompt
+kernels and once token by token. The mean KL, and the limit in the test:
+
+| Model | block | one token | limit |
+|---|---|---|---|
+| Qwen3.5 4B | 0.0005 | 0.0002 | 0.003 |
+| Ornith 1.5 9B | 0.0012 | 0.0004 | 0.005 |
+| gpt-oss 20B | 0.0036 | 0.0014 | 0.01 |
+| Cascade 3 30B | 0.0057 | 0.0071 | 0.015 |
+| Qwen3.6 35B | 0.0060 | 0.0049 | 0.015 |
+
+Gemma 4 26B was added later: 0.028 in a block, 0.022 for one token and also
+with every 8-bit kernel off, limit 0.04. That is four times the others', so not
+those kernels alone; it enlarges any rounding (plan 2.7e below). Its reference was read in one block,
+one token at a time took llama.cpp 25 s each here. On a raw man page Gemma
+writes loops, and so it should: llama.cpp's loss on the same 100 tokens is 6.78,
+ours 6.82. Judge its texts on ordinary prose.
+
+A build with the weights' scales 6 % too large fails (Cascade 3: 0.29). The
+first version of the test did not notice that build: 100 tokens are too few
+for the 8-bit path, so the test sets `GX_DOT_MIN=32`.
+
+**The 8-bit product, 1.6 times the work per clock (plan 2.1).** The card can do
+10,240 8-bit multiply-adds a clock (2,560 lanes of four). The kernels did 3,860.
+`make bench-dot` prints that number; it is the same at 489 and at 845 MHz, so
+unlike TMAC/s it does not depend on how hot the laptop is. Three causes, found
+in the machine code of the kernels:
+
+| Change | a clock |
+|---|---:|
+| before | 3,860 |
+| rows in panels of 64, so the lanes of a wave read neighbouring bytes and not 32 cache lines | 4,600 |
+| the inner loop stays a loop to the compiler | 6,100 |
+| the sums start at the bits of 12582912.0 | 6,630 |
+| all three in the engine's kernel | 6,060 |
+
+- **The loop.** Unrolled, the compiler put the eight dot products of one sum
+  one after the other. Each waits for the one before it, about five clocks. It
+  also needed 220 to 236 registers, so only four waves fit on a SIMD. With
+  `unroll(disable)` each step is one product for each of the 64 sums, and 168 to
+  190 registers do.
+- **The base.** The dot product adds to an integer, and the sum had to become a
+  float and be scaled, two instructions. An integer added to the bits of
+  12582912.0 is a float already, that much too large, and one multiply-add takes
+  it off and scales. It is exact when the scale has two spare bits at the end,
+  so the scales of the weights are rounded that way (2e-7 of their value).
+- Rows are rounded up to whole panels, for each expert too. The activations of
+  the expert kernels stay row after row: their tokens come from a list.
+- **No gain:** other orders of the blocks (5 % either way), barriers to steer
+  the compiler (it removes them), sharing operands between lanes. A
+  `simd_shuffle` goes through the memory hardware (`ds_bpermute`).
+
+Whole models, 2,000 tokens, A B B A, the same texts in all runs:
+
+| Model | reading before | now | | J a token |
+|---|---:|---:|---:|---:|
+| Qwen3.5 4B | 835 | **1,037** | +24.2 % | -22 % |
+| Cascade 3 30B | 766 | **948** | +23.7 % | -11 % |
+| Qwen4 35B UD-IQ2_XS | 606 | **730** | +20.4 % | +3 % |
+
+Writing is unchanged. The gates (block): Qwen3.5 0.0006, Ornith 1.5 0.0011,
+Cascade 3 0.0072, Qwen3.6 0.0053, gpt-oss 0.0026, all under their limits. Qwen4,
+100 positions after a prompt of 1,900 tokens, against its fp16 kernels: KL
+0.0049, the old 8-bit kernels 0.0047. The expert kernel gives the same bits as
+before; in the dense one the last rounding falls elsewhere.
+
+`make test-accuracy` for Qwen4 needs the file its reference was made with. The
+copy with the BF16 n-gram table stands at 0.0107 with old and new kernels, over
+the limit of 0.01, because its table is another one.
+
+**Where a prompt's time goes (plan 1.2).** 2,000 tokens with the kernels of plan
+2.1, `GX_PROF=1` (Qwen4: `SG_TILE_PROF=1`, which costs it some speed). The times
+of the kernels add up to within 3 % of the wall time, Qwen4's to 90 %.
+
+| Model | tok/s | dense 8-bit products | experts | attention | recurrent part | other |
+|---|---:|---:|---:|---:|---:|---|
+| Qwen3.5 4B | 1,038 | 73 % | - | 5 % | 7 % | weights to int8 6 % |
+| gpt-oss 20B | 1,027 | 11 % | 64 % | 9 % | - | fetching experts 4 % |
+| Cascade 3 30B | 958 | 18 % | 37 % | 3 % | 9 % | fetching experts 6 % |
+| Qwen3.6 35B | 940 | 11 % | 42 % | 5 % | 7 % | gates in fp32 3 % |
+| Gemma 4 26B | 893 | 15 % | 32 % | 15 % | - | fetching experts 7 % |
+| Qwen4 35B | 692 | 24 % | 32 % | 9 % | 8 % | hyper-connections 15 % |
+| Ornith 1.5 9B | 575 | 81 % | - | 3 % | 4 % | weights to int8 6 % |
+
+
+Qwen4 over the length of the prompt, share of the GPU time:
+
+| Prompt | tok/s | attention | recurrent qkv | experts | SiLU and norms | block scores | block choice |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 30,000 | 602 | 20 % | 12 % | 29 % | 7 % | 1.8 % | 0.7 % |
+| 128,000 | 369 | 19 % | 11 % | 28 % | 7 % | 6.6 % | 1.3 % |
+
+The second run was hot at the end (567 MHz on average, 103 C), so its tok/s is no
+measure; the shares are. Nothing but the block scores grows with the prompt.
+
+- Two models were past 1,000 tok/s after plan 2.1 already.
+- The time stamps of this GPU come one kernel late: a line can hold the time of
+  the kernel next to it. Cascade 3's "add silu", 9 %, is the Mamba-2 scan.
+- The first table `GX_PROF` prints is the warm-up of 32 tokens. Read the second.
+
+**Attention with 8-bit scores (plan 2.3, `src/dattn.*`).** The keys of a prompt
+tile and its queries become int8 rows, the scores are the GPU's 8-bit dot
+products, and the values stay as they were. Both backends use it, from 64 tokens
+on. A group of 128 threads takes 64 tokens and 64 keys (heads of 64 and 128) or
+32 and 128 (256 and 512), whichever was faster. TFLOP/s, 2,048 tokens after 0
+and after 6,144 others, with the time for making the int8 rows in it, against
+the fp16 kernels without theirs:
+
+| Head size | fp16 | 8-bit |
+|---|---:|---:|
+| 64 | 2.9 / 2.9 | 3.5 / 4.7 |
+| 128 | 3.0 / 3.2 | 4.6 / 6.1 |
+| 256 | 3.2 / 3.0 | 4.9 / 6.2 |
+| 512 | - | 4.7 / 5.6 |
+
+| Model | prompt | reading before | now | |
+|---|---:|---:|---:|---:|
+| Qwen4 35B UD-IQ2_XS | 2,000 | 726 | **784** | +8.0 % |
+| Qwen3.5 4B | 8,000 | 930 | **1,000** | +7.5 % |
+| Gemma 4 26B | 2,000 | 921 | **949** | +3.1 % |
+| gpt-oss 20B | 2,000 | 1,034 | **1,056** | +2.2 % |
+
+A B B A, the same texts (Gemma: other ones, see its gate above). Qwen4 reads
+30,000 tokens at 602 tok/s, timed kernel by kernel; attention is 20 % of that.
+
+- **One scale a row was too coarse for gpt-oss:** KL 0.0098, limit 0.01, against
+  0.0026 with fp16. There is one for every 64 dimensions now, and for every 32
+  in heads of 64: 0.0049. It costs the heads of 64 a tenth of their speed and
+  the others nothing. The other gates stand where they were; Qwen4 0.0057.
+- The loop over 8 products has to be unrolled by the compiler, the one over 16
+  by the driver: the other way round each is 10 to 20 % slower.
+- The kernels are built, patched and checked against the CPU at the start, not
+  at the first prompt, which would wait 0.65 s. `SG_DATTN=0` turns them off,
+  `make test-dattn` checks every head size and kind.
+- **Plan 2.2 is skipped:** the 8-bit kernels compiled from Metal reach what a
+  kernel in assembled code was meant to reach.
+
+**Recurrent kernels (plan 2.4): faster alone, not in the models, so left out.**
+
+| Kernel, 512 tokens | before | after |
+|---|---:|---:|
+| Mamba-2 scan (`gx_mamba2`) | 1.94 ms | 1.03 ms |
+| gated delta net (`gdn_seq_rows`) | 1.24 ms | 1.09 ms |
+
+- Two thirds of the scan's gain are `fast::exp2` and `fast::log2`, single
+  instructions of the GPU. With fast math off `exp` and `log` are long sequences.
+  The rest: eight sums over the lanes in five shuffles instead of two `simd_sum`.
+- The delta net reads two tokens' rows at once, so the second one's arrive during
+  the first one's sums. The bits are the same.
+- Tried and slower: the scan in blocks of 16 tokens as matrix products (1.30 ms),
+  16 or 32 dimensions a simdgroup (1.08, 1.52); the delta net with both sums
+  at once (1.42) or four tokens a round (1.43).
+- With both, and the gates' matrices of 32 rows in 8 bits: Cascade 3 +0.5 %,
+  Qwen3.6 +2.0 %, Qwen3.5 +1.6 %. Under the 3 % this plan asks for.
+- **Cascade 3 waits for its experts.** The scan took 88 ms less of 2,143, and
+  "fetch cold experts" 65 ms more: the GPU reached the layers before their
+  experts had crossed PCIe. Faster kernels do not help it until that is solved.
+
+**Experts from RAM beside the layer that computes (plan 2.7).** Cascade 3, gpt-oss
+and Gemma 4 keep 40 to 60 % of their experts in RAM, and a prompt's blocks copy
+them to a stage in VRAM on a queue of their own. A trace of both queues showed no
+copy that ran beside a layer reading the stage, though it was another part of it:
+Metal tracks conflicts by buffer, between queues too. Gate with up and down are
+two buffers now. And the first layer of the next block is copied at the end of a
+block, not at its start.
+
+| Model, 2,000 tokens | reading before | now | | writing |
+|---|---:|---:|---:|---:|
+| gpt-oss 20B | 1,055 | **1,096** | +3.9 % | -0.1 % |
+| Cascade 3 30B | 976 | **1,004** | +2.8 % | -0.3 % |
+| Gemma 4 26B | 935 | **950** | +1.6 % | +0.3 % |
+| Qwen3.6 35B | 976 | 974 | -0.1 % | +0.6 % |
+
+A B B A, the same texts; the logits after 6,300 tokens have the same bits with
+the copies on and off (`GX_EARLY=0`).
+
+- **A second place for gate and up** lets the next layer's arrive while this one's
+  are in use. Gemma 4 read 1,018 tok/s with it (+10 %), the others gained
+  nothing more. It takes VRAM from experts, and writing fell by 4.7 % there and
+  2 to 3 % in gpt-oss and Qwen3.6: from about 75 written tokens on that costs
+  more than the prompt gains, so it is out.
+- As one tracked buffer with that second place it was a trap: every copy waited
+  for the layer before it, Cascade 3 read 713 tok/s instead of 963.
+- What is left of the waiting: the first layer's experts in the first block,
+  45 ms in Cascade 3.
+
+**Qwen4's block scores in 8 bits (plan 2.5).** Past 2,048 keys every token scores
+all blocks of 4 keys with its 4 indexer queries, fp32 until now and 6.6 % of the
+GPU time at 128,000 tokens. `da_fit` in `src/dattn.metal` does it with the GPU's
+8-bit dot products over int8 rows made for each tile. 2,048 tokens:
+
+| Prompt before them | fp32 | 8-bit, with the int8 rows |
+|---:|---:|---:|
+| 30,000 | 7.6 ms | 1.4 ms |
+| 126,000 | 32.9 ms | 5.8 ms |
+
+The whole prompt of 128,000 tokens, timed kernel by kernel: 346.7 -> 328.9 s, **389**
+tok/s for 369 (+5.4 %), the scores 22.2 -> 6.3 s, the same 32 tokens after it. One
+run each, both as hot: at this length no run stays free of macOS's low power mode.
+At 30,000 tokens the scores were 1.8 %, so there it is about 1 %.
+
+- 0.55 % of the chosen blocks are other ones, nearly all next to the cutoff
+  (`SG_SEL_VERIFY=1`). After 20,480 tokens the loss of the next 200 is 0.468
+  against 0.466, KL 0.0022; the two fp32 kernels are 0.0016 apart by rounding.
+- In fp32, with 128 blocks a group and plain multiply-adds: no faster, 34 ms.
+- Written tokens and blocks under 64 tokens still use fp32.
+
+**Dense models read 1,024 tokens at a time (plan 2.7a).** The general backend cut a
+prompt into blocks of 512 tokens unless the model has experts. A sweep over ten dense
+models (one run each, 2,048 tokens, tok/s; VRAM as loaded, GiB):
+
+| Model | 512 | 1,024 | 2,048 | VRAM |
+|---|---|---|---|---|
+| Qwen3.5 2B | 2,605 | 2,785 | 2,854 | 1.38 / 1.44 / 1.57 |
+| Qwen3.5 4B | 1,072 | 1,114 | 1,134 | 2.88 / 2.97 / 3.16 |
+| Qwen3 4B | 1,057 | 1,102 | 1,120 | 2.82 / 2.92 / 3.11 |
+| Bonsai 8B (Q1) | 591 | 630 | 642 | 1.57 / 1.69 / 1.94 |
+| Ternary Bonsai 8B | 592 | 631 | 643 | 2.68 / 2.81 / 3.06 |
+| Bonsai 2 9B | 584 | 613 | 627 | 2.65 / 2.80 / 3.10 |
+| Ornith 1.5 9B | 585 | 617 | 631 | 6.18 / 6.31 / 6.56 |
+| Gemma 4 12B | 382 | 398 | 367 | 7.19 / 7.50 / 7.80 |
+| Bonsai 2.5 27B PTQ1_0 | 162 | 169 | 171 | 7.03 / 7.24 / 7.65 |
+| Bonsai 2.5 27B Q2_0 | 151 | 163 | 165 | 7.26 / 7.47 / 7.88 |
+
+2,048 adds only 1 to 3 % more, for twice the extra VRAM. The buffers of a larger block
+are paid for by writing when the card is nearly full: with 2,048 Gemma 12B wrote 11.3
+instead of 40 tok/s and Bonsai 2.5 27B Q2_0 3.2 instead of 21.3, and in the server they
+come out of the context (Gemma 12B 5,600 tokens instead of 15,840). So a block is 1,024
+tokens when the weights take less than 6 GiB, 512 above (Gemma 12B, the 27B models).
+Models with experts keep 2,048. `--tile` still overrides it.
+
+A B B A, the same texts in every run:
+
+| Model | Prompt | Reading, 512 -> 1,024 | Writing | J a prompt token |
+|---|---|---|---|---|
+| Qwen3.5 4B, drafter | 2,000 | 967 -> 996 (+3.0 %) | +0.1 % | -5 % |
+| Qwen3.5 4B | 8,000 | 1,002 -> 1,046 (+4.4 %) | 0 | -4 % |
+| Ornith 1.5 9B, drafter | 2,000 | 474 -> 505 (+6.7 %) | -0.1 % | -4 % |
+| Ternary Bonsai 8B | 2,000 | 599 -> 632 (+5.6 %) | -0.2 % | -8 % |
+
+One of Ornith's two runs at 512 was slow (452, the other 495); against the faster one the
+gain is 2 %. KL to llama.cpp as before: Qwen3.5 0.00063, Ornith 0.00108.
+
+**The shared matrices of a written Qwen4 token in 8 bits (plan 3.1).** Q5_K, Q6_K and
+Q8_0 matrices were the largest float products left in plain decode. `mv_rpd` rounds the
+input to 8 bits per run of 32 or 256 values and takes the product with the card's 8-bit
+dot; Q5_K and large Q6_K matrices get their input from one pass before (`rpd_pack`),
+the others round it themselves. The bench of each shape, µs:
+
+| Matrix | fp32 | 8 bits |
+|---|---|---|
+| Q5_K 2048 x 12288 (q, k, v) | 68.5 | 56.5 |
+| Q6_K 2048 x 8192 (attention q) | 52 | 47 |
+| Q6_K 4096 x 2048 (recurrent out) | 28.7 | 25.4 |
+| Q6_K 256 x 8192 (mixer up) | 16.6 | 9.2 |
+| Q8_0 512 x 2048 (shared expert down, now repacked too) | 15.2 | 6.3 |
+| F32 2048 x 256 (router), a better fp32 kernel | 28.7 | 8.3 |
+
+The output matrix gained nothing and keeps its kernel; it already reads 340 GB/s.
+In the engine, 2,000 tokens read and 256 written, A B B A: 37.3 -> 39.4 tok/s (+5.6 %),
+1.27 -> 1.14 J a token. With the drafter nothing changes (51.4 and 51.3), its steps
+take several tokens at once; they got their own kernel in 3.1b. `SG_RPDOT=0` turns it off.
+
+- KL to the CPU over 170 rows 0.0086, before 0.0057 (limit 0.01). Two other texts,
+  600 tokens each: loss 0.647 -> 0.652 and 1.413 -> 1.407, KL between the two kernels
+  0.006 and 0.007. So it rounds differently, without a side.
+- The plain text is another one from token 240 on; both read fine.
+- Of the goal (38 -> 42) about half: experts are the larger part of a token.
+
+**One written token of the Q4_K_M models (plan 3.2, not kept).** A token of Qwen3.5 4B
+takes 11.6 ms and reads 2.7 GB of weights, 235 GB/s over everything; the matrix kernels
+alone run at 280 to 340 of the 385 GB/s the memory has on paper. A bench of 17 kernel
+shapes on the 13 largest matrices found one better for wide inputs, 2 rows shared by 4
+simdgroups instead of 4 rows by 2:
+
+| Matrix | 4 rows, 2 groups | 2 rows, 4 groups |
+|---|---|---|
+| Q6_K 9216 x 2560 | 69 µs | 57 |
+| Q4_K 9216 x 2560 | 50 | 40 |
+| Q4_K 12288 x 4096 | 95 | 82 |
+| Q6_K 12288 x 4096 | 140 | 120 |
+| Q4_K 4096 x 4096 | 31 | 29 |
+| Q5_K 4096 x 131072 (output) | 1,099 | 1,130 |
+
+With it, and Qwen4's new router kernel for Qwen3.6, 400 tokens after 1,000, A B B A:
+
+| Model | Writing, tok/s | J a token |
+|---|---|---|
+| Qwen3.5 4B | 85.9 -> 88.1 (+2.5 %) | -2.7 % |
+| Ornith 1.5 9B | 52.7 -> 53.9 (+2.3 %) | -2.5 % |
+| Qwen3.6 35B | 44.5 -> 45.3 (+2.0 %) | -2.9 % |
+
+All gates passed, but under 3 % the code is not worth its lines. More speed for these
+models has to come from fewer passes over the weights, so from drafts.
+
+**The 2 to 4 tokens of a drafted step in 8 bits (plan 3.1b).** Drafted steps still read
+Qwen4's shared matrices with the fp32 kernel. `few_rpd` takes their tokens through one read
+of the weights in int8, as `rpd` does for one token; x is rounded by `few_rpx` first.
+Bench, 4 tokens, best shape:
+
+| Matrix | fp32 | int8 |
+|---|---|---|
+| Q5_K 2048 x 12288 | 133 µs | 79 |
+| Q6_K 2048 x 8192 | 97 | 56 |
+| Q6_K 4096 x 2048 | 58 | 33 |
+| output 2048 x 98304 | 997 | 664 |
+
+Four tokens want one simdgroup a group on the many-row matrices, two and three want two.
+2,000 tokens read, 256 written with the drafter, A B B A:
+
+| | before | after |
+|---|---|---|
+| Writing, tok/s | 51.4 | 59.9 (+16.6 %) |
+| GPU time of a check | 37.4 ms | 30.9 |
+| J a written token | 1.00 | 0.87 |
+
+Reading is the same (752 tok/s). Both sides took 110 steps. The texts differ from rounding
+and both read well. Gate: plain KL 0.00858, drafted 0.00811 (0.00595 before, limit 0.01).
+Each kernel is checked against the fp32 one at start and left out if it is wrong;
+`SG_FEWDOT=0` turns them off.
+
+**Drafted steps after a long prompt (plan 3.3a).** A trace of steps by length showed that 2
+tokens took 15 ms after a short prompt and 22 after 1,900 tokens (Qwen3.5 4B). Three
+kernels walked their input a piece at a time and waited for memory at each:
+
+| Kernel, Qwen3.5 4B | before | after |
+|---|---|---|
+| Attention of 2 / 4 tokens, a layer | about 1.1 ms | 91 / 152 µs |
+| The largest logit of 4 rows | 1,731 µs | 201 |
+| The drafter's attention, 8 rows, a layer | 881 µs | 316 |
+
+- One written token has long had its keys cut into ranges that run side by side; 2 to 7
+  tokens walked all keys in one group each, 8 went through the prompt kernel. Now up to 8
+  tokens use the one-token kernel, a group per token and range. `GX_CUT=1` is the old way.
+- `gx_argmax` reads 16 values a thread with up to 1,024 threads.
+- The drafter's attention read one key at a time, divided for its place in the ring and
+  took every exponential in all 32 lanes. It reads 8 keys at once and each lane takes
+  the exponential of its own score.
+
+GX_PROF charged most of the attention to the step before it ("qk"): do not trust the
+split between two neighbours, only their sum.
+
+2,000 tokens read, 400 written with the DFlash 2 drafter, A B B A:
+
+| Model | Writing, tok/s | J a token |
+|---|---|---|
+| Qwen3.5 4B | 97.4 -> 131.0 (+34.5 %), same text | -13 % |
+| Ornith 1.5 9B | 61.8 -> 76.2 (+23 %) | -15 % |
+
+Ornith's text parts from the old one at a near tie; both read well. Gemma 4 12B with
+its drafter stays at 3 to 5 tok/s: together they do not fit into the 8 GB.
+
+**Qwen4's drafter in 8 bits (plan 3.3b).** The general backend has run its drafters through
+the int8 kernels for a while, Qwen4's still used fp32. `df_fast8` builds the kernels in
+the drafter's own library, so Qwen4 gets them too: a draft takes 3.7 ms of GPU time instead
+of 5.1. 2,000 tokens read, 256 written, A B B A: 61.5 -> 65.5 tok/s (+6.4 %), 0.83 -> 0.77 J a
+token; 148 of 210 drafts right, before 145 of 205. `SG_DRAFT8=0` turns it off. With 3.1b
+and this, drafted writing went from 51 to 65 tok/s.
+
+**Drafts from the text itself (plan 3.3).** `src/lookup.c`: when the last 3 to 32 tokens
+stood in the text before, what followed them there is the draft. No file, no GPU time. Its
+chance of being right is learnt per length of the match and fades; it is taken when it
+promises more tokens a second than the drafter's last steps, or than a plain token when
+there is no drafter. The server does this for every model whose experts are not in system
+memory; `run` with `--lookup`; `GX_LOOKUP=0` turns it off. 400 tokens, greedy, tok/s:
+
+| Model, task | plain | from the text | drafter | both |
+|---|---|---|---|---|
+| Qwen3.5 4B, edit a C file | 86.5 | 241.0 | 186.9 | 240.8 |
+| Qwen3.5 4B, quote a manual page | 86.0 | 108.7 | 175.7 | 172.9 |
+| Qwen3.5 4B, a story | 89.0 | 87.6 | 91.7 | 92.2 |
+| Ornith 1.5, edit | 52.4 | 167.5 | 133.8 | 166.2 |
+| Ornith 1.5, quote | 52.2 | 68.0 | 129.1 | 128.0 |
+| Ornith 1.5, a story | 53.6 | 53.3 | 58.1 | 57.9 |
+
+One run each, from cool. All quoted texts are the plain ones; the others part from them at
+near ties ("a hash value for" / "a hash for").
+
+- The first version lost 9 % on stories: a plain step waited for its token before the next
+  one was written. Now the next plain step is encoded while the current one runs (`G_sp.held`)
+  and dropped if a draft turns up.
+- Qwen4: tried in `ml_draft_step`, not kept. Edit 66.3 -> 68.6 tok/s, quote 81.5 -> 76.6,
+  story the same: its drafter is right 282 times of 311 there and costs 4 of 51 ms. What
+  holds it back on such texts is the limit of 3 drafts a step (3.99 of 4 tokens on the quote).
+
+**Draft length by acceptance (plan 3.4).** The general backend already takes the length
+that promises the most tokens a second from the drafter's probabilities, how often they held
+lately and the measured cost of a step; nothing to gain there. Qwen4 had a fixed limit of 3
+drafts. Steps of up to 8 tokens were built and measured, and are not in the engine:
+
+- `few_plan8` sorts up to 64 routed experts, an expert that more than 4 of them chose is
+  listed again. A step of 8 costs per token what one of 4 does (170 tokens fed: 2.31 and
+  2.36 s): different tokens want different experts. So only sure drafts pay.
+- The drafter took 12.6 ms for 7 drafts and 3.7 for 3: its 8-bit kernels ended at 4
+  rows. With `gx_mvd8` 6.
+- 7 drafts while more than 2.5 of the last ones held, from the fourth on only at a chance of
+  0.7: editing a C file 65.9 -> 72.8 tok/s, a quote 81.5 -> 93.9, a story 68.4 -> 68.3 (400 tokens, one run each).
+  After a prompt of 2,000 tokens of a manual page, A B B A: 65.6 -> 65.4, the same text.
+- Choosing every length by its cost, as the general backend does, lost 3 % on the story: more
+  drafts hold than the drafter's probabilities say.
+- The accuracy gate stops it: KL 0.0102 with steps of 8, limit 0.01. By length, 1 to 8:
+  0.0098, 0.0093, 0.0093, 0.0081, 0.0109, 0.0097, 0.0095, 0.0102. That looks like
+  scatter from rounding, not like a trend, but 170 rows cannot show it.
+
+**Writing after a long prompt (plan 3.5).** Where Qwen4's time goes when it writes after a
+long prompt, from saved sessions (`SG_SESSION`), started cool, 127 tokens:
+
+| After | ms a token | GPU | |
+|---:|---:|---:|---|
+| 2,000 | 27.3 | 23.5 | |
+| 2,000, room for 131,072 | 32.9 | 26.2 | the KV cache takes 1.1 GiB of VRAM from the experts |
+| 128,000 | 37.8 | 29.4 | and the length itself |
+
+The plan was 8-bit block scores. The scores are 0.08 ms a layer, though; it was choosing the
+best 512 blocks, 0.24 ms, which the profiler had booked on the scores before it.
+`t_idx_select_few` is one threadgroup for a token, and it was waiting: scores loaded one after
+the other, each lane from a cache line of its own, searches of 31 steps, loops over 256
+counters. Now a simdgroup loads 8 rows of 32 neighbouring scores at once and packs the ones it
+keeps with a bit count, and a search takes 11 steps of 8 ways. `make bench-select`, ms, every
+list equal to a CPU sort's:
+
+| Tokens at once, after | before | now |
+|---|---:|---:|
+| 1, 30,000 | 0.128 | 0.048 |
+| 1, 128,000 | 0.240 | 0.066 |
+| 256, 129,000 | 1.97 | 0.43 |
+| 256, 129,000, most scores equal | 72 | 1.6 |
+
+Written tokens, A B B A, the same text: 36.5 -> 37.0 tok/s after 2,000, 35.3 -> 36.1 after
+30,000, 26.4 -> **27.7** after 128,000 (+4.6 %). The goal of 28 was just missed.
+
+- The accuracy gate's 170 tokens never choose blocks. What stands for the change is the CPU
+  sort and the same text at all three lengths.
+- Straight after reading the 128,000 tokens and from cool: the same speed.
+- Scores with a block for each thread, 32 loaded at once: 0.064 ms for 0.083, half a percent
+  of a token. Not kept.
+- What a session run prints as wall time has the saving of the session in it, 0.4 s at
+  30,000 tokens and 1.1 at 128,000.
+
+**Blocks of 4,096 prompt tokens, once more (plan 2.6).** `SG_TILE=4096` for Qwen4 with a prompt
+of 16,384 tokens and 128 written ones, A B B A: reading 690 -> 674 tok/s, writing after it
+35.8 -> 32.7. The larger blocks halve what is copied to VRAM (35.6 -> 20.9 GiB), but the copies
+run beside the GPU's work and hold nothing up any more, while the buffers take 0.5 GiB from the
+experts. 2,048 stays.
+
+**Qwen4 UD-IQ4_XS, where a token's time goes (plan 3.6).** Two texts, 2,000 tokens read, 300
+written. Reading missing experts from the SSD is about 4 % of a token (3.6 of 88 ms). The cost is
+the second run: the GPU computes all 40 layers (48 ms), then the token's misses are known, and
+everything from the first missing layer on is computed again (32 ms). 2.6 and 3.4 experts are
+missing a token. The "93 of 153 ms" above, taken as SSD time in the plan, was mostly this.
+From the recorded misses of both texts, against 87 and 99 ms measured:
+
+| Idea | Predicted gain |
+|---|---|
+| Read ahead, half of the misses foreseen | 14 to 17 % |
+| Read ahead, 70 % foreseen | 27 to 29 % |
+| Look for misses after every 4 to 10 layers, repeat only those | 21 to 32 % |
+
+Looking more often needs no guess and passes the plan's 20 %, so that is what was built. How many
+misses a guess would foresee was not measured. A simulation of the experts in memory alone
+(least recently used out) gave 7.4 misses a token instead of 2.6: the real misses were recorded instead.
+
+**Qwen4 UD-IQ4_XS looks for missing experts every three layers (plan 3.7).** A token's layers go
+to the GPU three at a time (`ml_ram_piece`, `SG_RAM_PIECE=n`, 0 = all at once as before). After
+each piece `ml_ram_steps` reads what was missing and repeats that piece from the missing layer on;
+the next piece starts from a right input. Only when experts stay on the SSD for good (`g_ram.base`);
+prompts and other files run as before.
+
+| Layers a piece | all | 10 | 5 | 3 | 2 | 1 |
+|---|---|---|---|---|---|---|
+| ms a token, man pages | 89 to 90 | 74.4 | 69.9 | 68.3, 70.8 | 69.3 | 78.5 |
+
+Second text, old new new old: 9.6, 12.2, 12.2, 9.0 tok/s (+31 %). Man pages 11.1 -> 14.1 to 14.6,
+one run each. Same text everywhere, and the logits of 169 given tokens are the same byte for byte,
+so the KL of 0.0073 above still holds. The goal was 9 to 10 tok/s.
+A command queue has 64 unfinished buffers and `commandBuffer` waits for ever past that: one layer a
+piece hung, with this token's 40 and the next one's 40 built ahead. At most 28 a token now.
+
+**Why Gemma 4 26B is four times further from llama.cpp (plan 2.7e).** It enlarges any rounding.
+The engine's own two paths, the same 100 tokens in blocks and one at a time, are as far from each
+other as each is from llama.cpp. KL, gpt-oss 20B as the control:
+
+| | Gemma 4 26B | gpt-oss 20B |
+|---|---|---|
+| Blocks to llama.cpp | 0.0299 | 0.0049 |
+| One token at a time to llama.cpp | 0.0220 | 0.0014 |
+| Blocks to one at a time, both ours | 0.0285 | 0.0048 |
+| One at a time, 8-bit kernels on to off | 0.0167 | 0.0013 |
+| Blocks to one at a time, 8-bit kernels off | 0.0079 | not run |
+
+Two llama.cpp runs of Gemma were 0.037 apart (10h). Without the 8-bit kernels ours are 0.0079
+apart and still 0.022 from llama.cpp; that rest fits llama.cpp's own rounding but was not split
+further. No sign of a wrong step in the engine, nothing changed. The text matters too: on a chat
+Gemma's KL was 0.007 (10h).
+
+**A small model picks what the large one reads (plan 2.8, opt-in).** Speculative Prefill
+(arXiv 2502.02789): the small model reads the whole prompt and writes 8 tokens; the prompt tokens
+these look at most, mean over layers and heads, are kept in pieces of 32, with the first 32 and
+the last 96 tokens. `run SMALL --ids-file LONG --skim SHORT [--keep 25]`, then `run LARGE
+--ids-file SHORT` (`src/skim.c`, `make test-skim`). Both must share a tokenizer: Qwen3.5 2B does
+with Ornith 1.5, Qwen3.6 and Qwen4. Unlike the paper the kept tokens are read as one short
+prompt, not at their old positions. Tried with Ornith 1.5 9B only.
+
+- **Speed**, 8,069 tokens, A B B A from cool: first token after 15.5 -> 10.2 s, both times. Of the
+  10.2 s, 3.2 are the small model's reading, 0.1 the choice, 3.4 the short prompt and about 3.5
+  starting the small model.
+- **A fact in 8,000 tokens of manual pages**, at 8 depths: found 8 of 8 times with 25 % and with
+  10 % of the tokens. With a random 25 % it was not found; three of those 8 runs may have read a
+  wrong prompt (two test scripts shared a file), the other five are sound.
+- **What follows the text** (loss over 256 tokens after 4,000; lower is better):
+
+| Text | everything | 25 % chosen | last 25 % | random 25 % |
+|---|---|---|---|---|
+| Manual pages, first place | 0.775 | 0.827 | 0.794 | 0.838 |
+| Manual pages, second place | 1.344 | 1.470 | 1.471 | 1.442 |
+| This file | 2.467 | 2.571 | 2.601 | 2.615 |
+
+So it finds what a question asks for, and is no better than cutting the text off when all of it
+matters. Not in the server: which tokens are kept changes with every question, and the server's
+reuse of a conversation it has read already saves more. Off unless asked for.
+
+**Pausing as PowerGovernor suggests (plan 4.3): not kept.** `pgctl pacing --json` names a busy
+share (`dutyCycle`); a copy of `src/pace.c` asked it every 5 s and paused by it. It began after
+63 and 66 s, with 75 %. Qwen4, 60,000 tokens, each run from cool, in this order:
+
+| Pauses | reading, tok/s | writing after it | GPU while busy | hottest |
+|---|---|---|---|---|
+| none | 370 | 28.6 | 565 MHz, 33 W | 102 C |
+| as suggested | 354 | 30.5 | 648 MHz, 36 W | 101 C |
+| as suggested | 345 | 30.6 | 617 MHz, 35 W | 101 C |
+| none | 360 | 26.0 | 550 MHz, 33 W | 101 C |
+
+The clocks are higher between the pauses, which does not make up for the pauses: reading is 4 %
+slower and nothing is cooler. Writing gains 12 %, about 0.5 s in 128 tokens, against 7 s lost.
+In all four runs macOS had the CPU at 27 % and low power mode came on.
+
+**Fans before the load (plan 4.4): no gain, so the server gets no option for it.** Qwen4, 60,000
+tokens, from cool, with the fans at maximum before the prompt began (`pgctl announce`) and
+without:
+
+| Fans | reading, tok/s | writing after it | GPU while busy | hottest |
+|---|---|---|---|---|
+| as usual | 361 | 26.1 | 557 MHz, 33 W | 103 C |
+| early | 363 | 26.3 | 558 MHz, 33 W | 102 C |
+| early | 359 | 25.9 | 555 MHz, 33 W | 102 C |
+
+The two runs without pauses in 4.3 (370 and 360) are further controls. A long prompt outlasts
+whatever a head start of the fans takes away, and PowerGovernor raises them by itself.
+
+**Where the heat comes from (plan 4.1).** Watts of the card and the CPU package, each run from
+cool, means over the phase (Qwen4 three runs, 8,000 tokens read and 500 written; Ornith 1.5 two
+runs, 4,000 and 500):
+
+| | tok/s | card | CPU | J a token | of that drawn idle too |
+|---|---|---|---|---|---|
+| idle | | 12 W | 8 W | | |
+| Qwen4 reading | 691 | 48 to 50 W | 10 W | 0.085 | 34 % |
+| Qwen4 writing | 37.2 | 38 to 40 W | 9 W | 1.28 | 42 % |
+| Ornith 1.5 reading | 580 | 50 W | 9 W | 0.102 | 34 % |
+| Ornith 1.5 writing | 48.0 | 50 W | 9 W | 1.23 | 34 % |
+
+The heat is the card's. Three of the four phases sit at its limit of 50 W, so there the clock
+is what is left after the work per token has been paid for (Ornith writes at 820 MHz, Qwen4 at
+1,110 with 39 W). Being done sooner also saves the idle share: a drafted Qwen4 token
+costs 0.77 J (plan 3.3b).
+
+**Less CPU work (plan 4.2): nothing to save.** The CPU draws 8 W idle, 9 W while a model writes
+and 10 W while Qwen4 reads and moves experts. Ornith's process uses 0.05 s of CPU time a second
+while writing and almost none while reading. No thread spins. Even without any CPU work the
+machine would draw 1 to 2 W less out of 48 to 60, under the 3 % that a change has to bring.
+
+**Ten minutes of work, the baseline for hot speed (plan 4.5).** `tools/soakbench.py`: a new text
+of about 7,000 tokens and 300 written ones, again and again, through `tools/serve.py`:
+
+| | first minute | minutes 6 to 10 | last against first |
+|---|---|---|---|
+| Qwen4 reading, tok/s | 365 | **280** | 78 % |
+| Qwen4 writing | 29.3 | **30.5** | 104 % |
+| Ornith 1.5 reading | 312 | **246** | 78 % |
+| Ornith 1.5 writing | 30.0 | **28.0** | 93 % |
+
+The goal of 85 % is missed for reading. The first minute is already hot for the most part: the
+same machine reads 690 and 580 from cool. From the second minute on nothing changes any more,
+the minutes differ by 3 %. `pgctl doctor` afterwards: the card at 102 % of its peak, nothing
+stuck. The engine paused a quarter of the time while reading (`SG_PACE=auto`, on in the server).
+
+**What slows the card down (plan 4.6).** The samples of 4.5, a second apart. Both models give the
+same picture; Qwen4, means while the card is busy:
+
+| Seconds | MHz | W | C | CPU level | GPU level | CPU limit |
+|---|---|---|---|---|---|---|
+| 0 to 12 | 1,019 | 49 | 91 | 100 | 90 | 100 % |
+| 12 to 30 | 1,043 | 44 | 95 | 115 | 100 | 74 % |
+| 30 to 45 | 906 | 37 | 96 | 140 | 120 | 36 % |
+| 45 to 60 | 380 | 29 | 87 | 146 | 136 | 28 % |
+| 60 to 120 | 575 | 30 | 82 | 144 | 129 | 31 % |
+| 300 to 600 | 659 | 32 | 83 | 142 | 110 | 34 % |
+
+- First comes `machdep.xcpm.cpu_thermal_level`, over 100 after 11 to 12 s; the CPU's limit falls with it.
+- The card keeps its 50 W until `gpu_thermal_level` passes 100, after 30 s. Then it falls to about
+  30 W within 15 s and stays there. macOS holds that level just above 100 from then on.
+- Low power mode comes after 55 to 60 s, when the card is slow already. It is not the cause.
+- After the first minute the card is at 82 to 85 C, not at its limit. What is left is a budget
+  of about 32 W for the card and 5 W for the CPU, so hot speed is that budget over the joules a token.
+- `sg_pace` looks at the CPU's level, so it begins to pause after 10 to 12 s, about 20 s before
+  the card is slowed down.
+
+**Measuring hot (plan 1.4 and 1.5).** `tools/soakbench.py` is the ten-minute run through the server
+(4.5). `tools/abbench.py --hot 240` compares two builds or settings on a hot Mac: side A runs for
+240 s, then A B B A follow without a break. Qwen4, 12,000 tokens read and 400 written:
+
+| | A | B | |
+|---|---|---|---|
+| the same build twice: reading, tok/s | 398, 420 | 400, 404 | -1.7 % |
+| writing | 28.8, 29.6 | 29.3, 29.7 | +1.0 % |
+| B with DFlash 2: writing | 29.7, 29.9 | 39.5, 39.2 | **+32 %** |
+| J a written token | 1.18 | 0.88 | -26 % |
+
+So a difference under 2 % says nothing, as with cool runs. Two runs of the soak itself differ by
+2 % for Ornith 1.5 and by up to 9 % for Qwen4 (4.8), so the goal of 3 % is missed for Qwen4.
+
+**No more pauses on a hot Mac (plan 4.3b).** Once the CPU's heat level passed 100 the engine
+rested a quarter of the time in long prompts (`SG_PACE=auto`), and only timing runs had it off.
+A hot A B B A, 12,000 tokens read, 400 written (Ornith 300), and the ten-minute soak:
+
+| | Qwen4, pauses | none | Ornith 1.5, pauses | none |
+|---|---|---|---|---|
+| A/B, reading, tok/s | 350 | **402** | 261 | **302** |
+| writing after it | 33.5 | 29.8 | 27.8 | 22.6 |
+| J a prompt token | 0.105 | 0.097 | 0.135 | 0.125 |
+| soak, minutes 6 to 10, reading | 280 | **315** | 246 | **283** |
+| writing | 30.5 | 27.6 | 28.0 | 24.2 |
+| seconds a request, minutes 2 to 10 | 33.7 | **32.2** | 37.8 | **36.0** |
+| of these until the first token | 23.9 | **21.4** | 27.0 | **23.6** |
+
+The pauses save heat that the answer then uses up, which is why writing is slower without them,
+but the time they take is more than that. The clock of a running card costs 19 W with
+almost no work, so done sooner is cheaper. Hottest in both cases 101 to 103 C in the first minute,
+84 to 87 C after it. `SG_PACE` now does nothing unless it is set; `auto` brings the pauses back.
+Before the int8 kernels it was the other way round (section 10).
+
+**Joules by kind of work (plan 1.6).** `make bench-joule`, six seconds a kind, started at 72 C; the
+last line is `bench_dot` with `SECS=6`. J a unit in all, and over the 20 W of a card whose clock
+is up and that does nearly nothing:
+
+| | W | MHz | rate | J a unit | over 20 W |
+|---|---|---|---|---|---|
+| idle, or waiting for an event | 9 to 10 | 90 to 150 | | | |
+| one thread group busy | **20** | 1,118 | | | |
+| fp32 multiply-adds | 38 | 1,096 | 2.49 TMAC/s | 15.2 | 7.2 |
+| fp16 multiply-adds | 36 | 1,086 | 5.00 TMAC/s | 7.2 | 3.2 |
+| 8-bit product, with its memory reads | 39 | 704 | 3.45 TMAC/s | 11.3 | |
+| reading the card's memory | 45 | 1,102 | 291 GB/s | 0.15 | 0.09 |
+| reading RAM over PCIe | 25 | 1,134 | 4.1 GB/s | 6.2 | 1.2 |
+| copying RAM to the card | 22 | 1,110 | 6.3 GB/s | 3.6 | 0.4 |
+
+- **Half of the hot budget of 32 W goes to a running clock.** What saves time saves joules,
+  almost whatever the work is; what only saves watts beside other work saves little.
+- A wait outside the GPU costs 10 W instead of 20, but the clock needs time to come back.
+- The bench refuses a rate above the card's peak: its first versions let the compiler drop work.
+- Not done: adding these up to the joules of a whole prompt block. That needs the operations
+  of every kernel, and the fixed part would hide any mistake in them.
+
+**Fewer expert copies (plan 2.10): not built.** Qwen4 copies 2.2 GiB to the card for 1,000 prompt
+tokens. Beside the GPU's other work that costs 0.4 J a GB, 1 J of the 97 to 110 that 1,000 tokens
+take on a hot Mac: 1 %. The copies hold nothing up either (staging wait 0.001 s in 30).
+
+**Fewer reads over PCIe while writing (plan 3.10): not built.** After 12,000 tokens Qwen4 reads
+11 MiB of experts a token in place from RAM and swaps as much in and out (96.4 % hits). At 4.1 GB/s
+the reads take 2.8 ms of a hot token's 34, so even a policy that never missed could save 8 %
+at most. A policy that saves milliseconds
+is the same one that saves joules, and other eviction rules for Qwen4 were measured before without
+a gain.
+
+**Draft length on a hot Mac (plan 3.8): the same as on a cool one.** Qwen4 with DFlash 2, 3,000
+tokens read, 500 written, hot, A B B A; writing against three drafts and the limit of 0.35 for the
+drafter's confidence:
+
+| Text | 3 drafts, 0.35 | two drafts | limit 0.2 | limit 0.55 |
+|---|---|---|---|---|
+| README | 49 tok/s | -3.6 % | -1.2 % | -9.8 % |
+| C code | 70 | -10.2 % | +1.0 % | -14.2 % |
+| a manual page | 53 | -5.5 % | (+8.1 %) | (+8.7 %) |
+
+The last two are the text and not the setting: at token 41, a near tie, the run took another
+continuation that repeats itself. Joules a token follow the speed in every line. The general backend
+measures the cost of its steps as it goes and so finds the right length by itself, hot or cool.
+
+**`--skim` on a hot Mac, and for two more models (plan 2.12).** Prompts of 8,069 tokens after two
+minutes of load, Qwen3.5 2B choosing 25 %, the whole prompt and the short one in turn. The time
+for the choice is in the second number:
+
+| Model | first token | | hidden fact found, whole / short |
+|---|---:|---:|---|
+| Qwen4 35B UD-IQ2_XS | 18.6 -> 8.8 s | 2.1x | 8 / 8 of 8 |
+| Qwen3.6 35B | 13.4 -> 8.0 s | 1.7x | 8 / 8 of 8 |
+| Ornith 1.5 9B | 22.3 -> 10.2 s | 2.2x | 4 / 4 of 4 |
+
+Cool, Ornith gained 1.5x: heat makes the choice worth more, as the small model needs few joules.
+A fact that the question names is the easy case, so this stays off by default.
+
+**The card's idle time between two Qwen4 tokens (plan 4.7), not kept.** Plain writing leaves the card
+idle for 1.6 to 1.7 ms of a 26 to 28 ms token on a hot Mac (6.3 %) and 1.5 ms cool (5.6 to 6.0 %), so
+a slowed CPU is not what makes the gap. Where it goes, mean ms, hot:
+
+| Part | ms |
+|---|---:|
+| end of the token to the thread waking | 0.12 |
+| best of the logits, on the CPU | 0.18 |
+| statistics, printing, embedding | 0.12 |
+| plan of the next expert swaps | 0.43 |
+| rows of the n-gram table | 0.14 |
+| commit to the card's start | 0.65 |
+
+- **Tried:** the next token is committed first and does layer 0's recurrent mixer, which needs no
+  expert, while the CPU plans the swaps; an event holds its experts back. The best token is found
+  on the card. Commit to start fell to 0.2 to 0.4 ms.
+- **Result:** 3,000 tokens read, 500 written, the same text in all ten runs. Hot (A B B A A B) 36.6 ->
+  37.2 tok/s, +1.8 %, joules a token unchanged. Cool (A B B A) 38.7 -> 39.7, +2.6 %. Under the 3 % that
+  a change has to bring, for 340 lines in the token loop. The patch is kept outside the repo.
+- Committing early behind an event, without giving the card work, saves 0.01 to 0.02 ms: the shortest
+  gap between two command buffers was 0.4 ms in the bench either way.
+- **Drafted steps** idle for 2.4 to 2.8 ms, 5.2 % hot. The next draft is encoded ahead already for
+  every number of accepted tokens; not tried further.
+
+**Prompt kernels by joules (plan 2.9): the fastest cool one stays.** A hot card gets 32 W whatever
+it runs, so TMAC/s at 32 W is the measure. The 8-bit product (2,560 x 9,728, 512 tokens) in groups of
+other sizes, two runs each in the order 1 2 3 4 4 3 2 1, results checked against the CPU:
+
+| Rows x tokens a group | MACs a clock | hot, TMAC/s | pJ a MAC |
+|---|---:|---:|---:|
+| 64 x 64 (`mm_dot`) | 5,900 | 2.43 | 13.2 |
+| 64 x 128 | 5,080 | 2.52 | 12.7 |
+| 128 x 64 | 4,720 | 2.28 | 14.1 |
+| 128 x 128 | 4,240 | 2.45 | 13.1 |
+
+- Larger groups read each row and token from memory less often but do less a clock; at a fixed
+  wattage the two nearly cancel. 64 x 128 is 3.5 % better hot, under 2 % of a whole prompt, and 14 %
+  slower a clock when cool. Not worth a second kernel and a switch.
+- **8-bit attention** against fp16, Qwen4, 12,000 tokens, hot, A B B A: 420 and 417 tok/s, 0.097 and
+  0.098 J a token. Its cool gain (+8 % at 2,000 tokens, 2.3) is within the noise here, but it costs nothing.
+- The goal of 5 % fewer joules a prompt token is not reached. No kernel here is better hot and
+  worse cool by enough to need a hot mode (4.9).
+
+**The recurrent kernels again (plan 2.11): the Mamba-2 scan is in, the delta net is not.** Since 2.7
+Cascade 3 computes while experts arrive, so the faster scan of 2.4 (`gx_mamba2`, 1.94 -> 1.03 ms alone)
+now shows in the model. The scan alone, tok/s, every run of the new one faster than every old one:
+
+| Cascade 3 30B, ordinary text | reading | writing |
+|---|---:|---:|
+| cool, 2,048 tokens and 128 written, 3 runs each | 985 -> **1,022** (+3.8 %) | 21.5 -> 22.2 (+3.4 %) |
+| hot, 12,000 tokens and 400 written, 3 runs each | 588 -> 606 (+3.1 %) | 26.3 -> 27.1 (+3.3 %) |
+
+- Its price: the GPU's own `exp2` and `log2` are less exact. Gate, old and new build: KL 0.0074 -> 0.0081
+  in blocks, 0.0071 -> 0.0078 one token at a time, limit 0.015; the texts differ.
+- Writing depends on how many experts the text needs from RAM: this text writes at 22 tok/s, not at
+  the README's 74.
+- **The delta net** (`gdn_seq_rows`, both halves in one build), hot: Qwen3.5 4B +0.5 % reading, +3.0 %
+  writing with 8 % between runs of one build (8 runs); Qwen4 -0.5 and +0.6 %. Left out.
+
+**Small savings together (plan 3.9), not kept.** The one-token kernels of 3.2 and both recurrent
+kernels of 2.4 in one build, hot, reading and writing: Ornith 1.5 -3.1 and -0.1 %, Qwen3.6 +0.7 and
++1.2 %, Qwen3.5 4B +1.9 and +0.7 % (8 runs, joules +2.3 and 0.0 %). Its first comparison said +15.7 and
++4.0 %: the first run was slower than all others. Runs of one build differ by 8 % on that model
+when hot, so four runs are not enough there.
+
+**CPU limits and Low Power Mode (plan 4.8): no setting to recommend.** Ten-minute soaks of Qwen4 with
+PowerGovernor's settings changed for one run each (with the user's consent, put back and checked
+after each); minutes 6 to 10:
+
+| Settings | reading | writing | 7,000 in, 300 out | MHz | C | Low Power Mode |
+|---|---:|---:|---:|---:|---:|---:|
+| CPU 35/45 W, heat limit 90 C (as always) | 315 | 27.6 | 33.0 s | 613 | 83 | 95 % |
+| the same, two hours later | 342 | 30.1 | 30.5 s | 664 | 85 | 95 % |
+| CPU 20/30 W | 364 | 32.1 | 28.6 s | 693 | 88 | 95 % |
+| heat limit 100 C | 360 | 31.7 | 28.9 s | 684 | 86 | 90 % |
+
+- Two unlike changes gave the same speed, and the two runs without a change differ by 9 %. So
+  this shows the spread between runs, not an effect. The card drew 30 to 33 W in all four.
+- The CPU draws 5 W once the Mac is hot, far below either limit.
+- A heat limit of 100 C did not keep Low Power Mode away: it came in the second minute instead of
+  the first. Hottest 103 to 104 C in the first minute in all runs; the card at 102 % of its peak after.
+- So a soak finds differences above 10 % only. The 3 % asked of it (1.4) is not reached for Qwen4;
+  Ornith 1.5 repeated within 2 %. Smaller ones need `abbench.py --hot`, which alternates.
+
+**No separate hot mode (plan 4.9).** It was meant for settings that are better hot and worse cool. Steps
+2.9, 2.10, 3.8, 3.9 and 3.10 found none: the kernels, block sizes and draft lengths that win cool also
+win hot. The one setting that did depend on heat, the pauses, is gone (4.3b).
+
+**The ten minutes again (plan 4.10): 8 to 12 % less time a request, both goals only partly met.** As in
+4.5, on the final build; minutes 6 to 10, "a request" is 7,000 tokens read and 300 written:
+
+| | reading | writing | first token | a request | last minute against the first |
+|---|---:|---:|---:|---:|---|
+| Qwen4, baseline 4.5 | 280 | 30.5 | 24.9 s | 34.7 s | 78 / 104 % |
+| Qwen4 now | 342 | 30.1 | 20.5 s | 30.5 s | 79 / 103 % |
+| Qwen4 now, with DFlash 2 | 331 | 39.8 | 21.1 s | 28.7 s | 69 / 90 % |
+| Ornith 1.5, baseline 4.5 | 246 | 28.0 | 28.5 s | 39.3 s | 78 / 93 % |
+| Ornith 1.5 now | 289 | 24.7 | 24.2 s | 36.3 s | 74 / 76 % |
+
+- **Goal of 15 % more hot speed:** reached for reading (+22 and +17 %), not for writing (-1 and -12 %).
+  Without the pauses of 4.3b the heat goes into the prompt and the answer has less of it left.
+  Runs of Qwen4 differ by up to 9 %, so its gain is known to about that.
+- **Goal of 85 % in the last minute:** missed for reading. The first minute got faster too.
+- Hottest 102 to 105 C for at most 7 s; `pgctl doctor` afterwards 100 to 102 % of the card's peak.
+- **Ornith 1.5 with its drafter** was slower in its soak (234 read, 27.9 written, 40.5 s), but that run was
+  not like the others: 97 C in place of 86, the CPU not limited, fewer clocks for the same watts,
+  and shorter texts, since only 7,264 tokens fit beside the drafter. Side by side, hot, A B B A,
+  6,000 read and 300 written: reading 357 -> 332 (-7 %; the two runs with it 358 and 305), writing
+  28.6 -> 36.0 (+26 %). So it pays off up to about 34 prompt tokens for each written one.
+
+**Next to Linux (plan 5.2).** Qwen4 `UD-IQ2_XS` on this laptop. The right-hand column stays empty until
+`tools/linux/polystrata_check.py` has run in Fedora (5.1), so this is no comparison yet.
+
+| Prompt | MetalAXC from cool | hot (minutes 6 to 10) | PolyStrata, corrected | as reported, unchecked |
+|---:|---:|---:|---|---|
+| 2,048 | 782 tok/s | | not measured | 996 to 1,020 |
+| about 7,000 | | 342 | not measured | |
+| 30,000 | 602 | | not measured | |
+| 131,000 | 414 | | not measured | |
+
+Quality of MetalAXC on the same file: KL 0.0086 against the reference (limit 0.01), and the facts hidden
+in long texts are found. The reported number is higher at 2,048 tokens. Whether it holds is what
+5.1 answers.
+
+**The whole plan, before and after (plan 5.3).** Commit `b80348e` against the final build, the same text,
+each run from cool, both sides on 2026-12-27; tok/s:
+
+| Qwen4 `UD-IQ2_XS` | reading | writing after it | J a prompt token |
+|---|---|---|---|
+| 2,048 tokens (A B B A) | 609 -> **782** (+28 %) | 36.0 -> 38.2 | 0.097 -> 0.078 |
+| 30,000 (A B B A) | 473 -> **602** (+27 %) | 31.1 -> 36.1 | 0.112 -> 0.092 |
+| 131,000 (one run each) | 336 -> **414** (+23 %) | 24.1 -> 27.2 | 0.122 -> 0.101 |
+
+- The 17 other models with 2,048 tokens: reading +15 % (Inkling 2) to +51 % (LFM2.5 8B), about a third for
+  most; writing +0 to +8 %. Over 1,000 tok/s: OLMoE 3,043, Qwen3.5 2B 2,749, LFM2.5 8B 2,470, LFM2.5
+  24B 1,423, Qwen3.5 4B 1,106, gpt-oss 1,082, Cascade 3 1,050. Qwen4 misses its goals of 800 and 1,000.
+- With DFlash 2, after 2,000 tokens: Qwen4 51 -> 65, Qwen3.5 4B 97 -> 131, Ornith 1.5 62 -> 76.
+- macOS slows the Mac down within any prompt of 30,000 tokens, so those runs count here with the
+  slowdown in them (`abbench.py` throws them out). A run started warm read 30,000 at 523 in place of 602.
+- A build measured twice with other texts gives other writing speeds when experts lie in RAM:
+  Cascade 3 wrote 74 on the text of 2026-12-26 and writes 28 here, in the old build too.
+- Server test, plain Qwen4: 18 of 19. One saved answer (a Fibonacci function) comes in other
+  words, also right. With `SG_RPDOT=0` it is the saved one, with all kernels in higher precision the
+  new one again: two answers the model finds nearly equal. `tests/answers.json` is unchanged.
+
+**The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
+reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
+its quality was not checked. Its branch for this card switches the 8-bit prompt
+kernel on for gfx1011, but the list in `i8_mma.cuh` that gives the kernel its
+body (`I8M_DOT4`) does not name gfx1011, and without a body the experts'
+products are left out. That is read from the source, not run: it needs Linux.
+
+- `polystrata-i8m-gfx1011.patch` adds gfx1011 and gfx1012 to the list. It
+  applies to the branch `gfx1011-rdna1-support`.
+- `polystrata_check.py OLD NEW --ids FILE -- ARGUMENTS`, run in Linux, compares
+  the logits after four prompts read by the prompt path with those of the same
+  prompts read one token at a time, for both builds and with that kernel off,
+  then times both. Tested here with a stand-in engine only.
+- Until it has run, the README does not compare MetalAXC with that number.
 
 ## 11. Milestones
 

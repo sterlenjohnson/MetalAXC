@@ -128,10 +128,13 @@ kernel void df_qk(device const float *x [[buffer(0)]], device const float *w [[b
 // each keeps its softmax as a running maximum, so no score is stored, and df_merge combines them.
 // x4 tokens a vector, G4 vectors. Rows go in groups of G4 * 4.
 // A segment in part: T * 32 vectors of values, then G4 maxima and G4 sums.
+// A simdgroup reads 8 keys and their values at once, one wait for memory; its lanes then add up
+// the 8 x T scores together (gx_sums), each takes the exponential of its own and passes it on
+// through threadgroup memory.
 template <uint G4>
 static inline void df_attn_t(device const float *q, device const half4 *k, device const half4 *v, device float4 *part,
-                             constant df_args &a, uint hq, uint seg, uint grp, uint lane) {
-    constexpr uint T = G4 * 4;
+                             constant df_args &a, uint hq, uint seg, uint grp, uint lane, threadgroup float (*sc)[33]) {
+    constexpr uint T = G4 * 4, K = 8;
     const uint t0 = grp * T, hk = hq / (a.nh / a.nkv), h4 = a.hd / 4;
     const bool non_causal = (a.add & 1u) != 0;
     const bool ctx_all    = (a.add & 2u) != 0;
@@ -142,30 +145,41 @@ static inline void df_attn_t(device const float *q, device const half4 *k, devic
         acc[t] = 0.0f;
     }
     DF_UNROLL for (uint g = 0; g < G4; g++) { mx[g] = -INFINITY; sm[g] = 0.0f; }
-    const uint nk = a.nctx + a.T;
-    for (uint j = seg; j < nk; j += a.side) {
-        const bool blk = j >= a.nctx;
-        const uint row = blk ? a.W + j - a.nctx : (a.pos0 - 1 - j) % a.W;   // j: distance - 1 for the context
-        const ulong at = ((ulong)row * a.nkv + hk) * h4 + lane;
-        const float4 kv = lane < h4 ? float4(k[at]) : float4(0.0f);
-        const float4 vv = lane < h4 ? float4(v[at]) : float4(0.0f);
-        DF_UNROLL for (uint g = 0; g < G4; g++) {
-            float4 s;
-            DF_UNROLL for (uint i = 0; i < 4; i++) s[i] = dot(qv[g * 4 + i], kv);
-            s = simd_sum(s);
-            const uint4 t = t0 + g * 4 + uint4(0, 1, 2, 3);
-            const bool4 ok = blk ? bool4(non_causal) || t >= uint4(j - a.nctx) : bool4(ctx_all) || (j + 1 + t < uint4(a.W));
-            s = select(float4(-INFINITY), s, ok);
-            const float4 m = max(mx[g], s);
-            const float4 keep = select(float4(0.0f), exp(mx[g] - m), mx[g] > -INFINITY);
-            const float4 e = select(float4(0.0f), exp(s - m), ok);
-            mx[g] = m;
-            sm[g] = sm[g] * keep + e;
-            DF_UNROLL for (uint i = 0; i < 4; i++) acc[g * 4 + i] = acc[g * 4 + i] * keep[i] + e[i] * vv;
+    const uint nk = a.nctx + a.T, c_ = lane / 4, i_ = lane % 4;
+    for (uint j0 = seg; j0 < nk; j0 += a.side * K) {
+        half4 kv[K], vv[K];
+        const uint r0 = (a.pos0 + a.W - 1 - j0) % a.W;   // j: distance - 1 for the context, which is shorter than W
+        DF_UNROLL for (uint c = 0; c < K; c++) {
+            const uint j = j0 + c * a.side < nk ? j0 + c * a.side : j0;
+            const uint d = j - j0, row = j >= a.nctx ? a.W + j - a.nctx : r0 >= d ? r0 - d : r0 + a.W - d;
+            const ulong at = ((ulong)row * a.nkv + hk) * h4 + min(lane, h4 - 1);
+            kv[c] = k[at]; vv[c] = v[at];
         }
+        DF_UNROLL for (uint g = 0; g < G4; g++) {
+            float u[32];
+            DF_UNROLL for (uint c = 0; c < K; c++) DF_UNROLL for (uint i = 0; i < 4; i++) {
+                const float4 z = float4(kv[c]), x = qv[g * 4 + i];
+                u[c * 4 + i] = fma(x.w, z.w, fma(x.z, z.z, fma(x.y, z.y, x.x * z.x)));
+            }
+            const uint j = j0 + c_ * a.side, t = t0 + g * 4 + i_;
+            const bool ok = j < nk && (j >= a.nctx ? non_causal || t >= j - a.nctx : ctx_all || j + 1 + t < a.W);
+            const float w = gx_sums<32>(u, lane), x = ok ? w : -INFINITY;
+            float y = max(x, mx[g][i_]);   // largest of token i_ so far
+            DF_UNROLL for (uint o = 4; o < 32; o *= 2) y = max(y, simd_shuffle(y, ushort(lane ^ o)));
+            const float e = x > -INFINITY ? exp(x - y) : 0.0f, kp = mx[g][i_] > -INFINITY ? exp(mx[g][i_] - y) : 0.0f;
+            sc[g][lane] = e;
+            const float4 keep = float4(simd_broadcast(kp, 0), simd_broadcast(kp, 1), simd_broadcast(kp, 2), simd_broadcast(kp, 3));
+            mx[g] = float4(simd_broadcast(y, 0), simd_broadcast(y, 1), simd_broadcast(y, 2), simd_broadcast(y, 3));
+            sm[g] = sm[g] * keep + simd_sum(select(float4(0.0f), float4(e), uint4(0, 1, 2, 3) == i_));
+            DF_UNROLL for (uint i = 0; i < 4; i++) acc[g * 4 + i] *= keep[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        DF_UNROLL for (uint g = 0; g < G4; g++) DF_UNROLL for (uint c = 0; c < K; c++) DF_UNROLL for (uint i = 0; i < 4; i++)
+            acc[g * 4 + i] = fma(sc[g][c * 4 + i], float4(vv[c]), acc[g * 4 + i]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     device float4 *o = part + ((grp * a.nh + hq) * a.side + seg) * (T * 32 + 2 * G4);
-    DF_UNROLL for (uint t = 0; t < T; t++) o[t * 32 + lane] = acc[t];
+    DF_UNROLL for (uint t = 0; t < T; t++) o[t * 32 + lane] = lane < h4 ? acc[t] : float4(0.0f);
     if (lane == 0) DF_UNROLL for (uint g = 0; g < G4; g++) { o[T * 32 + g] = mx[g]; o[T * 32 + G4 + g] = sm[g]; }
 }
 template <uint G4>
@@ -189,7 +203,8 @@ static inline void df_merge_t(device const float4 *part, device half4 *p, consta
 kernel void NAME(device const float *q [[buffer(0)]], device const half4 *k [[buffer(1)]], device const half4 *v [[buffer(2)]], \
                  device float4 *part [[buffer(3)]], constant df_args &a [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]], \
                  uint lane [[thread_index_in_simdgroup]]) { \
-    df_attn_t<G4>(q, k, v, part, a, tg.x, tg.y, tg.z, lane); \
+    threadgroup float sc[G4][33]; \
+    df_attn_t<G4>(q, k, v, part, a, tg.x, tg.y, tg.z, lane, sc); \
 } \
 kernel void MERGE(device const float4 *part [[buffer(0)]], device half4 *p [[buffer(1)]], constant df_args &a [[buffer(2)]], \
                   uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) { \

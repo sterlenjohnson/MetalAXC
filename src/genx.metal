@@ -542,6 +542,13 @@ GX_MM(gx_mm_t, 16, 16, 4, 2, 32)   // few tokens: 4x the groups of gx_mm_s, enou
 // The 8-bit path of sengine.metal (dot_w, mm_dot) for the weight types here:
 // 32 weights a thread become int8 with one scale.
 struct gx_dot_args { uint n_in, n_out, T, row, srow, y_stride, gather, pad; };   // dot_args; row: bytes, srow: scales a row
+// as in sengine.metal: panels of 64 rows, scales with two spare bits
+static inline ulong dot_row(uint r, uint row) { return (ulong)(r & ~63u) * (row / 16) + (r & 63) * 2; }
+static inline ulong dot_scale(uint r, uint srow) { return (ulong)(r & ~63u) * srow + (r & 63); }
+static inline uint dot_rows(uint n) { return (n + 63) & ~63u; }
+constant uint DOT_BASE = 0x4b400000u;
+static inline float dot_even(float s) { return as_type<float>(as_type<uint>(s) & ~3u); }
+static inline uint dot_at(uint r, uint n) { return (r >> 2 & 1) * (n / 2) + (r >> 3) * 4 + (r & 3); }
 kernel void gx_dot_w(device const uchar *wt [[buffer(0)]], device uint4 *z [[buffer(1)]], constant gx_mat &w [[buffer(2)]],
                      constant gx_dot_args &d [[buffer(3)]], device float *zs [[buffer(4)]], uint2 g [[thread_position_in_grid]]) {
     device const uchar *row = wt + (ulong)g.y * w.row_bytes;
@@ -553,8 +560,8 @@ kernel void gx_dot_w(device const uchar *wt [[buffer(0)]], device uint4 *z [[buf
     const float m = max(max(m4.x, m4.y), max(m4.z, m4.w)), inv = m > 0.0f ? 127.0f / m : 0.0f;
     uint4 o[2];
     for (uint i = 0; i < 8; i++) o[i / 4][i & 3] = as_type<uint>(char4(rint(v[i] * inv)));
-    zs[(ulong)g.y * d.srow + g.x] = m / 127.0f;
-    device uint4 *q = z + (ulong)g.y * (d.row / 16) + g.x * 2;
+    zs[dot_scale(g.y, d.srow) + g.x * 64] = dot_even(m / 127.0f);
+    device uint4 *q = z + dot_row(g.y, d.row) + g.x * 128;
     q[0] = o[0]; q[1] = o[1];
 }
 
@@ -892,22 +899,22 @@ GX_ATTN(gx_attn_512, 4, 8, 128)
 // every 32 keys. The scale goes into q first, which keeps the sums in range.
 // A group holds a.gq query heads of one KV head (all of them, if they fit).
 // a.segs == 0: tg = (query heads, a.batch tokens), whose rows share the staged keys
-// and differ in which they may see. Else one token whose keys are cut into
-// segs ranges, tg = (query heads, range); each leaves its max, sum and
-// unnormalized output in y for gx_attn_merge.
+// and differ in which they may see. Else the keys of each token are cut into
+// segs ranges, tg = (query heads, token * segs + range); each leaves its max, sum and
+// unnormalized output in y for gx_attn_merge. a.batch is then 1.
 template <uint H4, uint NV, uint SH>
 static inline void gx_pair_body(device const float *q, device const half *k, device const half *v,
                                 device float *y, constant gx_attn_args &a, device const float *sink, device const half *rel, uint2 tg, uint tid,
                                 uint lane, uint sg, uint nt,
                                 threadgroup half4 (*st)[SH + 1], threadgroup half4 (*qs)[H4 + 1], threadgroup half (*pw)[34]) {
-    const uint kvd = a.nkv * a.hd, g = a.gq, t0 = a.segs ? 0 : tg.y * a.batch, t = t0 + sg / g, h = tg.x * g + sg % g, kh = h / (a.nh / a.nkv);
+    const uint kvd = a.nkv * a.hd, g = a.gq, t0 = a.segs ? tg.y / a.segs : tg.y * a.batch, t = t0 + sg / g, h = tg.x * g + sg % g, kh = h / (a.nh / a.nkv);
     const uint pos = a.pos0 + t, last = a.pos0 + min(t0 + a.batch, a.T);
     // this row sees keys [from, pos]; the group stages [lo, hi), all its rows need
     const uint from = a.win && pos + 1 > a.win ? pos + 1 - a.win : 0;
     uint lo = a.win && a.pos0 + t0 + 1 > a.win ? a.pos0 + t0 + 1 - a.win : 0, hi = last;
     if (a.segs) {
         const uint per = ((hi - lo + a.segs - 1) / a.segs + 31) / 32 * 32;
-        lo = min(lo + tg.y * per, hi);
+        lo = min(lo + tg.y % a.segs * per, hi);
         hi = min(lo + per, hi);
     }
     const bool live = t < a.T;   // the last group of a tile can have spare rows
@@ -1100,11 +1107,11 @@ GX_BLOCK(gx_block_128, float, 32, 32, 128, 8, 32)
 GX_BLOCK(gx_block_256, float, 64, 32, 128, 8, 32)
 GX_BLOCK(gx_block_512, float, 128, 32, 128, 8, 32)
 
-// One token, fp16 rows. A lane that reads one piece after the other waits for memory every time, and
+// One token or a few, fp16 rows. A lane that reads one piece after the other waits for memory every time, and
 // that was most of the time of gx_pair_* here. So a lane reads its 16 bytes of up to 16 keys at once,
 // for the GX_GQ query heads that share them, then its 16 bytes of the values. (A whole key per lane is
 // slow: 32 cache lines for each read. Keys staged in threadgroup memory: too few groups fit.)
-// A group is one simdgroup and takes one range of the keys, as gx_pair_* does with a.segs.
+// A group is one simdgroup and takes one range of the keys of one token, as gx_pair_* does with a.segs.
 // GX_GQ and GX_ONE's last number (keys at once) are the fastest of 1 to 8 and 8 to 32.
 constant uint GX_GQ = GXT >> 3;
 // u[c]: this lane's part of the sum for key c. Lanes swap halves until each holds the whole sum of key lane % W.
@@ -1122,13 +1129,13 @@ template <uint H4, uint GM, uint MB>
 static inline void gx_one_body(device const float *q, device const half *k, device const half *v, device float *y, constant gx_attn_args &a, device const half *rel,
                                uint2 tg, uint lane, threadgroup half (*pw)[34]) {
     constexpr uint NC = H4 / 2, NK = NC < 32 ? NC : 32, NP = NC < 32 ? 1 : NC / 32, NB = NK < MB ? NK : MB;   // NC: 16-byte pieces of a row; NK: keys that a lane reads; NP: pieces a lane owns; NB: keys at once
-    const uint h0 = tg.x * GX_GQ, kh = h0 / (a.nh / a.nkv), row = a.nkv * NC, pos = a.pos0;
+    const uint h0 = tg.x * GX_GQ, kh = h0 / (a.nh / a.nkv), row = a.nkv * NC, t = tg.y / a.segs, pos = a.pos0 + t;
     const uint from = a.win && pos + 1 > a.win ? pos + 1 - a.win : 0, per = ((pos + 1 - from + a.segs - 1) / a.segs + 31) / 32 * 32;
-    const uint lo = min(from + tg.y * per, pos + 1), hi = min(lo + per, pos + 1), c0 = lane / NC * NK, me = lane % NC;   // narrow rows: the lanes share the keys too
+    const uint lo = min(from + tg.y % a.segs * per, pos + 1), hi = min(lo + per, pos + 1), c0 = lane / NC * NK, me = lane % NC;   // narrow rows: the lanes share the keys too
     device const uint4 *kp = (device const uint4 *)k + kh * NC, *vp = (device const uint4 *)v + kh * NC;
     half4 qv[GM][NP * 2];
     GX_UNROLL for (uint g = 0; g < GM; g++) if (g < GX_GQ) GX_UNROLL for (uint e = 0; e < NP; e++) {
-        device const float4 *f = (device const float4 *)q + (h0 + g) * H4 + (e * 32 + me) * 2;
+        device const float4 *f = (device const float4 *)q + (t * a.nh + h0 + g) * H4 + (e * 32 + me) * 2;
         qv[g][e * 2] = half4(f[0] * a.scale); qv[g][e * 2 + 1] = half4(f[1] * a.scale);
     }
     float4 acc[GM][NP * 2];
@@ -1157,7 +1164,7 @@ static inline void gx_one_body(device const float *q, device const half *k, devi
             }
         }
         GX_UNROLL for (uint g = 0; g < GM; g++) if (g < GX_GQ) {
-            if (GX_REL && sees && pos - k0 - lane < GX_FAR) d[g] += float(rel[(h0 + g) * GX_FAR + pos - k0 - lane]);
+            if (GX_REL && sees && pos - k0 - lane < GX_FAR) d[g] += float(rel[(t * a.nh + h0 + g) * GX_FAR + pos - k0 - lane]);
             const float sc = sees ? d[g] : -1e30f, mn = max(m[g], simd_max(sc)), p = sees ? exp(sc - mn) : 0.0f, al = exp(m[g] - mn);
             pw[g][lane] = half(p);
             l[g] = l[g] * al + simd_sum(p);
@@ -1199,11 +1206,12 @@ GX_ONE(gx_one_128, 32, 3, 8)
 GX_ONE(gx_one_256, 64, 1, 16)   // each query head reads the keys itself: the GPU's cache serves the others
 GX_ONE(gx_one_512, 128, 2, 8)
 
-// Combines the ranges: thread (4 floats, query head). It reads all ranges at once, see gx_one_body.
+// Combines the ranges: thread (4 floats, token * query heads + query head). It reads all ranges at once, see gx_one_body.
 kernel void gx_attn_merge(device const float *part [[buffer(0)]], device float *y [[buffer(1)]],
                           constant gx_attn_args &a [[buffer(2)]], device const float *sink [[buffer(5), function_constant(GX_SINK)]], uint2 g [[thread_position_in_grid]]) {
-    const uint st = a.hd + 4, h = g.y;
-    float m = GX_SINK ? sink[h] : -1e30f, l = GX_SINK ? 1.0f : 0.0f;
+    const uint st = a.hd + 4, t = g.y / a.nh, h = g.y % a.nh;
+    part += (ulong)t * a.segs * a.nh * st;
+    float m = GX_SINK ? sink[t * a.ss + h] : -1e30f, l = GX_SINK ? 1.0f : 0.0f;
     float4 z = 0.0f;
     GX_LOOP for (uint s0 = 0; s0 < a.segs; s0 += 16) {
         float2 ml[16]; float4 r[16];
@@ -1220,7 +1228,7 @@ kernel void gx_attn_merge(device const float *part [[buffer(0)]], device float *
             l += w * ml[s].y; z += w * r[s];
         }
     }
-    ((device float4 *)(y + h * a.hd))[g.x] = z / l;
+    ((device float4 *)(y + (ulong)g.y * a.hd))[g.x] = z / l;
 }
 
 // elementwise over T rows of n
@@ -1310,16 +1318,32 @@ kernel void gx_ew(device const float *a [[buffer(0)]], device const float *b [[b
     else if (p.op == 5) *o = u / (1.0f + exp(-v));
 }
 
+// The first of the largest values. A thread reads 16 at once, and many threads share them: one wait for memory a round.
 kernel void gx_argmax(device const float *x [[buffer(0)]], device uint *id [[buffer(1)]], constant uint &n [[buffer(2)]],
                       uint tid [[thread_index_in_threadgroup]], uint nt [[threads_per_threadgroup]],
-                      threadgroup float2 *best [[threadgroup(0)]]) {
+                      uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]]) {
+    threadgroup float2 best[32];
     float m = -INFINITY; uint mi = 0;
-    for (uint i = tid; i < n; i += nt) if (x[i] > m) { m = x[i]; mi = i; }
-    best[tid] = float2(m, as_type<float>(mi));
+    for (uint i = tid * 16; i < n; i += nt * 16) {
+        float4 v[4];
+        GX_UNROLL for (uint j = 0; j < 4; j++) v[j] = i + j * 4 + 3 < n ? *(device const float4 *)(x + i + j * 4) : float4(-INFINITY);
+        if (i + 16 > n) for (uint k = i; k < n; k++) v[(k - i) / 4][(k - i) % 4] = x[k];
+        const float4 w = max(max(v[0], v[1]), max(v[2], v[3]));
+        const float b = max(max(w.x, w.y), max(w.z, w.w));
+        if (b > m) {
+            m = b;
+            uint at = 16;
+            GX_UNROLL for (int j = 3; j >= 0; j--) GX_UNROLL for (int k = 3; k >= 0; k--) at = v[j][k] == b ? uint(j * 4 + k) : at;
+            mi = i + at;
+        }
+    }
+    const float s = simd_max(m);
+    const uint si = simd_min(m == s ? mi : 0xFFFFFFFFu);
+    if (lane == 0) best[sg] = float2(s, as_type<float>(si));
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid != 0) return;
     float2 b = best[0];
-    for (uint i = 1; i < nt; i++) if (best[i].x > b.x || (best[i].x == b.x && as_type<uint>(best[i].y) < as_type<uint>(b.y))) b = best[i];
+    for (uint i = 1; i < nsg; i++) if (best[i].x > b.x || (best[i].x == b.x && as_type<uint>(best[i].y) < as_type<uint>(b.y))) b = best[i];
     id[0] = as_type<uint>(b.y);
 }
 
@@ -1498,9 +1522,9 @@ kernel void gx_dot_wx(device const uchar *wt [[buffer(0)]], device uint4 *z [[bu
     const float m = max(max(m4.x, m4.y), max(m4.z, m4.w)), inv = m > 0.0f ? 127.0f / m : 0.0f;
     uint4 o[2];
     for (uint i = 0; i < 8; i++) o[i / 4][i & 3] = as_type<uint>(char4(rint(v[i] * inv)));
-    const ulong r = (ulong)g.z * d.n_out + g.y;
-    zs[r * d.srow + g.x] = m / 127.0f * (w.flags & 2 ? sc[e] : 1.0f);
-    device uint4 *q = z + r * (d.row / 16) + g.x * 2;
+    const uint r = g.z * dot_rows(d.n_out) + g.y;
+    zs[dot_scale(r, d.srow) + g.x * 64] = dot_even(m / 127.0f * (w.flags & 2 ? sc[e] : 1.0f));
+    device uint4 *q = z + dot_row(r, d.row) + g.x * 128;
     q[0] = o[0]; q[1] = o[1];
 }
 // mm_dotg of sengine.metal, one group for 128 rows of an expert and a tile of up to 32 of its tokens.
@@ -1510,46 +1534,48 @@ kernel void gx_dotx(device const uint4 *w [[buffer(0)]], device const uint4 *x [
                     device const gx_xtile *tiles [[buffer(6)]], device const uint *tok [[buffer(7)]], device const uint *from [[buffer(8)]],
                     uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     const gx_xtile e = tiles[from[a.pad] + tg.y];
-    threadgroup float lw[128 * 9], lx[32 * 9], sw[128], sx[32];
-    const uint r0 = tg.x * 128, tr = (tid % 16) * 8, tt = (tid / 16) * 8, nb = a.n_in / 32;
+    threadgroup float4 lw[8 * 32], lx[8 * 8], sw[32], sx[8];
+    const uint r0 = tg.x * 128, tr = tid % 16, tt = tid / 16, nb = a.n_in / 32, hf = tid & 1;
     device const uint4 *wp[2]; device const float *wsp[2];
     GX_UNROLL for (uint q = 0; q < 2; q++) {
-        const ulong r = (ulong)(e.e - a.pad) * a.n_out + min(r0 + tid * 2 + q, a.n_out - 1);
-        wp[q] = w + r * (a.row / 16); wsp[q] = ws + r * a.srow;
+        const uint r = (e.e - a.pad) * dot_rows(a.n_out) + min(r0 + q * 64, (a.n_out - 1) & ~63u);
+        wp[q] = w + dot_row(r, a.row) + tid; wsp[q] = ws + dot_scale(r, a.srow) + tid;
     }
-    const uint hf = tid & 1, rt = e.s0 + min(tid / 2, e.cnt - 1), xt = a.gather ? tok[rt] : rt;
+    const uint rt = e.s0 + min(tid / 2, e.cnt - 1), xt = a.gather & 1 ? tok[rt] : rt;
     device const uint4 *xp = x + (ulong)xt * (a.row / 16) + hf;
     device const float *xsp = xs + (ulong)xt * a.srow;
-    float acc[8][8];   // minus the sum
+    float acc[8][8];
     GX_UNROLL for (uint j = 0; j < 8; j++) GX_UNROLL for (uint i = 0; i < 8; i++) acc[j][i] = 0.0f;
     for (uint b = 0; b < nb; b++) {
-        float4 vw[2][2]; float s0[2];
-        GX_UNROLL for (uint q = 0; q < 2; q++) { vw[q][0] = as_type<float4>(wp[q][b * 2]); vw[q][1] = as_type<float4>(wp[q][b * 2 + 1]); s0[q] = wsp[q][b]; }
+        float4 vw[4]; float s0[2];
+        GX_UNROLL for (uint q = 0; q < 4; q++) vw[q] = as_type<float4>(wp[q / 2][b * 128 + (q & 1) * 64]);
+        GX_UNROLL for (uint q = 0; q < 2; q++) s0[q] = wsp[q][b * 64];
         const float4 vx = as_type<float4>(xp[b * 2]); const float s1 = xsp[b];
-        GX_UNROLL for (uint i = 0; i < 4; i++) lx[tid / 2 * 9 + hf * 4 + i] = vx[i];
-        if (hf == 0) sx[tid / 2] = s1;
-        GX_UNROLL for (uint q = 0; q < 2; q++) { GX_UNROLL for (uint i = 0; i < 8; i++) lw[(tid * 2 + q) * 9 + i] = vw[q][i / 4][i & 3]; sw[tid * 2 + q] = s0[q]; }
+        GX_UNROLL for (uint i = 0; i < 4; i++) ((threadgroup float *)lx)[(hf * 4 + i) * 32 + dot_at(tid / 2, 32)] = vx[i];
+        if (hf == 0) ((threadgroup float *)sx)[dot_at(tid / 2, 32)] = s1;
+        GX_UNROLL for (uint q = 0; q < 4; q++) GX_UNROLL for (uint i = 0; i < 4; i++) ((threadgroup float *)lw)[(hf * 4 + i) * 128 + dot_at(tid / 2 + q * 32, 128)] = vw[q][i];
+        GX_UNROLL for (uint q = 0; q < 2; q++) ((threadgroup float *)sw)[dot_at(tid + q * 64, 128)] = s0[q];
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        threadgroup const float *wq = lw + tr * 9, *xq = lx + tt * 9;
+        // A real loop, one of its steps for all 64 sums: unrolled, the compiler makes one sum after the
+        // other, eight products that wait for each other, and needs 220 registers in place of 168.
+        const float base = as_type<float>(DOT_BASE | a.T >> 31);   // not a constant to the compiler
         float h[8][8];
-        GX_UNROLL for (uint j = 0; j < 8; j++) GX_UNROLL for (uint i = 0; i < 8; i++) h[j][i] = 0.0f;
-        GX_UNROLL for (uint k = 0; k < 8; k++) {
-            float wv[8], xv[8];
-            GX_UNROLL for (uint i = 0; i < 8; i++) wv[i] = wq[i * 9 + k];
-            GX_UNROLL for (uint j = 0; j < 8; j++) xv[j] = xq[j * 9 + k];
-            GX_UNROLL for (uint j = 0; j < 8; j++) GX_UNROLL for (uint i = 0; i < 8; i++) h[j][i] = fma(wv[i], xv[j], h[j][i]);
+        GX_UNROLL for (uint j = 0; j < 8; j++) GX_UNROLL for (uint i = 0; i < 8; i++) h[j][i] = base;
+        _Pragma("clang loop unroll(disable)") for (uint k = 0; k < 8; k++) {
+            const float4 w0 = lw[k * 32 + tr], w1 = lw[k * 32 + 16 + tr], x0 = lx[k * 8 + tt], x1 = lx[k * 8 + 4 + tt];
+            GX_UNROLL for (uint j = 0; j < 8; j++) { const float xv = j < 4 ? x0[j & 3] : x1[j & 3];
+                GX_UNROLL for (uint i = 0; i < 8; i++) h[j][i] = fma(i < 4 ? w0[i & 3] : w1[i & 3], xv, h[j][i]); }
         }
-        float cw[8], cx[8];
-        GX_UNROLL for (uint i = 0; i < 8; i++) { cw[i] = sw[tr + i]; cx[i] = sx[tt + i]; }
+        const float4 cw[2] = { sw[tr], sw[16 + tr] }, cx[2] = { sx[tt], sx[4 + tt] }, cb[2] = { cw[0] * base, cw[1] * base };
         GX_UNROLL for (uint j = 0; j < 8; j++) GX_UNROLL for (uint i = 0; i < 8; i++) {
-            const float p = float(as_type<int>(h[j][i])) * cw[i];
-            acc[j][i] = fma(-p, cx[j], acc[j][i]);
+            const float p = fma(-h[j][i], cw[i / 4][i & 3], cb[i / 4][i & 3]);   // minus the sum
+            acc[j][i] = fma(-p, cx[j / 4][j & 3], acc[j][i]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    GX_UNROLL for (uint j = 0; j < 8; j++) if (tt + j < e.cnt) {
-        device float *o = y + (ulong)(e.s0 + tt + j) * a.y_stride + r0 + tr;
-        GX_UNROLL for (uint i = 0; i < 8; i++) if (r0 + tr + i < a.n_out) o[i] = -acc[j][i];
+    GX_UNROLL for (uint j = 0; j < 8; j++) if (tt * 8 + j < e.cnt) {
+        device float *o = y + (ulong)(e.s0 + tt * 8 + j) * a.y_stride + r0 + tr * 8;
+        GX_UNROLL for (uint i = 0; i < 8; i++) if (r0 + tr * 8 + i < a.n_out) o[i] = acc[j][i];
     }
 }
 // one token: grid (rows / 4, k), expert of slot j = ids[j]; flags bit 0: x is
@@ -1623,26 +1649,26 @@ kernel void gx_mamba2(device float4 *state [[buffer(0)]], device const float *x 
     const uint d0 = tg * 8, h = d0 / a.hd, g = h / a.heads_per_group;
     const float Ah = A[h], Dh = D[h], db = dtb[h];
     float4 S[8];
-    for (uint j = 0; j < 8; j++) S[j] = state[(d0 + j) * 32 + lane];
-    for (uint t = 0; t < a.T; t++) {
+    GX_UNROLL for (uint j = 0; j < 8; j++) S[j] = state[(d0 + j) * 32 + lane];
+    GX_LOOP for (uint t = 0; t < a.T; t++) {
         device const float *xr = x + (ulong)t * a.xs;
         const float q = dt[(ulong)t * a.dts + h] + db;
-        const float sp = q > 20.0f ? q : log(1.0f + exp(q)), da = exp(sp * Ah);
-        const float4 b = ((device const float4 *)(xr + a.b_off + g * 128))[lane] * sp;
-        const float4 c = ((device const float4 *)(xr + a.c_off + g * 128))[lane];
+        const float sp = q > 20.0f ? q : fast::log2(1.0f + fast::exp2(q * 1.44269504f)) * 0.693147181f, da = fast::exp2(sp * Ah * 1.44269504f);   // the GPU's own instructions: exp and log are long
+        const float4 b = ((device const float4 *)(xr + a.b_off + g * 128))[lane] * sp, c = ((device const float4 *)(xr + a.c_off + g * 128))[lane];
         const float4 x0 = ((device const float4 *)(xr + d0))[0], x1 = ((device const float4 *)(xr + d0))[1];
-        float4 r0, r1;
-        for (uint j = 0; j < 4; j++) {
-            S[j] = S[j] * da + b * x0[j]; r0[j] = dot(S[j], c);
-            S[4 + j] = S[4 + j] * da + b * x1[j]; r1[j] = dot(S[4 + j], c);
+        float p[8];
+        GX_UNROLL for (uint j = 0; j < 8; j++) {
+            S[j] = fma(S[j], float4(da), b * (j < 4 ? x0[j & 3] : x1[j & 3]));
+            p[j] = fma(S[j].w, c.w, fma(S[j].z, c.z, fma(S[j].y, c.y, S[j].x * c.x)));
         }
-        r0 = simd_sum(r0); r1 = simd_sum(r1);
-        if (lane == 0) {
-            device float4 *yr = (device float4 *)(y + (ulong)t * a.ys + d0);
-            yr[0] = r0 + x0 * Dh; yr[1] = r1 + x1 * Dh;
+        GX_UNROLL for (uint w = 4; w > 0; w /= 2) {   // the 8 sums over the lanes, one a lane at the end
+            const bool up = lane & w;
+            GX_UNROLL for (uint i = 0; i < w; i++) { const float lo = p[i], hi = p[i + w]; p[i] = (up ? hi : lo) + simd_shuffle_xor(up ? lo : hi, w); }
         }
+        p[0] += simd_shuffle_xor(p[0], 8); p[0] += simd_shuffle_xor(p[0], 16);
+        if (lane < 8) y[(ulong)t * a.ys + d0 + lane] = fma(xr[d0 + lane], Dh, p[0]);
     }
-    for (uint j = 0; j < 8; j++) state[(d0 + j) * 32 + lane] = S[j];
+    GX_UNROLL for (uint j = 0; j < 8; j++) state[(d0 + j) * 32 + lane] = S[j];
 }
 
 // y += sigmoid(<w, x>) * e: a shared expert's output with its own gate

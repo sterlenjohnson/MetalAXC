@@ -32,6 +32,7 @@ typedef struct {
     uint64_t calls;    // preadv calls (coalesced runs)
     uint64_t row_hit;  // rows whose pages were all resident
     uint64_t row_miss; // rows that had to fetch at least one page
+    double wait;       // seconds sg_ple_wait blocked
 } sg_ple_stats;
 
 // Opens `path` (the shard holding the table) and allocates `n_pages` 4 KiB
@@ -58,6 +59,14 @@ bool sg_ple_cache_fetch_rows(sg_ple_cache *pc, const uint64_t *rows, uint32_t n)
 bool sg_ple_wait(sg_ple_cache *pc, const uint8_t *rows[SG_MAX_PLE_HEADS]);
 
 void sg_ple_cache_stats(const sg_ple_cache *pc, sg_ple_stats *st);
+
+// Reads `n` rows of the model's table and writes each as `dim` floats to dst.
+// For a whole prompt tile: many threads with a read each, past macOS's file cache.
+// n / 16 is the number of tokens. A cached page would rarely be used again.
+bool sg_ple_gather(const sg_model *m, const uint64_t *rows, size_t n, float *dst, uint32_t dim);
+// The same on an open file (tests): the table starts at base_off.
+bool sg_ple_gather_fd(int fd, uint64_t base_off, uint64_t row_bytes, uint32_t type,
+                      const uint64_t *rows, size_t n, float *dst, uint32_t dim);
 
 // Introspection of the last request: its rows, the n-gram context it used,
 // and the sorted distinct pages it touched.

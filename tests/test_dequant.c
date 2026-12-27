@@ -11,6 +11,8 @@
 #include "ggml.h"
 
 #include <inttypes.h>
+#include <math.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,6 +60,22 @@ static void oracle_iq2_s(const void *src, float *dst, int64_t n) {
     dequantize_row_iq2_s((const block_iq2_s *) src, dst, n);
 }
 
+static void oracle_iq2_xxs(const void *src, float *dst, int64_t n) {
+    dequantize_row_iq2_xxs((const block_iq2_xxs *) src, dst, n);
+}
+
+static void oracle_iq3_s(const void *src, float *dst, int64_t n) {
+    dequantize_row_iq3_s((const block_iq3_s *) src, dst, n);
+}
+
+static void oracle_iq1_m(const void *src, float *dst, int64_t n) {
+    dequantize_row_iq1_m((const block_iq1_m *) src, dst, n);
+}
+
+static void oracle_iq4_xs(const void *src, float *dst, int64_t n) {
+    dequantize_row_iq4_xs((const block_iq4_xs *) src, dst, n);
+}
+
 static void oracle_iq3_xxs(const void *src, float *dst, int64_t n) {
     dequantize_row_iq3_xxs((const block_iq3_xxs *) src, dst, n);
 }
@@ -93,6 +111,10 @@ static const type_case cases[] = {
     { SG_GGML_TYPE_Q6_K,    "Q6_K",   256, sizeof(block_q6_K),    8,    oracle_q6_K    },
     { SG_GGML_TYPE_IQ2_XS,  "IQ2_XS", 256, sizeof(block_iq2_xs),  8,    oracle_iq2_xs  },
     { SG_GGML_TYPE_IQ2_S,   "IQ2_S",  256, sizeof(block_iq2_s),   8,    oracle_iq2_s   },
+    { SG_GGML_TYPE_IQ2_XXS, "IQ2_XXS", 256, sizeof(block_iq2_xxs), 8, oracle_iq2_xxs },
+    { SG_GGML_TYPE_IQ3_S, "IQ3_S", 256, sizeof(block_iq3_s), 8, oracle_iq3_s },
+    { SG_GGML_TYPE_IQ1_M, "IQ1_M", 256, sizeof(block_iq1_m), 8, oracle_iq1_m },
+    { SG_GGML_TYPE_IQ4_XS, "IQ4_XS", 256, sizeof(block_iq4_xs), 8, oracle_iq4_xs },
     { SG_GGML_TYPE_IQ3_XXS, "IQ3_XXS", 256, sizeof(block_iq3_xxs), 8,   oracle_iq3_xxs },
     { SG_GGML_TYPE_IQ4_NL,  "IQ4_NL", 32, sizeof(block_iq4_nl),   8,    oracle_iq4_nl  },
 };
@@ -151,8 +173,10 @@ static int run_case(const type_case *tc) {
         tc->oracle(src, ref, (int64_t) n);
 
         if (memcmp(got, ref, (size_t) n * sizeof(float)) != 0) {
+            bool bad = false;
             for (uint64_t i = 0; i < n; i++) {
-                if (memcmp(&got[i], &ref[i], sizeof(float)) != 0) {
+                if (memcmp(&got[i], &ref[i], sizeof(float)) != 0 && !(isnan(got[i]) && isnan(ref[i]))) {   // a NaN's sign is the compiler's choice
+                    bad = true;
                     uint32_t gb, rb;
                     memcpy(&gb, &got[i], sizeof(gb));
                     memcpy(&rb, &ref[i], sizeof(rb));
@@ -163,8 +187,7 @@ static int run_case(const type_case *tc) {
                     break;
                 }
             }
-            free(src); free(got); free(ref);
-            return 1;
+            if (bad) { free(src); free(got); free(ref); return 1; }
         }
     }
 
