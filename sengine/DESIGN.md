@@ -1358,6 +1358,27 @@ A B B A, the same texts (Gemma: other ones, see its gate above). Qwen4 reads
 - **Plan 2.2 is skipped:** the 8-bit kernels compiled from Metal reach what a
   kernel in assembled code was meant to reach.
 
+**Recurrent kernels (plan 2.4): faster alone, not in the models, so left out.**
+
+| Kernel, 512 tokens | before | after |
+|---|---:|---:|
+| Mamba-2 scan (`gx_mamba2`) | 1.94 ms | 1.03 ms |
+| gated delta net (`gdn_seq_rows`) | 1.24 ms | 1.09 ms |
+
+- Two thirds of the scan's gain are `fast::exp2` and `fast::log2`, single
+  instructions of the GPU. With fast math off `exp` and `log` are long sequences.
+  The rest: eight sums over the lanes in five shuffles instead of two `simd_sum`.
+- The delta net reads two tokens' rows at once, so the second one's arrive during
+  the first one's sums. The bits are the same.
+- Tried and slower: the scan in blocks of 16 tokens as matrix products (1.30 ms),
+  16 or 32 dimensions a simdgroup (1.08, 1.52); the delta net with both sums
+  at once (1.42) or four tokens a round (1.43).
+- With both, and the gates' matrices of 32 rows in 8 bits: Cascade 3 +0.5 %,
+  Qwen3.6 +2.0 %, Qwen3.5 +1.6 %. Under the 3 % this plan asks for.
+- **Cascade 3 waits for its experts.** The scan took 88 ms less of 2,143, and
+  "fetch cold experts" 65 ms more: the GPU reached the layers before their
+  experts had crossed PCIe. Faster kernels do not help it until that is solved.
+
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
 its quality was not checked. Its branch for this card switches the 8-bit prompt
