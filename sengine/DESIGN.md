@@ -1998,6 +1998,25 @@ kernels of 2.4 in one build, hot, reading and writing: Ornith 1.5 -3.1 and -0.1 
 +4.0 %: the first run was slower than all others. Runs of one build differ by 8 % on that model
 when hot, so four runs are not enough there.
 
+**CPU limits and Low Power Mode (plan 4.8): no setting to recommend.** Ten-minute soaks of Qwen4 with
+PowerGovernor's settings changed for one run each (with the user's consent, put back and checked
+after each); minutes 6 to 10:
+
+| Settings | reading | writing | 7,000 in, 300 out | MHz | C | Low Power Mode |
+|---|---:|---:|---:|---:|---:|---:|
+| CPU 35/45 W, heat limit 90 C (as always) | 315 | 27.6 | 33.0 s | 613 | 83 | 95 % |
+| the same, two hours later | 342 | 30.1 | 30.5 s | 664 | 85 | 95 % |
+| CPU 20/30 W | 364 | 32.1 | 28.6 s | 693 | 88 | 95 % |
+| heat limit 100 C | 360 | 31.7 | 28.9 s | 684 | 86 | 90 % |
+
+- Two unlike changes gave the same speed, and the two runs without a change differ by 9 %. So
+  this shows the spread between runs, not an effect. The card drew 30 to 33 W in all four.
+- The CPU draws 5 W once the Mac is hot, far below either limit.
+- A heat limit of 100 C did not keep Low Power Mode away: it came in the second minute instead of
+  the first. Hottest 103 to 104 C in the first minute in all runs; the card at 102 % of its peak after.
+- So a soak finds differences above 10 % only. The 3 % asked of it (1.4) is not reached for Qwen4;
+  Ornith 1.5 repeated within 2 %. Smaller ones need `abbench.py --hot`, which alternates.
+
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
 its quality was not checked. Its branch for this card switches the 8-bit prompt
