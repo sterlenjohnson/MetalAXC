@@ -1753,6 +1753,21 @@ So it finds what a question asks for, and is no better than cutting the text off
 matters. Not in the server: which tokens are kept changes with every question, and the server's
 reuse of a conversation it has read already saves more. Off unless asked for.
 
+**Pausing as PowerGovernor suggests (plan 4.3): not kept.** `pgctl pacing --json` names a busy
+share (`dutyCycle`); a copy of `src/pace.c` asked it every 5 s and paused by it. It began after
+63 and 66 s, with 75 %. Qwen4, 60,000 tokens, each run from cool, in this order:
+
+| Pauses | reading, tok/s | writing after it | GPU while busy | hottest |
+|---|---|---|---|---|
+| none | 370 | 28.6 | 565 MHz, 33 W | 102 C |
+| as suggested | 354 | 30.5 | 648 MHz, 36 W | 101 C |
+| as suggested | 345 | 30.6 | 617 MHz, 35 W | 101 C |
+| none | 360 | 26.0 | 550 MHz, 33 W | 101 C |
+
+The clocks are higher between the pauses, which does not make up for the pauses: reading is 4 %
+slower and nothing is cooler. Writing gains 12 %, about 0.4 s in 128 tokens, against 7 s lost.
+In all four runs macOS had the CPU at 27 % and low power mode came on.
+
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
 its quality was not checked. Its branch for this card switches the 8-bit prompt
