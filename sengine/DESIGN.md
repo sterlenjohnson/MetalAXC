@@ -1230,6 +1230,23 @@ the test and gives them back. About 25 s a run plus the cooling.
 - The card is at its limit of 50 W in all of these, at 970 to 1,110 MHz. A
   faster kernel that burns more only lowers the clock: work per joule counts.
 
+**Accuracy gates for the general backend (`tests/test_accuracy.sh`,
+`tests/ref/`).** 100 positions of each model against llama.cpp's logits (one
+token at a time, flash attention off), once in a block through the 8-bit prompt
+kernels and once token by token. The mean KL, and the limit in the test:
+
+| Model | block | one token | limit |
+|---|---|---|---|
+| Qwen3.5 4B | 0.0005 | 0.0002 | 0.003 |
+| Ornith 1.5 9B | 0.0012 | 0.0004 | 0.005 |
+| gpt-oss 20B | 0.0036 | 0.0014 | 0.01 |
+| Cascade 3 30B | 0.0057 | 0.0071 | 0.015 |
+| Qwen3.6 35B | 0.0060 | 0.0049 | 0.015 |
+
+A build with the weights' scales 6 % too large fails (Cascade 3: 0.29). The
+first version of the test did not notice that build: 100 tokens are too few
+for the 8-bit path, so the test sets `GX_DOT_MIN=32`.
+
 ## 11. Milestones
 
 | # | Deliverable | Acceptance |
