@@ -1933,6 +1933,30 @@ for the choice is in the second number:
 Cool, Ornith gained 1.5x: heat makes the choice worth more, as the small model needs few joules.
 A fact that the question names is the easy case, so this stays off by default.
 
+**The card's idle time between two Qwen4 tokens (plan 4.7), not kept.** Plain writing leaves the card
+idle for 1.6 to 1.7 ms of a 26 to 28 ms token on a hot Mac (6.3 %) and 1.5 ms cool (5.6 to 6.0 %), so
+a slowed CPU is not what makes the gap. Where it goes, mean ms, hot:
+
+| Part | ms |
+|---|---:|
+| end of the token to the thread waking | 0.12 |
+| best of the logits, on the CPU | 0.18 |
+| statistics, printing, embedding | 0.12 |
+| plan of the next expert swaps | 0.43 |
+| rows of the n-gram table | 0.14 |
+| commit to the card's start | 0.65 |
+
+- **Tried:** the next token is committed first and does layer 0's recurrent mixer, which needs no
+  expert, while the CPU plans the swaps; an event holds its experts back. The best token is found
+  on the card. Commit to start fell to 0.2 to 0.4 ms.
+- **Result:** 3,000 tokens read, 500 written, the same text in all ten runs. Hot (A B B A A B) 36.6 ->
+  37.2 tok/s, +1.8 %, joules a token unchanged. Cool (A B B A) 38.7 -> 39.7, +2.6 %. Under the 3 % that
+  a change has to bring, for 340 lines in the token loop. The patch is kept outside the repo.
+- Committing early behind an event, without giving the card work, saves 0.01 to 0.02 ms: the shortest
+  gap between two command buffers was 0.4 ms in the bench either way.
+- **Drafted steps** idle for 2.4 to 2.8 ms, 5.2 % hot. The next draft is encoded ahead already for
+  every number of accepted tokens; not tried further.
+
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
 its quality was not checked. Its branch for this card switches the 8-bit prompt
