@@ -3606,6 +3606,8 @@ int gx_main(int argc, char **argv) { @autoreleasepool {
     printf("genx: %s, %u layers, %.2f GiB VRAM, %.2f GiB host, loaded in %.1f s\n", M.arch, M.n_layer, (double)M.vram / 1073741824.0, (double)M.host / 1073741824.0, now_s() - t0);
     if (M.n_paired) printf("genx: %u matrices with one scale for 128 weights instead of two equal ones\n", M.n_paired);
     if (M.kv_bytes) printf("genx: KV cache %.3f GiB for %u tokens\n", (double)M.kv_bytes / 1073741824.0, M.n_ctx);
+    if (M.vram > M.vram_limit) fprintf(stderr, "genx: this needs more VRAM than the %.1f GiB that are free: macOS may move parts of it to system memory, and writing can become many times slower%s\n",
+                                       (double)M.vram_limit / 1073741824.0, drafter ? ". Try without the drafter" : "");
     if (M.n_all > M.n_hot) printf("genx: %u of %u experts in VRAM%s\n", M.n_hot, M.n_all, M.hot_share > 0 ? "" : ", no usage file");
     if (M.hot_share > 0 && M.host) printf("genx: they took %.1f%% of the recorded uses\n", 100 * M.hot_share);
     double a, b;
