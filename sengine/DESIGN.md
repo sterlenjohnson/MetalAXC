@@ -1850,8 +1850,8 @@ same picture; Qwen4, means while the card is busy:
 | B with DFlash 2: writing | 29.7, 29.9 | 39.5, 39.2 | **+32 %** |
 | J a written token | 1.18 | 0.88 | -26 % |
 
-So a difference under 2 % says nothing, as with cool runs. Two runs of the soak itself have not
-been compared yet; its minutes 2 to 10 lie within 4 % of their mean, but for one at 6 %.
+So a difference under 2 % says nothing, as with cool runs. Two runs of the soak itself differ by
+2 % for Ornith 1.5 and by up to 9 % for Qwen4 (4.8), so the goal of 3 % is missed for Qwen4.
 
 **No more pauses on a hot Mac (plan 4.3b).** Once the CPU's heat level passed 100 the engine
 rested a quarter of the time in long prompts (`SG_PACE=auto`), and only timing runs had it off.
@@ -2020,6 +2020,28 @@ after each); minutes 6 to 10:
 **No separate hot mode (plan 4.9).** It was meant for settings that are better hot and worse cool. Steps
 2.9, 2.10, 3.8, 3.9 and 3.10 found none: the kernels, block sizes and draft lengths that win cool also
 win hot. The one setting that did depend on heat, the pauses, is gone (4.3b).
+
+**The ten minutes again (plan 4.10): 8 to 12 % less time a request, both goals only partly met.** As in
+4.5, on the final build; minutes 6 to 10, "a request" is 7,000 tokens read and 300 written:
+
+| | reading | writing | first token | a request | last minute against the first |
+|---|---:|---:|---:|---:|---|
+| Qwen4, baseline 4.5 | 280 | 30.5 | 24.9 s | 34.7 s | 78 / 104 % |
+| Qwen4 now | 342 | 30.1 | 20.5 s | 30.5 s | 79 / 103 % |
+| Qwen4 now, with DFlash 2 | 331 | 39.8 | 21.1 s | 28.7 s | 69 / 90 % |
+| Ornith 1.5, baseline 4.5 | 246 | 28.0 | 28.5 s | 39.3 s | 78 / 93 % |
+| Ornith 1.5 now | 289 | 24.7 | 24.2 s | 36.3 s | 74 / 76 % |
+
+- **Goal of 15 % more hot speed:** reached for reading (+22 and +17 %), not for writing (-1 and -12 %).
+  Without the pauses of 4.3b the heat goes into the prompt and the answer has less of it left.
+  Runs of Qwen4 differ by up to 9 %, so its gain is known to about that.
+- **Goal of 85 % in the last minute:** missed for reading. The first minute got faster too.
+- Hottest 102 to 105 C for at most 7 s; `pgctl doctor` afterwards 100 to 102 % of the card's peak.
+- **Ornith 1.5 with its drafter** was slower in its soak (234 read, 27.9 written, 40.5 s), but that run was
+  not like the others: 97 C in place of 86, the CPU not limited, fewer clocks for the same watts,
+  and shorter texts, since only 7,264 tokens fit beside the drafter. Side by side, hot, A B B A,
+  6,000 read and 300 written: reading 357 -> 332 (-7 %; the two runs with it 358 and 305), writing
+  28.6 -> 36.0 (+26 %). So it pays off up to about 34 prompt tokens for each written one.
 
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
