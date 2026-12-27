@@ -170,16 +170,19 @@ static inline void iq3_xxs_sub(device const uchar *p, uint i, thread float *out)
     }
 }
 
-// ---- IQ2_XXS (16), IQ3_S (21), IQ1_M (29): decoded to small integers ----
+// ---- IQ2_XXS (16), IQ3_S (21), IQ4_XS (23), IQ1_M (29): decoded to small integers ----
 static inline uint iqn_u16(device const uchar *p) { return *(device const ushort *)p; }
 static inline uint iqn_u16(threadgroup const uchar *p) { return *(threadgroup const ushort *)p; }
 static inline uint neg4(uint g, uint s) {   // the 4 bytes of g, negated where s has a bit
     const uint b = mul24(s, 0x204081u) & 0x01010101u;
     return (g ^ ((b << 8) - b)) + b;
 }
-static inline bool iqn_is(uint type) { return type == 16 || type == 21 || type == 29; }
+static inline bool iqn_is(uint type) { return type == 16 || type == 21 || type == 23 || type == 29; }
 static inline uint iq_bb(uint type) {   // bytes for 256 weights
-    return type == 17 ? 74 : type == 22 ? 82 : type == 18 ? 98 : type == 16 ? 66 : type == 21 ? 110 : 56;
+    return type == 17 ? 74 : type == 22 ? 82 : type == 18 ? 98 : type == 16 ? 66 : type == 21 ? 110 : type == 23 ? 136 : 56;
+}
+static inline uint iq4_4(uint x) {   // the low 4 bits of 4 bytes, looked up in the IQ4_NL table
+    return as_type<uint>(char4(kvalues_iq4nl[x & 15u], kvalues_iq4nl[(x >> 8) & 15u], kvalues_iq4nl[(x >> 16) & 15u], kvalues_iq4nl[(x >> 24) & 15u]));
 }
 static inline uint iq1_4(uint x) {   // 4 x 2 bits to 4 bytes
     x = (x | (x << 12)) & 0x000F000Fu;
@@ -200,6 +203,13 @@ template <typename P> static inline float iqn_w(uint type, P p, uint lane, threa
         g = uint2(neg4(iq3s_grid[uint(p[2 + 2 * lane]) | ((h & 1u) << 8)], s & 15),
                   neg4(iq3s_grid[uint(p[3 + 2 * lane]) | ((h & 2u) << 7)], s >> 4));
         return float(as_type<half>(ushort(iqn_u16(p)))) * float(1 + 2 * sc);
+    }
+    if (type == 23) {
+        P q = p + 8 + 16 * i + 8 * (l & 1);   // 16 bytes: the low halves are the first 16 weights
+        const uint hi = l < 2 ? 0u : 4u;
+        g = uint2(iq4_4((iqn_u16(q) | (iqn_u16(q + 2) << 16)) >> hi), iq4_4((iqn_u16(q + 4) | (iqn_u16(q + 6) << 16)) >> hi));
+        const uint sc = ((uint(p[4 + (i >> 1)]) >> (4 * (i & 1))) & 15u) | (((iqn_u16(p + 2) >> (2 * i)) & 3u) << 4);
+        return float(as_type<half>(ushort(iqn_u16(p)))) * float(int(sc) - 32);
     }
     // IQ1_M: -1, 0, 1 plus or minus 1/8, in eighths; the fp16 scale is in the
     // top bits of the four words of 3-bit scales
@@ -1197,7 +1207,7 @@ constant bool skip_cold = is_function_constant_defined(skip_cold_c) ? skip_cold_
 // matvec_group_xr stages cold rows in threadgroup memory (off: function constant 4 = false)
 constant bool xr_stage_c [[function_constant(4)]];
 constant bool xr_stage = is_function_constant_defined(xr_stage_c) ? xr_stage_c : true;
-#define XR_STAGE 3520   // bytes: 4 rows of a 2048-wide IQ3_S row (880 B)
+#define XR_STAGE 4352   // bytes: 4 rows of a 2048-wide IQ4_XS row (1088 B)
 
 static inline float mv_acc(uint type, device const uchar *p, device const float *x,
                            uint n_in, uint lane, uint b0, uint bstep) {

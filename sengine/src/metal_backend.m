@@ -889,8 +889,8 @@ typedef struct {
     // each command buffer maps only its class's chunks. Exclusive swaps stay in
     // a class (a victim takes the promoted record's host hole), so a class's
     // records never leave its chunk set.
-    uint32_t cls_chunks[ML_MAX_CLS];   // bitmask over host chunks
-    uint32_t sub_mask[SG_MAX_LAYERS];   // the chunks of the submission a layer is in
+    uint64_t cls_chunks[ML_MAX_CLS];   // bitmask over host chunks
+    uint64_t sub_mask[SG_MAX_LAYERS];   // the chunks of the submission a layer is in
     bool sub_new[SG_MAX_LAYERS];        // it starts one
     // between-token promotions (SG_ONECB_PROMOTE, default on): copy lists for
     // the three phases and the VRAM temp that breaks the host-hole cycle
@@ -1028,7 +1028,7 @@ static id<MTLComputePipelineState> ml_pipe(id<MTLDevice> dev, id<MTLLibrary> lib
 // through the kernel and produce zeros, so it is rejected at load.
 static bool ml_type_ok(uint32_t t) {
     return t == 0 || t == 1 || t == 30 || t == 8 || t == 20 || t == 17 ||
-           t == 12 || t == 13 || t == 14 || t == 22 || t == 18 || t == 16 || t == 21 || t == 29;
+           t == 12 || t == 13 || t == 14 || t == 22 || t == 18 || t == 16 || t == 21 || t == 23 || t == 29;
 }
 
 // Weight tensors are read by every token. On this machine a Shared buffer is
@@ -1484,8 +1484,8 @@ typedef struct {
 } ml_xargs;   // mv_xargs in sengine.metal
 
 // One token's experts in int8 (mv_xdot), a pipeline for each matrix type.
-#define N_XD 6
-static const uint32_t XD_TYPE[N_XD] = { 17, 22, 18, 16, 21, 29 };
+#define N_XD 7
+static const uint32_t XD_TYPE[N_XD] = { 17, 22, 18, 16, 21, 23, 29 };
 static uint32_t g_xd_types = 1u << 17 | 1u << 22 | 1u << 18;   // the ones this file's experts have
 static id<MTLComputePipelineState> g_xd[N_XD], g_fxd[N_XD], g_xdpack;   // g_fxd: few_xdot, for drafted steps
 static dispatch_group_t g_xd_job;
@@ -2720,7 +2720,7 @@ static void ml_ffn_pre(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L,
 }
 
 #define ML_HOST_CHUNK (256ull << 20)
-#define ML_MAX_CHUNKS 32
+#define ML_MAX_CHUNKS 64   // bits of a chunk mask
 #define ML_SUB_CHUNKS 20   // host chunks one submission may use: the driver fails near 5.75 GiB
 
 typedef struct {
@@ -4969,7 +4969,7 @@ typedef struct {
     id<MTLBuffer> xin;            // hc x 2n prologue input
     float *e, *hsave;
     uint8_t *valid;               // KV rows the block has written
-    uint32_t chunk_mask;          // host chunks holding the block's expert records
+    uint64_t chunk_mask;          // host chunks holding the block's expert records
     id<MTLBuffer> idx_dummy;
     uint64_t drafts, accepted;
 } ml_mtp;
@@ -5012,7 +5012,7 @@ static bool ml_mtp_init(ml_ctx *C, ml_mtp *M, ml_layer *L, ml_layer_state *ST, m
     M->ST = ST;
     for (uint32_t e = 0; e < h->n_expert; e++) {
         const ml_loc *l = &S->loc[(size_t)il * 256 + e];
-        if (l->tier == 0) M->chunk_mask |= 1u << (l->host_off / ML_HOST_CHUNK);
+        if (l->tier == 0) M->chunk_mask |= 1ull << (l->host_off / ML_HOST_CHUNK);
     }
     M->idx_dummy = ml_alloc(C->dev, (size_t)h->n_layer_all * h->indexer_head_size);
     M->on = M->idx_dummy != nil && M->H.logits != nil && M->xin != nil && M->e != NULL && M->hsave != NULL;
@@ -5876,6 +5876,7 @@ static struct {
     sg_stream *files;
     bool gone[ML_MAX_CHUNKS];
     uint32_t n_gone, peak;
+    uint32_t base;                  // chunks never loaded: the experts do not fit in VRAM and RAM
     dispatch_queue_t q;             // one reader job at a time
     id<MTLBuffer> bounce;           // ML_RAM_SLOTS batches
     id<MTLCommandBuffer> cb[ML_RAM_SLOTS];
@@ -5940,6 +5941,34 @@ static void ml_ram_stage(ml_ctx *C, ml_store *S, ml_tile *B, int b, uint32_t il,
             free(l);
         }
     });
+}
+
+// A short tile's experts that are not in memory (expert, staging slot), now.
+static bool ml_t_from_file(ml_ctx *C, ml_store *S, ml_tile *B, int b, uint32_t il, const uint16_t *list, uint32_t n) {
+    const uint32_t most = ML_RAM_BATCH * ML_RAM_SLOTS;
+    const uint64_t rec = S->cls[S->cls_of_layer[il]].slot_bytes, st = B->stg_rec;
+    uint8_t *const p = [g_ram.bounce contents];
+    const double t0 = now_s();
+    __block _Atomic bool ok = true;
+    for (uint32_t i = 0; i < n && ok; i += most) @autoreleasepool {
+        const uint32_t k = n - i < most ? n - i : most;
+        dispatch_apply(k, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t j) {
+            if (!ml_rec_read(C, il, list[(i + j) * 2], p + j * st)) ok = false;
+        });
+        id<MTLCommandBuffer> cb = [C->queue commandBuffer];
+        if (B->seed && B->seed_wait[b] > 0) [cb encodeWaitForEvent:B->seed_ev2 value:B->seed_wait[b]];
+        id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+        for (uint32_t j = 0; j < k; j++)
+            [be copyFromBuffer:g_ram.bounce sourceOffset:j * st toBuffer:B->stg[b] destinationOffset:(NSUInteger)list[(i + j) * 2 + 1] * st size:(NSUInteger)rec];
+        [be endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status == MTLCommandBufferStatusError) ok = false;
+    }
+    g_ram.bytes += n * rec;
+    g_ram.t_wait += now_s() - t0;
+    if (!ok) fprintf(stderr, "tile: layer %u: reading experts from the file failed\n", il);
+    return ok;
 }
 
 // Waits for the copies into staging buffer b.
@@ -6060,6 +6089,7 @@ static uint32_t ml_ram_want(double chunk_pct, bool may_return, int fixed, int *a
 // each, 300 ms a token. SG_RAM_DROP sets the number itself.
 #define ML_MAP_CHUNKS 25u
 static uint32_t ml_ram_floor(const ml_store *S) {
+    if (g_ram.base > 0) return g_ram.base;
     return getenv("SG_RAM_DROP") == NULL && S->n_host_chunks > ML_MAP_CHUNKS ? S->n_host_chunks - ML_MAP_CHUNKS : 0;
 }
 
@@ -6088,6 +6118,10 @@ static bool ml_ram_adapt(ml_ctx *C, ml_store *S, ml_tile *B, uint32_t left) {
         for (uint32_t i = C->h->n_layer * C->h->n_expert; i < S->n_load * C->h->n_expert; i++)
             if (S->loc[i].tier == 0) pinned[S->loc[i].host_off / ML_HOST_CHUNK] = true;
     }
+    if (g_ram.base > 0 && (keep || B->stq == nil || B->stg[0] == nil)) {
+        fprintf(stderr, "ram: experts that stay on the SSD need the full staging buffers\n");
+        return false;
+    }
     if (keep || B->stq == nil || B->stg[0] == nil) return true;
     if (left > 0) g_ram.may_go = left > 1;
     else if (!g_ram.may_go) return true;
@@ -6098,6 +6132,7 @@ static bool ml_ram_adapt(ml_ctx *C, ml_store *S, ml_tile *B, uint32_t left) {
     const uint32_t was = g_ram.n_gone;
     uint32_t want = ml_ram_want(chunk_pct, left != 0, fixed, &avail, &level);
     if (left == 1) want = g_ram.dec ? (want < ML_RAM_DEC_MAX ? want : ML_RAM_DEC_MAX) : 0;
+    if (want < g_ram.base) want = g_ram.base;
     if (left == 1 && want > was) want = was;
     if (want > S->n_host_chunks) want = S->n_host_chunks;
     // chunks that decode went without are missing here too: their records need the reader
@@ -6151,6 +6186,7 @@ static void ml_t_stage(ml_ctx *C, ml_store *S, ml_tile *B, uint32_t il, uint32_t
         const ml_loc *l = &S->loc[(size_t)il * 256 + e];
         B->stg_idx[b][e] = -1;
         if (l->tier == 1 || j >= B->stg_cap) continue;
+        if (ml_tile_warming && g_ram.gone[l->host_off / ML_HOST_CHUNK]) continue;
         if (g_ram.gone[l->host_off / ML_HOST_CHUNK]) {
             late[n_late * 2] = (uint16_t)e;
             late[n_late++ * 2 + 1] = (uint16_t)j;
@@ -6436,7 +6472,8 @@ static bool ml_t_ffn(ml_ctx *C, ml_layer *L, ml_store *S, ml_tile *B, uint32_t T
         }
     }
     ml_mm_group *g = (ml_mm_group *)[B->grp contents];
-    uint32_t ng = 0, maxcnt = 0, n_hit = 0, chunks = 0;
+    uint32_t ng = 0, maxcnt = 0, n_hit = 0;
+    uint64_t chunks = 0;
     // SG_MMQG_SPLIT (default 1): experts with > 16 tokens go to mm_qgb
     // (128x32 tiles) so their rows are dequantized once; the rest use mm_qg
     static int split = -1;
@@ -6458,6 +6495,7 @@ static bool ml_t_ffn(ml_ctx *C, ml_layer *L, ml_store *S, ml_tile *B, uint32_t T
     for (uint32_t e = 0; e < ne && g_ram.n_gone > 0; e++) {
         const ml_loc *l = &S->loc[(size_t)L->il * 256 + e];
         if (counts[e] == 0 || l->tier == 1 || (staged_l && B->stg_idx[sb][e] >= 0) || !g_ram.gone[l->host_off / ML_HOST_CHUNK]) continue;
+        if (ml_tile_warming || (dem && g_ram.bounce != nil && B->stg_all)) continue;
         fprintf(stderr, "tile: layer %u expert %u is in a chunk that was given back\n", L->il, e);
         return false;
     }
@@ -6470,7 +6508,8 @@ static bool ml_t_ffn(ml_ctx *C, ml_layer *L, ml_store *S, ml_tile *B, uint32_t T
         }
     }
     id<MTLBlitCommandEncoder> be = nil;
-    uint32_t n_dem = 0;
+    uint32_t n_dem = 0, n_file = 0;
+    uint16_t from_file[256 * 2];   // expert, staging slot
     for (uint32_t e = 0; e < ne; e++) {
         if (counts[e] == 0) continue;
         const ml_loc *l = &S->loc[(size_t)L->il * 256 + e];
@@ -6480,11 +6519,18 @@ static bool ml_t_ffn(ml_ctx *C, ml_layer *L, ml_store *S, ml_tile *B, uint32_t T
             n_hit++;
         } else if (staged_l && B->stg_idx[sb][e] >= 0) {
             base = B->stg[sb].gpuAddress + (uint64_t)B->stg_idx[sb][e] * B->stg_rec;
+        } else if (ml_tile_warming && g_ram.gone[l->host_off / ML_HOST_CHUNK]) {
+            base = S->arena.gpuAddress + S->cls[c].base;   // any expert will do
         } else if (dem && n_dem < B->stg_cap) {
+            if (g_ram.gone[l->host_off / ML_HOST_CHUNK]) {
+                from_file[n_file * 2] = (uint16_t)e;
+                from_file[n_file++ * 2 + 1] = (uint16_t)n_dem;
+            } else {
             if (be == nil) be = [cb blitCommandEncoder];
             [be copyFromBuffer:S->host_chunks[l->host_off / ML_HOST_CHUNK]
                   sourceOffset:(NSUInteger)(l->host_off % ML_HOST_CHUNK)
                       toBuffer:B->stg[sb] destinationOffset:(NSUInteger)n_dem * B->stg_rec size:(NSUInteger)rec];
+            }
             if (B->seed) B->stg_idx[sb][e] = (int32_t)n_dem;
             base = B->stg[sb].gpuAddress + (uint64_t)n_dem++ * B->stg_rec;
         } else if (getenv("SG_TILE_FAKE_HOT") != NULL) {
@@ -6492,7 +6538,7 @@ static bool ml_t_ffn(ml_ctx *C, ml_layer *L, ml_store *S, ml_tile *B, uint32_t T
             base = S->arena.gpuAddress + S->cls[c].base + (uint64_t)(e % 64) * rec;
         } else {
             base = S->host_chunks[l->host_off / ML_HOST_CHUNK].gpuAddress + l->host_off % ML_HOST_CHUNK;
-            chunks |= 1u << (l->host_off / ML_HOST_CHUNK);
+            chunks |= 1ull << (l->host_off / ML_HOST_CHUNK);
         }
         // slot: small groups fill [0, ...) from the front, big ones [256 - n_big, 256)
         const bool big = split && counts[e] > 16;
@@ -6519,12 +6565,13 @@ static bool ml_t_ffn(ml_ctx *C, ml_layer *L, ml_store *S, ml_tile *B, uint32_t T
     }
 
     if (be != nil) [be endEncoding];
+    if (n_file > 0 && !ml_t_from_file(C, S, B, sb, L->il, from_file, n_file)) return false;
     if (dem && B->seed) B->stg_layer[sb] = (int32_t)L->il;   // for ml_t_seed_layer
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     [enc useResource:S->arena usage:MTLResourceUsageRead];
     if (staged_l || n_dem > 0) [enc useResource:B->stg[sb] usage:MTLResourceUsageRead];
     for (uint32_t ci = 0; ci < S->n_host_chunks; ci++) {
-        if (chunks & (1u << ci)) [enc useResource:S->host_chunks[ci] usage:MTLResourceUsageRead];
+        if (chunks & (1ull << ci)) [enc useResource:S->host_chunks[ci] usage:MTLResourceUsageRead];
     }
     if (staged) {
         ml_vcopy(enc, C->vcopy, B->st_res, 0, B->res, 0, T * hcd);
@@ -6812,6 +6859,7 @@ static bool ml_tile_warm(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *S
     ml_tile_warming = true;
     const bool ok = ml_prefill_tile(C, S, LS, ST, A, B, wt, T, 0, wp);
     ml_tile_warming = false;
+    B->stg_layer[0] = B->stg_layer[1] = -1;   // its copies left experts out
     // SG_MM_CHECK=1: the few-token kernel and the 64-token tiles against the
     // weights dequantized on the host, over the matrices of three layers
     if (getenv("SG_MM_CHECK") != NULL) {
@@ -6979,8 +7027,8 @@ static uint64_t ml_tbase(const ml_ctx *C) {
 static void ml_sub_plan(ml_ctx *C, const ml_store *S) {
     uint32_t from = 0;
     for (uint32_t il = 0; il < C->h->n_layer; il++) {
-        const uint32_t own = C->cls_chunks[S->cls_of_layer[il]], all = il ? C->sub_mask[from] | own : own;
-        C->sub_new[il] = il == 0 || (S->n_cls <= 3 ? S->cls_of_layer[il] != S->cls_of_layer[il - 1] : __builtin_popcount(all) > ML_SUB_CHUNKS);
+        const uint64_t own = C->cls_chunks[S->cls_of_layer[il]], all = il ? C->sub_mask[from] | own : own;
+        C->sub_new[il] = il == 0 || (S->n_cls <= 3 ? S->cls_of_layer[il] != S->cls_of_layer[il - 1] : __builtin_popcountll(all) > ML_SUB_CHUNKS);
         if (C->sub_new[il]) from = il;
         C->sub_mask[from] = from == il ? own : all;
     }
@@ -6996,7 +7044,7 @@ static void ml_onecb_map(ml_ctx *C, const ml_store *S) {
         const uint32_t c = S->cls_of_layer[il];
         for (uint32_t e = 0; e < h->n_expert; e++) {
             const ml_loc *l = &S->loc[(size_t)il * 256 + e];
-            if (l->tier == 0 && !g_ram.gone[l->host_off / ML_HOST_CHUNK]) C->cls_chunks[c] |= 1u << (l->host_off / ML_HOST_CHUNK);
+            if (l->tier == 0 && !g_ram.gone[l->host_off / ML_HOST_CHUNK]) C->cls_chunks[c] |= 1ull << (l->host_off / ML_HOST_CHUNK);
         }
     }
     ml_sub_plan(C, S);
@@ -7024,8 +7072,8 @@ static bool ml_onecb_init(ml_ctx *C, const ml_store *S) {
     ml_onecb_map(C, S);
     for (int c = 0; c < (int)S->n_cls; c++) {
         printf("onecb: class %d records in %d host chunks (%.2f GiB mapped per submission)\n", c,
-               __builtin_popcount(C->cls_chunks[c]), __builtin_popcount(C->cls_chunks[c]) / 4.0);
-        if (__builtin_popcount(C->cls_chunks[c]) > ML_SUB_CHUNKS) return false;
+               __builtin_popcountll(C->cls_chunks[c]), __builtin_popcountll(C->cls_chunks[c]) / 4.0);
+        if (__builtin_popcountll(C->cls_chunks[c]) > ML_SUB_CHUNKS) return false;
     }
     if (getenv("SG_ONECB_PROBE") != NULL) {
         // How many wired host chunks can one submission make resident? Each
@@ -7840,10 +7888,10 @@ static void ml_promo_encode(ml_ctx *C, ml_store *S, id<MTLComputeCommandEncoder>
     if (!C->promo_pending) return;
     [enc useResource:S->arena usage:MTLResourceUsageRead | MTLResourceUsageWrite];
     [enc useResource:C->promo_temp usage:MTLResourceUsageRead | MTLResourceUsageWrite];
-    uint32_t mask = 0;
+    uint64_t mask = 0;
     for (uint32_t c = 0; c < S->n_cls; c++) mask |= C->cls_chunks[c];
     for (uint32_t c = 0; c < S->n_host_chunks; c++) {
-        if (mask & (1u << c)) {
+        if (mask & (1ull << c)) {
             [enc useResource:S->host_chunks[c] usage:MTLResourceUsageRead | MTLResourceUsageWrite];
         }
     }
@@ -7986,9 +8034,9 @@ static bool ml_onecb_build(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
             if (il == from && seq >= 2) [cb encodeWaitForEvent:C->dma_ev value:2 * (seq - 2) + 2];
             enc = [cb computeCommandEncoder];
             [enc useResource:S->arena usage:MTLResourceUsageRead];
-            const uint32_t mask = C->sub_mask[il];
+            const uint64_t mask = C->sub_mask[il];
             for (uint32_t c = 0; c < S->n_host_chunks; c++)
-                if (mask & (1u << c)) [enc useResource:S->host_chunks[c] usage:MTLResourceUsageRead];
+                if (mask & (1ull << c)) [enc useResource:S->host_chunks[c] usage:MTLResourceUsageRead];
             [enc useResource:C->promo_temp usage:MTLResourceUsageRead | MTLResourceUsageWrite];
             P->cb[P->n++] = cb;
             if (il == from && seq >= 2) {
@@ -8096,6 +8144,7 @@ static bool ml_ram_io_done(const ml_ctx *C) {
 static bool ml_ram_set(ml_ctx *C, ml_store *S, uint32_t want) {
     const uint32_t was = g_ram.n_gone;
     const double t0 = now_s();
+    if (want < g_ram.base) want = g_ram.base;
     if (!ml_ram_io_done(C)) return false;
     bool leave[ML_MAX_CHUNKS] = { false };
     uint32_t n = 0;
@@ -8114,7 +8163,7 @@ static bool ml_ram_set(ml_ctx *C, ml_store *S, uint32_t want) {
         if (S->loc[i].tier != 0) continue;
         const uint32_t c = S->cls_of_layer[i / 256], ch = (uint32_t)(S->loc[i].host_off / ML_HOST_CHUNK);
         tab[i] = chunk[ch] != 0 ? chunk[ch] + S->loc[i].host_off % ML_HOST_CHUNK : S->arena.gpuAddress + S->cls[c].base;
-        if (chunk[ch] != 0) C->cls_chunks[c] |= 1u << ch;
+        if (chunk[ch] != 0) C->cls_chunks[c] |= 1ull << ch;
     }
     ml_sub_plan(C, S);
     printf("\nram: decode without %u of %u host chunks (was %u), %.2f s\n", g_ram.n_gone, S->n_host_chunks, was, now_s() - t0);
@@ -8237,7 +8286,7 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
         enc = [cb computeCommandEncoder]; \
         [enc useResource:S->arena usage:MTLResourceUsageRead]; \
         for (uint32_t c_ = 0; c_ < S->n_host_chunks && (int)c_ < max_chunks; c_++) \
-            if (mask & (1u << c_)) [enc useResource:S->host_chunks[c_] usage:MTLResourceUsageRead]; \
+            if (mask & (1ull << c_)) [enc useResource:S->host_chunks[c_] usage:MTLResourceUsageRead]; \
         if (C->capture) [enc useResource:C->promo_temp usage:MTLResourceUsageRead | MTLResourceUsageWrite]; \
     } while (0)
 #define ONECB_OPEN() do { \
@@ -8245,11 +8294,11 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
         enc = [cb computeCommandEncoder]; \
         [enc useResource:S->arena usage:MTLResourceUsageRead]; \
         for (uint32_t c_ = 0; c_ < S->n_host_chunks && (int)c_ < max_chunks; c_++) \
-            if (mask & (1u << c_)) [enc useResource:S->host_chunks[c_] usage:MTLResourceUsageRead]; \
+            if (mask & (1ull << c_)) [enc useResource:S->host_chunks[c_] usage:MTLResourceUsageRead]; \
         if (C->capture) [enc useResource:C->promo_temp usage:MTLResourceUsageRead | MTLResourceUsageWrite]; \
         cbs[n_cbs++] = cb; \
     } while (0)
-    uint32_t mask = C->sub_mask[0];
+    uint64_t mask = C->sub_mask[0];
     bool ok = true;
     double t1;
     id<MTLCommandBuffer> pcb = nil;
@@ -8709,7 +8758,7 @@ static bool ml_few_init(ml_ctx *C, ml_few *F, ml_layer *LS, ml_layer_state *ST) 
         }
         for (int p = 0; p < 3 && ok; p++) {
             const ml_mat *w = &LS[il].geom[p];
-            if (w->type >= 32 || !(g_xd_types & 1u << w->type) || w->n_out % 4 != 0 || w->n_in % 256 != 0 || w->row_bytes % 4 != 0 || w->row_bytes * 4 > 3520) {
+            if (w->type >= 32 || !(g_xd_types & 1u << w->type) || w->n_out % 4 != 0 || w->n_in % 256 != 0 || w->row_bytes % 4 != 0 || w->row_bytes * 4 > 4352) {
                 fprintf(stderr, "few: layer %u experts have an unsupported shape\n", il);
                 return false;
             }
@@ -8833,7 +8882,7 @@ static bool ml_few_encode(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *
             ml_tp(enc, NULL, 0);   // time between command buffers belongs to no kernel
             [enc useResource:S->arena usage:MTLResourceUsageRead];
             for (uint32_t c = 0; c < S->n_host_chunks; c++)
-                if (C->sub_mask[il] & (1u << c)) [enc useResource:S->host_chunks[c] usage:MTLResourceUsageRead];
+                if (C->sub_mask[il] & (1ull << c)) [enc useResource:S->host_chunks[c] usage:MTLResourceUsageRead];
             [enc useResource:C->promo_temp usage:MTLResourceUsageRead | MTLResourceUsageWrite];
             if (il == 0) {
                 if (C->dma_seq >= 2) {
@@ -9089,7 +9138,7 @@ static bool ml_mtp_step_gpu(ml_ctx *C, ml_store *S, ml_mtp *M, ml_act *A, const 
     id<MTLCommandBuffer> cb = [C->queue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     for (uint32_t c = 0; c < S->n_host_chunks; c++)
-        if (M->chunk_mask & (1u << c)) [enc useResource:S->host_chunks[c] usage:MTLResourceUsageRead];
+        if (M->chunk_mask & (1ull << c)) [enc useResource:S->host_chunks[c] usage:MTLResourceUsageRead];
     for (uint32_t s = 0; s < hc; s++)
         ml_mv_fast(C, enc, &M->eh_proj, M->xin, (NSUInteger)s * 2 * n * sizeof(float),
                    A->res, (NSUInteger)s * n * sizeof(float));
@@ -10105,7 +10154,7 @@ static int ml_serve(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST0, m
                 g_ple_ahead.want = words + pos + tn;
                 g_ple_ahead.want_T = pos + tn >= n_prompt ? 0 : n_prompt - pos - tn < tile_len ? n_prompt - pos - tn : tile_len;
                 // a short tile copies its experts from the host chunks themselves: all must be there
-                for (uint32_t c = 0; c < S->n_host_chunks && tile_len < ml_t_stage_min() && fail == NULL; c++)
+                for (uint32_t c = 0; g_ram.base == 0 && c < S->n_host_chunks && tile_len < ml_t_stage_min() && fail == NULL; c++)
                     if (g_ram.gone[c] && !ml_ram_back(C, S, c)) fail = "host memory";
                 if (fail != NULL) break;
                 if (!ml_ram_adapt(C, S, B, tile_len < ml_t_stage_min() ? 1 : left)) { fail = "host memory"; break; }
@@ -10700,6 +10749,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
         for (size_t i = 0; i < sizeof(off) / sizeof(off[0]); i++) if (getenv(off[i]) != NULL && atoi(getenv(off[i])) == 0) g_ram.dec = false;
         for (size_t i = 0; i < sizeof(other) / sizeof(other[0]); i++) if (getenv(other[i]) != NULL && atoi(getenv(other[i])) != 0) g_ram.dec = false;
         if (g_ram.dec && (g_ram.stamp = calloc((size_t)S->n_load * h->n_expert, sizeof(uint32_t))) == NULL) g_ram.dec = false;
+        if (g_ram.base > 0 && !g_ram.dec) { printf("gen: experts stay on the SSD, and these settings need them all in memory\n"); return 1; }
     }
     const double t_tiles = now_s();
     const double gpu0 = C->prof_gpu_mix + C->prof_gpu_ffn;
@@ -11387,6 +11437,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
             [pcb waitUntilCompleted];
         }
         if (g_ram.n_gone > 0) (void)ml_ram_set(C, S, 0);
+        if (g_ram.n_gone > 0) { printf("onecb verify: not with experts on the SSD\n"); return 1; }
         id<MTLBuffer> vb = [C->dev newBufferWithLength:S->max_rec options:MTLResourceStorageModeShared];
         const uint32_t badv = ml_store_check(S, C->queue, C->m, vb, S->arena);
         printf("onecb verify: %u bad expert records after decode\n", badv);
@@ -11709,6 +11760,7 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
             for (int t = 0; t < 3; t++) {
                 const sg_gguf_tensor_info *ti = sg_model_findf(m, "blk.%u.%s", il, EXP[t]);
                 if (ti == NULL) { printf("blk %u: missing expert tensor\n", il); return 1; }
+                if (!ml_type_ok(ti->type)) { printf("blk %u: experts in format %s, which the GPU cannot read\n", il, sg_ggml_type_name(ti->type)); return 1; }
                 b += sg_gguf_tensor_nbytes(ti);
                 f = f << 8 | (ti->type & 255);
                 if (il < h->n_layer && ti->type < 32) types |= 1u << ti->type;
@@ -11723,6 +11775,25 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
             if (il < h->n_layer) n_layer_cls[c]++;   // the MTP block gets no slots
         }
         g_xd_types = types;
+        // More than VRAM and RAM hold: ML_MAP_CHUNKS chunks are kept, the rest is
+        // read from the file when it is used (g_ram.base). One submission can map
+        // ML_SUB_CHUNKS, so a size that most layers have is cut into two classes.
+        uint64_t trunk = 0;
+        for (uint32_t c = 0; c < S.n_cls; c++) trunk += (uint64_t)n_layer_cls[c] * slot_bytes[c] * n_exp;
+        const bool cold = (double)trunk > (double)arena_bytes + 0.985 * (double)HOST_BUDGET;
+        for (uint32_t c = 0, n0 = S.n_cls; cold && c < n0; c++) {
+            if ((double)n_layer_cls[c] * slot_bytes[c] * n_exp / (double)trunk * ML_MAP_CHUNKS <= ML_SUB_CHUNKS - 2) continue;
+            if (S.n_cls == ML_MAX_CLS) { printf("the experts have more than %d sizes and formats\n", ML_MAX_CLS); return 1; }
+            const uint32_t half = n_layer_cls[c] / 2, d = S.n_cls++;
+            uint32_t seen = 0;
+            slot_bytes[d] = slot_bytes[c];
+            for (uint32_t il = 0; il < h->n_layer; il++) {
+                if (S.cls_of_layer[il] != c || seen++ < half) continue;
+                if (n_layer_cls[d]++ == 0) cls_layer[d] = il;
+                n_layer_cls[c]--;
+                S.cls_of_layer[il] = d;
+            }
+        }
         // equal slots per trunk layer: p_hit equalizes when slots match, since
         // marginal PCIe saved is p_hit * expert_bytes / expert_bytes
         uint64_t per_round = 0;
@@ -11774,8 +11845,22 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
         const uint32_t n_load = selftest || getenv("SG_MTP") != NULL || getenv("SG_SPEC") != NULL ? h->n_layer_all : h->n_layer;
         S.n_load = n_load;
         uint64_t host_bytes = 0;
+        // experts of a layer that stay in RAM; the least used ones do not
+        uint32_t keep = n_exp, n_warm = 0;
+        if (cold) {
+            if (n_load != h->n_layer || !gen || getenv("SG_DFLASH") != NULL || !by_address) {
+                printf("the experts (%.2f GiB) do not fit in VRAM and RAM. Plain decode can read them from the SSD (SG_ONECB=1 SG_PREFILL_TILE=1), not a drafter, MTP or the self-test\n",
+                       (double)trunk / 1073741824.0);
+                return 1;
+            }
+            // a record never crosses a chunk's end: at most one is lost in each
+            keep = (uint32_t)((double)ML_MAP_CHUNKS * (ML_HOST_CHUNK - S.max_rec) / (double)per_round);
+            S.n_host_chunks = ML_MAX_CHUNKS;
+        }
         // Size by size: a size's records then sit in few chunks, and a submission
         // can only use so many (ML_SUB_CHUNKS).
+        for (int pass = 0; pass < (cold ? 2 : 1); pass++) {
+        if (pass == 1) n_warm = (uint32_t)((S.host_used = sg_align_up(S.host_used, ML_HOST_CHUNK)) / ML_HOST_CHUNK);
         for (uint32_t c = 0; c < S.n_cls; c++) for (uint32_t il = 0; il < n_load; il++) {
             if (S.cls_of_layer[il] != c) continue;
             const uint64_t rec = slot_bytes[c];
@@ -11789,9 +11874,10 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
                 return x < y ? -1 : x > y;
             });
             for (uint32_t o = 0; o < n_exp; o++) {
+                if (cold && (o >= per_layer + keep) != (pass == 1)) continue;
                 const uint32_t e = by_use[o];
                 ml_loc *l = &S.loc[(size_t)il * n_exp + e];
-                if (il < h->n_layer && layer_slots < per_layer &&
+                if (pass == 0 && il < h->n_layer && layer_slots < per_layer &&
                     S.cls_used[c] < S.cls[c].n_slots - 2) {
                     layer_slots++;
                     l->tier = 1;
@@ -11809,6 +11895,7 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
                 }
             }
         }
+        }
         uint32_t n_vram = 0, n_host = 0;
         for (uint32_t i = 0; i < n_load * n_exp; i++) {
             if (S.loc[i].tier) n_vram++; else n_host++;
@@ -11822,6 +11909,12 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
         S.host_track = host_track;
         for (uint32_t c = 0; (uint64_t)c * ML_HOST_CHUNK < host_need; c++) {
             const size_t len = (size_t)(host_need - (uint64_t)c * ML_HOST_CHUNK < ML_HOST_CHUNK ? host_need - (uint64_t)c * ML_HOST_CHUNK : ML_HOST_CHUNK);
+            if (cold && c >= n_warm) {
+                g_ram.gone[c] = true;
+                g_ram.peak = g_ram.base = ++g_ram.n_gone;
+                S.n_host_chunks++;
+                continue;
+            }
             void *p = NULL;
             if (posix_memalign(&p, 4096, len) != 0 || p == NULL) {
                 fprintf(stderr, "host chunk %u: posix_memalign failed: %s\n", c, strerror(errno));
@@ -11858,6 +11951,11 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
         }
         printf("host pool: %.2f GiB wired in %u chunks%s\n", (double)host_need / 1073741824.0, S.n_host_chunks,
                headroom_mb ? " [headroom requested]" : "");
+        if (cold) {
+            printf("host pool: %u of the chunks stay on the SSD, %.2f GiB: %u of each layer's %u experts\n", g_ram.base,
+                   g_ram.base * (double)ML_HOST_CHUNK / 1073741824.0, n_exp - per_layer - keep, n_exp);
+            if ((g_ram.files = sg_stream_open(m->g, false)) == NULL) { printf("opening the model for its experts failed\n"); return 1; }
+        }
         if (S.n_host_chunks > ML_MAP_CHUNKS && getenv("SG_DFLASH") != NULL)
             printf("note: drafted steps need all %u chunks at once and get slow above %u; without the drafter this file is faster\n",
                    S.n_host_chunks, ML_MAP_CHUNKS);
@@ -11932,9 +12030,9 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
                             }
                             rec_p = stage_p + (size_t)rank_p[e] * rec;
                         } else {
-                            rec_p = ml_host_ptr(Sp, l->host_off);
+                            rec_p = g_ram.gone[l->host_off / ML_HOST_CHUNK] ? NULL : ml_host_ptr(Sp, l->host_off);
                         }
-                        memcpy(rec_p + off0 + in, p, k);
+                        if (rec_p != NULL) memcpy(rec_p + off0 + in, p, k);
                         off += k; p += k; n -= k;
                     }
                 });

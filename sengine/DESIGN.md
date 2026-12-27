@@ -400,6 +400,14 @@ sequential. The record's MoE cache review is the prior art.
     61 without 3, SSD reads and second runs included. Same text each time.
   - The chunk to give back is the one that leaves every size class the largest part of
     its records, and at least a fifth of them in RAM: a small class can sit in one chunk.
+  - Experts larger than VRAM and RAM together (`g_ram.base`; Qwen4 UD-IQ4_XS, 16.25 GiB): the
+    same mechanism from the start. 25 chunks are loaded, the rest never: each layer's least
+    used experts (93 of 256) are placed in those. Prompts read them from the file into the
+    staging buffers, short tiles too (`ml_t_from_file`); decode reads and runs again. 6.5 tok/s:
+    1.8 second runs and 13 experts a token, 93 of its 153 ms. A size class that would need
+    more than one submission can map is cut in two. No drafts, MTP or self-test.
+    KL 0.0073 against the file's own CPU reference (66 rows, same top token in all).
+    With 1.5 GiB of UD-IQ2_XS's experts left out: same text, every record checked.
   - `SG_RAM_KEEP=1` turns it off (but for the 25), `SG_RAM_DROP=n` always gives back n chunks (tests).
 - Files with many expert sizes (Qwen4 GSQ-RCO IQ3_XXS: 14 classes, IQ1_M to IQ3_S):
   - A class is one record size in one set of formats. By size alone, layers 26 and 28

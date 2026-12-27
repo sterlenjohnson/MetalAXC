@@ -313,32 +313,42 @@ license, on its page.
 | Model | Made by | File used (quant) | Quantized and shared by |
 |---|---|---|---|
 | Qwen4 35B-A3B | Qwen (Alibaba) | `UD-IQ2_XS`, two parts | [unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) |
-| Qwen4 35B-A3B, also tested § | Qwen (Alibaba) | `GSQ-RCO-IQ3_XXS`, first part | [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) |
-| Qwen3.6 35B-A3B | Qwen (Alibaba) | `UD-IQ3_XXS`, `UD-IQ2_M` | [unsloth](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) † |
+| Qwen4 35B-A3B, also tested § | Qwen (Alibaba) | `GSQ-RCO-IQ3_XXS`, `ngram-BF16` | [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) |
+| Qwen4 35B-A3B, also tested § | Qwen (Alibaba) | `UD-IQ4_XS`, two parts | [unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) |
+| Qwen3.6 35B-A3B | Qwen (Alibaba) | `UD-IQ3_XXS`, `UD-IQ2_M` † | [unsloth](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) |
 | Qwen3.5 4B | Qwen (Alibaba) | `Q4_K_M` | [unsloth](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF) |
 | Qwen3.5 2B | Qwen (Alibaba) | `Q4_K_M` | [unsloth](https://huggingface.co/unsloth/Qwen3.5-2B-GGUF) |
 | Gemma 4 26B-A4B | Google | `qat-UD-Q4_K_XL` | [unsloth](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF) |
-| Gemma 4 12B | Google | `qat-UD-Q4_K_XL` | [unsloth](https://huggingface.co/unsloth/gemma-4-12B-it-qat-GGUF) † |
+| Gemma 4 12B | Google | `qat-UD-Q4_K_XL` | [unsloth](https://huggingface.co/unsloth/gemma-4-12B-it-qat-GGUF) |
 | gpt-oss 20B | OpenAI | `Q4_K_M` | [unsloth](https://huggingface.co/unsloth/gpt-oss-20b-GGUF) |
 | Inkling 2 Mini 26B | Thinking Machines | `UD-Q2_K_XL` | [unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) |
 | Nemotron Cascade 3 30B-A3B | NVIDIA | `LayerFit-Q2_0`, `LayerFit-Q2_0_M` | [netprojects](https://huggingface.co/netprojects/Nemotron-Labs-Cascade-3-30B-A3B-GGUF) |
 | Nemotron Dory 2 4B | NVIDIA | `Q4_K_M` | [maternion](https://huggingface.co/maternion/Nemotron-Labs-Dory2.0-4B-GGUF) |
-| LFM2.5 24B-A2B | Liquid AI | `UD-IQ2_XXS` | [unsloth](https://huggingface.co/unsloth/LFM2.5-24B-A2B-GGUF) † |
-| LFM2.5 8B-A1B | Liquid AI | `Q5_K_M` | [LiquidAI](https://huggingface.co/LiquidAI/LFM2.5-8B-A1B-GGUF) † |
-| OLMoE 7B (1B-7B-0924) | Ai2 | `Q4_K_M` | [bartowski](https://huggingface.co/bartowski/OLMoE-1B-7B-0924-Instruct-GGUF) † |
+| LFM2.5 24B-A2B | Liquid AI | `UD-IQ2_XXS` | [unsloth](https://huggingface.co/unsloth/LFM2.5-24B-A2B-GGUF) |
+| LFM2.5 8B-A1B | Liquid AI | `Q5_K_M` | [LiquidAI](https://huggingface.co/LiquidAI/LFM2.5-8B-A1B-GGUF) |
+| OLMoE 7B (1B-7B-0924) | Ai2 | `Q4_K_M` | [bartowski](https://huggingface.co/bartowski/OLMoE-1B-7B-0924-Instruct-GGUF) |
 | Ornith 1.5 9B | Ornith AI | `Q4_K_M` ‡ | [ornith-ai](https://huggingface.co/ornith-ai/Ornith-1.5-9B-GGUF) |
 | Bonsai 2.5 27B, ternary | Prism ML | `Q2_0`, `PTQ1_0` | [prism-ml](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-gguf) |
 | Bonsai 2 9B, ternary | Prism ML | `Q2_0` | [prism-ml](https://huggingface.co/prism-ml/Ternary-Bonsai-2-9B-gguf) |
-| Bonsai 8B, ternary | Prism ML | `Q2_0_g64`, `Q2_0` † | [prism-ml](https://huggingface.co/prism-ml/Ternary-Bonsai-8B-gguf) |
-| Bonsai 8B, 1-bit | Prism ML | `Q1_0` | [prism-ml](https://huggingface.co/prism-ml/Bonsai-8B-gguf) † |
+| Bonsai 8B, ternary | Prism ML | `Q2_0_g64` †, `Q2_0` | [prism-ml](https://huggingface.co/prism-ml/Ternary-Bonsai-8B-gguf) |
+| Bonsai 8B, 1-bit | Prism ML | `Q1_0` | [prism-ml](https://huggingface.co/prism-ml/Bonsai-8B-gguf) |
 
 † No longer on the test machine: the source is the repository that publishes a file of that name.
 The others match their repository's file by size; Dory 2 is a slightly older upload.
 ‡ Some runs used a copy with its output matrix requantized to Q5_K here.
 
-§ It runs, but `UD-IQ2_XS` is the better choice on this Mac: 17 instead of 36 tok/s, no gain from
-a drafter, and it predicted two test texts no better. It was used with unsloth's second part (the
-n-gram table), which is smaller than its own. As a server it needs `SG_TILE=1024` and `--ctx 8192`.
+§ They run, but `UD-IQ2_XS` is the better choice on this Mac. On two texts (1,436 tokens) neither
+of the larger files predicted the next token measurably better:
+
+| Qwen4 file | tok/s | Loss, man page | Loss, prose and code |
+|---|---|---|---|
+| `UD-IQ2_XS` | 37 | 2.044 | 1.880 |
+| `GSQ-RCO-IQ3_XXS` | 19 | 2.109 | 1.922 |
+| `UD-IQ4_XS` | 6.5 | 2.063 | 1.892 |
+
+GSQ-RCO's own 41 GB n-gram table (BF16) gave the same loss as unsloth's 11.5 GB one. As a server it
+needs `SG_TILE=1024` and `--ctx 8192`. The experts of `UD-IQ4_XS` do not fit in VRAM and RAM
+together: 6 GiB of them stay on the SSD and are read when used, and a drafter does not work with it.
 
 Drafters, the small helper models for `--draft`:
 
