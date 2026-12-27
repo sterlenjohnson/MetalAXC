@@ -403,8 +403,8 @@ sequential. The record's MoE cache review is the prior art.
   - Experts larger than VRAM and RAM together (`g_ram.base`; Qwen4 UD-IQ4_XS, 16.25 GiB): the
     same mechanism from the start. 25 chunks are loaded, the rest never: each layer's least
     used experts (93 of 256) are placed in those. Prompts read them from the file into the
-    staging buffers, short tiles too (`ml_t_from_file`); decode reads and runs again. 6.5 tok/s:
-    1.8 second runs and 13 experts a token, 93 of its 153 ms. A size class that would need
+    staging buffers, short tiles too (`ml_t_from_file`); decode reads and runs again. At first 6.5 tok/s:
+    1.8 second runs and 13 experts a token, 93 of its 153 ms; 12 to 14 since plan 3.7 (10n), on other texts. A size class that would need
     more than one submission can map is cut in two. No drafts, MTP or self-test.
     KL 0.0073 against the file's own CPU reference (66 rows, same top token in all).
     With 1.5 GiB of UD-IQ2_XS's experts left out: same text, every record checked.
@@ -1693,6 +1693,22 @@ From the recorded misses of both texts, against 87 and 99 ms measured:
 Looking more often needs no guess and passes the plan's 20 %, so that is what was built. How many
 misses a guess would foresee was not measured. A simulation of the experts in memory alone
 (least recently used out) gave 7.4 misses a token instead of 2.6: the real misses were recorded instead.
+
+**Qwen4 UD-IQ4_XS looks for missing experts every three layers (plan 3.7).** A token's layers go
+to the GPU three at a time (`ml_ram_piece`, `SG_RAM_PIECE=n`, 0 = all at once as before). After
+each piece `ml_ram_steps` reads what was missing and repeats that piece from the missing layer on;
+the next piece starts from a right input. Only when experts stay on the SSD for good (`g_ram.base`);
+prompts and other files run as before.
+
+| Layers a piece | all | 10 | 5 | 3 | 2 | 1 |
+|---|---|---|---|---|---|---|
+| ms a token, man pages | 89 to 90 | 74.4 | 69.9 | 68.3, 70.8 | 69.3 | 78.5 |
+
+Second text, old new new old: 9.6, 12.2, 12.2, 9.0 tok/s (+31 %). Man pages 11.1 -> 14.1 to 14.6,
+one run each. Same text everywhere, and the logits of 169 given tokens are the same byte for byte,
+so the KL of 0.0073 above still holds. The goal was 9 to 10 tok/s.
+A command queue has 64 unfinished buffers and `commandBuffer` waits for ever past that: one layer a
+piece hung, with this token's 40 and the next one's 40 built ahead. At most 28 a token now.
 
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that

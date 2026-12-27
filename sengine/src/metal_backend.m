@@ -8197,14 +8197,27 @@ static uint32_t ml_argmax(const float *x, uint32_t n) {
 // itself: its embedding (res) and PLE rows are written to shared buffers just
 // before the commit, and the expert addresses are read from xtab when the GPU
 // gets there. So the next token is built while the current one runs.
-#define ML_PRE_CBS 8
+// Buffers of one token. A queue has 64 that are not finished and waits for ever when
+// a thread asks for more: this token's, the next one's and a second run's must fit.
+#define ML_PRE_CBS 28
+#define ML_PRE_PIECES 24   // past this many no more pieces (ml_ram_piece), a size change still starts one
 typedef struct ml_prebuilt {
     bool valid;
     bool has_fill;
     uint32_t fill_j;
     uint32_t pos, n;
     id<MTLCommandBuffer> cb[ML_PRE_CBS];
+    uint32_t first[ML_PRE_CBS + 1];   // a buffer's first layer; the last entry: where the buffers end
 } ml_prebuilt;
+
+// Layers a decode submission has while experts stay on the SSD, 0: any number. Most
+// tokens use one that is missing, and what ran after it runs again: ml_ram_steps
+// finds out after every few layers. SG_RAM_PIECE=n.
+static uint32_t ml_ram_piece(void) {
+    static int n = -1;
+    if (n < 0) n = getenv("SG_RAM_PIECE") != NULL ? atoi(getenv("SG_RAM_PIECE")) : 3;
+    return g_ram.base > 0 && n > 0 ? (uint32_t)n : 0;
+}
 
 static bool ml_ram_keep_init(ml_ctx *C, ml_layer_state *ST) {
     const sg_hparams *h = C->h;
@@ -8240,10 +8253,10 @@ static void ml_ram_keep(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer_st
 // temp half and the copies to wait for are those of one step later).
 // With host chunks missing the buffers also keep what a second run needs: each
 // layer's input and the recurrent state before it. again: that run, from layer
-// `from` on.
+// `from` on. Layers from `to` on are left out.
 static bool ml_onecb_build(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST, ml_act *A,
                            uint32_t pos, id<MTLBuffer> idx_last, ml_out_head *H, uint32_t ahead,
-                           ml_prebuilt *P, uint32_t from, bool again) {
+                           ml_prebuilt *P, uint32_t from, uint32_t to, bool again) {
     const sg_hparams *h = C->h;
     const uint32_t k = h->n_expert_used;
     id<MTLBuffer> ti = A->topk_i, tp = A->topk_p;
@@ -8254,6 +8267,7 @@ static bool ml_onecb_build(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
     P->n = 0;
     P->pos = pos;
     const bool keep = g_ram.n_gone > 0;
+    const uint32_t piece = ml_ram_piece();
     if (keep && !ml_ram_keep_init(C, ST)) return false;
     C->tok += ahead;
     C->ple_defer = true;
@@ -8262,8 +8276,8 @@ static bool ml_onecb_build(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
     C->pair_routes = false;
     bool ok = true;
     id<MTLComputeCommandEncoder> enc = nil;
-    for (uint32_t il = from; il < h->n_layer && ok; il++) {
-        if (il == from || C->sub_new[il]) {
+    for (uint32_t il = from; il < to && ok; il++) {
+        if (il == from || C->sub_new[il] || (piece > 0 && il % piece == 0 && P->n < ML_PRE_PIECES)) {
             if (P->n == ML_PRE_CBS) { ok = false; break; }
             [enc endEncoding];
             id<MTLCommandBuffer> cb = [C->queue commandBuffer];
@@ -8274,6 +8288,7 @@ static bool ml_onecb_build(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
             for (uint32_t c = 0; c < S->n_host_chunks; c++)
                 if (mask & (1ull << c)) [enc useResource:S->host_chunks[c] usage:MTLResourceUsageRead];
             [enc useResource:C->promo_temp usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+            P->first[P->n] = il;
             P->cb[P->n++] = cb;
             if (il == from && seq >= 2) {
                 const uint32_t j = (uint32_t)((seq - 2) & 1), n3 = C->n3[j];
@@ -8299,7 +8314,8 @@ static bool ml_onecb_build(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
         else ml_attn_encode_gpu(enc, C, L, A, pos, idx_last);
         if (ok) ml_ffn_encode_x(C, enc, L, A, 0);
     }
-    if (ok && H != NULL) {
+    P->first[P->n] = to;
+    if (ok && H != NULL && to == h->n_layer) {
         ml_hc_final(enc, C, H, A);
         ml_mv_fast(C, enc, &H->lm_head, A->mixed, 0, H->logits, 0);
     }
@@ -8441,15 +8457,15 @@ static bool ml_ram_decode(ml_ctx *C, ml_store *S, bool *pre_next) {
     return true;
 }
 
-// After a token ran: 0 it used only records that were there, 1 the missing
+// After layers a to b - 1 of a token ran: 0 it used only records that were there, 1 the missing
 // ones are loaded now and it must run again from layer *from, -1 failed. The layers past the
 // first miss were routed from a wrong input, which mostly picks the same
 // experts: they are loaded too, to run again once and not once per miss.
-static int ml_ram_redo(ml_ctx *C, ml_store *S, uint32_t *from) {
+static int ml_ram_redo(ml_ctx *C, ml_store *S, uint32_t a, uint32_t b, uint32_t *from) {
     const uint32_t k = C->h->n_expert_used, ne = C->h->n_expert, total = S->n_load * ne;
     const uint32_t *ri = (const uint32_t *)[C->route_i contents];
     uint32_t miss[SG_MAX_LAYERS * 8], n = 0;
-    for (uint32_t il = 0; il < C->h->n_layer; il++)
+    for (uint32_t il = a; il < b; il++)
         for (uint32_t j = 0; j < k; j++) {
             const uint32_t e = ri[(size_t)il * k + j], i = il * ne + e;
             if (e >= ne) return -1;
@@ -8484,6 +8500,45 @@ static int ml_ram_redo(ml_ctx *C, ml_store *S, uint32_t *from) {
     });
     g_ram.n_load += n;
     return ok ? 1 : -1;
+}
+
+// A token's buffers one after the other: the next one starts when its experts were all there.
+// If not, the missing ones are read and the buffer's layers run again from the first of them on.
+static bool ml_ram_steps(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST, ml_act *A, uint32_t pos,
+                         id<MTLBuffer> idx_last, ml_out_head *H, id<MTLCommandBuffer> __strong *cbs, double *t_commit,
+                         uint32_t n, const uint32_t *first) {
+    static ml_prebuilt R;
+    g_ram.tok++;
+    g_ram.n_hole++;
+    for (uint32_t i = 0; i < n; i++) {
+        if (i > 0) { t_commit[i] = mt_s(); [cbs[i] commit]; }
+        [cbs[i] waitUntilCompleted];
+        if (cbs[i].status == MTLCommandBufferStatusError) {
+            fprintf(stderr, "onecb: token at pos %u failed in cb %u of %u: %s\n", pos, i, n, [[cbs[i].error description] UTF8String]);
+            return false;
+        }
+        const double t = now_s();
+        uint32_t from = 0;
+        int again;
+        bool any = false;
+        while ((again = ml_ram_redo(C, S, first[i], first[i + 1], &from)) == 1) {
+            if (!ml_onecb_build(C, S, LS, ST, A, pos, idx_last, H, 0, &R, from, first[i + 1], true)) return false;
+            if (R.has_fill) { C->n3[R.fill_j] = 0; R.has_fill = false; }
+            for (uint32_t j = 0; j < R.n; j++) [R.cb[j] commit];
+            [R.cb[R.n - 1] waitUntilCompleted];
+            for (uint32_t j = 0; j < R.n; j++) {
+                if (R.cb[j].status == MTLCommandBufferStatusError) again = -1;
+                C->prof_gpu_mix += R.cb[j].GPUEndTime - R.cb[j].GPUStartTime;
+                R.cb[j] = nil;
+            }
+            if (again < 0) break;
+            g_ram.n_redo++;
+            any = true;
+        }
+        if (again < 0) { fprintf(stderr, "onecb: reading missing experts failed at pos %u\n", pos); return false; }
+        if (any) g_ram.t_redo += now_s() - t;
+    }
+    return true;
 }
 
 // One decode position (or two, with t2), all layers, one command buffer, one wait.
@@ -8541,18 +8596,22 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
     dispatch_group_t cpu_grp = NULL;
     __block bool cpu_ok = true;
     const uint64_t ev0 = C->ev_base;
+    bool steps = false;
+    uint32_t first[ML_PRE_CBS + 1];
     if (g_ram.n_gone > 0 && !plain) { fprintf(stderr, "onecb: host chunks missing on a path that needs them\n"); return false; }
     if (plain) {
         if (C->pre == NULL) C->pre = calloc(1, sizeof(ml_prebuilt));
         ml_prebuilt *P = C->pre;
         if (P == NULL) return false;
-        if (!P->valid || P->pos != pos) ok = ml_onecb_build(C, S, LS, ST, A, pos, idx_last, H, 0, P, 0, false);
+        if (!P->valid || P->pos != pos) ok = ml_onecb_build(C, S, LS, ST, A, pos, idx_last, H, 0, P, 0, h->n_layer, false);
         if (ok && h->has_ple) ok = ml_ple_host(C, &LS[h->ple_layer], A, token, prev_tok);
         if (!ok) return false;
+        steps = g_ram.n_gone > 0 && ml_ram_piece() > 0;
+        memcpy(first, P->first, sizeof(first));
         for (uint32_t i = 0; i < P->n; i++) {
             cbs[n_cbs] = P->cb[i];
             t_commit[n_cbs++] = mt_s();
-            [P->cb[i] commit];
+            if (i == 0 || !steps) [P->cb[i] commit];
             P->cb[i] = nil;
         }
         if (P->has_fill) {
@@ -8563,7 +8622,7 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
         cb = cbs[n_cbs - 1];
         t1 = now_s();
         if (C->pre_next && pos + 1 < g_ctx && ml_onecb_ok(C, LS, pos + 1) &&
-            !ml_onecb_build(C, S, LS, ST, A, pos + 1, idx_last, H, 1, P, 0, false)) return false;
+            !ml_onecb_build(C, S, LS, ST, A, pos + 1, idx_last, H, 1, P, 0, h->n_layer, false)) return false;
     } else {
     // the CPU worker: per layer, wait for the router, compute its share of
     // the cold experts, release the GPU. Runs while this thread encodes.
@@ -8747,17 +8806,18 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
     t_commit[n_cbs - 1] = mt_s();
     [cb commit];
     }
+    if (steps && !ml_ram_steps(C, S, LS, ST, A, pos, idx_last, H, cbs, t_commit, n_cbs, first)) return false;
     [cb waitUntilCompleted];
-    if (g_ram.dec) g_ram.tok++;
-    if (g_ram.n_gone > 0) {
+    if (g_ram.dec && !steps) g_ram.tok++;
+    if (g_ram.n_gone > 0 && !steps) {
         g_ram.n_hole++;
         const double tr = now_s();
         int again;
         uint32_t from = 0;
         bool first = true;
-        while ((again = cb.status == MTLCommandBufferStatusError ? 0 : ml_ram_redo(C, S, &from)) == 1) {
+        while ((again = cb.status == MTLCommandBufferStatusError ? 0 : ml_ram_redo(C, S, 0, h->n_layer, &from)) == 1) {
             static ml_prebuilt R;
-            if (!ml_onecb_build(C, S, LS, ST, A, pos, idx_last, H, 0, &R, from, true)) return false;
+            if (!ml_onecb_build(C, S, LS, ST, A, pos, idx_last, H, 0, &R, from, h->n_layer, true)) return false;
             for (n_cbs = 0; n_cbs < R.n; n_cbs++) {
                 cbs[n_cbs] = R.cb[n_cbs];
                 t_commit[n_cbs] = mt_s();
@@ -8775,7 +8835,7 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
         }
         if (again < 0) { fprintf(stderr, "onecb: reading missing experts failed at pos %u\n", pos); return false; }
         if (!first) g_ram.t_redo += now_s() - tr;
-    } else if (g_ram.dec) {
+    } else if (g_ram.dec && !steps) {
         const uint32_t *rs = (const uint32_t *)[C->route_i contents];
         for (uint32_t i = 0; i < h->n_layer * k; i++) if (rs[i] < h->n_expert) g_ram.stamp[i / k * h->n_expert + rs[i]] = g_ram.tok;
     }

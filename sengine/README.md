@@ -351,7 +351,7 @@ of the larger files predicted the next token measurably better:
 | `UD-IQ2_XS` | 37 | 2.044 | 1.880 |
 | `UD-IQ2_XS` with the BF16 n-gram table | 37 | 2.028 | 1.880 |
 | `GSQ-RCO-IQ3_XXS` | 19 | 2.109 | 1.922 |
-| `UD-IQ4_XS` | 6.5 | 2.063 | 1.892 |
+| `UD-IQ4_XS` | 12 to 14 | 2.063 | 1.892 |
 
 The BF16 n-gram table is ISTA-DASLab's `ngram/Qwen4-35B-A3B-ngram-BF16.gguf`, 41 GB instead of the
 11.5 GB of unsloth's (IQ4_NL), and works with either model: put it, or a link to it, next to the first
