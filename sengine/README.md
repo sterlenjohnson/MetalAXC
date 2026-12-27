@@ -434,6 +434,7 @@ make test-accuracy MODEL=qwen4.gguf DRAFT=drafter.gguf   # Qwen4 against saved C
 make test-kvq        # 8-bit and 4-bit attention memory
 make test-dspark     # DSpark drafters against the CPU
 make bench-attn      # attention kernels
+tools/abbench.py MODEL.gguf --a 'build/metalaxc' --b 'OTHER_BUILD VAR=1'   # two builds or settings, A B B A, cool
 make bench-select    # block selection for long contexts, checked against a CPU sort
 make test-dequant    # weight formats against ggml (needs a llama.cpp build)
 ```

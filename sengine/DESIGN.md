@@ -1214,6 +1214,22 @@ drafts as DFlash 2 on the prompt tried: 3.73 and 3.73 tokens a step on Qwen3.5 4
   GSQ-RCO IQ3_XXS: 2.1091 and 2.1093, 1.9221 and 1.9172. Decode is as fast with both (31.1
   and 30.7 ms a token, CPU equally throttled): 299 tokens waited 14 ms for their rows.
 
+## 10n. Past 1,000 tok/s: measuring, and the 8-bit product again (from 2026-12-26)
+
+**The timing script (`tools/abbench.py`).** Two builds or two settings in the
+order A B B A on one model: each run starts at 64 C or less with the CPU's heat
+level at 100 or less, reads 2,000 tokens and writes 128; clock, watts and
+temperature are sampled every second, the text is saved and compared, and runs
+under low power mode or a CPU limit are thrown away. It holds the fans up for
+the test and gives them back. About 25 s a run plus the cooling.
+
+- The same build as A and as B, Qwen3.5 4B: reading 822.2 and 823.4 tok/s,
+  writing 83.74 and 83.61, the same text four times. So 1 % is visible there.
+- Qwen4, one run each: 590 and 606 (2.7 %), 34.1 and 35.3 (3.3 %). It moves
+  experts, and one run a side is not enough: use the four.
+- The card is at its limit of 50 W in all of these, at 970 to 1,110 MHz. A
+  faster kernel that burns more only lowers the clock: work per joule counts.
+
 ## 11. Milestones
 
 | # | Deliverable | Acceptance |
