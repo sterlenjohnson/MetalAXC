@@ -2043,6 +2043,20 @@ win hot. The one setting that did depend on heat, the pauses, is gone (4.3b).
   6,000 read and 300 written: reading 357 -> 332 (-7 %; the two runs with it 358 and 305), writing
   28.6 -> 36.0 (+26 %). So it pays off up to about 34 prompt tokens for each written one.
 
+**Next to Linux (plan 5.2).** Qwen4 `UD-IQ2_XS` on this laptop. The right-hand column stays empty until
+`tools/linux/polystrata_check.py` has run in Fedora (5.1), so this is no comparison yet.
+
+| Prompt | MetalAXC from cool | hot (minutes 6 to 10) | PolyStrata, corrected | as reported, unchecked |
+|---:|---:|---:|---|---|
+| 2,048 | 782 tok/s | | not measured | 996 to 1,020 |
+| about 7,000 | | 342 | not measured | |
+| 30,000 | 602 | | not measured | |
+| 131,000 | 414 | | not measured | |
+
+Quality of MetalAXC on the same file: KL 0.0086 against the reference (limit 0.01), and the facts hidden
+in long texts are found. The reported number is higher at 2,048 tokens. Whether it holds is what
+5.1 answers.
+
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
 its quality was not checked. Its branch for this card switches the 8-bit prompt
