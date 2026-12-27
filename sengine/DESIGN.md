@@ -1677,6 +1677,23 @@ of 16,384 tokens and 128 written ones, A B B A: reading 690 -> 674 tok/s, writin
 run beside the GPU's work and hold nothing up any more, while the buffers take 0.5 GiB from the
 experts. 2,048 stays.
 
+**Qwen4 UD-IQ4_XS, where a token's time goes (plan 3.6).** Two texts, 2,000 tokens read, 300
+written. Reading missing experts from the SSD is about 4 % of a token (3.6 of 88 ms). The cost is
+the second run: the GPU computes all 40 layers (48 ms), then the token's misses are known, and
+everything from the first missing layer on is computed again (32 ms). 2.6 and 3.4 experts are
+missing a token. The "93 of 153 ms" above, taken as SSD time in the plan, was mostly this.
+From the recorded misses of both texts, against 87 and 99 ms measured:
+
+| Idea | Predicted gain |
+|---|---|
+| Read ahead, half of the misses foreseen | 14 to 17 % |
+| Read ahead, 70 % foreseen | 27 to 29 % |
+| Look for misses after every 4 to 10 layers, repeat only those | 21 to 32 % |
+
+Looking more often needs no guess and passes the plan's 20 %, so that is what was built. How many
+misses a guess would foresee was not measured. A simulation of the experts in memory alone
+(least recently used out) gave 7.4 misses a token instead of 2.6: the real misses were recorded instead.
+
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
 its quality was not checked. Its branch for this card switches the 8-bit prompt
