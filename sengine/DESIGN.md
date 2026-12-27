@@ -1781,6 +1781,23 @@ without:
 The two runs without pauses in 4.3 (370 and 360) are further controls. A long prompt outlasts
 whatever a head start of the fans takes away, and PowerGovernor raises them by itself.
 
+**Where the heat comes from (plan 4.1).** Watts of the card and the CPU package, each run from
+cool, means over the phase (Qwen4 three runs, 8,000 tokens read and 500 written; Ornith 1.5 two
+runs, 4,000 and 500):
+
+| | tok/s | card | CPU | J a token | of that drawn idle too |
+|---|---|---|---|---|---|
+| idle | | 12 W | 8 W | | |
+| Qwen4 reading | 691 | 48 to 50 W | 10 W | 0.085 | 34 % |
+| Qwen4 writing | 37.2 | 38 to 40 W | 9 W | 1.28 | 42 % |
+| Ornith 1.5 reading | 580 | 50 W | 9 W | 0.102 | 34 % |
+| Ornith 1.5 writing | 48.0 | 50 W | 9 W | 1.23 | 34 % |
+
+The heat is the card's. Three of the four phases sit at its limit of 50 W, so there the clock
+is what is left after the work per token has been paid for (Ornith writes at 820 MHz, Qwen4 at
+1,110 with 39 W). Being done sooner also saves the idle share: a drafted Qwen4 token
+costs 0.77 J (plan 3.3b).
+
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
 its quality was not checked. Its branch for this card switches the 8-bit prompt
