@@ -38,6 +38,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         }
         id<MTLBuffer> rb[2];
         double best[2] = { 1e9, 1e9 };
+        const int many = T < 16 ? 40 : 1;   // one alone is over before the GPU has clocked up
         for (int v = 0; v < 2; v++) {
             id<MTLComputePipelineState> ps =
                 [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:names[(NSUInteger)v]] error:&err];
@@ -54,10 +55,13 @@ int main(int argc, char **argv) { @autoreleasepool {
                 id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
                 [e setComputePipelineState:ps];
                 [e setBuffer:p offset:0 atIndex:0]; [e setBuffer:out offset:0 atIndex:1]; [e setBytes:&a length:sizeof(a) atIndex:2];
-                [e dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                for (int i = 0; i < many; i++) {
+                    [e dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                }
                 [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
                 if (cb.error != nil) { fprintf(stderr, "%s\n", cb.error.localizedDescription.UTF8String); return 1; }
-                if (r > 0 && cb.GPUEndTime - cb.GPUStartTime < best[v]) best[v] = cb.GPUEndTime - cb.GPUStartTime;
+                if (r > 0) best[v] = fmin(best[v], (cb.GPUEndTime - cb.GPUStartTime) / many);
             }
             id<MTLCommandBuffer> cb = [qu commandBuffer];
             id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
@@ -81,7 +85,7 @@ int main(int argc, char **argv) { @autoreleasepool {
             for (int v = 0; v < 2; v++) wrong[v] += memcmp(ix, (uint32_t *)rb[v].contents + (size_t)t * a.n_top, k * 4) != 0;
             free(ix);
         }
-        printf("T %4u pos0 %6u data %d: every score %7.2f ms, sampled %6.2f ms%s\n", T, pos0, kind, best[0] * 1e3, best[1] * 1e3,
+        printf("T %4u pos0 %6u data %d: every score %7.3f ms, sampled %6.3f ms%s\n", T, pos0, kind, best[0] * 1e3, best[1] * 1e3,
                wrong[0] + wrong[1] ? "  MISMATCH" : "");
         bad += wrong[0] + wrong[1];
     }

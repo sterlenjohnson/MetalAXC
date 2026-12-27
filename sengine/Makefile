@@ -142,7 +142,7 @@ build/bench_select: tests/bench_select.m | build
 	$(CC) -O2 -Wall -Wextra -fobjc-arc -o $@ $< $(FRAMEWORKS)
 
 bench-select: build/bench_select build/sengine_inlined.metal
-	lockf /private/tmp/sengine-gpu.lock ./build/bench_select build/sengine_inlined.metal 1 2100 16 3000 64 9001 256 30000 256 129000
+	lockf /private/tmp/sengine-gpu.lock ./build/bench_select build/sengine_inlined.metal 1 2100 1 128000 4 30000 16 3000 64 9001 256 30000 256 129000
 
 # Quantized KV rows and the decode attention against the CPU: GPU, no model file.
 build/test_kvq: tests/test_kvq.m | build

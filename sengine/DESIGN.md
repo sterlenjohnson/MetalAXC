@@ -358,7 +358,7 @@ sequential. The record's MoE cache review is the prior art.
   The indexer's block scores are an fp32 matrix product (`t_idx_score_mm`). The best
   512 blocks are picked by `t_idx_select_few`: a 2048-score sample gives a
   cutoff, the ~1000 blocks above it are sorted out in threadgroup memory. It
-  reads each score about once, `t_idx_select` (`SG_SEL_OLD=1`) 32 times: 1.8
+  reads each score about once, `t_idx_select` (`SG_SEL_OLD=1`) 32 times: 0.43
   against 65 ms for 256 tokens at 129k (`make bench-select`, checked against a
   CPU sort), and a 2048-token tile there 5.7 against 10.7 s, same tokens. Many
   equal scores at the cutoff fall back to reading every score. `SG_MM_HP=0`, `SG_MMQG_HP=0` and
@@ -1635,6 +1635,41 @@ drafts. Steps of up to 8 tokens were built and measured, and are not in the engi
 - The accuracy gate stops it: KL 0.0102 with steps of 8, limit 0.01. By length, 1 to 8:
   0.0098, 0.0093, 0.0093, 0.0081, 0.0109, 0.0097, 0.0095, 0.0102. That looks like
   scatter from rounding, not like a trend, but 170 rows cannot show it.
+
+**Writing after a long prompt (plan 3.5).** Where Qwen4's time goes when it writes after a
+long prompt, from saved sessions (`SG_SESSION`), started cool, 127 tokens:
+
+| After | ms a token | GPU | |
+|---:|---:|---:|---|
+| 2,000 | 27.3 | 23.5 | |
+| 2,000, room for 131,072 | 32.9 | 26.2 | the KV cache takes 1.1 GiB of VRAM from the experts |
+| 128,000 | 37.8 | 29.4 | and the length itself |
+
+The plan was 8-bit block scores. The scores are 0.08 ms a layer, though; it was choosing the
+best 512 blocks, 0.24 ms, which the profiler had booked on the scores before it.
+`t_idx_select_few` is one threadgroup for a token, and it was waiting: scores loaded one after
+the other, each lane from a cache line of its own, searches of 31 steps, loops over 256
+counters. Now a simdgroup loads 8 rows of 32 neighbouring scores at once and packs the ones it
+keeps with a bit count, and a search takes 11 steps of 8 ways. `make bench-select`, ms, every
+list equal to a CPU sort's:
+
+| Tokens at once, after | before | now |
+|---|---:|---:|
+| 1, 30,000 | 0.128 | 0.048 |
+| 1, 128,000 | 0.240 | 0.066 |
+| 256, 129,000 | 1.97 | 0.43 |
+| 256, 129,000, most scores equal | 72 | 1.6 |
+
+Written tokens, A B B A, the same text: 36.5 -> 37.0 tok/s after 2,000, 35.3 -> 36.1 after
+30,000, 26.4 -> **27.7** after 128,000 (+4.6 %). The goal of 28 was just missed.
+
+- The accuracy gate's 170 tokens never choose blocks. What stands for the change is the CPU
+  sort and the same text at all three lengths.
+- Straight after reading the 128,000 tokens and from cool: the same speed.
+- Scores with a block for each thread, 32 loaded at once: 0.064 ms for 0.083, half a percent
+  of a token. Not kept.
+- What a session run prints as wall time has the saving of the session in it, 0.4 s at
+  30,000 tokens and 1.1 at 128,000.
 
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that

@@ -4182,29 +4182,51 @@ kernel void t_idx_select(device const uint *score [[buffer(0)]], device uint *bl
 // the blocks above it go to threadgroup memory in block order, and the exact
 // selection runs there. A sample that misjudges falls back to every score.
 #define SEL_KEEP 2048
-static inline uint sel_rank(threadgroup const uint *x, uint n, uint rank, threadgroup uint *red,
-                            uint tid, uint lane, uint warp) {   // largest v with count(x >= v) >= rank
-    uint lo = 0, hi = 0x7f800001u;
-    for (uint it = 0; it < 31; it++) {
-        const uint mid = lo + (hi - lo) / 2;
-        uint c = 0;
-        for (uint i = tid; i < n; i += 256) c += x[i] >= mid ? 1 : 0;
-        c = simd_sum(c);
-        if (lane == 0) red[warp] = c;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint tot = 0;
-        for (uint w = 0; w < 8; w++) tot += red[w];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tot >= rank) lo = mid; else hi = mid;
-    }
-    return lo;
+// Sums over a group of 256: every thread's v before this one, and all of them.
+static inline uint sel_before(uint v, threadgroup uint *red, uint lane, uint warp, thread uint &all) {
+    const uint b = simd_prefix_exclusive_sum(v);
+    if (lane == 31) red[warp] = b + v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint o = b;
+    all = 0;
+    for (uint w = 0; w < 8; w++) { o += w < warp ? red[w] : 0; all += red[w]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return o;
 }
+// The largest v with count(x >= v) >= rank, 8 ways a step. COUNT(m0, m1) adds up in c0 and c1 how
+// many of the thread's x reach each of the 8 values. count(x >= lo) >= rank > count(x >= hi) holds throughout.
+#define SEL_SEARCH(LO, RANK, STEPS, COUNT) { \
+    uint hi_ = 0x7f800001u; \
+    for (uint it_ = 0; it_ < STEPS; it_++) { \
+        const uint s_ = (hi_ - LO + 7) / 8; \
+        const uint4 m0 = LO + s_ * uint4(1, 2, 3, 4), m1 = LO + s_ * uint4(5, 6, 7, 8); \
+        uint4 c0 = 0, c1 = 0; \
+        COUNT \
+        c0 = simd_sum(c0); c1 = simd_sum(c1); \
+        if (lane == 0) { red4[warp * 2] = c0; red4[warp * 2 + 1] = c1; } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        c0 = 0; c1 = 0; \
+        for (uint w = 0; w < 8; w++) { c0 += red4[w * 2]; c1 += red4[w * 2 + 1]; } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        const uint4 y0 = select(uint4(0), uint4(1), c0 >= (RANK)), y1 = select(uint4(0), uint4(1), c1 >= (RANK)); \
+        LO += s_ * (y0.x + y0.y + y0.z + y0.w + y1.x + y1.y + y1.z + y1.w); \
+        hi_ = min(hi_, LO + s_); \
+    } }
+#define SEL_ADD(V) { const uint v_ = V; c0 += select(uint4(0), uint4(1), v_ >= m0); c1 += select(uint4(0), uint4(1), v_ >= m1); }
+// 8 rows of 32 neighbouring scores at once, a lane one of each: a load for each lane from
+// a place of its own, or one load after the other, is mostly waiting. 0 past the last block.
+#define SEL_ROWS 8
+static inline void sel_load(device const uint *sc, uint p, uint n, thread uint *x) {   // p: the lane's score in the first row
+    for (uint j = 0; j < SEL_ROWS; j++) x[j] = sc[min(p + j * 32, n - 1)];
+    for (uint j = 0; j < SEL_ROWS; j++) x[j] = p + j * 32 < n ? x[j] : 0;
+}
+static inline uint sel_mask(bool on) { return (uint)(ulong)(simd_vote::vote_t)simd_ballot(on); }
 kernel void t_idx_select_few(device const uint *score [[buffer(0)]], device uint *blk [[buffer(1)]],
                              constant sel_args &a [[buffer(2)]], uint t [[threadgroup_position_in_grid]],
                              uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                              uint warp [[simdgroup_index_in_threadgroup]], uint nw [[simdgroups_per_threadgroup]]) {
-    threadgroup uint red[8], cnt[256], val[SEL_KEEP];
-    threadgroup uint idx[SEL_KEEP];
+    threadgroup uint red[8], val[SEL_KEEP], idx[SEL_KEEP];
+    threadgroup uint4 red4[16];
     if (nw != 8) return;
     const uint n_pool = (a.pos0 + t) / a.ratio, n_top = min(a.n_top, n_pool);
     device const uint *sc = score + (ulong)t * a.stride;
@@ -4213,76 +4235,83 @@ kernel void t_idx_select_few(device const uint *score [[buffer(0)]], device uint
     uint cut = 0;
     if (step > 1) {
         const uint ns = n_pool / step, want = n_top / step;
-        for (uint i = tid; i < ns; i += 256) val[i] = sc[i * step];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        cut = sel_rank(val, ns, min(ns, want + 4 * (uint)sqrt((float)want) + 4), red, tid, lane, warp);
+        uint x[SEL_KEEP / 256];
+        for (uint i = 0; i < SEL_KEEP / 256; i++) x[i] = sc[min(tid + i * 256, ns - 1) * step];
+        const uint rank = min(ns, want + 4 * (uint)sqrt((float)want) + 4);
+        SEL_SEARCH(cut, rank, 6, for (uint i = 0; i < SEL_KEEP / 256; i++) if (tid + i * 256 < ns) SEL_ADD(x[i]))
     }
-    // one run of blocks per thread, a multiple of 4
-    const uint run = (n_pool + 1023) / 1024 * 4;
-    const uint p0 = min(tid * run, n_pool), p1 = min(p0 + run, n_pool);
-    uint c = 0;
-    for (uint p = p0; p + 4 <= p1; p += 4) {
-        const uint4 v = *(device const packed_uint4 *)(sc + p);
-        const uint4 on = select(uint4(0), uint4(1), v >= cut);
-        c += on.x + on.y + on.z + on.w;
+    // a run of rows for each simdgroup
+    const uint run = (n_pool + SEL_ROWS * 256 - 1) / (SEL_ROWS * 256) * (SEL_ROWS * 32);
+    const uint p0 = min(warp * run, n_pool), p1 = min(p0 + run, n_pool);
+    uint x[SEL_ROWS], c = 0, n, o = 0;
+    for (uint p = p0; p < p1; p += SEL_ROWS * 32) {
+        sel_load(sc, p + lane, p1, x);
+        for (uint j = 0; j < SEL_ROWS; j++) c += x[j] >= cut && p + lane + j * 32 < p1 ? 1 : 0;
     }
-    for (uint p = p0 + ((p1 - p0) & ~3u); p < p1; p++) {
-        c += sc[p] >= cut ? 1 : 0;
-    }
-    cnt[tid] = c;
+    c = simd_sum(c);
+    if (lane == 0) red[warp] = c;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint o = 0, n = 0;
-    for (uint i = 0; i < 256; i++) { o += i < tid ? cnt[i] : 0; n += cnt[i]; }
+    n = 0;
+    for (uint w = 0; w < 8; w++) { o += w < warp ? red[w] : 0; n += red[w]; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const bool few = n >= n_top && n <= SEL_KEEP;
     uint lo = 0;
     if (few) {
-        for (uint p = p0; p < p1 && c > 0; p++) {
-            const uint v = sc[p];
-            if (v >= cut) { val[o] = v; idx[o] = p; o++; c--; }
+        for (uint p = p0; p < p1; p += SEL_ROWS * 32) {
+            sel_load(sc, p + lane, p1, x);
+            for (uint j = 0; j < SEL_ROWS; j++) {
+                const bool on = x[j] >= cut && p + lane + j * 32 < p1;
+                const uint m = sel_mask(on), at = o + popcount(m & ((1u << lane) - 1));
+                if (on) { val[at] = x[j]; idx[at] = p + lane + j * 32; }
+                o += popcount(m);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        lo = sel_rank(val, n, n_top, red, tid, lane, warp);
+        SEL_SEARCH(lo, n_top, 11, for (uint i = tid; i < n; i += 256) SEL_ADD(val[i]))
     } else {
-        uint hi = 0x7f800001u;
-        for (uint it = 0; it < 31; it++) {
-            const uint mid = lo + (hi - lo) / 2;
-            uint k = 0;
-            for (uint p = p0; p < p1; p++) k += sc[p] >= mid ? 1 : 0;
-            k = simd_sum(k);
-            if (lane == 0) red[warp] = k;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            uint tot = 0;
-            for (uint w = 0; w < 8; w++) tot += red[w];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tot >= n_top) lo = mid; else hi = mid;
+        SEL_SEARCH(lo, n_top, 11, for (uint p = p0; p < p1; p += SEL_ROWS * 32) {
+            sel_load(sc, p + lane, p1, x);
+            for (uint j = 0; j < SEL_ROWS; j++) if (p + lane + j * 32 < p1) SEL_ADD(x[j])
+        })
+    }
+    // the ones above lo, and of those equal to it the first ones
+    uint gt = 0, eq = 0, gtot, etot;
+    if (few) {
+        const uint r = (n + 255) / 256, q0 = min(tid * r, n), q1 = min(q0 + r, n);
+        for (uint q = q0; q < q1; q++) { gt += val[q] > lo ? 1 : 0; eq += val[q] == lo ? 1 : 0; }
+        const uint gb = sel_before(gt, red, lane, warp, gtot), eb = sel_before(eq, red, lane, warp, etot);
+        const uint need = n_top - gtot;
+        uint take = need > eb ? min(need - eb, eq) : 0;
+        o = gb + min(eb, need);
+        for (uint q = q0; q < q1; q++) {
+            if (val[q] > lo) bt[o++] = idx[q];
+            else if (val[q] == lo && take > 0) { bt[o++] = idx[q]; take--; }
         }
-    }
-    const uint r = few ? (n + 255) / 256 : run, m = few ? n : n_pool;
-    const uint q0 = min(tid * r, m), q1 = min(q0 + r, m);
-    uint gt = 0, eq = 0;
-    for (uint q = q0; q < q1; q++) {
-        const uint v = few ? val[q] : sc[q];
-        gt += v > lo ? 1 : 0; eq += v == lo ? 1 : 0;
-    }
-    const uint g1 = simd_sum(gt);
-    if (lane == 0) red[warp] = g1;
-    cnt[tid] = eq;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint gtot = 0, before = 0;
-    for (uint w = 0; w < 8; w++) gtot += red[w];
-    for (uint i = 0; i < tid; i++) before += cnt[i];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint need = n_top - gtot;                          // ties to take, lowest index first
-    uint take = need > before ? min(need - before, eq) : 0;
-    cnt[tid] = gt + take;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    o = 0;
-    for (uint i = 0; i < tid; i++) o += cnt[i];
-    for (uint q = q0; q < q1; q++) {
-        const uint v = few ? val[q] : sc[q], p = few ? idx[q] : q;
-        if (v > lo) bt[o++] = p;
-        else if (v == lo && take > 0) { bt[o++] = p; take--; }
+    } else {
+        for (uint p = p0; p < p1; p += SEL_ROWS * 32) {
+            sel_load(sc, p + lane, p1, x);
+            for (uint j = 0; j < SEL_ROWS; j++) if (p + lane + j * 32 < p1) { gt += x[j] > lo ? 1 : 0; eq += x[j] == lo ? 1 : 0; }
+        }
+        gt = simd_sum(gt); eq = simd_sum(eq);
+        if (lane == 0) { red4[warp].x = gt; red4[warp].y = eq; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint gb = 0, eb = 0;
+        gtot = 0;
+        for (uint w = 0; w < 8; w++) { gtot += red4[w].x; if (w < warp) { gb += red4[w].x; eb += red4[w].y; } }
+        const uint need = n_top - gtot;
+        o = gb + min(eb, need);
+        for (uint p = p0; p < p1; p += SEL_ROWS * 32) {
+            sel_load(sc, p + lane, p1, x);
+            for (uint j = 0; j < SEL_ROWS; j++) {
+                const uint me = p + lane + j * 32;
+                const uint e = sel_mask(me < p1 && x[j] == lo);
+                const bool on = me < p1 && (x[j] > lo || (x[j] == lo && eb + popcount(e & ((1u << lane) - 1)) < need));
+                const uint m = sel_mask(on);
+                if (on) bt[o + popcount(m & ((1u << lane) - 1))] = me;
+                o += popcount(m);
+                eb += popcount(e);
+            }
+        }
     }
 }
 
