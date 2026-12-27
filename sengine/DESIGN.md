@@ -1295,6 +1295,25 @@ before; in the dense one the last rounding falls elsewhere.
 copy with the BF16 n-gram table stands at 0.0107 with old and new kernels, over
 the limit of 0.01, because its table is another one.
 
+**Where a prompt's time goes (plan 1.2).** 2,000 tokens with the kernels of plan
+2.1, `GX_PROF=1` (Qwen4: `SG_TILE_PROF=1`, which costs it some speed). The times
+of the kernels add up to within 3 % of the wall time, Qwen4's to 90 %.
+
+| Model | tok/s | dense 8-bit products | experts | attention | recurrent part | other |
+|---|---:|---:|---:|---:|---:|---|
+| Qwen3.5 4B | 1,038 | 73 % | - | 5 % | 7 % | weights to int8 6 % |
+| gpt-oss 20B | 1,027 | 11 % | 64 % | 9 % | - | fetching experts 4 % |
+| Cascade 3 30B | 958 | 18 % | 37 % | 3 % | 9 % | fetching experts 6 % |
+| Qwen3.6 35B | 940 | 11 % | 42 % | 5 % | 7 % | gates in fp32 3 % |
+| Gemma 4 26B | 893 | 15 % | 32 % | 15 % | - | fetching experts 7 % |
+| Qwen4 35B | 692 | 24 % | 32 % | 9 % | 8 % | hyper-connections 15 % |
+| Ornith 1.5 9B | 575 | 81 % | - | 3 % | 4 % | weights to int8 6 % |
+
+- Two models were past 1,000 tok/s after plan 2.1 already.
+- The time stamps of this GPU come one kernel late: a line can hold the time of
+  the kernel next to it. Cascade 3's "add silu", 9 %, is the Mamba-2 scan.
+- The first table `GX_PROF` prints is the warm-up of 32 tokens. Read the second.
+
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
 its quality was not checked. Its branch for this card switches the 8-bit prompt
