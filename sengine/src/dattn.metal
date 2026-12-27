@@ -148,3 +148,41 @@ DATTN(da_attn_64, 16, 64, 64, 16, 64, 17, 8)
 DATTN(da_attn_128, 32, 64, 64, 32, 32, 17, 16)
 DATTN(da_attn_256, 64, 32, 128, 32, 32, 9, 16)
 DATTN(da_attn_512, 128, 32, 128, 32, 32, 9, 16)
+
+// Qwen4's choice of key blocks: how well each token's 4 indexer queries fit each block's key, the sum of
+// max(q . key, 0) over the 4, with 128 dims a row and the same int8 rows. A group is 16 tokens and 64 blocks,
+// a thread 1 token and 8 blocks.
+struct da_fit_args { uint pos0, ratio, stride, T; };
+kernel void da_fit(device const float4 *zq [[buffer(0)]], device const float4 *zk [[buffer(1)]], device float *score [[buffer(2)]], constant da_fit_args &a [[buffer(3)]],
+                   device const float4 *sq [[buffer(4)]], device const float4 *sk [[buffer(5)]],
+                   uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    constexpr uint H4 = 32, BT = 64, BK = 64, KB = BK / 8, TB = BT / 4, NT = TB * KB, CW = 16;
+    threadgroup float4 lw[BK * 4], lx[BT * 4];
+    const uint tb = tid % TB, kb = tid / TB, t = tg.y * TB + tb, p0 = tg.x * BK, p = p0 + kb * 8;
+    if (p0 >= (a.pos0 + min(a.T, tg.y * TB + TB) - 1) / a.ratio) return;
+    const uint n32 = a.T == 0 ? 0 : 32, n16 = a.T == 0 ? 0 : 16;   // as in da_body: loops for the driver to unroll
+    const float base = as_type<float>(0x4b400000u | a.T >> 31);
+    device const float4 *wp = zk + (ulong)tg.x * H4 * (BK / 4), *xp = zq + (ulong)tg.y * H4 * TB;
+    device const float4 *wc = sk + (ulong)tg.x * (H4 / CW) * (BK / 4) + kb * 2, *xc = sq + (ulong)tg.y * (H4 / CW) * TB + tb;
+    float4 sc[8];
+    DA_UNROLL for (uint i = 0; i < 8; i++) sc[i] = 0.0f;
+    DA_LOOP for (uint e = 0; e < n32; e += 16) {
+        float4 vw[2], vx[2];
+        DA_UNROLL for (uint i = 0; i < 2; i++) { vw[i] = wp[e * (BK / 4) + i * NT + tid]; vx[i] = xp[e * TB + i * NT + tid]; }
+        DA_UNROLL for (uint i = 0; i < 2; i++) { lw[i * NT + tid] = vw[i]; lx[i * NT + tid] = vx[i]; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float4 c[8];
+        DA_UNROLL for (uint i = 0; i < 8; i++) c[i] = base;
+        DA_LOOP for (uint k = 0; k < n16; k++) DA_STEP(k)
+        const float4 cw[2] = { wc[e / CW * (BK / 4)], wc[e / CW * (BK / 4) + 1] }, cx = xc[e / CW * TB];
+        DA_UNROLL for (uint i = 0; i < 8; i++) DA_UNROLL for (uint j = 0; j < 4; j++) { const float s = cw[i / 4][i & 3], v = fma(-c[i][j], s, s * base); sc[i][j] = fma(-v, cx[j], sc[i][j]); }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (t >= a.T) return;
+    const uint n = (a.pos0 + t) / a.ratio;   // the token's finished blocks
+    device float *o = score + (ulong)t * a.stride + p;
+    DA_UNROLL for (uint i = 0; i < 8; i++) {
+        const float4 s = max(sc[i], 0.0f);
+        if (p + i < n) o[i] = (s.x + s.y) + (s.z + s.w) + 0.0f;   // + 0 turns a -0 into +0: the selection compares bit patterns
+    }
+}

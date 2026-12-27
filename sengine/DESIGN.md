@@ -1418,6 +1418,27 @@ the copies on and off (`GX_EARLY=0`).
 - What is left of the waiting: the first layer's experts in the first block,
   45 ms in Cascade 3.
 
+**Qwen4's block scores in 8 bits (plan 2.5).** Past 2,048 keys every token scores
+all blocks of 4 keys with its 4 indexer queries, fp32 until now and 6.6 % of the
+GPU time at 128,000 tokens. `da_fit` in `src/dattn.metal` does it with the GPU's
+8-bit dot products over int8 rows made for each tile. 2,048 tokens:
+
+| Prompt before them | fp32 | 8-bit, with the int8 rows |
+|---:|---:|---:|
+| 30,000 | 7.6 ms | 1.4 ms |
+| 126,000 | 32.9 ms | 5.8 ms |
+
+The whole prompt of 128,000 tokens, timed kernel by kernel: 346.7 -> 328.9 s, **389**
+tok/s for 369 (+5.4 %), the scores 22.2 -> 6.3 s, the same 32 tokens after it. One
+run each, both as hot: at this length no run stays free of macOS's low power mode.
+At 30,000 tokens the scores were 1.8 %, so there it is about 1 %.
+
+- 0.55 % of the chosen blocks are other ones, nearly all next to the cutoff
+  (`SG_SEL_VERIFY=1`). After 20,480 tokens the loss of the next 200 is 0.468
+  against 0.466, KL 0.0022; the two fp32 kernels are 0.0016 apart by rounding.
+- In fp32, with 128 blocks a group and plain multiply-adds: no faster, 34 ms.
+- Written tokens and blocks under 64 tokens still use fp32.
+
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
 its quality was not checked. Its branch for this card switches the 8-bit prompt

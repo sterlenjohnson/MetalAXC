@@ -1637,7 +1637,7 @@ static void ml_dot_start(id<MTLDevice> dev, id<MTLLibrary> lib) {
         @autoreleasepool { g_dot_new = sg_dot_make(dev, lib, false); }
     });
     dispatch_group_async(g_dot_job, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        @autoreleasepool { (void)sg_dattn_open(dev, [dev newCommandQueue], 256, SG_DA_Q8); }   // Qwen4's attention
+        @autoreleasepool { id<MTLCommandQueue> q = [dev newCommandQueue]; (void)sg_dattn_open(dev, q, 256, SG_DA_Q8); (void)sg_dfit_open(dev, q); }   // Qwen4's attention and block scores
     });
     if (g_dotwg == nil || (getenv("SG_MMQG_DOT") != NULL && atoi(getenv("SG_MMQG_DOT")) == 0)) return;
     dispatch_group_async(g_dot_job, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -3370,12 +3370,18 @@ static void ml_sel_encode(id<MTLComputeCommandEncoder> enc, ml_ctx *C, id<MTLBuf
                           id<MTLBuffer> score, id<MTLBuffer> blk, const ml_sel_args *a, uint32_t T) {
     const uint32_t np = (a->pos0 + T - 1) / a->ratio;
     const bool mm = T >= 8 && C->t_iscoremm != nil && getenv("SG_ISCORE_OLD") == NULL;
-    [enc setComputePipelineState:mm ? C->t_iscoremm : C->t_iscore];
-    [enc setBuffer:iq offset:0 atIndex:0]; [enc setBuffer:pool offset:0 atIndex:1];
-    [enc setBuffer:score offset:0 atIndex:2]; [enc setBytes:a length:sizeof(*a) atIndex:3];
-    [enc setBytes:&T length:4 atIndex:4];
-    [enc dispatchThreadgroups:MTLSizeMake((np + 63) / 64, mm ? (T + 15) / 16 : T, 1)
-        threadsPerThreadgroup:MTLSizeMake(mm ? 128 : 256, 1, 1)];
+    const sg_dfit_args f = { a->pos0, a->ratio, a->stride, T };
+    if (mm && T >= SG_DA_T && g_dot != nil && g_dot_x != nil && g_mm_unp != nil &&   // g_dot: ml_dot_wait is through
+        sg_dfit_keys(&f) <= g_mm_unp.length && sg_dfit_queries(&f) <= g_dot_x.length && sg_dfit_open(C->dev, C->queue)) {
+        sg_dfit_encode(enc, &f, iq, pool, score, g_mm_unp, g_dot_x);
+    } else {
+        [enc setComputePipelineState:mm ? C->t_iscoremm : C->t_iscore];
+        [enc setBuffer:iq offset:0 atIndex:0]; [enc setBuffer:pool offset:0 atIndex:1];
+        [enc setBuffer:score offset:0 atIndex:2]; [enc setBytes:a length:sizeof(*a) atIndex:3];
+        [enc setBytes:&T length:4 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((np + 63) / 64, mm ? (T + 15) / 16 : T, 1)
+            threadsPerThreadgroup:MTLSizeMake(mm ? 128 : 256, 1, 1)];
+    }
     if (mm) ml_tp(enc, "qsa score", 0);
     [enc setComputePipelineState:C->t_isel];
     [enc setBuffer:score offset:0 atIndex:0]; [enc setBuffer:blk offset:0 atIndex:1];

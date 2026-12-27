@@ -109,14 +109,7 @@ static id<MTLFunction> fn_of(NSString *name, uint32_t kind) {
     [cv setConstantValue:&kind type:MTLDataTypeUInt atIndex:0];
     return [g_lib newFunctionWithName:name constantValues:cv error:NULL];
 }
-bool sg_dattn_open(id<MTLDevice> dev, id<MTLCommandQueue> q, uint32_t hd, uint32_t kind) {
-    static bool known[4][16];
-    const int h = size_of(hd);
-    if (h < 0 || kind > 15) return false;
-    if (known[h][kind]) return g_ps[h][kind] != nil;
-    known[h][kind] = true;
-    if (getenv("SG_DATTN") != NULL && atoi(getenv("SG_DATTN")) == 0) return false;
-    char why[300] = "no kernel for the rows";
+static bool open_lib(id<MTLDevice> dev, char *why, size_t n) {   // the source, and the kernels that write int8 rows
     if (g_lib == nil) {
         NSError *err = nil;
         MTLCompileOptions *o = [MTLCompileOptions new];
@@ -125,14 +118,82 @@ bool sg_dattn_open(id<MTLDevice> dev, id<MTLCommandQueue> q, uint32_t hd, uint32
         o.fastMathEnabled = NO;
 #pragma clang diagnostic pop
         g_lib = [dev newLibraryWithSource:@(DA_MSL_SOURCE) options:o error:&err];
-        if (g_lib == nil) snprintf(why, sizeof(why), "%s", err.localizedDescription.UTF8String);
+        if (g_lib == nil) snprintf(why, n, "%s", err.localizedDescription.UTF8String);
         for (uint32_t i = 0; g_lib != nil && i < 2; i++) g_keys[i] = [dev newComputePipelineStateWithFunction:fn_of(@"da_keys", i) error:NULL];
         if (g_lib != nil) g_queries = [dev newComputePipelineStateWithFunction:fn_of(@"da_queries", 0) error:NULL];
     }
+    return g_keys[0] != nil && g_keys[1] != nil && g_queries != nil;
+}
+bool sg_dattn_open(id<MTLDevice> dev, id<MTLCommandQueue> q, uint32_t hd, uint32_t kind) {
+    static bool known[4][16];
+    const int h = size_of(hd);
+    if (h < 0 || kind > 15) return false;
+    if (known[h][kind]) return g_ps[h][kind] != nil;
+    known[h][kind] = true;
+    if (getenv("SG_DATTN") != NULL && atoi(getenv("SG_DATTN")) == 0) return false;
+    char why[300] = "no kernel for the rows";
     id<MTLComputePipelineState> ps = nil;
-    if (g_keys[0] != nil && g_keys[1] != nil && g_queries != nil) ps = sg_dot_load(dev, fn_of([NSString stringWithFormat:@"da_attn_%u", hd], kind), 32 * cw(hd), 0, why, sizeof(why));
+    if (open_lib(dev, why, sizeof(why))) ps = sg_dot_load(dev, fn_of([NSString stringWithFormat:@"da_attn_%u", hd], kind), 32 * cw(hd), 0, why, sizeof(why));
     if (ps != nil && (ps.maxTotalThreadsPerThreadgroup < THREADS || !right(dev, q, ps, hd, kind))) { ps = nil; snprintf(why, sizeof(why), "wrong results"); }
     if (ps == nil) fprintf(stderr, "no 8-bit attention for heads of %u (%s): the fp16 kernel instead\n", hd, why);
     g_ps[h][kind] = ps;
     return ps != nil;
+}
+
+// ---- Qwen4's block scores
+static id<MTLComputePipelineState> g_fit;
+static uint32_t blocks(const sg_dfit_args *a) { return (a->pos0 + a->T - 1) / a->ratio; }   // of the last token
+size_t sg_dfit_keys(const sg_dfit_args *a) { return (size_t)panels(blocks(a), 64) * 64 * bytes(128); }
+size_t sg_dfit_queries(const sg_dfit_args *a) { return (size_t)panels(a->T, 16) * 64 * bytes(128); }
+void sg_dfit_encode(id<MTLComputeCommandEncoder> e, const sg_dfit_args *a, id<MTLBuffer> q, id<MTLBuffer> pool, id<MTLBuffer> score, id<MTLBuffer> zk, id<MTLBuffer> zq) {
+    const uint32_t n = blocks(a), pk = panels(n, 64), pq = panels(a->T, 16);
+    const q8_args ka = { 128, 1, 0, 0, n, 64, pk, 0, cw(128), 1.0f }, qa = { 128, 1, 0, 0, a->T * 4, 64, pq, 1, cw(128), 1.0f / sqrtf(128.0f) };
+    const NSUInteger sk = (NSUInteger)pk * 64 * 128, sq = (NSUInteger)pq * 64 * 128;
+    if (n == 0) return;
+    [e setComputePipelineState:g_queries];   // fp32 rows of either kind
+    [e setBuffer:pool offset:0 atIndex:0]; [e setBuffer:zk offset:0 atIndex:1]; [e setBuffer:zk offset:sk atIndex:2]; [e setBytes:&ka length:sizeof(ka) atIndex:3];
+    [e dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [e setBuffer:q offset:0 atIndex:0]; [e setBuffer:zq offset:0 atIndex:1]; [e setBuffer:zq offset:sq atIndex:2]; [e setBytes:&qa length:sizeof(qa) atIndex:3];
+    [e dispatchThreadgroups:MTLSizeMake(a->T * 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [e setComputePipelineState:g_fit];
+    [e setBuffer:zq offset:0 atIndex:0]; [e setBuffer:zk offset:0 atIndex:1]; [e setBuffer:score offset:0 atIndex:2]; [e setBytes:a length:sizeof(*a) atIndex:3];
+    [e setBuffer:zq offset:sq atIndex:4]; [e setBuffer:zk offset:sk atIndex:5];
+    [e dispatchThreadgroups:MTLSizeMake(pk, pq, 1) threadsPerThreadgroup:MTLSizeMake(THREADS, 1, 1)];
+}
+static bool fits(id<MTLDevice> dev, id<MTLCommandQueue> queue) {   // the check: tiles and panels that are not full
+    const sg_dfit_args a = { 301, 4, 97, 70 };
+    const uint32_t n = blocks(&a);
+    const size_t len[5] = { a.T * 512 * 4, n * 128 * 4, a.T * a.stride * 4, sg_dfit_keys(&a), sg_dfit_queries(&a) };
+    id<MTLBuffer> b[5];
+    for (int i = 0; i < 5; i++) if ((b[i] = [dev newBufferWithLength:len[i] options:MTLResourceStorageModeShared]) == nil) return false;
+    const float *q = b[0].contents, *k = b[1].contents, *s = b[2].contents;
+    for (int i = 0; i < 2; i++) for (size_t j = 0; j < len[i] / 4; j++) ((float *)b[i].contents)[j] = rnd();
+    memset(b[2].contents, 0xff, len[2]);
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    sg_dfit_encode(e, &a, b[0], b[1], b[2], b[3], b[4]);
+    [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    bool ok = cb.status == MTLCommandBufferStatusCompleted;
+    double off = 0, all = 0;
+    for (uint32_t t = 0; t < a.T; t++) for (uint32_t p = 0; p < a.stride; p++) {
+        const float got = s[(size_t)t * a.stride + p];
+        if (p >= (a.pos0 + t) / a.ratio) { uint32_t u; memcpy(&u, &got, 4); ok = ok && u == UINT32_MAX; continue; }   // nothing past a token's blocks
+        double w = 0;
+        for (uint32_t h = 0; h < 4; h++) { double d = 0; for (uint32_t i = 0; i < 128; i++) d += (double)q[((size_t)t * 4 + h) * 128 + i] * k[(size_t)p * 128 + i]; if (d > 0) w += d; }
+        w /= sqrt(128);
+        off += (got - w) * (got - w); all += w * w;
+    }
+    if (getenv("SG_DATTN_CHECK") != NULL) fprintf(stderr, "8-bit block scores: error %.2e\n", sqrt(off / all));
+    return ok && off <= 1e-4 * all;   // 1 % of the rms
+}
+bool sg_dfit_open(id<MTLDevice> dev, id<MTLCommandQueue> q) {
+    static bool known;
+    if (known) return g_fit != nil;
+    known = true;
+    if (getenv("SG_DATTN") != NULL && atoi(getenv("SG_DATTN")) == 0) return false;
+    char why[300] = "no kernel for the rows";
+    if (open_lib(dev, why, sizeof(why))) g_fit = sg_dot_load(dev, fn_of(@"da_fit", 0), 32 * cw(128), 0, why, sizeof(why));
+    if (g_fit != nil && (g_fit.maxTotalThreadsPerThreadgroup < THREADS || !fits(dev, q))) { g_fit = nil; snprintf(why, sizeof(why), "wrong results"); }
+    if (g_fit == nil) fprintf(stderr, "no 8-bit block scores (%s): the fp32 kernel instead\n", why);
+    return g_fit != nil;
 }
