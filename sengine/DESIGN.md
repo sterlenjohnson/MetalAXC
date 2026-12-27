@@ -1818,6 +1818,27 @@ same machine reads 690 and 580 from cool. From the second minute on nothing chan
 the minutes differ by 3 %. `pgctl doctor` afterwards: the card at 102 % of its peak, nothing
 stuck. The engine paused a quarter of the time while reading (`SG_PACE=auto`, on in the server).
 
+**What slows the card down (plan 4.6).** The samples of 4.5, a second apart. Both models give the
+same picture; Qwen4, means while the card is busy:
+
+| Seconds | MHz | W | C | CPU level | GPU level | CPU limit |
+|---|---|---|---|---|---|---|
+| 0 to 12 | 1,019 | 49 | 91 | 100 | 90 | 100 % |
+| 12 to 30 | 1,043 | 44 | 95 | 115 | 100 | 74 % |
+| 30 to 45 | 906 | 37 | 96 | 140 | 120 | 36 % |
+| 45 to 60 | 380 | 29 | 87 | 146 | 136 | 28 % |
+| 60 to 120 | 575 | 30 | 82 | 144 | 129 | 31 % |
+| 300 to 600 | 659 | 32 | 83 | 142 | 110 | 34 % |
+
+- First comes `machdep.xcpm.cpu_thermal_level`, over 100 after 11 to 12 s; the CPU's limit falls with it.
+- The card keeps its 50 W until `gpu_thermal_level` passes 100, after 30 s. Then it falls to about
+  30 W within 15 s and stays there. macOS holds that level just above 100 from then on.
+- Low power mode comes after 55 to 60 s, when the card is slow already. It is not the cause.
+- After the first minute the card is at 82 to 85 C, not at its limit. What is left is a budget
+  of about 32 W for the card and 5 W for the CPU, so hot speed is that budget over the joules a token.
+- `sg_pace` looks at the CPU's level, so it begins to pause after 10 to 12 s, about 20 s before
+  the card is slowed down.
+
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
 its quality was not checked. Its branch for this card switches the 8-bit prompt
