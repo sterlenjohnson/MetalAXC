@@ -1553,6 +1553,37 @@ and both read well. Gate: plain KL 0.00858, drafted 0.00811 (0.00595 before, lim
 Each kernel is checked against the fp32 one at start and left out if it is wrong;
 `SG_FEWDOT=0` turns them off.
 
+**Drafted steps after a long prompt (plan 3.3a).** A trace of steps by length showed that 2
+tokens took 15 ms after a short prompt and 22 after 1,900 tokens (Qwen3.5 4B). Three
+kernels walked their input a piece at a time and waited for memory at each:
+
+| Kernel, Qwen3.5 4B | before | after |
+|---|---|---|
+| Attention of 2 / 4 tokens, a layer | about 1.1 ms | 91 / 152 µs |
+| The largest logit of 4 rows | 1,731 µs | 201 |
+| The drafter's attention, 8 rows, a layer | 881 µs | 316 |
+
+- One written token has long had its keys cut into ranges that run side by side; 2 to 7
+  tokens walked all keys in one group each, 8 went through the prompt kernel. Now up to 8
+  tokens use the one-token kernel, a group per token and range. `GX_CUT=1` is the old way.
+- `gx_argmax` reads 16 values a thread with up to 1,024 threads.
+- The drafter's attention read one key at a time, divided for its place in the ring and
+  took every exponential in all 32 lanes. It reads 8 keys at once and each lane takes
+  the exponential of its own score.
+
+GX_PROF charged most of the attention to the step before it ("qk"): do not trust the
+split between two neighbours, only their sum.
+
+2,000 tokens read, 400 written with the DFlash 2 drafter, A B B A:
+
+| Model | Writing, tok/s | J a token |
+|---|---|---|
+| Qwen3.5 4B | 97.4 -> 131.0 (+34.5 %), same text | -13 % |
+| Ornith 1.5 9B | 61.8 -> 76.2 (+23 %) | -15 % |
+
+Ornith's text parts from the old one at a near tie; both read well. Gemma 4 12B with
+its drafter stays at 3 to 5 tok/s: together they do not fit into the 8 GB.
+
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
 its quality was not checked. Its branch for this card switches the 8-bit prompt

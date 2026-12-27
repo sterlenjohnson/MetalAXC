@@ -1154,7 +1154,7 @@ static void scratch(bool all_logits) {
     if (M.slice < T) S.nrs = vram(M.slice * nst() * 4);
     NSUInteger pn = 0;   // floats of the attention ranges
     for (uint32_t i = 0; i < M.n_layer; i++) if ((NSUInteger)M.L[i].nh * (M.L[i].hd + 4) > pn) pn = (NSUInteger)M.L[i].nh * (M.L[i].hd + 4);
-    S.part = vram((pn ? pn : 1) * GX_SEGS * 4);
+    S.part = vram((pn ? pn : 1) * GX_SEGS * GX_SPEC * 4);
     S.e = vram(T * 4096); S.f = vram(T * n * 4);
     if (M.loops) { S.st = vram(T * n * 4); S.h = vram(T * n * 4); S.in = vram(T * n * 4); }
     if (M.n_layer && M.L[0].beside) S.side = vram(T * n * 4);
@@ -1652,26 +1652,27 @@ static int blk_of(uint32_t hd) { return hd == 64 ? P_BLK64 : hd == 128 ? P_BLK :
 static void attend(const gx_layer *L, uint32_t pos0, uint32_t T, gx_ref sink, uint32_t ss, id<MTLBuffer> rel) {
     const uint32_t hd = L->hd;
     // one thread per (head, key) pair (GX_PAIR=0: the first core); a single token's keys are cut into ranges to fill the GPU
-    const uint32_t g = L->nh / L->nkv, keys = L->win && pos0 + 1 > L->win ? L->win : pos0 + 1;
+    const uint32_t g = L->nh / L->nkv, keys = L->win && pos0 + T > L->win ? L->win : pos0 + T;
     const uint32_t most_q = hd >= 256 ? 8 : 16, ph = pair_heads(L);
     const bool up = pair_ok(L);
-    static int one_ok = -1;   // GX_ONE=0: gx_pair_* for one token too
+    static int one_ok = -1, cut = -1;   // GX_ONE=0: gx_pair_* for one token too; GX_CUT: up to so many tokens get ranges of the keys of their own
     if (one_ok < 0) one_ok = getenv("GX_ONE") == NULL || atoi(getenv("GX_ONE")) != 0;
-    const bool one = one_ok && up && T == 1 && !L->q8;
+    if (cut < 0) cut = getenv("GX_CUT") == NULL ? GX_SPEC : atoi(getenv("GX_CUT")) < GX_SPEC ? atoi(getenv("GX_CUT")) : GX_SPEC;
+    const bool few_ = up && (T == 1 || (T <= (uint32_t)cut && keys > 64)), one = one_ok && few_ && !L->q8;
     const uint32_t gq = !one ? ph : hd == 256 ? 1 : g % 2 == 0 ? 2 : g == 3 && hd < 256 ? 3 : 1;   // query heads per group
-    uint32_t segs = one ? (keys + 31) / 32 : up && T == 1 && keys > 64 ? (keys + 63) / 64 : 0;
+    uint32_t segs = one ? (keys + 31) / 32 : few_ && keys > 64 ? (keys + 63) / 64 : 0;
     if (segs > GX_SEGS) segs = GX_SEGS;
     // consecutive tokens share a group and the keys it stages
     static int most = -1;
     if (most < 0) most = getenv("GX_BATCH") ? atoi(getenv("GX_BATCH")) : 16;
     uint32_t batch = up && T > 1 ? most_q / gq : 1;
     if (batch > (uint32_t)most) batch = (uint32_t)most;
-    if (batch < 1) batch = 1;
+    if (batch < 1 || segs) batch = 1;
     const gx_attn_args a = { hd, L->nh, L->nkv, pos0, L->win, M.attn_scale ? M.attn_scale : 1.0f / sqrtf((float)hd), segs, L->rows, batch, T, gq, ss };
     const uint32_t kind = L->q8 | (sink.buf ? 2u : 0) | (rel ? 4u : 0);
     static int blk = -1;   // GX_BLOCK=0: tiles use the pair kernels too; =n: only tiles of n tokens and more use blocks
     if (blk < 0) blk = getenv("GX_BLOCK") == NULL ? 8 : atoi(getenv("GX_BLOCK"));
-    const bool block = blk && up && T > 1 && T >= (uint32_t)blk;
+    const bool block = blk && up && !segs && T > 1 && T >= (uint32_t)blk;
     if (block && G_dot != nil && T >= SG_DA_T) {   // G_dot: the 8-bit path is on, S.dw and S.dx are there
         const sg_dattn_args d = { hd, L->nh, L->nkv, pos0, L->win, a.scale, L->rows, T, ss };
         const uint32_t how = (kind & 7) | (G_both ? SG_DA_BOTH : 0);
@@ -1691,12 +1692,12 @@ static void attend(const gx_layer *L, uint32_t pos0, uint32_t T, gx_ref sink, ui
     if (sink.buf) [E setBuffer:sink.buf offset:sink.off atIndex:5];
     if (rel) [E setBuffer:rel offset:0 atIndex:6];
     if (block) [E dispatchThreadgroups:sz(L->nh, (T + 31) / 32, 1) threadsPerThreadgroup:sz(128, 1, 1)];
-    else [E dispatchThreadgroups:sz(up ? L->nh / gq : L->nkv, segs ? segs : (T + batch - 1) / batch, 1) threadsPerThreadgroup:sz(32 * (one ? 1 : up ? gq * batch : g), 1, 1)];
+    else [E dispatchThreadgroups:sz(up ? L->nh / gq : L->nkv, segs ? segs * T : (T + batch - 1) / batch, 1) threadsPerThreadgroup:sz(32 * (one ? 1 : up ? gq * batch : g), 1, 1)];
     if (segs) {
         tp("attention", 0);
         [E setComputePipelineState:P(P_MERGE, kind & 2)];
         [E setBuffer:S.part offset:0 atIndex:0]; [E setBuffer:S.c offset:0 atIndex:1]; [E setBytes:&a length:sizeof(a) atIndex:2];
-        [E dispatchThreads:sz(hd / 4, L->nh, 1) threadsPerThreadgroup:sz(hd / 4, 128 * 4 / hd, 1)];
+        [E dispatchThreads:sz(hd / 4, L->nh * T, 1) threadsPerThreadgroup:sz(hd / 4, 128 * 4 / hd, 1)];
     }
     tp(segs ? "attention merge" : "attention", 0);
 }
@@ -2539,8 +2540,8 @@ static void argmax(NSUInteger row, id<MTLBuffer> out, NSUInteger at) {
     [E setComputePipelineState:P(P_ARGMAX, 0)];
     [E setBuffer:S.logits offset:row * M.n_vocab * 4 atIndex:0];
     [E setBuffer:out offset:at * 4 atIndex:1]; [E setBytes:&M.n_vocab length:4 atIndex:2];
-    [E setThreadgroupMemoryLength:256 * 8 atIndex:0];
-    [E dispatchThreadgroups:sz(1, 1, 1) threadsPerThreadgroup:sz(256, 1, 1)];
+    const NSUInteger most = P(P_ARGMAX, 0).maxTotalThreadsPerThreadgroup / 32 * 32;
+    [E dispatchThreadgroups:sz(1, 1, 1) threadsPerThreadgroup:sz(most < 1024 ? most : 1024, 1, 1)];
 }
 // The mixer of L and its residual add; S.nrm = norm of the sum by w, read first by to.
 // Wide blocks are for the experts, which cross PCIe once a block. The mixers take them
