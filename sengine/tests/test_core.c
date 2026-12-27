@@ -4,6 +4,7 @@
 #include "cpu.h"
 #include "dequant.h"
 #include "gguf.h"
+#include "lookup.h"
 #include "serve_io.h"
 #include "slab.h"
 #include "tokenizer.h"
@@ -426,11 +427,54 @@ static void test_sampler_and_safety(void) {
     CHECK(saw_low && saw_high, "top_k=100 covers > 64");
 }
 
+// Drafts from the text: against a plain search for the longest earlier run.
+static void test_lookup(void) {
+    static lk_text l, k;
+    uint32_t t[900], out[7], seed = 7;
+    float p[7];
+    for (int i = 0; i < 900; i++) { seed = seed * 1103515245u + 12345u; t[i] = i >= 500 && i < 700 ? t[i - 400] : (seed >> 16) % 6; }
+    CHECK(lk_add(&l, t, 2) && lk_find(&l, 7, out, p) == 0, "two tokens: nothing to look up");
+    lk_cut(&l, 0);
+    for (uint32_t n = 0; n < 900; n++) {
+        CHECK(lk_add(&l, t + n, 1) && l.n == n + 1, "add");
+        const uint32_t got = lk_find(&l, 7, out, p);
+        uint32_t best = 0, at = 0, tries = 0;
+        for (uint32_t e = n; e-- > 0 && tries < 64;) {   // runs that end at e, from the latest on
+            uint32_t len = 0;
+            while (len < LK_LEN && len <= e && t[e - len] == t[n - len]) len++;
+            tries += len >= LK_MIN;
+            if (len > best) { best = len; at = e + 1; }
+        }
+        CHECK((got > 0) == (best >= LK_MIN), "found at %u", n);
+        if (got == 0) continue;
+        CHECK(l.len == best, "length of the run at %u: %u, %u", n, l.len, best);
+        for (uint32_t i = 0; i < got && at + i <= n; i++) CHECK(out[i] == t[at + i], "draft %u at %u", i, n);
+        for (uint32_t i = 0; i < got; i++) CHECK(p[i] > 0 && p[i] <= 1, "chance");
+    }
+    // cut and set leave the same state as a new text
+    lk_cut(&l, 300);
+    CHECK(lk_set(&l, t, 650) && lk_add(&k, t, 650), "set");
+    CHECK(l.n == 650 && memcmp(l.head, k.head, sizeof(l.head)) == 0 && memcmp(l.prev, k.prev, 650 * 4) == 0, "cut undoes add");
+    uint32_t a[7], b[7];
+    float q[7];
+    CHECK(lk_find(&l, 7, a, p) == 7 && lk_find(&k, 7, b, q) == 7 && memcmp(a, b, sizeof(a)) == 0, "same drafts");
+    // a loop goes on with itself
+    const uint32_t two[8] = { 1, 2, 1, 2, 1, 2, 1, 2 };
+    lk_set(&k, two, 8);
+    CHECK(lk_find(&k, 7, b, q) == 7 && b[0] == 1 && b[1] == 2 && b[6] == 1, "loop");
+    const float before = q[0];
+    for (int i = 0; i < 20; i++) lk_learn(&k, 1, 0);
+    lk_find(&k, 1, b, q);
+    CHECK(q[0] < before / 2, "wrong drafts lower the chance");
+    lk_free(&l); lk_free(&k);
+}
+
 int main(void) {
     test_slab();
     test_cpu_and_dequant();
     test_gguf_and_tokenizer();
     test_sampler_and_safety();
+    test_lookup();
     if (failures == 0) printf("test_core: OK\n");
     return failures == 0 ? 0 : 1;
 }

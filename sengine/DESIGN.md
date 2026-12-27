@@ -1591,6 +1591,32 @@ of 5.1. 2,000 tokens read, 256 written, A B B A: 61.5 -> 65.5 tok/s (+6.4 %), 0.
 token; 148 of 210 drafts right, before 145 of 205. `SG_DRAFT8=0` turns it off. With 3.1b
 and this, drafted writing went from 51 to 65 tok/s.
 
+**Drafts from the text itself (plan 3.3).** `src/lookup.c`: when the last 3 to 32 tokens
+stood in the text before, what followed them there is the draft. No file, no GPU time. Its
+chance of being right is learnt per length of the match and fades; it is taken when it
+promises more tokens a second than the drafter's last steps, or than a plain token when
+there is no drafter. The server does this for every model whose experts are not in system
+memory; `run` with `--lookup`; `GX_LOOKUP=0` turns it off. 400 tokens, greedy, tok/s:
+
+| Model, task | plain | from the text | drafter | both |
+|---|---|---|---|---|
+| Qwen3.5 4B, edit a C file | 86.5 | 241.0 | 186.9 | 240.8 |
+| Qwen3.5 4B, quote a manual page | 86.0 | 108.7 | 175.7 | 172.9 |
+| Qwen3.5 4B, a story | 89.0 | 87.6 | 91.7 | 92.2 |
+| Ornith 1.5, edit | 52.4 | 167.5 | 133.8 | 166.2 |
+| Ornith 1.5, quote | 52.2 | 68.0 | 129.1 | 128.0 |
+| Ornith 1.5, a story | 53.6 | 53.3 | 58.1 | 57.9 |
+
+One run each, from cool. All quoted texts are the plain ones; the others part from them at
+near ties ("a hash value for" / "a hash for").
+
+- The first version lost 9 % on stories: a plain step waited for its token before the next
+  one was written. Now the next plain step is encoded while the current one runs (`G_sp.held`)
+  and dropped if a draft turns up.
+- Qwen4: tried in `ml_draft_step`, not kept. Edit 66.3 -> 68.6 tok/s, quote 81.5 -> 76.6,
+  story the same: its drafter is right 282 times of 311 there and costs 4 of 51 ms. What
+  holds it back on such texts is the limit of 3 drafts a step (3.99 of 4 tokens on the quote).
+
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
 its quality was not checked. Its branch for this card switches the 8-bit prompt

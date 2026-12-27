@@ -299,6 +299,12 @@ In a chat the gain is smaller: 59 to 84 tok/s for Qwen3.5 4B, 37 to 45 for Qwen4
 stories gain nothing and lists and rewrites the most. MTP, the other kind of drafter,
 gave llama.cpp about 6 to 9 % on Ornith 1.5 and Qwen4, and made Gemma 4 slower.
 
+Without a drafter the server guesses from the text itself: what followed the same words
+earlier in the chat. Having a file edited goes 2.8 times as fast that way with Qwen3.5 4B (241 tok/s
+instead of 87) and 3.2 times with Ornith 1.5, quoting 1.3 times, a story stays the same. It works
+for models that fit into VRAM, needs no option, and `GX_LOOKUP=0` turns it off. With a drafter
+both are used. For `metalaxc run` the option is `--lookup`.
+
 A guess counts only if it is the token the model itself picks, so drafts do not
 make answers worse. The text can still differ from an undrafted run, because the
 rounding differs slightly. Without a server: `build/metalaxc run MODEL.gguf --draft FILE`.
@@ -449,6 +455,7 @@ src/dotpatch.c        the 8-bit dot product patch
 src/ple_cache.c       n-gram table reads from the SSD
 src/stream.c          expert reads from the SSD
 src/dflash.*          the DFlash and DFlash 2 drafters
+src/lookup.*          drafts from the text itself
 src/see.c, vision.*, unified.c   pictures, video and sound
 src/genx.*            the backend for other models (`build/metalaxc run`, `build/metalaxc serve`)
 src/cpu.c, forward.c  slow CPU reference used to check the GPU
