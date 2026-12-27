@@ -1906,6 +1906,20 @@ at most. A policy that saves milliseconds
 is the same one that saves joules, and other eviction rules for Qwen4 were measured before without
 a gain.
 
+**Draft length on a hot Mac (plan 3.8): the same as on a cool one.** Qwen4 with DFlash 2, 3,000
+tokens read, 500 written, hot, A B B A; writing against three drafts and the limit of 0.35 for the
+drafter's confidence:
+
+| Text | 3 drafts, 0.35 | two drafts | limit 0.2 | limit 0.55 |
+|---|---|---|---|---|
+| README | 49 tok/s | -3.6 % | -1.2 % | -9.8 % |
+| C code | 70 | -10.2 % | +1.0 % | -14.2 % |
+| a manual page | 53 | -5.5 % | (+8.1 %) | (+8.7 %) |
+
+The last two are the text and not the setting: at token 41, a near tie, the run took another
+continuation that repeats itself. Joules a token follow the speed in every line. The general backend
+measures the cost of its steps as it goes and so finds the right length by itself, hot or cool.
+
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
 its quality was not checked. Its branch for this card switches the 8-bit prompt
