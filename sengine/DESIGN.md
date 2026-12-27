@@ -1992,6 +1992,12 @@ now shows in the model. The scan alone, tok/s, every run of the new one faster t
 - **The delta net** (`gdn_seq_rows`, both halves in one build), hot: Qwen3.5 4B +0.5 % reading, +3.0 %
   writing with 8 % between runs of one build (8 runs); Qwen4 -0.5 and +0.6 %. Left out.
 
+**Small savings together (plan 3.9), not kept.** The one-token kernels of 3.2 and both recurrent
+kernels of 2.4 in one build, hot, reading and writing: Ornith 1.5 -3.1 and -0.1 %, Qwen3.6 +0.7 and
++1.2 %, Qwen3.5 4B +1.9 and +0.7 % (8 runs, joules +2.3 and 0.0 %). Its first comparison said +15.7 and
++4.0 %: the first run was slower than all others. Runs of one build differ by 8 % on that model
+when hot, so four runs are not enough there.
+
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
 its quality was not checked. Its branch for this card switches the 8-bit prompt
