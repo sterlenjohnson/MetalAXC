@@ -1617,6 +1617,25 @@ near ties ("a hash value for" / "a hash for").
   story the same: its drafter is right 282 times of 311 there and costs 4 of 51 ms. What
   holds it back on such texts is the limit of 3 drafts a step (3.99 of 4 tokens on the quote).
 
+**Draft length by acceptance (plan 3.4).** The general backend already takes the length
+that promises the most tokens a second from the drafter's probabilities, how often they held
+lately and the measured cost of a step; nothing to gain there. Qwen4 had a fixed limit of 3
+drafts. Steps of up to 8 tokens were built and measured, and are not in the engine:
+
+- `few_plan8` sorts up to 64 routed experts, an expert that more than 4 of them chose is
+  listed again. A step of 8 costs per token what one of 4 does (170 tokens fed: 2.31 and
+  2.36 s): different tokens want different experts. So only sure drafts pay.
+- The drafter took 12.6 ms for 7 drafts and 3.7 for 3: its 8-bit kernels ended at 4
+  rows. With `gx_mvd8` 6.
+- 7 drafts while more than 2.5 of the last ones held, from the fourth on only at a chance of
+  0.7: editing a C file 65.9 -> 72.8 tok/s, a quote 81.5 -> 93.9, a story 68.4 -> 68.3 (400 tokens, one run each).
+  After a prompt of 2,000 tokens of a manual page, A B B A: 65.6 -> 65.4, the same text.
+- Choosing every length by its cost, as the general backend does, lost 3 % on the story: more
+  drafts hold than the drafter's probabilities say.
+- The accuracy gate stops it: KL 0.0102 with steps of 8, limit 0.01. By length, 1 to 8:
+  0.0098, 0.0093, 0.0093, 0.0081, 0.0109, 0.0097, 0.0095, 0.0102. That looks like
+  scatter from rounding, not like a trend, but 170 rows cannot show it.
+
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
 its quality was not checked. Its branch for this card switches the 8-bit prompt
