@@ -1873,6 +1873,28 @@ almost no work, so done sooner is cheaper. Hottest in both cases 101 to 103 C in
 84 to 87 C after it. `SG_PACE` now does nothing unless it is set; `auto` brings the pauses back.
 Before the int8 kernels it was the other way round (section 10).
 
+**Joules by kind of work (plan 1.6).** `make bench-joule`, six seconds a kind, started at 72 C; the
+last line is `bench_dot` with `SECS=6`. J a unit in all, and over the 20 W of a card whose clock
+is up and that does nearly nothing:
+
+| | W | MHz | rate | J a unit | over 20 W |
+|---|---|---|---|---|---|
+| idle, or waiting for an event | 9 to 10 | 90 to 150 | | | |
+| one thread group busy | **20** | 1,118 | | | |
+| fp32 multiply-adds | 38 | 1,096 | 2.49 TMAC/s | 15.2 | 7.2 |
+| fp16 multiply-adds | 36 | 1,086 | 5.00 TMAC/s | 7.2 | 3.2 |
+| 8-bit product, with its memory reads | 39 | 704 | 3.45 TMAC/s | 11.3 | |
+| reading the card's memory | 45 | 1,102 | 291 GB/s | 0.15 | 0.09 |
+| reading RAM over PCIe | 25 | 1,134 | 4.1 GB/s | 6.2 | 1.2 |
+| copying RAM to the card | 22 | 1,110 | 6.3 GB/s | 3.6 | 0.4 |
+
+- **Half of the hot budget of 32 W goes to a running clock.** What saves time saves joules,
+  almost whatever the work is; what only saves watts beside other work saves little.
+- A wait outside the GPU costs 10 W instead of 20, but the clock needs time to come back.
+- The bench refuses a rate above the card's peak: its first versions let the compiler drop work.
+- Not done: adding these up to the joules of a whole prompt block. That needs the operations
+  of every kernel, and the fixed part would hide any mistake in them.
+
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
 its quality was not checked. Its branch for this card switches the 8-bit prompt
