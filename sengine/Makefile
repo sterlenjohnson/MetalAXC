@@ -168,7 +168,7 @@ test-serve:
 # DSpark drafters against the CPU, alone (test_dspark) and as the Qwen4 backend calls them
 # (test_draft_backend, which includes metal_backend.m). GPU, small files made by the tests;
 # LFM8 DSpark too if it is there. Exit status 77: no discrete GPU, nothing was tested.
-DSPARK_TEST_OBJS := $(addprefix build/,test_dspark.o dflash.o gx_format.o dequant.o gguf.o cpu.o)
+DSPARK_TEST_OBJS := $(addprefix build/,test_dspark.o dflash.o dotmake.o dotpatch.o gx_format.o dequant.o gguf.o cpu.o)
 build/test_dspark: $(DSPARK_TEST_OBJS)
 	$(CC) -o $@ $(DSPARK_TEST_OBJS) $(LDFLAGS) $(FRAMEWORKS)
 

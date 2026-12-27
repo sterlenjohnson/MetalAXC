@@ -62,6 +62,8 @@ void df_anchor(df_model *d, uint32_t last);
 typedef id<MTLComputePipelineState> (*df_fast_mv)(uint32_t type, uint32_t T, uint32_t *C);
 typedef void (*df_fast_pack)(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> p, id<MTLBuffer> z, uint32_t n_in, uint32_t rows);
 void df_fast(df_model *d, df_fast_mv mv, df_fast_pack pack);
+// The same with kernels of the drafter's own, for up to 4 rows. head_type: format of the output matrix, or 64.
+void df_fast8(df_model *d, uint32_t head_type);
 uint64_t df_types(const df_model *d);          // bit t: weights of ggml type t (< 64)
 void df_top(df_model *d, id<MTLComputeCommandEncoder> enc, uint32_t T);
 // After the command buffer: the T - 1 drafts after token `last`, and their probabilities.

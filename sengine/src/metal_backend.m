@@ -10609,6 +10609,7 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
         if (df_residual(g_df)) { fprintf(stderr, "dflash: this drafter reads the input of whole layers, not of their attention\n"); return 1; }
         if (getenv("SG_DFLASH_N") != NULL) g_df_n = (uint32_t)atoi(getenv("SG_DFLASH_N"));
         if (g_df_n < 1 || g_df_n >= df_block(g_df)) g_df_n = df_block(g_df) - 1;
+        if (getenv("SG_DRAFT8") == NULL || atoi(getenv("SG_DRAFT8")) != 0) df_fast8(g_df, (H.lm_head.type & 0xff) - 200);   // unsigned: 64 or more when not repacked
         printf("dflash: %u drafts a step, %.0f MiB of VRAM\n", g_df_n, (double)df_vram(g_df) / 1048576.0);
     }
     static ml_tile TB;

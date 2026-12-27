@@ -1584,6 +1584,13 @@ split between two neighbours, only their sum.
 Ornith's text parts from the old one at a near tie; both read well. Gemma 4 12B with
 its drafter stays at 3 to 5 tok/s: together they do not fit into the 8 GB.
 
+**Qwen4's drafter in 8 bits (plan 3.3b).** The general backend has run its drafters through
+the int8 kernels for a while, Qwen4's still used fp32. `df_fast8` builds the kernels in
+the drafter's own library, so Qwen4 gets them too: a draft takes 3.7 ms of GPU time instead
+of 5.1. 2,000 tokens read, 256 written, A B B A: 61.5 -> 65.5 tok/s (+6.4 %), 0.83 -> 0.77 J a
+token; 148 of 210 drafts right, before 145 of 205. `SG_DRAFT8=0` turns it off. With 3.1b
+and this, drafted writing went from 51 to 65 tok/s.
+
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
 its quality was not checked. Its branch for this card switches the 8-bit prompt
