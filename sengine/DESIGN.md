@@ -1501,6 +1501,32 @@ take several tokens at once and still use fp32. `SG_RPDOT=0` turns it off.
 - The plain text is another one from token 240 on; both read fine.
 - Of the goal (38 -> 42) about half: experts are the larger part of a token.
 
+**One written token of the Q4_K_M models (plan 3.2, not kept).** A token of Qwen3.5 4B
+takes 11.6 ms and reads 2.7 GB of weights, 235 GB/s over everything; the matrix kernels
+alone run at 280 to 340 of the 385 GB/s the memory has on paper. A bench of 17 kernel
+shapes on the 13 largest matrices found one better for wide inputs, 2 rows shared by 4
+simdgroups instead of 4 rows by 2:
+
+| Matrix | 4 rows, 2 groups | 2 rows, 4 groups |
+|---|---|---|
+| Q6_K 9216 x 2560 | 69 µs | 57 |
+| Q4_K 9216 x 2560 | 50 | 40 |
+| Q4_K 12288 x 4096 | 95 | 82 |
+| Q6_K 12288 x 4096 | 140 | 120 |
+| Q4_K 4096 x 4096 | 31 | 29 |
+| Q5_K 4096 x 131072 (output) | 1,099 | 1,130 |
+
+With it, and Qwen4's new router kernel for Qwen3.6, 400 tokens after 1,000, A B B A:
+
+| Model | Writing, tok/s | J a token |
+|---|---|---|
+| Qwen3.5 4B | 85.9 -> 88.1 (+2.5 %) | -2.7 % |
+| Ornith 1.5 9B | 52.7 -> 53.9 (+2.3 %) | -2.5 % |
+| Qwen3.6 35B | 44.5 -> 45.3 (+2.0 %) | -2.9 % |
+
+All gates passed, but under 3 % the code is not worth its lines. More speed for these
+models has to come from fewer passes over the weights, so from drafts.
+
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
 its quality was not checked. Its branch for this card switches the 8-bit prompt
