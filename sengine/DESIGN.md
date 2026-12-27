@@ -1245,7 +1245,7 @@ kernels and once token by token. The mean KL, and the limit in the test:
 
 Gemma 4 26B was added later: 0.028 in a block, 0.022 for one token and also
 with every 8-bit kernel off, limit 0.04. That is four times the others', so not
-the kernels' rounding; the reason is open. Its reference was read in one block,
+those kernels alone; it enlarges any rounding (plan 2.7e below). Its reference was read in one block,
 one token at a time took llama.cpp 25 s each here. On a raw man page Gemma
 writes loops, and so it should: llama.cpp's loss on the same 100 tokens is 6.78,
 ours 6.82. Judge its texts on ordinary prose.
@@ -1709,6 +1709,23 @@ one run each. Same text everywhere, and the logits of 169 given tokens are the s
 so the KL of 0.0073 above still holds. The goal was 9 to 10 tok/s.
 A command queue has 64 unfinished buffers and `commandBuffer` waits for ever past that: one layer a
 piece hung, with this token's 40 and the next one's 40 built ahead. At most 28 a token now.
+
+**Why Gemma 4 26B is four times further from llama.cpp (plan 2.7e).** It enlarges any rounding.
+The engine's own two paths, the same 100 tokens in blocks and one at a time, are as far from each
+other as each is from llama.cpp. KL, gpt-oss 20B as the control:
+
+| | Gemma 4 26B | gpt-oss 20B |
+|---|---|---|
+| Blocks to llama.cpp | 0.0299 | 0.0049 |
+| One token at a time to llama.cpp | 0.0220 | 0.0014 |
+| Blocks to one at a time, both ours | 0.0285 | 0.0048 |
+| One at a time, 8-bit kernels on to off | 0.0167 | 0.0013 |
+| Blocks to one at a time, 8-bit kernels off | 0.0079 | not run |
+
+Two llama.cpp runs of Gemma were 0.037 apart (10h). Without the 8-bit kernels ours are 0.0079
+apart and still 0.022 from llama.cpp; that rest fits llama.cpp's own rounding but was not split
+further. No sign of a wrong step in the engine, nothing changed. The text matters too: on a chat
+Gemma's KL was 0.007 (10h).
 
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
