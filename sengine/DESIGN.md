@@ -1920,6 +1920,19 @@ The last two are the text and not the setting: at token 41, a near tie, the run 
 continuation that repeats itself. Joules a token follow the speed in every line. The general backend
 measures the cost of its steps as it goes and so finds the right length by itself, hot or cool.
 
+**`--skim` on a hot Mac, and for two more models (plan 2.12).** Prompts of 8,069 tokens after two
+minutes of load, Qwen3.5 2B choosing 25 %, the whole prompt and the short one in turn. The time
+for the choice is in the second number:
+
+| Model | first token | | hidden fact found, whole / short |
+|---|---:|---:|---|
+| Qwen4 35B UD-IQ2_XS | 18.6 -> 8.8 s | 2.1x | 8 / 8 of 8 |
+| Qwen3.6 35B | 13.4 -> 8.0 s | 1.7x | 8 / 8 of 8 |
+| Ornith 1.5 9B | 22.3 -> 10.2 s | 2.2x | 4 / 4 of 4 |
+
+Cool, Ornith gained 1.5x: heat makes the choice worth more, as the small model needs few joules.
+A fact that the question names is the easy case, so this stays off by default.
+
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
 its quality was not checked. Its branch for this card switches the 8-bit prompt

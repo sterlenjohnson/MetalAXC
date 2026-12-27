@@ -313,15 +313,16 @@ The server was tested with Qwen4, Qwen3.6, Qwen3.5 4B and Bonsai 2.5 27B.
 ### A question about a long text (optional, loses accuracy)
 
 A small model can choose the part of a long prompt that a larger one reads. Both need the same
-tokenizer; Qwen3.5 2B and Ornith 1.5 9B were tested together:
+tokenizer; Qwen3.5 2B was tested with Ornith 1.5 9B, Qwen3.6 and Qwen4:
 
 ```sh
 build/metalaxc run Qwen3.5-2B-Q4_K_M.gguf --ids-file long.ids --skim short.ids --keep 25
 build/metalaxc run Ornith-1.5-9B-Q4_K_M.gguf --ids-file short.ids --gen 200
 ```
 
-With 8,069 tokens the first word came after 10.2 s instead of 15.5. A fact hidden in the text was
-found 8 of 8 times. For a summary, or anything that needs the whole text, leave it off: the model
+With 8,069 tokens Ornith's first word came after 10.2 s instead of 15.5. On a Mac that is hot
+already it was 10.2 instead of 22.3 (Qwen3.6: 8.0 instead of 13.4; Qwen4: 8.8 instead of 18.6). A
+fact hidden in the text was found every time, 8 tries a model. For a summary, or anything that needs the whole text, leave it off: the model
 never sees the other 75 %.
 
 ## The models and where they come from
