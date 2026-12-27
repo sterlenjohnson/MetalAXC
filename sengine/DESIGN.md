@@ -529,8 +529,8 @@ own thermal levels, not by die temperature. Under a long prompt
 `machdep.xcpm.cpu_thermal_level` passes 100 after about a minute, then the GPU
 falls from 50 W to 25-29 W at 80 C. Idling a quarter of the time from there
 keeps it at 38 W while busy: Qwen4, 75k tokens, 400 s against 486-487 s
-(two unpaced runs), pauses included. `SG_PACE=auto` is the default, `SG_PACE=0`
-turns it off. Low power mode does not replace it: switched on after 90 s, with
+(two unpaced runs), pauses included. `SG_PACE=auto` was the default until 2026-12-27
+(see "No more pauses" in 10n). Low power mode does not replace it: switched on after 90 s, with
 pacing off from then on, the level stayed at 143, the GPU at 28-32 W, and the
 prompt took 412 s; with pacing kept on it took 392 s (38 W while busy). Low
 power mode for 80% of an earlier run gave 373 s.
@@ -1852,6 +1852,26 @@ same picture; Qwen4, means while the card is busy:
 
 So a difference under 2 % says nothing, as with cool runs. Two runs of the soak itself have not
 been compared yet; its minutes 2 to 10 lie within 4 % of their mean, but for one at 6 %.
+
+**No more pauses on a hot Mac (plan 4.3b).** Once the CPU's heat level passed 100 the engine
+rested a quarter of the time in long prompts (`SG_PACE=auto`), and only timing runs had it off.
+A hot A B B A, 12,000 tokens read, 400 written (Ornith 300), and the ten-minute soak:
+
+| | Qwen4, pauses | none | Ornith 1.5, pauses | none |
+|---|---|---|---|---|
+| A/B, reading, tok/s | 350 | **402** | 261 | **302** |
+| writing after it | 33.5 | 29.8 | 27.8 | 22.6 |
+| J a prompt token | 0.105 | 0.097 | 0.135 | 0.125 |
+| soak, minutes 6 to 10, reading | 280 | **315** | 246 | **283** |
+| writing | 30.5 | 27.6 | 28.0 | 24.2 |
+| seconds a request, minutes 2 to 10 | 33.7 | **32.2** | 37.8 | **36.0** |
+| of these until the first token | 23.9 | **21.4** | 27.0 | **23.6** |
+
+The pauses save heat that the answer then uses up, which is why writing is slower without them,
+but the time they take is more than that. The clock of a running card costs 19 W with
+almost no work, so done sooner is cheaper. Hottest in both cases 101 to 103 C in the first minute,
+84 to 87 C after it. `SG_PACE` now does nothing unless it is set; `auto` brings the pauses back.
+Before the int8 kernels it was the other way round (section 10).
 
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that

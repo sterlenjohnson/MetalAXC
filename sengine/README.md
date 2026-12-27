@@ -178,7 +178,7 @@ SG_CTX=32768 SG_SESSION=chat.sess tools/ask.sh $M 'your question' 400
 | `SG_KV_TYPE=q8\|q4\|f32` | Precision of the attention memory. Default: q8, and q4 past 64k tokens. |
 | `SG_USAGE=file` | Remembers which experts were used and loads those first next time. |
 | `SG_RAM_KEEP=1` | Never gives RAM back to other apps. |
-| `SG_PACE=1` | No pauses when the machine is hot. |
+| `SG_PACE=auto` | Rests a quarter of the time in long prompts once the Mac is hot. A request takes about 5 % longer with it. |
 
 Close other GPU-heavy apps first, and run one model at a time.
 
