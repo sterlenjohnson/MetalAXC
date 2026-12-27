@@ -60,8 +60,8 @@ build/vision_source.h: src/vision.metal tools/embed.py | build
 
 build/vision.o: build/vision_source.h
 
-# AVX2 + FMA + F16C only in the CPU expert kernels (Haswell and later)
-build/cpu_expert.o: CFLAGS += -mavx2 -mfma -mf16c -O3
+# AVX2 + FMA + F16C only in the CPU expert kernels and the prompt scores (Haswell and later)
+build/cpu_expert.o build/skim.o: CFLAGS += -mavx2 -mfma -mf16c -O3
 
 .PHONY: metallib
 
@@ -182,8 +182,14 @@ test-dspark: build/test_dspark build/test_draft_backend
 	lockf /private/tmp/sengine-gpu.lock ./build/test_dspark
 	lockf /private/tmp/sengine-gpu.lock ./build/test_draft_backend
 
+build/test_skim: tests/test_skim.c build/skim.o
+	$(CC) -O2 -Wall -Wextra -mf16c -o $@ tests/test_skim.c build/skim.o
+
+test-skim: build/test_skim
+	./build/test_skim
+
 # Host-only tests: no model file, no GPU.
-test: test-ple-cache test-core test-serve
+test: test-ple-cache test-core test-serve test-skim
 
 # A real model behind the server: make test-model MODEL=file.gguf
 test-model: $(TARGET)
@@ -194,4 +200,4 @@ clean:
 
 -include $(wildcard build/*.d)
 
-.PHONY: all clean test test-serve test-accuracy test-model test-dequant test-ple-cache test-core test-dspark test-kvq bench-attn bench-dot bench-select bench-genx
+.PHONY: all clean test test-serve test-accuracy test-model test-dequant test-ple-cache test-core test-skim test-dspark test-kvq bench-attn bench-dot bench-select bench-genx

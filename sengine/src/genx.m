@@ -9,6 +9,7 @@
 // buffers are queued ahead without a CPU round trip.
 //
 //   metalaxc run MODEL --prompt-ids "1 2 3" [--gen N] [--dump FILE] [--tile N]
+//   metalaxc run SMALL_MODEL --ids-file LONG --skim SHORT [--keep 25]   what a larger model should read, src/skim.h
 //   metalaxc run MODEL --bench PP TG
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -31,6 +32,7 @@
 #include "dattn.h"
 #include "dotmake.h"
 #include "lookup.h"
+#include "skim.h"
 #include "stream.h"
 #include "msl_source.h"
 #include "genx_source.h"
@@ -1653,6 +1655,9 @@ static void addrms(gx_ref w, float scale, uint32_t T, const gx_w *to) { addrms_a
 static const gx_w *first_mix(const gx_layer *L) { return L->mix == MIX_ATTN ? &L->q : L->mix == MIX_CONV ? &L->in_proj : L->mix == MIX_GDN ? &L->qkv : L->mix == MIX_MAMBA2 ? &L->q : NULL; }
 static const gx_w *first_ffn(const gx_layer *L) { return L->beside ? &L->sh_up : L->moe ? (mvd_of(L->route.l.type, MVD_1) != nil ? &L->route : L->gate.on ? &L->gate : &L->up) : L->gate.on ? &L->gate : &L->up; }
 
+#define GX_SKIM 8u   // tokens written to see where they look
+static struct { bool on; uint32_t step; id<MTLBuffer> q[GX_SKIM]; } G_skim;   // q: the queries of every layer
+static NSUInteger skim_row(void) { NSUInteger r = 0; for (uint32_t il = 0; il < M.n_layer; il++) if (M.L[il].mix == MIX_ATTN && (NSUInteger)M.L[il].nh * M.L[il].hd > r) r = (NSUInteger)M.L[il].nh * M.L[il].hd; return r * 4; }
 static int blk_of(uint32_t hd) { return hd == 64 ? P_BLK64 : hd == 128 ? P_BLK : hd == 256 ? P_BLK256 : P_BLK512; }
 // S.d (queries) and the K/V rows -> S.c. sink, rel: see GX_SINK and GX_REL in genx.metal; ss: floats from one token's sinks to the next.
 static void attend(const gx_layer *L, uint32_t pos0, uint32_t T, gx_ref sink, uint32_t ss, id<MTLBuffer> rel) {
@@ -1741,6 +1746,13 @@ static void mix_attn(const gx_layer *L, uint32_t pos0, uint32_t T) {
         qk(S.a, M.q_gate ? 2 * hd : hd, qs, L->qn, qo, hd, qd, L->nh, L, pos0, T, norm, true, false, 0);
         qk(S.b, hd, kd, L->kn, ko, hd, kd, L->nkv, L, pos0, T, norm, true, true, L->rows);
         qk(L->v.on ? S.c : S.b, hd, kd, none, vo, hd, kd, L->nkv, L, pos0, T, M.v_norm ? 2 : 0, false, true, L->rows);
+    }
+    if (G_skim.on && T == 1) {
+        const gx_ew_args p = { qd, qd, qd, qd, EW_SCALE, 1 };
+        [E setComputePipelineState:P(P_EW, 0)];
+        [E setBuffer:S.d offset:0 atIndex:0]; [E setBuffer:S.d offset:0 atIndex:1];
+        [E setBuffer:G_skim.q[G_skim.step] offset:(NSUInteger)(L - M.L) * skim_row() atIndex:2]; [E setBytes:&p length:sizeof(p) atIndex:3];
+        grid(qd / 4, 1);
     }
     attend(L, pos0, T, L->sink, 0, nil);
     if (M.q_gate) {   // gate values sit behind each head's query
@@ -2955,6 +2967,7 @@ static void gx_run(uint32_t np, uint32_t ng, FILE *dump, double *tp, double *tg)
             follow(0.8f, 0);
         }
         if (fly[i % GX_AHEAD] != nil) done(fly[i % GX_AHEAD]);
+        G_skim.step = i % GX_SKIM;
         fly[i % GX_AHEAD] = gx_encode(S.out_id, i, np + i, 1, i + 1, dump != NULL, true);
         if (dump != NULL || TP.on || getenv("GX_TRACE")) done(fly[i % GX_AHEAD]);
         trace_use();
@@ -3525,18 +3538,66 @@ int gx_serve(const char *path) { @autoreleasepool {
     return 0;
 } }
 
+static void skim_open(void) {
+    for (uint32_t il = 0; il < M.n_layer; il++)
+        if (M.L[il].mix == MIX_ATTN && (M.L[il].q8 || M.L[il].win || M.L[il].rows < M.n_ctx)) die("--skim", "not for a model with a sliding window or 8-bit keys");
+    if (skim_row() == 0) die("--skim", "the model has no attention layer");
+    for (uint32_t i = 0; i < GX_SKIM; i++) {
+        G_skim.q[i] = [G_dev newBufferWithLength:skim_row() * M.n_layer options:MTLResourceStorageModeShared];
+        if (G_skim.q[i] == nil) die("--skim", "out of memory");
+    }
+    G_skim.on = true;
+}
+// The ids that the GX_SKIM written tokens look at most, mean over layers and heads, into a file.
+static void skim_write(const char *path, const uint32_t *tok, uint32_t np, uint32_t percent) {
+    const double t0 = now_s();
+    const uint32_t n = np + GX_SKIM;
+    float *sum = calloc(np, 4);
+    uint32_t *at = malloc(np * 4ul);
+    if (sum == NULL || at == NULL) die("--skim", "out of memory");
+    for (uint32_t il = 0; il < M.n_layer; il++) @autoreleasepool {
+        const gx_layer *L = &M.L[il];
+        if (L->mix != MIX_ATTN) continue;
+        const uint32_t row = L->nkv * L->hd;
+        const NSUInteger len = (NSUInteger)n * row * 2;
+        id<MTLBuffer> kb = [G_dev newBufferWithLength:len options:MTLResourceStorageModeShared];
+        float *part = calloc((size_t)L->nh * np, 4), *tmp = malloc((size_t)L->nh * n * 4);
+        if (kb == nil || part == NULL || tmp == NULL) die("--skim", "out of memory");
+        id<MTLCommandBuffer> cb = [G_q commandBuffer];
+        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+        [bl copyFromBuffer:L->kc.buf sourceOffset:L->kc.off toBuffer:kb destinationOffset:0 size:len];
+        [bl endEncoding]; [cb commit]; done(cb);
+        const uint16_t *k = kb.contents;
+        const float scale = M.attn_scale ? M.attn_scale : 1.0f / sqrtf((float)L->hd);
+        dispatch_apply(L->nh, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t h) {
+            for (uint32_t i = 0; i < GX_SKIM; i++)
+                sg_skim_attend((const float *)((const char *)G_skim.q[i].contents + il * skim_row()) + h * L->hd, k + h / (L->nh / L->nkv) * L->hd, row, L->hd,
+                               np + i + 1, scale, np, tmp + h * n, part + h * np);
+        });
+        for (uint32_t h = 0; h < L->nh; h++) for (uint32_t i = 0; i < np; i++) sum[i] += part[(size_t)h * np + i] / (float)L->nh;
+        free(part); free(tmp);
+    }
+    const uint32_t m = sg_skim_choose(sum, np, percent, at);
+    FILE *f = fopen(path, "w");
+    if (m == 0 || f == NULL) die(path, "cannot write");
+    for (uint32_t i = 0; i < m; i++) fprintf(f, "%u ", tok[at[i]]);
+    if (fclose(f) != 0) die(path, "cannot write");
+    printf("genx: %u of %u prompt tokens kept, chosen in %.3f s\n", m, np, now_s() - t0);
+    free(sum); free(at);
+}
 int gx_main(int argc, char **argv) { @autoreleasepool {
     if (argc < 1) {
         fprintf(stderr, "usage: metalaxc run MODEL (--prompt-ids \"...\" | --ids-file F) [--gen N] [--dump F [--dump-from POS]] [--tile N] [--hot F] [--warm] [--loops N] [--draft F] [--lookup]\n"
                         "                           [--mmproj F --image PICTURE.. [--image-tokens N]]   the prompt has one <|image_pad|> for each\n"
+                        "       metalaxc run SMALL_MODEL --ids-file LONG --skim SHORT [--keep 25]   the part of a long prompt a larger model should read, in percent\n"
                         "       metalaxc run MODEL --bench PP TG [REPS]\n");
         return 2;
     }
-    const char *path = argv[0], *ids = NULL, *dumpf = NULL, *idf = NULL, *hot = NULL, *drafter = NULL, *mmproj = NULL, *see[16];
+    const char *path = argv[0], *ids = NULL, *dumpf = NULL, *idf = NULL, *hot = NULL, *drafter = NULL, *mmproj = NULL, *skim = NULL, *see[16];
     bool loud[16] = { false };   // see[i] is a sound
     uint32_t n_see = 0, most = 1024;
     sg_picture seen[16];
-    uint32_t gen = 0, tile = 0, pp = 0, tg = 0, reps = 2;
+    uint32_t gen = 0, tile = 0, pp = 0, tg = 0, reps = 2, keep = 25;
     bool warm = false, spec = false;   // spec: steps with drafts
     for (int i = 1; i < argc; i++) {
         const bool more = i + 1 < argc;
@@ -3554,6 +3615,8 @@ int gx_main(int argc, char **argv) { @autoreleasepool {
         else if (!strcmp(argv[i], "--image-tokens") && more) most = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--draft") && more) { drafter = argv[++i]; spec = true; }
         else if (!strcmp(argv[i], "--lookup")) spec = true;
+        else if (!strcmp(argv[i], "--skim") && more) { skim = argv[++i]; gen = GX_SKIM; }
+        else if (!strcmp(argv[i], "--keep") && more) keep = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--tile") && more) tile = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--bench") && i + 2 < argc) {
             pp = (uint32_t)atoi(argv[++i]); tg = (uint32_t)atoi(argv[++i]);
@@ -3577,6 +3640,8 @@ int gx_main(int argc, char **argv) { @autoreleasepool {
         if (n == 0) die("run", "empty prompt");
     } else n = pp > tg ? pp : tg;
     if (tile > 2048) die("--tile", "must be 1..2048");
+    if (skim && (pp || spec || n_see || dumpf || gen != GX_SKIM)) die("--skim", "not together with --bench, --draft, --lookup, --image, --dump or --gen");
+    if (keep < 1 || keep > 100) die("--keep", "must be 1..100");
     const double t0 = now_s();
     M.vram_limit = (uint64_t)((getenv("GX_VRAM_GIB") ? atof(getenv("GX_VRAM_GIB")) : 7.4) * 1073741824.0);
     M.hot = hot;
@@ -3651,7 +3716,9 @@ int gx_main(int argc, char **argv) { @autoreleasepool {
         G_mv.moved = 0; G_mv.t = 0;
         reset_state();
     }   // pipelines and first touch, outside the timing
+    if (skim) skim_open();
     gx_run(n, spec ? 0 : gen, df, &a, &b);
+    if (skim) skim_write(skim, tok, n, keep);
     if (spec) { tp_report("prompt"); gx_run_spec(n, gen, &b); }
     tp_report("decode");
     if (df) fclose(df);

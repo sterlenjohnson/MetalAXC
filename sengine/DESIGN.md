@@ -1727,6 +1727,32 @@ apart and still 0.022 from llama.cpp; that rest fits llama.cpp's own rounding bu
 further. No sign of a wrong step in the engine, nothing changed. The text matters too: on a chat
 Gemma's KL was 0.007 (10h).
 
+**A small model picks what the large one reads (plan 2.8, opt-in).** Speculative Prefill
+(arXiv 2502.02789): the small model reads the whole prompt and writes 8 tokens; the prompt tokens
+these look at most, mean over layers and heads, are kept in pieces of 32, with the first 32 and
+the last 96 tokens. `run SMALL --ids-file LONG --skim SHORT [--keep 25]`, then `run LARGE
+--ids-file SHORT` (`src/skim.c`, `make test-skim`). Both must share a tokenizer: Qwen3.5 2B does
+with Ornith 1.5, Qwen3.6 and Qwen4. Unlike the paper the kept tokens are read as one short
+prompt, not at their old positions. Tried with Ornith 1.5 9B only.
+
+- **Speed**, 8,069 tokens, A B B A from cool: first token after 15.5 -> 10.2 s, both times. Of the
+  10.2 s, 3.2 are the small model's reading, 0.1 the choice, 3.4 the short prompt and about 3.5
+  starting the small model.
+- **A fact in 8,000 tokens of manual pages**, at 8 depths: found 8 of 8 times with 25 % and with
+  10 % of the tokens. With a random 25 % it was not found; three of those 8 runs may have read a
+  wrong prompt (two test scripts shared a file), the other five are sound.
+- **What follows the text** (loss over 256 tokens after 4,000; lower is better):
+
+| Text | everything | 25 % chosen | last 25 % | random 25 % |
+|---|---|---|---|---|
+| Manual pages, first place | 0.775 | 0.827 | 0.794 | 0.838 |
+| Manual pages, second place | 1.344 | 1.470 | 1.471 | 1.442 |
+| This file | 2.467 | 2.571 | 2.601 | 2.615 |
+
+So it finds what a question asks for, and is no better than cutting the text off when all of it
+matters. Not in the server: which tokens are kept changes with every question, and the server's
+reuse of a conversation it has read already saves more. Off unless asked for.
+
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
 its quality was not checked. Its branch for this card switches the 8-bit prompt

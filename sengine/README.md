@@ -310,6 +310,20 @@ make answers worse. The text can still differ from an undrafted run, because the
 rounding differs slightly. Without a server: `build/metalaxc run MODEL.gguf --draft FILE`.
 The server was tested with Qwen4, Qwen3.6, Qwen3.5 4B and Bonsai 2.5 27B.
 
+### A question about a long text (optional, loses accuracy)
+
+A small model can choose the part of a long prompt that a larger one reads. Both need the same
+tokenizer; Qwen3.5 2B and Ornith 1.5 9B were tested together:
+
+```sh
+build/metalaxc run Qwen3.5-2B-Q4_K_M.gguf --ids-file long.ids --skim short.ids --keep 25
+build/metalaxc run Ornith-1.5-9B-Q4_K_M.gguf --ids-file short.ids --gen 200
+```
+
+With 8,069 tokens the first word came after 10.2 s instead of 15.5. A fact hidden in the text was
+found 8 of 8 times. For a summary, or anything that needs the whole text, leave it off: the model
+never sees the other 75 %.
+
 ## The models and where they come from
 
 Every file used for the numbers in this README, all from Hugging Face. Thanks to the people who
