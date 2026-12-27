@@ -1976,6 +1976,22 @@ other sizes, two runs each in the order 1 2 3 4 4 3 2 1, results checked against
 - The goal of 5 % fewer joules a prompt token is not reached. No kernel here is better hot and
   worse cool by enough to need a hot mode (4.9).
 
+**The recurrent kernels again (plan 2.11): the Mamba-2 scan is in, the delta net is not.** Since 2.7
+Cascade 3 computes while experts arrive, so the faster scan of 2.4 (`gx_mamba2`, 1.94 -> 1.03 ms alone)
+now shows in the model. The scan alone, tok/s, every run of the new one faster than every old one:
+
+| Cascade 3 30B, ordinary text | reading | writing |
+|---|---:|---:|
+| cool, 2,048 tokens and 128 written, 3 runs each | 985 -> **1,022** (+3.8 %) | 21.5 -> 22.2 (+3.4 %) |
+| hot, 12,000 tokens and 400 written, 3 runs each | 588 -> 606 (+3.1 %) | 26.3 -> 27.1 (+3.3 %) |
+
+- Its price: the GPU's own `exp2` and `log2` are less exact. Gate, old and new build: KL 0.0074 -> 0.0081
+  in blocks, 0.0071 -> 0.0078 one token at a time, limit 0.015; the texts differ.
+- Writing depends on how many experts the text needs from RAM: this text writes at 22 tok/s, not at
+  the README's 74.
+- **The delta net** (`gdn_seq_rows`, both halves in one build), hot: Qwen3.5 4B +0.5 % reading, +3.0 %
+  writing with 8 % between runs of one build (8 runs); Qwen4 -0.5 and +0.6 %. Left out.
+
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
 its quality was not checked. Its branch for this card switches the 8-bit prompt

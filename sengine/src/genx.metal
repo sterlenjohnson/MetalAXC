@@ -1649,26 +1649,26 @@ kernel void gx_mamba2(device float4 *state [[buffer(0)]], device const float *x 
     const uint d0 = tg * 8, h = d0 / a.hd, g = h / a.heads_per_group;
     const float Ah = A[h], Dh = D[h], db = dtb[h];
     float4 S[8];
-    for (uint j = 0; j < 8; j++) S[j] = state[(d0 + j) * 32 + lane];
-    for (uint t = 0; t < a.T; t++) {
+    GX_UNROLL for (uint j = 0; j < 8; j++) S[j] = state[(d0 + j) * 32 + lane];
+    GX_LOOP for (uint t = 0; t < a.T; t++) {
         device const float *xr = x + (ulong)t * a.xs;
         const float q = dt[(ulong)t * a.dts + h] + db;
-        const float sp = q > 20.0f ? q : log(1.0f + exp(q)), da = exp(sp * Ah);
-        const float4 b = ((device const float4 *)(xr + a.b_off + g * 128))[lane] * sp;
-        const float4 c = ((device const float4 *)(xr + a.c_off + g * 128))[lane];
+        const float sp = q > 20.0f ? q : fast::log2(1.0f + fast::exp2(q * 1.44269504f)) * 0.693147181f, da = fast::exp2(sp * Ah * 1.44269504f);   // the GPU's own instructions: exp and log are long
+        const float4 b = ((device const float4 *)(xr + a.b_off + g * 128))[lane] * sp, c = ((device const float4 *)(xr + a.c_off + g * 128))[lane];
         const float4 x0 = ((device const float4 *)(xr + d0))[0], x1 = ((device const float4 *)(xr + d0))[1];
-        float4 r0, r1;
-        for (uint j = 0; j < 4; j++) {
-            S[j] = S[j] * da + b * x0[j]; r0[j] = dot(S[j], c);
-            S[4 + j] = S[4 + j] * da + b * x1[j]; r1[j] = dot(S[4 + j], c);
+        float p[8];
+        GX_UNROLL for (uint j = 0; j < 8; j++) {
+            S[j] = fma(S[j], float4(da), b * (j < 4 ? x0[j & 3] : x1[j & 3]));
+            p[j] = fma(S[j].w, c.w, fma(S[j].z, c.z, fma(S[j].y, c.y, S[j].x * c.x)));
         }
-        r0 = simd_sum(r0); r1 = simd_sum(r1);
-        if (lane == 0) {
-            device float4 *yr = (device float4 *)(y + (ulong)t * a.ys + d0);
-            yr[0] = r0 + x0 * Dh; yr[1] = r1 + x1 * Dh;
+        GX_UNROLL for (uint w = 4; w > 0; w /= 2) {   // the 8 sums over the lanes, one a lane at the end
+            const bool up = lane & w;
+            GX_UNROLL for (uint i = 0; i < w; i++) { const float lo = p[i], hi = p[i + w]; p[i] = (up ? hi : lo) + simd_shuffle_xor(up ? lo : hi, w); }
         }
+        p[0] += simd_shuffle_xor(p[0], 8); p[0] += simd_shuffle_xor(p[0], 16);
+        if (lane < 8) y[(ulong)t * a.ys + d0 + lane] = fma(xr[d0 + lane], Dh, p[0]);
     }
-    for (uint j = 0; j < 8; j++) state[(d0 + j) * 32 + lane] = S[j];
+    GX_UNROLL for (uint j = 0; j < 8; j++) state[(d0 + j) * 32 + lane] = S[j];
 }
 
 // y += sigmoid(<w, x>) * e: a shared expert's output with its own gate
