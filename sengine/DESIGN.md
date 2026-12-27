@@ -1765,8 +1765,21 @@ share (`dutyCycle`); a copy of `src/pace.c` asked it every 5 s and paused by it.
 | none | 360 | 26.0 | 550 MHz, 33 W | 101 C |
 
 The clocks are higher between the pauses, which does not make up for the pauses: reading is 4 %
-slower and nothing is cooler. Writing gains 12 %, about 0.4 s in 128 tokens, against 7 s lost.
+slower and nothing is cooler. Writing gains 12 %, about 0.5 s in 128 tokens, against 7 s lost.
 In all four runs macOS had the CPU at 27 % and low power mode came on.
+
+**Fans before the load (plan 4.4): no gain, so the server gets no option for it.** Qwen4, 60,000
+tokens, from cool, with the fans at maximum before the prompt began (`pgctl announce`) and
+without:
+
+| Fans | reading, tok/s | writing after it | GPU while busy | hottest |
+|---|---|---|---|---|
+| as usual | 361 | 26.1 | 557 MHz, 33 W | 103 C |
+| early | 363 | 26.3 | 558 MHz, 33 W | 102 C |
+| early | 359 | 25.9 | 555 MHz, 33 W | 102 C |
+
+The two runs without pauses in 4.3 (370 and 360) are further controls. A long prompt outlasts
+whatever a head start of the fans takes away, and PowerGovernor raises them by itself.
 
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
