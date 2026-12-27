@@ -1895,6 +1895,10 @@ is up and that does nearly nothing:
 - Not done: adding these up to the joules of a whole prompt block. That needs the operations
   of every kernel, and the fixed part would hide any mistake in them.
 
+**Fewer expert copies (plan 2.10): not built.** Qwen4 copies 2.2 GiB to the card for 1,000 prompt
+tokens. Beside the GPU's other work that costs 0.4 J a GB, 1 J of the 97 to 110 that 1,000 tokens
+take on a hot Mac: 1 %. The copies hold nothing up either (staging wait 0.001 s in 30).
+
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
 its quality was not checked. Its branch for this card switches the 8-bit prompt
