@@ -1321,6 +1321,43 @@ of the kernels add up to within 3 % of the wall time, Qwen4's to 90 %.
   the kernel next to it. Cascade 3's "add silu", 9 %, is the Mamba-2 scan.
 - The first table `GX_PROF` prints is the warm-up of 32 tokens. Read the second.
 
+**Attention with 8-bit scores (plan 2.3, `src/dattn.*`).** The keys of a prompt
+tile and its queries become int8 rows, the scores are the GPU's 8-bit dot
+products, and the values stay as they were. Both backends use it, from 64 tokens
+on. A group of 128 threads takes 64 tokens and 64 keys (heads of 64 and 128) or
+32 and 128 (256 and 512), whichever was faster. TFLOP/s, 2,048 tokens after 0
+and after 6,144 others, with the time for making the int8 rows in it, against
+the fp16 kernels without theirs:
+
+| Head size | fp16 | 8-bit |
+|---|---:|---:|
+| 64 | 2.9 / 2.9 | 3.5 / 4.7 |
+| 128 | 3.0 / 3.2 | 4.6 / 6.1 |
+| 256 | 3.2 / 3.0 | 4.9 / 6.2 |
+| 512 | - | 4.7 / 5.6 |
+
+| Model | prompt | reading before | now | |
+|---|---:|---:|---:|---:|
+| Qwen4 35B UD-IQ2_XS | 2,000 | 726 | **784** | +8.0 % |
+| Qwen3.5 4B | 8,000 | 930 | **1,000** | +7.5 % |
+| Gemma 4 26B | 2,000 | 921 | **949** | +3.1 % |
+| gpt-oss 20B | 2,000 | 1,034 | **1,056** | +2.2 % |
+
+A B B A, the same texts (Gemma: other ones, see its gate above). Qwen4 reads
+30,000 tokens at 602 tok/s, timed kernel by kernel; attention is 20 % of that.
+
+- **One scale a row was too coarse for gpt-oss:** KL 0.0098, limit 0.01, against
+  0.0026 with fp16. There is one for every 64 dimensions now, and for every 32
+  in heads of 64: 0.0049. It costs the heads of 64 a tenth of their speed and
+  the others nothing. The other gates stand where they were; Qwen4 0.0057.
+- The loop over 8 products has to be unrolled by the compiler, the one over 16
+  by the driver: the other way round each is 10 to 20 % slower.
+- The kernels are built, patched and checked against the CPU at the start, not
+  at the first prompt, which would wait 0.65 s. `SG_DATTN=0` turns them off,
+  `make test-dattn` checks every head size and kind.
+- **Plan 2.2 is skipped:** the 8-bit kernels compiled from Metal reach what a
+  kernel in assembled code was meant to reach.
+
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
 its quality was not checked. Its branch for this card switches the 8-bit prompt

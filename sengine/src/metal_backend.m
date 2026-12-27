@@ -24,7 +24,7 @@
 #include "cpu_expert.h"
 #include "dequant.h"
 #include "dflash.h"
-#include "dotpatch.h"
+#include "dattn.h"
 #include "dotmake.h"
 #include "forward.h"
 #include "gguf.h"
@@ -1436,35 +1436,6 @@ static bool ml_dot_check(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLCompute
     return true;
 }
 
-// fn with its want multiply-adds turned into 8-bit dot products. Any surprise
-// (another GPU, another compiler or archive format) gives nil and says why.
-id<MTLComputePipelineState> sg_dot_load(id<MTLDevice> dev, id<MTLFunction> fn, uint32_t want, uint32_t perms, char *why, size_t why_n) {
-    NSError *err = nil;
-    NSURL *url = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:
-                  [NSString stringWithFormat:@"metalaxc-dot-%@.metallib", [NSUUID UUID].UUIDString]]];
-    MTLComputePipelineDescriptor *pd = [MTLComputePipelineDescriptor new];
-    id<MTLComputePipelineState> ps = nil;
-    if (fn == nil) { snprintf(why, why_n, "no function"); return nil; }
-    pd.computeFunction = fn;
-    id<MTLBinaryArchive> ar = [dev newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&err];
-    NSMutableData *code = nil;
-    if (ar != nil && [ar addComputePipelineFunctionsWithDescriptor:pd error:&err] && [ar serializeToURL:url error:&err])
-        code = [NSMutableData dataWithContentsOfURL:url];
-    if (code == nil) snprintf(why, why_n, "no binary archive");
-    else if (sg_dot_patch(code.mutableBytes, code.length, want, perms, why, why_n) && [code writeToURL:url options:NSDataWritingAtomic error:&err]) {
-        MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
-        bd.url = url;
-        ar = [dev newBinaryArchiveWithDescriptor:bd error:&err];
-        if (ar != nil) {
-            pd.binaryArchives = @[ ar ];
-            ps = [dev newComputePipelineStateWithDescriptor:pd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:&err];
-        }
-        if (ps == nil) snprintf(why, why_n, "the patched archive did not load");
-    }
-    unlink(url.fileSystemRepresentation);
-    return ps;
-}
-
 // mm_dot or mm_dotg, patched and checked; nil: not possible here.
 id<MTLComputePipelineState> sg_dot_make(id<MTLDevice> dev, id<MTLLibrary> lib, bool grouped) {
     const double t0 = now_s();
@@ -1664,6 +1635,9 @@ static void ml_dot_start(id<MTLDevice> dev, id<MTLLibrary> lib) {
     g_dot_job = dispatch_group_create();
     dispatch_group_async(g_dot_job, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool { g_dot_new = sg_dot_make(dev, lib, false); }
+    });
+    dispatch_group_async(g_dot_job, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool { (void)sg_dattn_open(dev, [dev newCommandQueue], 256, SG_DA_Q8); }   // Qwen4's attention
     });
     if (g_dotwg == nil || (getenv("SG_MMQG_DOT") != NULL && atoi(getenv("SG_MMQG_DOT")) == 0)) return;
     dispatch_group_async(g_dot_job, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -5592,6 +5566,15 @@ static bool ml_t_attn_ok(ml_ctx *C, ml_layer *L, uint32_t pos0, uint32_t T) {
     return ml_gpu_sel(h);
 }
 
+// The tile's attention over every key with 8-bit scores (dattn.h), out of the scratch of the matrix products. false: not done
+static bool ml_t_dattn(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_tile *B, ml_act *A, const sg_dattn_args *a, bool can) {
+    if (!can || a->T < SG_DA_T || g_dot == nil || g_dot_x == nil || g_mm_unp == nil) return false;   // g_dot: ml_dot_wait is through
+    if (sg_dattn_keys(a) > g_mm_unp.length || sg_dattn_queries(a) > g_dot_x.length || !sg_dattn_open(C->dev, C->queue, a->hd, SG_DA_Q8)) return false;
+    ml_tp(enc, "small ops", 0);
+    sg_dattn_encode(enc, a, SG_DA_Q8, (sg_dattn_io){ B->qn, A->kv, A->vv, B->aout, nil, nil, g_mm_unp, g_dot_x, 0, 0, 0 });
+    return true;
+}
+
 // One full-attention layer's mixer + FFN prelude for the tile. K/V rows for
 // [0, pos0+T) are assembled in VRAM (earlier rows from the host cache, the
 // tile's own rows from the projections); the tile's rows are also appended
@@ -5715,7 +5698,8 @@ static void ml_t_attn(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_layer *L, 
         [enc setComputePipelineState:C->attn_merge];
         [enc setBuffer:C->attn_parts offset:0 atIndex:0]; [enc setBuffer:B->aout offset:0 atIndex:1]; [enc setBytes:&a length:sizeof(a) atIndex:2];
         [enc dispatchThreadgroups:MTLSizeMake(nh * T, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-    } else {
+    } else if (ml_t_dattn(enc, C, B, A, &(sg_dattn_args){ hd, nh, nkv, pos0, 0, scale, g_ctx, T, 0 }, use_pair && !sel && fmt == ML_KV_Q8)) {
+} else {
     [enc setComputePipelineState:use_pair ? (sel ? C->t_attn_psel : C->t_attn_pair)
                                           : sel ? C->t_attn_fsel : use_flash ? C->t_attn_flash : C->t_attn];
     [enc setBuffer:(sel ? B->iblk : B->qn) offset:0 atIndex:11]; [enc setBytes:&sa length:sizeof(sa) atIndex:12];

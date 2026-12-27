@@ -43,6 +43,11 @@ build/genx_source.h: src/genx.metal src/quant_tables.h tools/embed.py | build
 
 build/genx.o: build/msl_source.h build/genx_source.h
 
+build/dattn_source.h: src/dattn.metal tools/embed.py | build
+	python3 tools/embed.py src/dattn.metal /dev/null DA_MSL_SOURCE > $@
+
+build/dattn.o: build/dattn_source.h
+
 # the drafter's kernels use the weight formats of genx.metal
 build/dflash_source.h: src/genx.metal src/dflash.metal src/quant_tables.h tools/embed.py | build
 	cat src/genx.metal src/dflash.metal > build/dflash_all.metal
@@ -105,6 +110,12 @@ test-ple-cache: build/test_ple_cache
 CORE_TEST_OBJS := $(addprefix build/,test_core.o slab.o cpu.o dequant.o gguf.o tokenizer.o serve_io.o)
 build/test_core: $(CORE_TEST_OBJS)
 	$(CC) -o $@ $(CORE_TEST_OBJS) $(LDFLAGS)
+
+build/test_dattn: $(addprefix build/,test_dattn.o dattn.o dotmake.o dotpatch.o)
+	$(CC) -o $@ $^ $(FRAMEWORKS)
+
+test-dattn: build/test_dattn
+	lockf /private/tmp/sengine-gpu.lock ./build/test_dattn
 
 test-core: build/test_core
 	./build/test_core

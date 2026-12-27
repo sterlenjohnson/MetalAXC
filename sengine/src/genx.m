@@ -28,6 +28,7 @@
 #include "dflash.h"
 #include "gx_format.h"
 #include "see.h"
+#include "dattn.h"
 #include "dotmake.h"
 #include "stream.h"
 #include "msl_source.h"
@@ -1186,6 +1187,7 @@ static gx_mat_args margs(const gx_w *w, uint32_t T, uint32_t xs, uint32_t ys, ui
 // Long tiles multiply in int8 (sengine.metal, "The 8-bit path"): the weights are
 // unpacked once per tile into S.dw, in slices of rows, the activations into S.dx.
 #define GX_DW_BYTES ((NSUInteger)48 << 20)
+#define GX_DW_MOST ((NSUInteger)144 << 20)
 typedef struct { uint32_t n_in, n_out, T, row, srow, y_stride, gather, pad; } gx_dot_args;
 static id<MTLComputePipelineState> G_dot;   // nil: no usable 8-bit kernel
 static id<MTLComputePipelineState> G_dotx;  // the same for the experts of a tile
@@ -1272,7 +1274,15 @@ static void dot_open(void) {
             S.dt = vram((s / 32 + 257) * 16); S.ex = vram(257 * 4); S.first = vram(257 * 4); S.xi = vram(2 * 257 * 24);
         }
     }
-    S.dw = vram(GX_DW_BYTES); S.dx = vram(dx);
+    NSUInteger dw = GX_DW_BYTES;
+    for (uint32_t i = 0; i < M.n_layer; i++) {   // the tile's 8-bit attention: its keys lie in S.dw, its queries in S.dx
+        const gx_layer *L = &M.L[i];
+        if (L->mix != MIX_ATTN || !pair_ok(L) || M.tile < SG_DA_T || !sg_dattn_open(G_dev, G_q, L->hd, L->q8 | (L->sink.buf ? SG_DA_SINK : 0))) continue;
+        const sg_dattn_args a = { L->hd, L->nh, L->nkv, 0, 0, 1, L->rows, L->rows, 0 }, q = { L->hd, L->nh, L->nkv, 0, 0, 1, L->rows, M.tile, 0 };
+        if (sg_dattn_keys(&a) > dw) dw = sg_dattn_keys(&a) < GX_DW_MOST ? sg_dattn_keys(&a) : GX_DW_MOST;   // longer contexts: the fp16 kernel for the last part
+        if (sg_dattn_queries(&q) > dx) dx = sg_dattn_queries(&q);
+    }
+    S.dw = vram(dw); S.dx = vram(dx);
 }
 // One token in int8 (gx_mvd, for experts gx_mvxd), a pipeline for each weight type.
 static const uint32_t MVD_TYPE[] = { 2, 6, 8, 12, 13, 14, 16, 17, 18, 19, 20, 22, 23, 39, 40, 41, 42, 142 };
@@ -1633,6 +1643,7 @@ static void addrms(gx_ref w, float scale, uint32_t T, const gx_w *to) { addrms_a
 static const gx_w *first_mix(const gx_layer *L) { return L->mix == MIX_ATTN ? &L->q : L->mix == MIX_CONV ? &L->in_proj : L->mix == MIX_GDN ? &L->qkv : L->mix == MIX_MAMBA2 ? &L->q : NULL; }
 static const gx_w *first_ffn(const gx_layer *L) { return L->beside ? &L->sh_up : L->moe ? (mvd_of(L->route.l.type, MVD_1) != nil ? &L->route : L->gate.on ? &L->gate : &L->up) : L->gate.on ? &L->gate : &L->up; }
 
+static int blk_of(uint32_t hd) { return hd == 64 ? P_BLK64 : hd == 128 ? P_BLK : hd == 256 ? P_BLK256 : P_BLK512; }
 // S.d (queries) and the K/V rows -> S.c. sink, rel: see GX_SINK and GX_REL in genx.metal; ss: floats from one token's sinks to the next.
 static void attend(const gx_layer *L, uint32_t pos0, uint32_t T, gx_ref sink, uint32_t ss, id<MTLBuffer> rel) {
     const uint32_t hd = L->hd;
@@ -1657,8 +1668,18 @@ static void attend(const gx_layer *L, uint32_t pos0, uint32_t T, gx_ref sink, ui
     static int blk = -1;   // GX_BLOCK=0: tiles use the pair kernels too; =n: only tiles of n tokens and more use blocks
     if (blk < 0) blk = getenv("GX_BLOCK") == NULL ? 8 : atoi(getenv("GX_BLOCK"));
     const bool block = blk && up && T > 1 && T >= (uint32_t)blk;
+    if (block && G_dot != nil && T >= SG_DA_T) {   // G_dot: the 8-bit path is on, S.dw and S.dx are there
+        const sg_dattn_args d = { hd, L->nh, L->nkv, pos0, L->win, a.scale, L->rows, T, ss };
+        const uint32_t how = (kind & 7) | (G_both ? SG_DA_BOTH : 0);
+        if (sg_dattn_keys(&d) <= S.dw.length && sg_dattn_queries(&d) <= S.dx.length && sg_dattn_open(G_dev, G_q, hd, how)) {
+            sg_dattn_encode(E, &d, how, (sg_dattn_io){ S.d, L->kc.buf, L->vc.buf, S.c, sink.buf, rel, S.dw, S.dx, L->kc.off, L->vc.off, sink.off });
+            G_dx.x = NULL;
+            tp("attention", 0);
+            return;
+        }
+    }
     if (one) [E setComputePipelineState:P(hd == 64 ? P_ONE64 : hd == 128 ? P_ONE128 : hd == 256 ? P_ONE256 : P_ONE512, (kind & 4) | gq << 3)];
-    else [E setComputePipelineState:P(block ? (hd == 64 ? P_BLK64 : hd == 128 ? P_BLK : hd == 256 ? P_BLK256 : P_BLK512) : up ? (hd == 64 ? P_PA64 : hd == 128 ? P_PA128 : hd == 256 ? P_PA256 : P_PA512)
+    else [E setComputePipelineState:P(block ? blk_of(hd) : up ? (hd == 64 ? P_PA64 : hd == 128 ? P_PA128 : hd == 256 ? P_PA256 : P_PA512)
                                     : hd == 64 ? P_AT64 : hd == 128 ? P_AT128 : hd == 256 ? P_AT256 : P_AT512, kind | (G_both ? 8u : 0))];
     if (G_both && !block) die("pictures", "this model's attention cannot run them");
     [E setBuffer:S.d offset:0 atIndex:0]; [E setBuffer:L->kc.buf offset:L->kc.off atIndex:1]; [E setBuffer:L->vc.buf offset:L->vc.off atIndex:2];
