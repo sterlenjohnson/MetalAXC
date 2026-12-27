@@ -1899,6 +1899,13 @@ is up and that does nearly nothing:
 tokens. Beside the GPU's other work that costs 0.4 J a GB, 1 J of the 97 to 110 that 1,000 tokens
 take on a hot Mac: 1 %. The copies hold nothing up either (staging wait 0.001 s in 30).
 
+**Fewer reads over PCIe while writing (plan 3.10): not built.** After 12,000 tokens Qwen4 reads
+11 MiB of experts a token in place from RAM and swaps as much in and out (96.4 % hits). At 4.1 GB/s
+the reads take 2.8 ms of a hot token's 34, so even a policy that never missed could save 8 %
+at most. A policy that saves milliseconds
+is the same one that saves joules, and other eviction rules for Qwen4 were measured before without
+a gain.
+
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
 its quality was not checked. Its branch for this card switches the 8-bit prompt
