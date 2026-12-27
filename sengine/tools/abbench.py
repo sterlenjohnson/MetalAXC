@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Compare two builds or settings of MetalAXC on one model: A B B A, each run from cool.
 
-    tools/abbench.py MODEL.gguf [--a "BIN VAR=VALUE .."] [--b "BIN VAR=VALUE .."]
+    tools/abbench.py MODEL.gguf [--a "BIN VAR=VALUE .. [ARGS]"] [--b "BIN VAR=VALUE .. [ARGS]"]
         [--prompt 2000] [--gen 128] [--text FILE] [--draft FILE] [--order ABBA] [--out DIR]
 
-BIN is build/metalaxc if left out. The prompt is the first --prompt tokens of --text (a
+BIN is build/metalaxc if left out; ARGS go to it (--tile 512). The prompt is the first --prompt tokens of --text (a
 manual page that every Mac has). Prints tok/s, clock, watts and joules a token of every
 run, then B against A, and says whether both wrote the same text. Read the text: it is in
 --out, with the logs. A run that was clamped is done again, twice at most. The engine's

@@ -5034,3 +5034,103 @@ kernel void xd_pack(device const float4 *x [[buffer(0)]], device uint4 *z [[buff
     const float m = max(max(m4.x, m4.y), max(m4.z, m4.w)), inv = m > 0.0f ? 127.0f / m : 0.0f;
     z[i] = uint4(as_type<uint>(char4(rint(v0 * inv))), as_type<uint>(char4(rint(v1 * inv))), as_type<uint>(m / 127.0f), 0);
 }
+
+// ---- one token through a repacked matrix in int8 (SG_RPDOT=0: matvec_rp) ----
+// As gx_mvd of genx.metal: x rounded to int8 with a scale for each 16 values and
+// the sum of the rounded ones for the offsets of Q5_K and Q6_K; the weights stay
+// exact. Patched by sg_dot_patch, never run as compiled: the 32 fma() without a
+// minus are dot products.
+constant bool rpd_inl_c [[function_constant(24)]];   // the kernel rounds x itself
+constant bool rpd_inl = is_function_constant_defined(rpd_inl_c) ? rpd_inl_c : false;
+constant bool rpd_nar_c [[function_constant(25)]];   // rows of 256 weights: 4 x 4 rows a simdgroup
+constant bool rpd_nar = is_function_constant_defined(rpd_nar_c) ? rpd_nar_c : false;
+static inline void rpd_i8(thread const float4 *v, thread uint4 *z, thread float4 &p) {
+    MM_UN for (uint hf = 0; hf < 2; hf++) {
+        float4 m4 = 0.0f, t = 0.0f;
+        MM_UN for (uint i = 0; i < 4; i++) m4 = max(m4, fabs(v[hf * 4 + i]));
+        const float m = max(max(m4.x, m4.y), max(m4.z, m4.w)), s = m * (1.0f / 127.0f), inv = m > 0.0f ? fast::exp2(-fast::log2(s)) : 0.0f;   // a division would bring multiply-adds of its own
+        MM_UN for (uint i = 0; i < 4; i++) { const float4 q = rint(v[hf * 4 + i] * inv); z[hf][i] = as_type<uint>(char4(q)); t += q; }
+        p[hf] = s; p[2 + hf] = -(t.x + t.y + t.z + t.w) * s;
+    }
+}
+kernel void rpd_pack(device const float4 *x [[buffer(0)]], device uint4 *z [[buffer(1)]], uint c [[thread_position_in_grid]]) {
+    float4 v[8], p; uint4 o[2];
+    MM_UN for (uint i = 0; i < 8; i++) v[i] = x[c * 8 + i];
+    rpd_i8(v, o, p);
+    z[c * 3] = o[0]; z[c * 3 + 1] = o[1]; z[c * 3 + 2] = as_type<uint4>(p);
+}
+static inline uint4 rpd_b16(thread const rp_chunk &r, uint hf) {
+    if (rp_t == 208) return hf ? r.b : r.a;
+    const uint4 n = (hf ? r.a >> 4 : r.a) & 0x0F0F0F0Fu;
+    if (rp5(rp_t)) return n | (((uint4(r.h.x) >> (4 * hf + uint4(0, 1, 2, 3))) & 0x01010101u) << 4);
+    return n | (((uint4(r.h[hf]) >> uint4(0, 2, 4, 6)) & 0x03030303u) << 4);
+}
+kernel void mv_rpd(device const uchar *w [[buffer(0)]], device const uint4 *x [[buffer(1)]], device float *y [[buffer(2)]],
+                   constant uint &n_in [[buffer(3)]], constant ulong &row_bytes [[buffer(4)]], threadgroup float *part [[threadgroup(0)]],
+                   uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint r0 = rpd_nar ? tg * 16 + lane / 8 * 4 : tg * 4, nc = n_in / 32;
+    device const uchar *q = w + (ulong)r0 * row_bytes;
+    float acc[4];   // minus the sums
+    MM_UN for (uint r = 0; r < 4; r++) acc[r] = 0.0f;
+    for (uint c = rpd_nar ? lane & 7 : sg * 32 + lane; c < nc; c += 32 * rp_g) {
+        uint4 z[2]; float4 p;
+        if (rpd_inl) {
+            float4 v[8];
+            MM_UN for (uint i = 0; i < 8; i++) v[i] = ((device const float4 *)x)[c * 8 + i];
+            rpd_i8(v, z, p);
+        } else { z[0] = x[c * 3]; z[1] = x[c * 3 + 1]; p = as_type<float4>(x[c * 3 + 2]); }
+        const float2 pc = p.zw * 32.0f;
+        MM_UN for (uint r = 0; r < 4; r++) {
+            const rp_chunk k = rp_load(rp_t, q + r * (uint)row_bytes, nc, c);
+            MM_UN for (uint hf = 0; hf < 2; hf++) {
+                const float4 a = as_type<float4>(rpd_b16(k, hf)), v = as_type<float4>(z[hf]);
+                float h = fma(a.x, v.x, 0.0f);
+                h = fma(a.y, v.y, h); h = fma(a.z, v.z, h); h = fma(a.w, v.w, h);
+                acc[r] = fma(-(float(as_type<int>(h)) * k.s[hf]), p[hf], acc[r]);
+                if (rp6(rp_t)) acc[r] = fma(-k.s[hf], pc[hf], acc[r]);
+                if (rp5(rp_t)) acc[r] = fma(-k.m[hf], p[2 + hf], acc[r]);
+            }
+        }
+    }
+    if (rpd_nar) {
+        MM_UN for (uint r = 0; r < 4; r++) {
+            float s = acc[r];
+            s += simd_shuffle_xor(s, ushort(1)); s += simd_shuffle_xor(s, ushort(2)); s += simd_shuffle_xor(s, ushort(4));
+            if ((lane & 7) == 0) y[r0 + r] = -s;
+        }
+        return;
+    }
+    if (rp_g == 1) {
+        MM_UN for (uint r = 0; r < 4; r++) { const float s = simd_sum(acc[r]); if (lane == 0) y[r0 + r] = -s; }
+        return;
+    }
+    MM_UN for (uint r = 0; r < 4; r++) { const float s = simd_sum(acc[r]); if (lane == 0) part[sg * 4 + r] = s; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && lane < 4) {
+        float s = 0.0f;
+        for (uint g = 0; g < rp_g; g++) s += part[g * 4 + lane];
+        y[r0 + lane] = -s;
+    }
+}
+// y = W x for F32 rows: 4 rows a group, two simdgroups, a lane reads 4 float4 of
+// each row and of x before it computes. 2048 x 256: 8.3 us, 28.7 with matvec_sw,
+// which waits for every read.
+kernel void matvec_f32(device const uchar *w [[buffer(0)]], device const float4 *x [[buffer(1)]], device float *y [[buffer(2)]],
+                       constant uint &n_in [[buffer(3)]], constant ulong &row_bytes [[buffer(4)]], threadgroup float *part [[threadgroup(0)]],
+                       uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    device const uchar *p = w + (ulong)(tg * 4) * row_bytes;
+    float4 acc[4];
+    MM_UN for (uint r = 0; r < 4; r++) acc[r] = 0.0f;
+    for (uint c = (sg * 32 + lane) * 4; c < n_in / 4; c += 32 * 2 * 4) {
+        float4 v[4], q[4][4];
+        MM_UN for (uint i = 0; i < 4; i++) v[i] = x[c + i];
+        MM_UN for (uint r = 0; r < 4; r++) MM_UN for (uint i = 0; i < 4; i++) q[r][i] = ((device const float4 *)(p + r * (uint)row_bytes))[c + i];
+        MM_UN for (uint i = 0; i < 4; i++) MM_UN for (uint r = 0; r < 4; r++) acc[r] = fma(q[r][i], v[i], acc[r]);
+    }
+    MM_UN for (uint r = 0; r < 4; r++) {
+        const float s = simd_sum(acc[r].x + acc[r].y + acc[r].z + acc[r].w);
+        if (lane == 0) part[sg * 4 + r] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && lane < 4) y[tg * 4 + lane] = part[lane] + part[4 + lane];
+}

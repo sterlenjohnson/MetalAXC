@@ -1158,7 +1158,7 @@ static bool ml_load(id<MTLDevice> dev, id<MTLCommandQueue> q, sg_model *m, const
     if (rp_all < 0) rp_all = getenv("SG_REPACK_ALL") != NULL ? atoi(getenv("SG_REPACK_ALL")) : 2;
     const bool rp_small = (v.type == 14 && rp_all >= 1) || (v.type == 13 && rp_all >= 2);
     if (ml_repack_on() && (v.type == 8 || ((v.type == 14 || v.type == 13) && (v.n_out >= 65536 || rp_small))) && v.n_in % 256 == 0 &&
-        (v.n_in >= 1024 || (v.type == 14 && rp_small)) && v.n_out % 4 == 0 && gx_layout_of(v.type, v.n_in, &l)) {
+        (v.n_in >= 1024 || (v.type == 14 && rp_small) || (v.type == 8 && v.n_in >= 512 && rp_all >= 1)) && v.n_out % 4 == 0 && gx_layout_of(v.type, v.n_in, &l)) {
         uint8_t *tmp = NULL;
         if (posix_memalign((void **)&tmp, 4096, (size_t)v.n_out * (l.row_bytes + l.row_bytes / 8)) != 0) return false;
         const uint8_t *src = v.data;
@@ -1802,6 +1802,117 @@ static uint32_t ml_mv_split_g(uint32_t type, uint32_t n_in, uint32_t n_out) {
     return G < 1 ? 1 : G;
 }
 
+// One token through the repacked matrices in int8 (mv_rpd). pack: x is rounded by
+// a dispatch of its own, which pays from 4,096 rows on; nar: rows of 256 weights.
+typedef struct { uint32_t type, G; bool pack, nar; } ml_rpd_kind;
+#define N_RPD 6
+static const ml_rpd_kind RPD[N_RPD] = { { 245, 1, true, false }, { 246, 1, true, false }, { 246, 1, false, true }, { 208, 1, false, false }, { 208, 2, false, false }, { 208, 8, false, false } };
+static id<MTLComputePipelineState> g_rpd[N_RPD], g_rpdpack, g_mvf32;
+static id<MTLBuffer> g_rpdx;
+static dispatch_group_t g_rpd_job;
+#define RPD_X 16384   // widest x
+static id<MTLFunction> ml_rpd_fn(id<MTLLibrary> lib, NSString *name, const ml_rpd_kind *k) {
+    const uint32_t four = 4;
+    const bool inl = !k->pack;
+    NSError *err = nil;
+    MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+    [cv setConstantValue:&k->type type:MTLDataTypeUInt atIndex:20]; [cv setConstantValue:&four type:MTLDataTypeUInt atIndex:21];
+    [cv setConstantValue:&k->G type:MTLDataTypeUInt atIndex:22];
+    [cv setConstantValue:&inl type:MTLDataTypeBool atIndex:24]; [cv setConstantValue:&k->nar type:MTLDataTypeBool atIndex:25];
+    return [lib newFunctionWithName:name constantValues:cv error:&err];
+}
+static void ml_rpd_encode(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> ps, const ml_rpd_kind *k, const ml_mat *w,
+                          id<MTLBuffer> x, NSUInteger xoff, id<MTLBuffer> y, NSUInteger yoff) {
+    if (k->pack) {
+        [enc setComputePipelineState:g_rpdpack];
+        [enc setBuffer:x offset:xoff atIndex:0]; [enc setBuffer:g_rpdx offset:0 atIndex:1];
+        [enc dispatchThreads:MTLSizeMake(w->n_in / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    }
+    [enc setComputePipelineState:ps];
+    [enc setBuffer:w->buf offset:w->off atIndex:0];
+    if (k->pack) [enc setBuffer:g_rpdx offset:0 atIndex:1]; else [enc setBuffer:x offset:xoff atIndex:1];
+    [enc setBuffer:y offset:yoff atIndex:2];
+    [enc setBytes:&w->n_in length:sizeof(w->n_in) atIndex:3]; [enc setBytes:&w->row_bytes length:sizeof(w->row_bytes) atIndex:4];
+    [enc setThreadgroupMemoryLength:128 atIndex:0];
+    [enc dispatchThreadgroups:MTLSizeMake(w->n_out / (k->nar ? 16 : 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * k->G, 1, 1)];
+}
+// The kernel against matvec_rp, which is not patched: random rows, and values that int8 holds exactly.
+static bool ml_rpd_check(id<MTLDevice> dev, id<MTLLibrary> lib, id<MTLComputePipelineState> ps, const ml_rpd_kind *k) {
+    const uint32_t n_in = k->nar ? 256 : k->G == 8 ? 8192 : k->G == 2 ? 2048 : k->type == 208 ? 512 : 4096, n_out = 64, nb = n_in / 256;
+    const uint64_t rb = k->type == 208 ? (n_in / 32 * 34 + 15) & ~15u : (nb * (k->type == 245 ? 184 : 216) + 15) & ~15u;
+    NSError *err = nil;
+    const ml_rpd_kind plain = { k->type, k->G, false, false };
+    id<MTLFunction> f = ml_rpd_fn(lib, @"matvec_rp", &plain);
+    id<MTLComputePipelineState> old = f ? [dev newComputePipelineStateWithFunction:f error:&err] : nil;
+    id<MTLBuffer> wb = [dev newBufferWithLength:rb * n_out options:0], x = [dev newBufferWithLength:n_in * 4 options:0], z = [dev newBufferWithLength:n_in * 2 options:0], y = [dev newBufferWithLength:n_out * 8 options:0];
+    if (old == nil || wb == nil || x == nil || z == nil || y == nil) return false;
+    arc4random_buf(wb.contents, wb.length);
+    for (uint32_t r = 0; r < n_out; r++) {
+        uint8_t *p = (uint8_t *)wb.contents + r * rb;
+        const uint32_t n = k->type == 208 ? n_in / 32 : k->type == 245 ? nb * 2 : nb;
+        for (uint32_t i = 0; i < n; i++) {
+            const __fp16 d = (__fp16)((float)(1 + arc4random_uniform(1000)) * 1e-4f);
+            memcpy(k->type == 208 ? p + n_in + i * 2 : k->type == 245 ? p + i / 2 * 184 + 176 + i % 2 * 2 : p + i * 216 + 208, &d, 2);
+        }
+    }
+    float *X = x.contents, most = 0;
+    for (uint32_t i = 0; i < n_in; i += 16) {
+        const float s = 1.0f / (float)(1u << arc4random_uniform(6));
+        for (uint32_t j = 0; j < 16; j++) X[i + j] = (float)((int)arc4random_uniform(255) - 127) * s;
+        X[i + arc4random_uniform(16)] = 127 * s;
+    }
+    const ml_mat w = { wb, 0, k->type | nb << 8, n_in, n_out, rb };
+    id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (k->pack) {
+        [enc setComputePipelineState:g_rpdpack]; [enc setBuffer:x offset:0 atIndex:0]; [enc setBuffer:z offset:0 atIndex:1];
+        [enc dispatchThreads:MTLSizeMake(n_in / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    }
+    const ml_rpd_kind nopack = { k->type, k->G, false, k->nar };   // z is packed above, not in the buffer of the engine
+    ml_rpd_encode(enc, ps, &nopack, &w, k->pack ? z : x, 0, y, 0);
+    ml_rpd_encode(enc, old, &plain, &w, x, 0, y, n_out * 4);
+    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    if (cb.status == MTLCommandBufferStatusError) return false;
+    const float *Y = y.contents;
+    for (uint32_t i = 0; i < n_out; i++) most = fmaxf(most, fabsf(Y[n_out + i]));
+    for (uint32_t i = 0; i < n_out; i++) if (!(fabsf(Y[i] - Y[n_out + i]) <= 2e-5f * most)) return false;
+    return most > 0;
+}
+static void ml_rpd_start(id<MTLDevice> dev, id<MTLLibrary> lib) {
+    if (g_rpd_job != nil || (getenv("SG_RPDOT") != NULL && atoi(getenv("SG_RPDOT")) == 0)) return;
+    NSError *err = nil;
+    g_mvf32 = ml_pipe(dev, lib, @"matvec_f32", &err);
+    if (!ml_repack_on()) return;
+    g_rpdpack = ml_pipe(dev, lib, @"rpd_pack", &err);
+    g_rpdx = [dev newBufferWithLength:RPD_X / 32 * 48 options:MTLResourceStorageModePrivate];
+    if (g_rpdpack == nil || g_rpdx == nil) return;
+    g_rpd_job = dispatch_group_create();
+    for (int i = 0; i < N_RPD; i++)
+        dispatch_group_async(g_rpd_job, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ @autoreleasepool {
+            char why[160] = "";
+            id<MTLComputePipelineState> ps = sg_dot_load(dev, ml_rpd_fn(lib, @"mv_rpd", &RPD[i]), 32, 0, why, sizeof(why));
+            if (ps != nil && !ml_rpd_check(dev, lib, ps, &RPD[i])) { ps = nil; snprintf(why, sizeof(why), "wrong results"); }
+            if (ps == nil) fprintf(stderr, "gen: no 8-bit matvec for type %u, kind %d (%s)\n", RPD[i].type, i, why);
+            else sg_prof_name(ps, "mv_rpd");
+            ml_hold(ps);
+            g_rpd[i] = ps;
+        } });
+}
+// -1: this matrix keeps its float kernel
+static int ml_rpd_pick(const ml_mat *w) {
+    if (g_rpd_job == nil || w->n_out % 4 != 0 || w->n_in > RPD_X) return -1;
+    const uint32_t t = w->type & 0xff;
+    int i = -1;
+    if (t == 245 && w->n_out >= 4096) i = 0;
+    else if (t == 246 && (w->n_out >= 4096 || w->n_in >= 4096) && w->n_in >= 1024) i = 1;
+    else if (t == 246 && w->n_in == 256 && w->n_out % 16 == 0) i = 2;
+    else if (t == 208 && w->n_out >= 128) i = w->n_in >= 8192 ? 5 : w->n_in >= 2048 && w->n_out <= 1024 ? 4 : 3;
+    if (i < 0) return -1;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ dispatch_group_wait(g_rpd_job, DISPATCH_TIME_FOREVER); });
+    return g_rpd[i] != nil ? i : -1;
+}
+
 static void ml_mv_fast(ml_ctx *C, id<MTLComputeCommandEncoder> enc,
                        const ml_mat *w, id<MTLBuffer> x, NSUInteger xoff,
                        id<MTLBuffer> y, NSUInteger yoff) {
@@ -1811,6 +1922,29 @@ static void ml_mv_fast(ml_ctx *C, id<MTLComputeCommandEncoder> enc,
         abort();
     }
     const uint32_t rt = w->type & 0xff;
+    const int rpd = ml_rpd_pick(w);
+    if (rpd >= 0) {
+        if (sg_prof_on()) {
+            char tag[64];
+            snprintf(tag, sizeof(tag), "rpd %s %ux%u", sg_ggml_type_name(rt >= 245 ? rt - 232 : rt - 200), w->n_in, w->n_out);
+            sg_prof_tag(tag);
+        }
+        ml_rpd_encode(enc, g_rpd[rpd], &RPD[rpd], w, x, xoff, y, yoff);
+        return;
+    }
+    if (g_mvf32 != nil && w->type == 0 && w->n_in % 256 == 0 && w->n_in >= 512 && w->n_out % 4 == 0 && w->row_bytes % 16 == 0 && w->off % 16 == 0) {
+        if (sg_prof_on()) {
+            char tag[64];
+            snprintf(tag, sizeof(tag), "f32 %ux%u", w->n_in, w->n_out);
+            sg_prof_tag(tag);
+        }
+        [enc setComputePipelineState:g_mvf32];
+        [enc setBuffer:w->buf offset:w->off atIndex:0]; [enc setBuffer:x offset:xoff atIndex:1]; [enc setBuffer:y offset:yoff atIndex:2];
+        [enc setBytes:&w->n_in length:sizeof(w->n_in) atIndex:3]; [enc setBytes:&w->row_bytes length:sizeof(w->row_bytes) atIndex:4];
+        [enc setThreadgroupMemoryLength:128 atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake(w->n_out / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        return;
+    }
     if (w->type == 13 && C->mvq5 != nil && w->n_in % 256 == 0 && w->n_in >= 1024 && w->n_out % 4 == 0 && w->n_out >= 4096) {
         if (sg_prof_on()) {
             char tag[64];
@@ -2231,6 +2365,7 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
     if (g_dotw != nil && g_dotx != nil) ml_dot_start(dev, lib);
     g_xdpack = ml_pipe(dev, lib, @"xd_pack", &err);
     ml_xd_start(dev, lib);
+    ml_rpd_start(dev, lib);
     if (g_mm_part == nil)
         g_mm_part = [dev newBufferWithLength:(NSUInteger)ML_MM_PART_FLOATS * sizeof(float)
                                      options:MTLResourceStorageModePrivate];

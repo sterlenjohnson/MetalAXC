@@ -1475,6 +1475,32 @@ A B B A, the same texts in every run:
 One of Ornith's two runs at 512 was slow (452, the other 495); against the faster one the
 gain is 2 %. KL to llama.cpp as before: Qwen3.5 0.00063, Ornith 0.00108.
 
+**The shared matrices of a written Qwen4 token in 8 bits (plan 3.1).** Q5_K, Q6_K and
+Q8_0 matrices were the largest float products left in plain decode. `mv_rpd` rounds the
+input to 8 bits per run of 32 or 256 values and takes the product with the card's 8-bit
+dot; Q5_K and large Q6_K matrices get their input from one pass before (`rpd_pack`),
+the others round it themselves. The bench of each shape, µs:
+
+| Matrix | fp32 | 8 bits |
+|---|---|---|
+| Q5_K 2048 x 12288 (q, k, v) | 68.5 | 56.5 |
+| Q6_K 2048 x 8192 (attention q) | 52 | 47 |
+| Q6_K 4096 x 2048 (recurrent out) | 28.7 | 25.4 |
+| Q6_K 256 x 8192 (mixer up) | 16.6 | 9.2 |
+| Q8_0 512 x 2048 (shared expert down, now repacked too) | 15.2 | 6.3 |
+| F32 2048 x 256 (router), a better fp32 kernel | 28.7 | 8.3 |
+
+The output matrix gained nothing and keeps its kernel; it already reads 340 GB/s.
+In the engine, 2,000 tokens read and 256 written, A B B A: 37.3 -> 39.4 tok/s (+5.6 %),
+1.27 -> 1.14 J a token. With the drafter nothing changes (51.4 and 51.3), its steps
+take several tokens at once and still use fp32. `SG_RPDOT=0` turns it off.
+
+- KL to the CPU over 170 rows 0.0086, before 0.0057 (limit 0.01). Two other texts,
+  600 tokens each: loss 0.647 -> 0.652 and 1.413 -> 1.407, KL between the two kernels
+  0.006 and 0.007. So it rounds differently, without a side.
+- The plain text is another one from token 240 on; both read fine.
+- Of the goal (38 -> 42) about half: experts are the larger part of a token.
+
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
 its quality was not checked. Its branch for this card switches the 8-bit prompt
