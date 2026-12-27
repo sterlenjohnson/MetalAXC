@@ -1803,6 +1803,21 @@ and 10 W while Qwen4 reads and moves experts. Ornith's process uses 0.05 s of CP
 while writing and almost none while reading. No thread spins. Even without any CPU work the
 machine would draw 1 to 2 W less out of 48 to 60, under the 3 % that a change has to bring.
 
+**Ten minutes of work, the baseline for hot speed (plan 4.5).** `tools/soakbench.py`: a new text
+of about 7,000 tokens and 300 written ones, again and again, through `tools/serve.py`:
+
+| | first minute | minutes 6 to 10 | last against first |
+|---|---|---|---|
+| Qwen4 reading, tok/s | 365 | **280** | 78 % |
+| Qwen4 writing | 29.3 | **30.5** | 104 % |
+| Ornith 1.5 reading | 312 | **246** | 78 % |
+| Ornith 1.5 writing | 30.0 | **28.0** | 93 % |
+
+The goal of 85 % is missed for reading. The first minute is already hot for the most part: the
+same machine reads 690 and 580 from cool. From the second minute on nothing changes any more,
+the minutes differ by 3 %. `pgctl doctor` afterwards: the card at 102 % of its peak, nothing
+stuck. The engine paused a quarter of the time while reading (`SG_PACE=auto`, on in the server).
+
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
 its quality was not checked. Its branch for this card switches the 8-bit prompt
