@@ -1798,6 +1798,11 @@ is what is left after the work per token has been paid for (Ornith writes at 820
 1,110 with 39 W). Being done sooner also saves the idle share: a drafted Qwen4 token
 costs 0.77 J (plan 3.3b).
 
+**Less CPU work (plan 4.2): nothing to save.** The CPU draws 8 W idle, 9 W while a model writes
+and 10 W while Qwen4 reads and moves experts. Ornith's process uses 0.05 s of CPU time a second
+while writing and almost none while reading. No thread spins. Even without any CPU work the
+machine would draw 1 to 2 W less out of 48 to 60, under the 3 % that a change has to bring.
+
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
 its quality was not checked. Its branch for this card switches the 8-bit prompt
