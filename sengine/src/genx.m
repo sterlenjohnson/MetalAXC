@@ -55,7 +55,8 @@ typedef struct { uint32_t nh, xs, pos0; float clip, la, lf; } gx_rel_args;
 enum { EW_ADD, EW_SILU_MUL, EW_GELU_MUL, EW_MUL, EW_RELU2, EW_GATE, EW_SCALE, EW_SILU, EW_BIAS_SILU, XA_OSS, XA_SITU };   // XA_*: only between the matrices of an expert (gx_xact)
 
 typedef struct { __unsafe_unretained id<MTLBuffer> buf; NSUInteger off; } gx_ref;
-typedef struct { gx_ref r; gx_layout l; uint32_t n_in, n_out, n_exp; uint64_t stride, stage; bool on, had, grouped;   // had: reads its input through the Hadamard transform
+enum { STAGE_UP, STAGE_DOWN, STAGE_N };   // S.stage[]: gate with up, down
+typedef struct { gx_ref r; gx_layout l; uint32_t n_in, n_out, n_exp; uint64_t stride, stage; uint32_t place; bool on, had, grouped;   // had: reads its input through the Hadamard transform
     id<MTLBuffer> __unsafe_unretained host, at, ap; uint64_t apo; } gx_w;   // experts: r = VRAM pool, host pool, slot table; ap + apo: spare slots (see G_rm)
 enum { MIX_ATTN = 1, MIX_GDN, MIX_CONV, MIX_MAMBA2, MIX_NONE, MIX_GDP };
 typedef struct { uint32_t n, ys, flags; float eps; } gx_cnorm_args;
@@ -177,7 +178,7 @@ static id<MTLComputePipelineState> P(int p, uint32_t type) {
 }
 
 typedef struct {
-    id<MTLBuffer> x, nrm, a, b, c, d, e, f, logits, out_id, ids, moe_ids, moe_w, slot, tok, cnt, off, tiles, ind, use, stage, dump, part, st, h, in, dw, dx, last, nrs, had, pack, side, rel, og, blk, bank, pre, mix, msg, cat, q3, dt, ex, first, xi;   // dw, dx: weights and activations in int8;   // last: serve reads the logits of the last row here
+    id<MTLBuffer> x, nrm, a, b, c, d, e, f, logits, out_id, ids, moe_ids, moe_w, slot, tok, cnt, off, tiles, ind, use, stage[STAGE_N], dump, part, st, h, in, dw, dx, last, nrs, had, pack, side, rel, og, blk, bank, pre, mix, msg, cat, q3, dt, ex, first, xi;   // dw, dx: weights and activations in int8;   // last: serve reads the logits of the last row here
   
 } gx_scratch;
 static gx_scratch S;
@@ -427,7 +428,8 @@ static void place_experts(void) {
     qsort(r, nr, sizeof(*r), by_score);
     // The stage holds one layer's host experts, each kind of matrix at the same place for all layers
     // (gate and up may already be the next layer's while down is in use), and comes out of the same limit,
-    // so its size and the placement are settled together.
+    // so its size and the placement are settled together. A buffer for each place: as one buffer Metal
+    // would let no copy into it run beside a layer that reads the other part.
     uint64_t stage = 0, hits = 0, all = 0, part[3] = { 0 };   // up, down, gate
     for (int pass = 0;; pass++) {
         uint64_t left = M.vram_limit > M.vram + stage ? M.vram_limit - M.vram - stage : 0, cold[GX_MAXL] = { 0 }, big = 0;   // cold: experts of a layer
@@ -450,7 +452,7 @@ static void place_experts(void) {
         if (pass == 20) die("experts", "no stable placement for this VRAM limit");
         stage = big + (pass > 5 ? big / 16 : 0);
     }
-    if (stage) S.stage = vram(stage);
+    if (stage) { S.stage[STAGE_UP] = vram(part[0] + part[2]); S.stage[STAGE_DOWN] = vram(part[1]); }
     M.n_all = nr; M.hot_share = all ? (double)hits / (double)all : 0;
     for (uint32_t il = 0; il < M.n_layer; il++) if (M.L[il].moe && M.L[il].own == il) {
         gx_layer *L = &M.L[il];
@@ -481,7 +483,7 @@ static void place_experts(void) {
                 [G_hold addObject:hb];
                 w->host = hb;
                 L->host_bytes += nh * w->stride;
-                w->stage = k == 0 ? 0 : k == 1 ? part[0] : part[0] + part[1];
+                w->stage = k == 2 ? part[0] : 0; w->place = k == 1 ? STAGE_DOWN : STAGE_UP;
                 if (nh * w->stride > part[k]) die("experts", "stage too small");
             }
             for (uint32_t e = 0; e < M.n_exp;) {   // runs of neighbours in one pool
@@ -2035,7 +2037,7 @@ static void xdot(const gx_w *w, gx_ref sc, id<MTLBuffer> x, uint32_t rows, id<MT
         [E setComputePipelineState:P(P_DOTWX, w->l.type)];
         [E setBuffer:w->r.buf offset:w->r.off atIndex:0]; [E setBuffer:S.dw offset:0 atIndex:1]; [E setBytes:&a length:sizeof(a) atIndex:2];
         [E setBytes:&d length:sizeof(d) atIndex:3]; [E setBuffer:S.dw offset:ws atIndex:4]; [E setBuffer:S.ex offset:0 atIndex:5]; [E setBytes:&w->stride length:8 atIndex:6];
-        if (w->host) [E setBuffer:S.stage offset:w->stage atIndex:7]; else [E setBuffer:w->r.buf offset:0 atIndex:7];
+        if (w->host) [E setBuffer:S.stage[w->place] offset:w->stage atIndex:7]; else [E setBuffer:w->r.buf offset:0 atIndex:7];
         [E setBuffer:w->at offset:0 atIndex:8]; [E setBuffer:sc.buf ? sc.buf : x offset:sc.off atIndex:9];
         [E dispatchThreadgroupsWithIndirectBuffer:S.xi indirectBufferOffset:xi threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
         [E setComputePipelineState:G_dotx];
@@ -2069,7 +2071,7 @@ static void xmul(const gx_w *w, gx_ref sc, id<MTLBuffer> x, id<MTLBuffer> y, uin
     [E setBytes:&a length:sizeof(a) atIndex:3]; [E setBytes:&w->stride length:8 atIndex:6];
     [E setBuffer:sc.buf ? sc.buf : x offset:sc.off atIndex:9];
     [E setBuffer:w->at offset:0 atIndex:8];
-    if (w->host && !f) [E setBuffer:S.stage offset:w->stage atIndex:7];
+    if (w->host && !f) [E setBuffer:S.stage[w->place] offset:w->stage atIndex:7];
     else if (G_bo_off != UINT64_MAX) { [E setBuffer:G_bo_rec offset:G_bo_off atIndex:7]; [E setBuffer:G_bo_at offset:0 atIndex:8]; }
     else [E setBuffer:w->host ? w->host : w->r.buf offset:0 atIndex:7];
     if (f) {
@@ -2151,20 +2153,39 @@ static void bounce(const gx_layer *L, uint32_t T) {
 static void submit(id<MTLCommandBuffer> cb);
 // Long blocks: the RAM experts of a layer reach the stage on a queue of their own while the main one
 // computes what comes before that layer's experts. All of a layer's, for which ones the block needs
-// is not known yet; a block of GX_EARLY tokens uses most. The stage has the layout of the RAM pool.
-// Two parts, gate with up and down, each with an event that goes up by two a layer: part free
-// (main queue), part full (copies). GX_EARLY=0: off.
-static struct { int min; bool on; uint64_t v[2]; id<MTLCommandQueue> q; id<MTLSharedEvent> ev[2]; } G_early = { .min = -1 };
+// is not known yet; a block of early_min() tokens uses most. A place has the layout of the RAM pool.
+// Two places, gate with up and down, each with an event that goes up by two a layer:
+// place free (main queue), place full (copies). If the caller says that another long block follows
+// (G_early.next), its first layer is copied at the end of this one. GX_EARLY=0: off.
+static uint32_t early_min(void) {   // GX_EARLY: shortest block whose RAM experts come on a queue of their own, 0: none
+    static int m = -1;
+    if (m < 0) m = getenv("GX_EARLY") ? atoi(getenv("GX_EARLY")) : 1024;
+    return (uint32_t)m;
+}
+static struct { bool on, ahead; uint32_t next; uint64_t v[STAGE_N]; id<MTLCommandQueue> q; id<MTLSharedEvent> ev[STAGE_N]; } G_early;
+static void early_copy(uint32_t il, bool down);
+static void early_drop(void) {   // the block that was to come does not, or experts are about to move
+    if (!G_early.ahead) return;
+    id<MTLCommandBuffer> cb = [G_early.q commandBuffer];
+    [cb commit]; [cb waitUntilCompleted];
+    G_early.ahead = false;
+}
 static void early_open(uint32_t T) {   // start of a block: E is open and nothing in it yet
-    if (G_early.min < 0) {
-        G_early.min = getenv("GX_EARLY") ? atoi(getenv("GX_EARLY")) : 1024;
-        if (S.stage == nil || M.n_exp == 0) G_early.min = 0;
-        if (G_early.min) { G_early.q = [G_dev newCommandQueue]; for (int i = 0; i < 2; i++) G_early.ev[i] = [G_dev newSharedEvent]; }
-    }
-    G_early.on = G_early.min && T >= (uint32_t)G_early.min && G_early.q != nil && G_early.ev[0] != nil && G_early.ev[1] != nil;
+    static bool set;
+    if (!set && early_min() && S.stage[STAGE_DOWN] != nil && M.n_exp) { G_early.q = [G_dev newCommandQueue]; for (int i = 0; i < STAGE_N; i++) G_early.ev[i] = [G_dev newSharedEvent]; }
+    set = true;
+    G_early.on = G_early.q != nil && T >= early_min() && G_early.ev[0] != nil && G_early.ev[1] != nil;
+    if (G_early.on && !G_early.ahead) {
+        [E endEncoding];
+        for (int i = 0; i < STAGE_N; i++) [G_cb encodeSignalEvent:G_early.ev[i] value:++G_early.v[i]];
+        submit(G_cb);
+        G_cb = [G_q commandBuffer]; E = [G_cb computeCommandEncoder];
+        early_copy(0, false); early_copy(0, true);
+    } else if (!G_early.on) early_drop();
+    G_early.ahead = false;
 }
 // A wait within a command buffer holds the whole GPU, the copies too (timeout): it has to come first in a new one.
-static void early_cut(int done, int need) {   // part done is free; part need has to be there; -1: neither
+static void early_cut(int done, int need) {   // place done is free; place need has to be full; -1: neither
     [E endEncoding];
     if (done >= 0) [G_cb encodeSignalEvent:G_early.ev[done] value:++G_early.v[done]];
     submit(G_cb);
@@ -2172,17 +2193,22 @@ static void early_cut(int done, int need) {   // part done is free; part need ha
     if (need >= 0) [G_cb encodeWaitForEvent:G_early.ev[need] value:G_early.v[need]];
     E = [G_cb computeCommandEncoder];
 }
-static void early_copy(uint32_t il, int part) {   // for the next layer with RAM experts, from il on, as soon as the part is free
+static void early_copy(uint32_t il, bool down) {   // for the next layer with RAM experts, from il on, as soon as its place is free
     while (il < M.n_layer && !(M.L[il].moe && M.L[il].host_bytes)) il++;
-    if (il == M.n_layer) return;
+    if (il == M.n_layer) {
+        if (G_early.next < early_min() || G_early.next == 0) return;
+        G_early.ahead = true;
+        for (il = 0; !(M.L[il].moe && M.L[il].host_bytes); il++) {}
+    }
     const gx_layer *L = &M.L[il];
+    const uint32_t at = down ? STAGE_DOWN : STAGE_UP;
     id<MTLCommandBuffer> cb = [G_early.q commandBuffer];
-    [cb encodeWaitForEvent:G_early.ev[part] value:G_early.v[part]];
+    [cb encodeWaitForEvent:G_early.ev[at] value:G_early.v[at]];
     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
     const gx_w *ws[3] = { &L->gate, &L->up, &L->down };
-    for (int k = part ? 2 : 0; k < (part ? 3 : 2); k++) if (ws[k]->on && ws[k]->host) [bl copyFromBuffer:ws[k]->host sourceOffset:0 toBuffer:S.stage destinationOffset:ws[k]->stage size:ws[k]->host.length];
+    for (int k = down ? 2 : 0; k < (down ? 3 : 2); k++) if (ws[k]->on && ws[k]->host) [bl copyFromBuffer:ws[k]->host sourceOffset:0 toBuffer:S.stage[at] destinationOffset:ws[k]->stage size:ws[k]->host.length];
     [bl endEncoding];
-    [cb encodeSignalEvent:G_early.ev[part] value:++G_early.v[part]];
+    [cb encodeSignalEvent:G_early.ev[at] value:++G_early.v[at]];
     [cb commit];
 }
 static void ffn_moe(const gx_layer *L, uint32_t T) {
@@ -2210,10 +2236,10 @@ static void ffn_moe(const gx_layer *L, uint32_t T) {
         [E setBuffer:S.moe_ids offset:0 atIndex:0]; [E setBuffer:S.cnt offset:0 atIndex:1]; [E setBuffer:S.slot offset:0 atIndex:2];
         grid(T * M.n_used, 1);
         const gx_w *ws[3] = { &L->up, &L->down, &L->gate };
-        if (G_early.on && L->host_bytes) { early_cut(-1, 0); [E setBytes:&a length:sizeof(a) atIndex:4]; }
+        if (G_early.on && L->host_bytes) { early_cut(-1, STAGE_UP); [E setBytes:&a length:sizeof(a) atIndex:4]; }
         else for (int k = 0; k < 3; k++) if (ws[k]->on && ws[k]->host) {
             [E setComputePipelineState:P(P_FETCH, 0)];
-            [E setBuffer:ws[k]->host offset:0 atIndex:0]; [E setBuffer:S.stage offset:ws[k]->stage atIndex:1];
+            [E setBuffer:ws[k]->host offset:0 atIndex:0]; [E setBuffer:S.stage[ws[k]->place] offset:ws[k]->stage atIndex:1];
             [E setBuffer:ws[k]->at offset:0 atIndex:2]; [E setBuffer:S.cnt offset:0 atIndex:3]; [E setBytes:&ws[k]->stride length:8 atIndex:5];   // 4: a, still in use
             [E dispatchThreadgroups:sz((ws[k]->stride + 16383) / 16384, M.n_exp, 1) threadsPerThreadgroup:sz(64, 1, 1)];
         }
@@ -2253,11 +2279,11 @@ static void ffn_moe(const gx_layer *L, uint32_t T) {
     else ew(M.act, L->gate.on ? S.a : S.b, 0, ff, S.b, 0, ff, S.a, ff, ff, T * M.n_used, 0);
     const bool early = G_early.on && L->host_bytes;
     const uint32_t after = (uint32_t)(L - M.L) + 1;
-    if (early) { early_cut(0, 1); early_copy(after, 0); }
+    if (early) { early_cut(STAGE_UP, STAGE_DOWN); early_copy(after, false); }
     if (bo) G_bo_off = bounce_off(L, 1);
     if (xd) xdot(&L->down, L->down_sc, S.a, T * M.n_used, S.c, false, 1, &da, false);
     xmul(&L->down, L->down_sc, S.a, S.c, T, false, 12);
-    if (early) { early_cut(1, -1); early_copy(after, 1); }
+    if (early) { early_cut(STAGE_DOWN, -1); early_copy(after, true); }
     G_bo_off = UINT64_MAX;
     [E setComputePipelineState:P(P_COMB, 0)];
     [E setBuffer:S.c offset:0 atIndex:0]; [E setBuffer:slot offset:0 atIndex:1]; [E setBuffer:S.moe_w offset:0 atIndex:2];
@@ -2551,7 +2577,6 @@ static id<MTLCommandBuffer> gx_encode(id<MTLBuffer> ids, uint32_t idx0, uint32_t
     // a barrier after every dispatch, and the same graph is exact when serial.
     E = [G_cb computeCommandEncoder];
     early_open(T);
-    if (G_early.on) for (int i = 0; i < 2; i++) { early_cut(i, -1); early_copy(0, i); }
     tp(NULL, 0);
     embed(ids, idx0, S.x, T);
     if (G_rows && !M.ink) see_rows(pos0, T);
@@ -2691,8 +2716,8 @@ static struct {
 static void room_open(void) {
     G_rm.on = -1;
     const char *v = getenv("GX_ROOM");
-    if ((v != NULL && atoi(v) == 0) || G_sp.d != NULL || S.stage == nil) return;
-    struct { id<MTLBuffer> __unsafe_unretained b; uint64_t used; } rm[] = { { S.stage, 0 }, { S.c, 0 }, { S.a, 0 }, { S.b, 0 }, { S.d, 0 }, { S.dw, 0 }, { S.dx, 0 } };
+    if ((v != NULL && atoi(v) == 0) || G_sp.d != NULL || S.stage[STAGE_DOWN] == nil) return;
+    struct { id<MTLBuffer> __unsafe_unretained b; uint64_t used; } rm[] = { { S.stage[STAGE_UP], 0 }, { S.stage[STAGE_DOWN], 0 }, { S.c, 0 }, { S.a, 0 }, { S.b, 0 }, { S.d, 0 }, { S.dw, 0 }, { S.dx, 0 } };
     enum { R = sizeof(rm) / sizeof(rm[0]) };
     uint64_t free = 0, need = 0;
     for (int k = 0; k < R; k++) free += rm[k].b.length;
@@ -2816,7 +2841,8 @@ static void trace_use(void) {
 static void follow(float keep, uint32_t prompt) {
     static int on = -1;
     if (on < 0) on = getenv("GX_FOLLOW") == NULL || atoi(getenv("GX_FOLLOW")) != 0;
-    if (!on || S.stage == nil || M.n_exp == 0) return;
+    if (!on || S.stage[STAGE_DOWN] == nil || M.n_exp == 0) return;
+    early_drop();
     const double t0 = now_s();
     const uint32_t N = M.n_layer * M.n_exp;
     if (G_mv.heat == NULL) {
@@ -2901,6 +2927,7 @@ static void gx_run(uint32_t np, uint32_t ng, FILE *dump, double *tp, double *tg)
     for (uint32_t p = 0, T; p < np; p += T) @autoreleasepool {
         T = step(p, np - p < M.tile ? np - p : M.tile);
         const double tt = now_s();
+        G_early.next = np - p - T < M.tile ? np - p - T : M.tile;
         id<MTLCommandBuffer> cb = gx_encode(S.ids, p, p, T, 0, dump != NULL && p + T > G_from, p + T == np);
         done(cb); trace_use();
         if (dump != NULL && p + T > G_from) dump_rows(dump, T);
@@ -2913,7 +2940,7 @@ static void gx_run(uint32_t np, uint32_t ng, FILE *dump, double *tp, double *tg)
     id<MTLCommandBuffer> fly[GX_AHEAD] = { nil };
     if (ng > 1) follow(0, np);
     for (uint32_t i = 0; i < ng; i++) @autoreleasepool {
-        if (i > 0 && i % GX_MOVE == 0 && S.stage != nil) {
+        if (i > 0 && i % GX_MOVE == 0 && S.stage[STAGE_DOWN] != nil) {
             for (int k = 0; k < GX_AHEAD; k++) if (fly[k] != nil) { done(fly[k]); fly[k] = nil; }
             follow(0.8f, 0);
         }
@@ -3346,6 +3373,7 @@ int gx_serve(const char *path) { @autoreleasepool {
             if (side) {}
             else if (left == 1) ckpt(&ck[1], pos);
             else if (left - 1 <= M.tile && pos > start) ckpt(&ck[0], pos);
+            G_early.next = left - T <= 1 ? 0 : left - T - 1 < M.tile ? left - T - 1 : M.tile;
             done(gx_encode(S.ids, pos, pos, T, 0, false, pos + T == np));
             pos += T;
             if (!side && pos > high) high = pos;

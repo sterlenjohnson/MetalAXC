@@ -1316,6 +1316,17 @@ of the kernels add up to within 3 % of the wall time, Qwen4's to 90 %.
 | Qwen4 35B | 692 | 24 % | 32 % | 9 % | 8 % | hyper-connections 15 % |
 | Ornith 1.5 9B | 575 | 81 % | - | 3 % | 4 % | weights to int8 6 % |
 
+
+Qwen4 over the length of the prompt, share of the GPU time:
+
+| Prompt | tok/s | attention | recurrent qkv | experts | SiLU and norms | block scores | block choice |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 30,000 | 602 | 20 % | 12 % | 29 % | 7 % | 1.8 % | 0.7 % |
+| 128,000 | 369 | 19 % | 11 % | 28 % | 7 % | 6.6 % | 1.3 % |
+
+The second run was hot at the end (567 MHz on average, 103 C), so its tok/s is no
+measure; the shares are. Nothing but the block scores grows with the prompt.
+
 - Two models were past 1,000 tok/s after plan 2.1 already.
 - The time stamps of this GPU come one kernel late: a line can hold the time of
   the kernel next to it. Cascade 3's "add silu", 9 %, is the Mamba-2 scan.
@@ -1378,6 +1389,34 @@ A B B A, the same texts (Gemma: other ones, see its gate above). Qwen4 reads
 - **Cascade 3 waits for its experts.** The scan took 88 ms less of 2,143, and
   "fetch cold experts" 65 ms more: the GPU reached the layers before their
   experts had crossed PCIe. Faster kernels do not help it until that is solved.
+
+**Experts from RAM beside the layer that computes (plan 2.7).** Cascade 3, gpt-oss
+and Gemma 4 keep 40 to 60 % of their experts in RAM, and a prompt's blocks copy
+them to a stage in VRAM on a queue of their own. A trace of both queues showed no
+copy that ran beside a layer reading the stage, though it was another part of it:
+Metal tracks conflicts by buffer, between queues too. Gate with up and down are
+two buffers now. And the first layer of the next block is copied at the end of a
+block, not at its start.
+
+| Model, 2,000 tokens | reading before | now | | writing |
+|---|---:|---:|---:|---:|
+| gpt-oss 20B | 1,055 | **1,096** | +3.9 % | -0.1 % |
+| Cascade 3 30B | 976 | **1,004** | +2.8 % | -0.3 % |
+| Gemma 4 26B | 935 | **950** | +1.6 % | +0.3 % |
+| Qwen3.6 35B | 976 | 974 | -0.1 % | +0.6 % |
+
+A B B A, the same texts; the logits after 6,300 tokens have the same bits with
+the copies on and off (`GX_EARLY=0`).
+
+- **A second place for gate and up** lets the next layer's arrive while this one's
+  are in use. Gemma 4 read 1,018 tok/s with it (+10 %), the others gained
+  nothing more. It takes VRAM from experts, and writing fell by 4.7 % there and
+  2 to 3 % in gpt-oss and Qwen3.6: from about 75 written tokens on that costs
+  more than the prompt gains, so it is out.
+- As one tracked buffer with that second place it was a trap: every copy waited
+  for the layer before it, Cascade 3 read 713 tok/s instead of 963.
+- What is left of the waiting: the first layer's experts in the first block,
+  45 ms in Cascade 3.
 
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
