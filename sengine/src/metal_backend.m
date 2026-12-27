@@ -1657,6 +1657,8 @@ static void ml_dot_wait(void) {
     g_dotg = g_dotg_new;
 }
 
+static bool ml_few_rpd(id<MTLComputeCommandEncoder> enc, const ml_mat *w, id<MTLBuffer> x, NSUInteger xoff, uint32_t x_stride,
+                       id<MTLBuffer> y, NSUInteger yoff, uint32_t y_stride, uint32_t T);
 static void ml_mm(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> ps, const ml_mat *w,
                   id<MTLBuffer> x, NSUInteger xoff, uint32_t x_stride,
                   id<MTLBuffer> y, NSUInteger yoff, uint32_t y_stride,
@@ -1671,6 +1673,7 @@ static void ml_mm(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> 
     if (hp_min_out < 0) hp_min_out = getenv("SG_MM_HP_MIN_OUT") ? atoi(getenv("SG_MM_HP_MIN_OUT")) : 512;
     if (hp_min_in < 0) hp_min_in = getenv("SG_MM_HP_MIN_IN") ? atoi(getenv("SG_MM_HP_MIN_IN")) : 256;
     if (T <= g_mm_few_max && ps == g_mmq && tok_idx == nil && w->n_in % 256 == 0) {
+        if (ml_few_rpd(enc, w, x, xoff, x_stride, y, yoff, y_stride, T)) return;
         const bool rp = (w->type & 0xff) >= 200;
         const int kernel = !rp ? 0 : w->n_in == 256 ? 3 : w->n_out >= 65536 ? 2 : 1;
         id<MTLComputePipelineState> fp = ml_mm_few(w->type & 0xff, kernel);
@@ -1810,7 +1813,7 @@ static const ml_rpd_kind RPD[N_RPD] = { { 245, 1, true, false }, { 246, 1, true,
 static id<MTLComputePipelineState> g_rpd[N_RPD], g_rpdpack, g_mvf32;
 static id<MTLBuffer> g_rpdx;
 static dispatch_group_t g_rpd_job;
-#define RPD_X 16384   // widest x
+#define RPD_X 16384   // widest x, of one token
 static id<MTLFunction> ml_rpd_fn(id<MTLLibrary> lib, NSString *name, const ml_rpd_kind *k) {
     const uint32_t four = 4;
     const bool inl = !k->pack;
@@ -1884,7 +1887,7 @@ static void ml_rpd_start(id<MTLDevice> dev, id<MTLLibrary> lib) {
     g_mvf32 = ml_pipe(dev, lib, @"matvec_f32", &err);
     if (!ml_repack_on()) return;
     g_rpdpack = ml_pipe(dev, lib, @"rpd_pack", &err);
-    g_rpdx = [dev newBufferWithLength:RPD_X / 32 * 48 options:MTLResourceStorageModePrivate];
+    g_rpdx = [dev newBufferWithLength:RPD_X / 32 * 48 * 2 options:MTLResourceStorageModePrivate];
     if (g_rpdpack == nil || g_rpdx == nil) return;
     g_rpd_job = dispatch_group_create();
     for (int i = 0; i < N_RPD; i++)
@@ -1911,6 +1914,120 @@ static int ml_rpd_pick(const ml_mat *w) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{ dispatch_group_wait(g_rpd_job, DISPATCH_TIME_FOREVER); });
     return g_rpd[i] != nil ? i : -1;
+}
+
+// The 2 to 4 tokens of a drafted step in int8 (few_rpd), compiled when there is a drafter.
+typedef struct { uint32_t type, T, G; bool nar; } ml_frd_kind;
+static const ml_frd_kind FRD[] = {   // 4 tokens do more work a read: one simdgroup is enough on many rows
+    { 245, 2, 2, false }, { 245, 3, 2, false }, { 245, 4, 1, false }, { 246, 2, 2, false }, { 246, 3, 2, false }, { 246, 4, 1, false }, { 246, 4, 2, false },
+    { 246, 2, 1, true }, { 246, 3, 1, true }, { 246, 4, 1, true }, { 208, 2, 1, false }, { 208, 3, 1, false }, { 208, 4, 1, false },
+    { 208, 2, 2, false }, { 208, 3, 2, false }, { 208, 4, 2, false }, { 214, 2, 2, false }, { 214, 3, 1, false }, { 214, 4, 1, false } };
+#define N_FRD (sizeof(FRD) / sizeof(FRD[0]))
+static id<MTLComputePipelineState> g_frd[N_FRD], g_frdx;
+static dispatch_group_t g_frd_job;
+static id<MTLFunction> ml_frd_fn(id<MTLLibrary> lib, const ml_frd_kind *k) {
+    const uint32_t four = 4;
+    NSError *err = nil;
+    MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+    [cv setConstantValue:&k->type type:MTLDataTypeUInt atIndex:20]; [cv setConstantValue:&four type:MTLDataTypeUInt atIndex:21];
+    [cv setConstantValue:&k->G type:MTLDataTypeUInt atIndex:22]; [cv setConstantValue:&k->nar type:MTLDataTypeBool atIndex:25];
+    [cv setConstantValue:&k->T type:MTLDataTypeUInt atIndex:26];
+    return [lib newFunctionWithName:@"few_rpd" constantValues:cv error:&err];
+}
+static void ml_frd_encode(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> ps, const ml_frd_kind *k, const ml_mat *w, id<MTLBuffer> z,
+                          id<MTLBuffer> x, NSUInteger xoff, uint32_t x_stride, id<MTLBuffer> y, NSUInteger yoff, uint32_t y_stride) {
+    const uint32_t xa[2] = { x_stride / 4, w->n_in / 32 };
+    [enc setComputePipelineState:g_frdx];
+    [enc setBuffer:x offset:xoff atIndex:0]; [enc setBuffer:z offset:0 atIndex:1]; [enc setBytes:xa length:sizeof(xa) atIndex:2];
+    [enc dispatchThreads:MTLSizeMake(w->n_in / 32, k->T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    const ml_mm_args a = { w->type, w->n_in, w->n_out, k->T, x_stride, y_stride, 0, 0, w->row_bytes };
+    [enc setComputePipelineState:ps];
+    [enc setBuffer:w->buf offset:w->off atIndex:0]; [enc setBuffer:z offset:0 atIndex:1]; [enc setBuffer:y offset:yoff atIndex:2];
+    [enc setBytes:&a length:sizeof(a) atIndex:3]; [enc setThreadgroupMemoryLength:128 atIndex:0];
+    [enc dispatchThreadgroups:MTLSizeMake(w->n_out / (k->nar ? 16 : 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * k->G, 1, 1)];
+}
+// against mm_few_rp, which is not patched
+static bool ml_frd_check(id<MTLDevice> dev, id<MTLComputePipelineState> ps, const ml_frd_kind *k) {
+    const uint32_t n_in = k->nar ? 256 : k->type == 208 ? (k->G == 1 ? 512 : 8192) : 4096, n_out = 64, nb = n_in / 256, T = k->T, xs = n_in + 32;
+    const uint64_t rb = k->type == 208 ? (n_in / 32 * 34 + 15) & ~15u : k->type == 214 ? nb * 210 : (nb * (k->type == 245 ? 184 : 216) + 15) & ~15u;
+    id<MTLBuffer> wb = [dev newBufferWithLength:rb * n_out options:0], x = [dev newBufferWithLength:xs * T * 4 options:0], z = [dev newBufferWithLength:n_in / 32 * 48 * T options:0],
+                  y = [dev newBufferWithLength:n_out * T * 8 options:0];
+    id<MTLComputePipelineState> old = ml_mm_few(k->type, k->nar ? 3 : 1);
+    if (old == nil || wb == nil || x == nil || z == nil || y == nil) return false;
+    arc4random_buf(wb.contents, wb.length);
+    for (uint32_t r = 0; r < n_out; r++) {
+        uint8_t *p = (uint8_t *)wb.contents + r * rb;
+        const uint32_t n = k->type == 208 ? n_in / 32 : k->type == 245 ? nb * 2 : nb;
+        for (uint32_t i = 0; i < n; i++) {
+            const __fp16 d = (__fp16)((float)(1 + arc4random_uniform(1000)) * 1e-4f);
+            memcpy(k->type == 208 ? p + n_in + i * 2 : k->type == 214 ? p + n_in / 32 * 26 + i * 2 : k->type == 245 ? p + i / 2 * 184 + 176 + i % 2 * 2 : p + i * 216 + 208, &d, 2);
+        }
+    }
+    float *X = x.contents, most = 0;
+    for (uint32_t i = 0; i < xs * T; i += 16) {
+        const float s = 1.0f / (float)(1u << arc4random_uniform(6));
+        for (uint32_t j = 0; j < 16; j++) X[i + j] = (float)((int)arc4random_uniform(255) - 127) * s;
+        X[i + arc4random_uniform(16)] = 127 * s;
+    }
+    const ml_mat w = { wb, 0, k->type | nb << 8, n_in, n_out, rb };
+    const uint32_t R = k->nar ? 16 : 8;
+    const ml_mm_args a = { w.type, n_in, n_out, T, xs, n_out, 0, 0, rb };
+    id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    ml_frd_encode(enc, ps, k, &w, z, x, 0, xs, y, 0, n_out);
+    [enc setComputePipelineState:old];
+    [enc setBuffer:wb offset:0 atIndex:0]; [enc setBuffer:x offset:0 atIndex:1]; [enc setBuffer:y offset:n_out * T * 4 atIndex:2];
+    [enc setBytes:&a length:sizeof(a) atIndex:3]; [enc setThreadgroupMemoryLength:R * 16 atIndex:0];
+    [enc dispatchThreadgroups:MTLSizeMake(n_out / R, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    if (cb.status == MTLCommandBufferStatusError) return false;
+    const float *Y = y.contents;
+    for (uint32_t i = 0; i < n_out * T; i++) most = fmaxf(most, fabsf(Y[n_out * T + i]));
+    for (uint32_t i = 0; i < n_out * T; i++) if (!(fabsf(Y[i] - Y[n_out * T + i]) <= 2e-5f * most)) return false;
+    return most > 0;
+}
+static void ml_frd_start(id<MTLDevice> dev, id<MTLLibrary> lib) {
+    if (g_frd_job != nil || getenv("SG_DFLASH") == NULL || !ml_repack_on() || g_rpdx == nil) return;
+    if (getenv("SG_FEWDOT") != NULL && atoi(getenv("SG_FEWDOT")) == 0) return;   // 0: mm_few_rp for drafted steps
+    NSError *err = nil;
+    g_frdx = ml_pipe(dev, lib, @"few_rpx", &err);
+    if (g_frdx == nil) return;
+    static const uint32_t types[4] = { 208, 214, 245, 246 };   // compiled here: ml_mm_few is not for several threads
+    for (int i = 0; i < 4; i++) ml_mm_few(types[i], 1);
+    ml_mm_few(246, 3);
+    g_frd_job = dispatch_group_create();
+    for (size_t i = 0; i < N_FRD; i++)
+        dispatch_group_async(g_frd_job, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ @autoreleasepool {
+            char why[160] = "";
+            id<MTLComputePipelineState> ps = sg_dot_load(dev, ml_frd_fn(lib, &FRD[i]), 32 * FRD[i].T, 0, why, sizeof(why));
+            if (ps != nil && !ml_frd_check(dev, ps, &FRD[i])) { ps = nil; snprintf(why, sizeof(why), "wrong results"); }
+            if (ps == nil) fprintf(stderr, "gen: no 8-bit kernel for %u tokens, type %u (%s)\n", FRD[i].T, FRD[i].type, why);
+            else sg_prof_name(ps, "few_rpd");
+            ml_hold(ps);
+            g_frd[i] = ps;
+        } });
+}
+// y = w x for 1 to 4 tokens in int8; false: not this matrix, nothing was encoded
+static bool ml_few_rpd(id<MTLComputeCommandEncoder> enc, const ml_mat *w, id<MTLBuffer> x, NSUInteger xoff, uint32_t x_stride,
+                       id<MTLBuffer> y, NSUInteger yoff, uint32_t y_stride, uint32_t T) {
+    if (g_frd_job == nil || T > 4 || xoff % 16 != 0) return false;
+    if (T == 1) {
+        const int i = ml_rpd_pick(w);
+        if (i >= 0) ml_rpd_encode(enc, g_rpd[i], &RPD[i], w, x, xoff, y, yoff);
+        return i >= 0;
+    }
+    const uint32_t t = w->type & 0xff;
+    const bool nar = t == 246 && w->n_in == 256;
+    if (w->n_out % (nar ? 16 : 4) != 0 || w->n_in * T > RPD_X * 2 || x_stride % 4 != 0 || w->n_out < 128 || (!nar && w->n_in < 512)) return false;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ dispatch_group_wait(g_frd_job, DISPATCH_TIME_FOREVER); });
+    const uint32_t G = nar || w->n_in < 2048 ? 1 : t == 214 ? (T == 2 ? 2 : 1) : T == 4 && t != 208 && w->n_out >= 2048 ? 1 : 2;
+    for (size_t i = 0; i < N_FRD; i++) {
+        if (FRD[i].type != t || FRD[i].T != T || FRD[i].G != G || FRD[i].nar != nar || g_frd[i] == nil) continue;
+        ml_frd_encode(enc, g_frd[i], &FRD[i], w, g_rpdx, x, xoff, x_stride, y, yoff, y_stride);
+        return true;
+    }
+    return false;
 }
 
 static void ml_mv_fast(ml_ctx *C, id<MTLComputeCommandEncoder> enc,
@@ -2366,6 +2483,7 @@ static bool ml_pipes_init(ml_ctx *C, id<MTLDevice> dev, id<MTLLibrary> lib) {
     g_xdpack = ml_pipe(dev, lib, @"xd_pack", &err);
     ml_xd_start(dev, lib);
     ml_rpd_start(dev, lib);
+    ml_frd_start(dev, lib);
     if (g_mm_part == nil)
         g_mm_part = [dev newBufferWithLength:(NSUInteger)ML_MM_PART_FLOATS * sizeof(float)
                                      options:MTLResourceStorageModePrivate];

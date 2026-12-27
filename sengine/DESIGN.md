@@ -1493,7 +1493,7 @@ the others round it themselves. The bench of each shape, µs:
 The output matrix gained nothing and keeps its kernel; it already reads 340 GB/s.
 In the engine, 2,000 tokens read and 256 written, A B B A: 37.3 -> 39.4 tok/s (+5.6 %),
 1.27 -> 1.14 J a token. With the drafter nothing changes (51.4 and 51.3), its steps
-take several tokens at once and still use fp32. `SG_RPDOT=0` turns it off.
+take several tokens at once; they got their own kernel in 3.1b. `SG_RPDOT=0` turns it off.
 
 - KL to the CPU over 170 rows 0.0086, before 0.0057 (limit 0.01). Two other texts,
   600 tokens each: loss 0.647 -> 0.652 and 1.413 -> 1.407, KL between the two kernels
@@ -1526,6 +1526,32 @@ With it, and Qwen4's new router kernel for Qwen3.6, 400 tokens after 1,000, A B 
 
 All gates passed, but under 3 % the code is not worth its lines. More speed for these
 models has to come from fewer passes over the weights, so from drafts.
+
+**The 2 to 4 tokens of a drafted step in 8 bits (plan 3.1b).** Drafted steps still read
+Qwen4's shared matrices with the fp32 kernel. `few_rpd` takes their tokens through one read
+of the weights in int8, as `rpd` does for one token; x is rounded by `few_rpx` first.
+Bench, 4 tokens, best shape:
+
+| Matrix | fp32 | int8 |
+|---|---|---|
+| Q5_K 2048 x 12288 | 133 µs | 79 |
+| Q6_K 2048 x 8192 | 97 | 56 |
+| Q6_K 4096 x 2048 | 58 | 33 |
+| output 2048 x 98304 | 997 | 664 |
+
+Four tokens want one simdgroup a group on the many-row matrices, two and three want two.
+2,000 tokens read, 256 written with the drafter, A B B A:
+
+| | before | after |
+|---|---|---|
+| Writing, tok/s | 51.4 | 59.9 (+16.6 %) |
+| GPU time of a check | 37.4 ms | 30.9 |
+| J a written token | 1.00 | 0.87 |
+
+Reading is the same (752 tok/s). Both sides took 110 steps. The texts differ from rounding
+and both read well. Gate: plain KL 0.00858, drafted 0.00811 (0.00595 before, limit 0.01).
+Each kernel is checked against the fp32 one at start and left out if it is wrong;
+`SG_FEWDOT=0` turns them off.
 
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that

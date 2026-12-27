@@ -5112,6 +5112,61 @@ kernel void mv_rpd(device const uchar *w [[buffer(0)]], device const uint4 *x [[
         y[r0 + lane] = -s;
     }
 }
+// The same for the 2 to 4 tokens of a drafted step, which share each read of the weights: as mm_few_rp, x from few_rpx.
+constant uint rpd_c [[function_constant(26)]];   // tokens a group
+kernel void few_rpd(device const uchar *w [[buffer(0)]], device const uint4 *x [[buffer(1)]], device float *y [[buffer(2)]], constant mm_args &a [[buffer(3)]],
+                    threadgroup float4 *part [[threadgroup(0)]],
+                    uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint r0 = rpd_nar ? tg * 16 + lane / 8 * 4 : tg * rp_r, nc = a.n_in / 32;
+    device const uchar *q = w + (ulong)r0 * a.row_bytes;
+    float acc[4][4];   // minus the sums
+    MM_UN for (uint r = 0; r < rp_r; r++) MM_UN for (uint j = 0; j < rpd_c; j++) acc[r][j] = 0.0f;
+    for (uint c = rpd_nar ? lane & 7 : sg * 32 + lane; c < nc; c += 32 * rp_g) {
+        uint4 z[4][2]; float4 p[4];
+        MM_UN for (uint j = 0; j < rpd_c; j++) { device const uint4 *xr = x + (j * nc + c) * 3; z[j][0] = xr[0]; z[j][1] = xr[1]; p[j] = as_type<float4>(xr[2]); }
+        MM_UN for (uint r = 0; r < rp_r; r++) {
+            const rp_chunk k = rp_load(rp_t, q + r * (uint)a.row_bytes, nc, c);
+            MM_UN for (uint hf = 0; hf < 2; hf++) {
+                const float4 b = as_type<float4>(rpd_b16(k, hf));
+                MM_UN for (uint j = 0; j < rpd_c; j++) {
+                    const float4 v = as_type<float4>(z[j][hf]);
+                    const float2 pc = p[j].zw * 32.0f;
+                    float h = fma(b.x, v.x, 0.0f);
+                    h = fma(b.y, v.y, h); h = fma(b.z, v.z, h); h = fma(b.w, v.w, h);
+                    acc[r][j] = fma(-(float(as_type<int>(h)) * k.s[hf]), p[j][hf], acc[r][j]);
+                    if (rp6(rp_t)) acc[r][j] = fma(-k.s[hf], pc[hf], acc[r][j]);
+                    if (rp5(rp_t)) acc[r][j] = fma(-k.m[hf], p[j][2 + hf], acc[r][j]);
+                }
+            }
+        }
+    }
+    if (rpd_nar) {
+        MM_UN for (uint r = 0; r < 4; r++) MM_UN for (uint j = 0; j < rpd_c; j++) {
+            float s = acc[r][j];
+            s += simd_shuffle_xor(s, ushort(1)); s += simd_shuffle_xor(s, ushort(2)); s += simd_shuffle_xor(s, ushort(4));
+            if ((lane & 7) == 0) y[(ulong)j * a.y_stride + r0 + r] = -s;
+        }
+        return;
+    }
+    if (rp_g == 1) {
+        MM_UN for (uint r = 0; r < rp_r; r++) MM_UN for (uint j = 0; j < rpd_c; j++) { const float s = simd_sum(acc[r][j]); if (lane == 0) y[(ulong)j * a.y_stride + r0 + r] = -s; }
+        return;
+    }
+    MM_UN for (uint r = 0; r < rp_r; r++) { float4 s = 0.0f; MM_UN for (uint j = 0; j < rpd_c; j++) s[j] = simd_sum(acc[r][j]); if (lane == 0) part[sg * rp_r + r] = s; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && lane < rp_r) {
+        float4 s = 0.0f;
+        for (uint g = 0; g < rp_g; g++) s += part[g * rp_r + lane];
+        MM_UN for (uint j = 0; j < rpd_c; j++) y[(ulong)j * a.y_stride + r0 + lane] = -s[j];
+    }
+}
+kernel void few_rpx(device const float4 *x [[buffer(0)]], device uint4 *z [[buffer(1)]], constant uint2 &a [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {   // a: x_stride / 4, chunks a row
+    float4 v[8], p; uint4 o[2];
+    MM_UN for (uint i = 0; i < 8; i++) v[i] = x[g.y * a.x + g.x * 8 + i];
+    rpd_i8(v, o, p);
+    device uint4 *q = z + (g.y * a.y + g.x) * 3;
+    q[0] = o[0]; q[1] = o[1]; q[2] = as_type<uint4>(p);
+}
 // y = W x for F32 rows: 4 rows a group, two simdgroups, a lane reads 4 float4 of
 // each row and of x before it computes. 2048 x 256: 8.3 us, 28.7 with matvec_sw,
 // which waits for every read.
