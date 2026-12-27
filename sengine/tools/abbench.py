@@ -98,7 +98,7 @@ def command(side, a, ids, tok_out):
         cmd = [exe, 'metal-slabs', a.model, '--prompt-ids', ids, '--gen', str(a.gen)]
     else:
         cmd = [exe, 'run', a.model, '--warm', '--prompt-ids', ids, '--gen', str(a.gen)] + (['--draft', a.draft] if a.draft else [])
-    return ['lockf', LOCK] + cmd, {**os.environ, 'SG_PACE': '0', **env}
+    return ['lockf', LOCK] + cmd + rest[1:], {**os.environ, 'SG_PACE': '0', **env}
 
 
 def speeds(log, a):

@@ -1439,6 +1439,42 @@ At 30,000 tokens the scores were 1.8 %, so there it is about 1 %.
 - In fp32, with 128 blocks a group and plain multiply-adds: no faster, 34 ms.
 - Written tokens and blocks under 64 tokens still use fp32.
 
+**Dense models read 1,024 tokens at a time (plan 2.7a).** The general backend cut a
+prompt into blocks of 512 tokens unless the model has experts. A sweep over ten dense
+models (one run each, 2,048 tokens, tok/s; VRAM as loaded, GiB):
+
+| Model | 512 | 1,024 | 2,048 | VRAM |
+|---|---|---|---|---|
+| Qwen3.5 2B | 2,605 | 2,785 | 2,854 | 1.38 / 1.44 / 1.57 |
+| Qwen3.5 4B | 1,072 | 1,114 | 1,134 | 2.88 / 2.97 / 3.16 |
+| Qwen3 4B | 1,057 | 1,102 | 1,120 | 2.82 / 2.92 / 3.11 |
+| Bonsai 8B (Q1) | 591 | 630 | 642 | 1.57 / 1.69 / 1.94 |
+| Ternary Bonsai 8B | 592 | 631 | 643 | 2.68 / 2.81 / 3.06 |
+| Bonsai 2 9B | 584 | 613 | 627 | 2.65 / 2.80 / 3.10 |
+| Ornith 1.5 9B | 585 | 617 | 631 | 6.18 / 6.31 / 6.56 |
+| Gemma 4 12B | 382 | 398 | 367 | 7.19 / 7.50 / 7.80 |
+| Bonsai 2.5 27B PTQ1_0 | 162 | 169 | 171 | 7.03 / 7.24 / 7.65 |
+| Bonsai 2.5 27B Q2_0 | 151 | 163 | 165 | 7.26 / 7.47 / 7.88 |
+
+2,048 adds only 1 to 3 % more, for twice the extra VRAM. The buffers of a larger block
+are paid for by writing when the card is nearly full: with 2,048 Gemma 12B wrote 11.3
+instead of 40 tok/s and Bonsai 2.5 27B Q2_0 3.2 instead of 21.3, and in the server they
+come out of the context (Gemma 12B 5,600 tokens instead of 15,840). So a block is 1,024
+tokens when the weights take less than 6 GiB, 512 above (Gemma 12B, the 27B models).
+Models with experts keep 2,048. `--tile` still overrides it.
+
+A B B A, the same texts in every run:
+
+| Model | Prompt | Reading, 512 -> 1,024 | Writing | J a prompt token |
+|---|---|---|---|---|
+| Qwen3.5 4B, drafter | 2,000 | 967 -> 996 (+3.0 %) | +0.1 % | -5 % |
+| Qwen3.5 4B | 8,000 | 1,002 -> 1,046 (+4.4 %) | 0 | -4 % |
+| Ornith 1.5 9B, drafter | 2,000 | 474 -> 505 (+6.7 %) | -0.1 % | -4 % |
+| Ternary Bonsai 8B | 2,000 | 599 -> 632 (+5.6 %) | -0.2 % | -8 % |
+
+One of Ornith's two runs at 512 was slow (452, the other 495); against the faster one the
+gain is 2 %. KL to llama.cpp as before: Qwen3.5 0.00063, Ornith 0.00108.
+
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
 its quality was not checked. Its branch for this card switches the 8-bit prompt

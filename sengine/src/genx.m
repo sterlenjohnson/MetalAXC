@@ -875,7 +875,9 @@ static void gx_open(const char *path, uint32_t ctx, uint32_t tile, uint32_t long
     M.n_layer = (uint32_t)(kvn("block_count", 0) - kvn("nextn_predict_layers", 0));   // draft (MTP) blocks come last and are not run
     M.n_embd = (uint32_t)kvn("embedding_length", 0);
     M.eps = (float)kvn("attention.layer_norm_rms_epsilon", 1e-5);
-    if (tile == 0) tile = ink ? 1024 : kvn("expert_count", 0) || dory ? 2048 : 512;   // experts cross PCIe once a block, and Dory 2 unpacks its looped weights once a loop and block
+    if (tile == 0 && (dory || kvn("expert_count", 0)) && !ink) tile = 2048;   // experts cross PCIe once a block, and Dory 2 unpacks its looped weights once a loop and block
+    // 1,024 tokens are 4 to 8 % faster than 512, but take 0.1 to 0.3 GiB more: not beside weights that leave little VRAM, for writing would pay for it
+    if (tile == 0) tile = ink || U.left < 6ull << 30 ? 1024 : 512;
     if (tile < G_big) tile = G_big < 2048 ? (G_big + 31) / 32 * 32 : 2048;
     if (tile > longest) tile = longest;
     M.n_ctx = ctx; M.tile = M.slice = tile; M.mscale = 1; M.embd_scale = 1; M.act = EW_SILU_MUL;
