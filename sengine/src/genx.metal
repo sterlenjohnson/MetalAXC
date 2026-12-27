@@ -542,6 +542,13 @@ GX_MM(gx_mm_t, 16, 16, 4, 2, 32)   // few tokens: 4x the groups of gx_mm_s, enou
 // The 8-bit path of sengine.metal (dot_w, mm_dot) for the weight types here:
 // 32 weights a thread become int8 with one scale.
 struct gx_dot_args { uint n_in, n_out, T, row, srow, y_stride, gather, pad; };   // dot_args; row: bytes, srow: scales a row
+// as in sengine.metal: panels of 64 rows, scales with two spare bits
+static inline ulong dot_row(uint r, uint row) { return (ulong)(r & ~63u) * (row / 16) + (r & 63) * 2; }
+static inline ulong dot_scale(uint r, uint srow) { return (ulong)(r & ~63u) * srow + (r & 63); }
+static inline uint dot_rows(uint n) { return (n + 63) & ~63u; }
+constant uint DOT_BASE = 0x4b400000u;
+static inline float dot_even(float s) { return as_type<float>(as_type<uint>(s) & ~3u); }
+static inline uint dot_at(uint r, uint n) { return (r >> 2 & 1) * (n / 2) + (r >> 3) * 4 + (r & 3); }
 kernel void gx_dot_w(device const uchar *wt [[buffer(0)]], device uint4 *z [[buffer(1)]], constant gx_mat &w [[buffer(2)]],
                      constant gx_dot_args &d [[buffer(3)]], device float *zs [[buffer(4)]], uint2 g [[thread_position_in_grid]]) {
     device const uchar *row = wt + (ulong)g.y * w.row_bytes;
@@ -553,8 +560,8 @@ kernel void gx_dot_w(device const uchar *wt [[buffer(0)]], device uint4 *z [[buf
     const float m = max(max(m4.x, m4.y), max(m4.z, m4.w)), inv = m > 0.0f ? 127.0f / m : 0.0f;
     uint4 o[2];
     for (uint i = 0; i < 8; i++) o[i / 4][i & 3] = as_type<uint>(char4(rint(v[i] * inv)));
-    zs[(ulong)g.y * d.srow + g.x] = m / 127.0f;
-    device uint4 *q = z + (ulong)g.y * (d.row / 16) + g.x * 2;
+    zs[dot_scale(g.y, d.srow) + g.x * 64] = dot_even(m / 127.0f);
+    device uint4 *q = z + dot_row(g.y, d.row) + g.x * 128;
     q[0] = o[0]; q[1] = o[1];
 }
 
@@ -1498,9 +1505,9 @@ kernel void gx_dot_wx(device const uchar *wt [[buffer(0)]], device uint4 *z [[bu
     const float m = max(max(m4.x, m4.y), max(m4.z, m4.w)), inv = m > 0.0f ? 127.0f / m : 0.0f;
     uint4 o[2];
     for (uint i = 0; i < 8; i++) o[i / 4][i & 3] = as_type<uint>(char4(rint(v[i] * inv)));
-    const ulong r = (ulong)g.z * d.n_out + g.y;
-    zs[r * d.srow + g.x] = m / 127.0f * (w.flags & 2 ? sc[e] : 1.0f);
-    device uint4 *q = z + r * (d.row / 16) + g.x * 2;
+    const uint r = g.z * dot_rows(d.n_out) + g.y;
+    zs[dot_scale(r, d.srow) + g.x * 64] = dot_even(m / 127.0f * (w.flags & 2 ? sc[e] : 1.0f));
+    device uint4 *q = z + dot_row(r, d.row) + g.x * 128;
     q[0] = o[0]; q[1] = o[1];
 }
 // mm_dotg of sengine.metal, one group for 128 rows of an expert and a tile of up to 32 of its tokens.
@@ -1510,46 +1517,48 @@ kernel void gx_dotx(device const uint4 *w [[buffer(0)]], device const uint4 *x [
                     device const gx_xtile *tiles [[buffer(6)]], device const uint *tok [[buffer(7)]], device const uint *from [[buffer(8)]],
                     uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     const gx_xtile e = tiles[from[a.pad] + tg.y];
-    threadgroup float lw[128 * 9], lx[32 * 9], sw[128], sx[32];
-    const uint r0 = tg.x * 128, tr = (tid % 16) * 8, tt = (tid / 16) * 8, nb = a.n_in / 32;
+    threadgroup float4 lw[8 * 32], lx[8 * 8], sw[32], sx[8];
+    const uint r0 = tg.x * 128, tr = tid % 16, tt = tid / 16, nb = a.n_in / 32, hf = tid & 1;
     device const uint4 *wp[2]; device const float *wsp[2];
     GX_UNROLL for (uint q = 0; q < 2; q++) {
-        const ulong r = (ulong)(e.e - a.pad) * a.n_out + min(r0 + tid * 2 + q, a.n_out - 1);
-        wp[q] = w + r * (a.row / 16); wsp[q] = ws + r * a.srow;
+        const uint r = (e.e - a.pad) * dot_rows(a.n_out) + min(r0 + q * 64, (a.n_out - 1) & ~63u);
+        wp[q] = w + dot_row(r, a.row) + tid; wsp[q] = ws + dot_scale(r, a.srow) + tid;
     }
-    const uint hf = tid & 1, rt = e.s0 + min(tid / 2, e.cnt - 1), xt = a.gather ? tok[rt] : rt;
+    const uint rt = e.s0 + min(tid / 2, e.cnt - 1), xt = a.gather & 1 ? tok[rt] : rt;
     device const uint4 *xp = x + (ulong)xt * (a.row / 16) + hf;
     device const float *xsp = xs + (ulong)xt * a.srow;
-    float acc[8][8];   // minus the sum
+    float acc[8][8];
     GX_UNROLL for (uint j = 0; j < 8; j++) GX_UNROLL for (uint i = 0; i < 8; i++) acc[j][i] = 0.0f;
     for (uint b = 0; b < nb; b++) {
-        float4 vw[2][2]; float s0[2];
-        GX_UNROLL for (uint q = 0; q < 2; q++) { vw[q][0] = as_type<float4>(wp[q][b * 2]); vw[q][1] = as_type<float4>(wp[q][b * 2 + 1]); s0[q] = wsp[q][b]; }
+        float4 vw[4]; float s0[2];
+        GX_UNROLL for (uint q = 0; q < 4; q++) vw[q] = as_type<float4>(wp[q / 2][b * 128 + (q & 1) * 64]);
+        GX_UNROLL for (uint q = 0; q < 2; q++) s0[q] = wsp[q][b * 64];
         const float4 vx = as_type<float4>(xp[b * 2]); const float s1 = xsp[b];
-        GX_UNROLL for (uint i = 0; i < 4; i++) lx[tid / 2 * 9 + hf * 4 + i] = vx[i];
-        if (hf == 0) sx[tid / 2] = s1;
-        GX_UNROLL for (uint q = 0; q < 2; q++) { GX_UNROLL for (uint i = 0; i < 8; i++) lw[(tid * 2 + q) * 9 + i] = vw[q][i / 4][i & 3]; sw[tid * 2 + q] = s0[q]; }
+        GX_UNROLL for (uint i = 0; i < 4; i++) ((threadgroup float *)lx)[(hf * 4 + i) * 32 + dot_at(tid / 2, 32)] = vx[i];
+        if (hf == 0) ((threadgroup float *)sx)[dot_at(tid / 2, 32)] = s1;
+        GX_UNROLL for (uint q = 0; q < 4; q++) GX_UNROLL for (uint i = 0; i < 4; i++) ((threadgroup float *)lw)[(hf * 4 + i) * 128 + dot_at(tid / 2 + q * 32, 128)] = vw[q][i];
+        GX_UNROLL for (uint q = 0; q < 2; q++) ((threadgroup float *)sw)[dot_at(tid + q * 64, 128)] = s0[q];
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        threadgroup const float *wq = lw + tr * 9, *xq = lx + tt * 9;
+        // A real loop, one of its steps for all 64 sums: unrolled, the compiler makes one sum after the
+        // other, eight products that wait for each other, and needs 220 registers in place of 168.
+        const float base = as_type<float>(DOT_BASE | a.T >> 31);   // not a constant to the compiler
         float h[8][8];
-        GX_UNROLL for (uint j = 0; j < 8; j++) GX_UNROLL for (uint i = 0; i < 8; i++) h[j][i] = 0.0f;
-        GX_UNROLL for (uint k = 0; k < 8; k++) {
-            float wv[8], xv[8];
-            GX_UNROLL for (uint i = 0; i < 8; i++) wv[i] = wq[i * 9 + k];
-            GX_UNROLL for (uint j = 0; j < 8; j++) xv[j] = xq[j * 9 + k];
-            GX_UNROLL for (uint j = 0; j < 8; j++) GX_UNROLL for (uint i = 0; i < 8; i++) h[j][i] = fma(wv[i], xv[j], h[j][i]);
+        GX_UNROLL for (uint j = 0; j < 8; j++) GX_UNROLL for (uint i = 0; i < 8; i++) h[j][i] = base;
+        _Pragma("clang loop unroll(disable)") for (uint k = 0; k < 8; k++) {
+            const float4 w0 = lw[k * 32 + tr], w1 = lw[k * 32 + 16 + tr], x0 = lx[k * 8 + tt], x1 = lx[k * 8 + 4 + tt];
+            GX_UNROLL for (uint j = 0; j < 8; j++) { const float xv = j < 4 ? x0[j & 3] : x1[j & 3];
+                GX_UNROLL for (uint i = 0; i < 8; i++) h[j][i] = fma(i < 4 ? w0[i & 3] : w1[i & 3], xv, h[j][i]); }
         }
-        float cw[8], cx[8];
-        GX_UNROLL for (uint i = 0; i < 8; i++) { cw[i] = sw[tr + i]; cx[i] = sx[tt + i]; }
+        const float4 cw[2] = { sw[tr], sw[16 + tr] }, cx[2] = { sx[tt], sx[4 + tt] }, cb[2] = { cw[0] * base, cw[1] * base };
         GX_UNROLL for (uint j = 0; j < 8; j++) GX_UNROLL for (uint i = 0; i < 8; i++) {
-            const float p = float(as_type<int>(h[j][i])) * cw[i];
-            acc[j][i] = fma(-p, cx[j], acc[j][i]);
+            const float p = fma(-h[j][i], cw[i / 4][i & 3], cb[i / 4][i & 3]);   // minus the sum
+            acc[j][i] = fma(-p, cx[j / 4][j & 3], acc[j][i]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    GX_UNROLL for (uint j = 0; j < 8; j++) if (tt + j < e.cnt) {
-        device float *o = y + (ulong)(e.s0 + tt + j) * a.y_stride + r0 + tr;
-        GX_UNROLL for (uint i = 0; i < 8; i++) if (r0 + tr + i < a.n_out) o[i] = -acc[j][i];
+    GX_UNROLL for (uint j = 0; j < 8; j++) if (tt * 8 + j < e.cnt) {
+        device float *o = y + (ulong)(e.s0 + tt * 8 + j) * a.y_stride + r0 + tr * 8;
+        GX_UNROLL for (uint i = 0; i < 8; i++) if (r0 + tr * 8 + i < a.n_out) o[i] = acc[j][i];
     }
 }
 // one token: grid (rows / 4, k), expert of slot j = ids[j]; flags bit 0: x is

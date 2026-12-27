@@ -1354,7 +1354,7 @@ static void ml_dot_x(id<MTLComputeCommandEncoder> enc, const ml_dot_args *d, id<
     [enc setBuffer:g_dot_x offset:0 atIndex:1];
     [enc setBytes:&x_stride length:4 atIndex:2];
     [enc setBytes:d length:sizeof(*d) atIndex:3];
-    [enc setBuffer:g_dot_x offset:(NSUInteger)d->row * d->T atIndex:4];
+    [enc setBuffer:g_dot_x offset:(NSUInteger)d->row * sg_dot_rows(d->T) atIndex:4];
     [enc dispatchThreads:MTLSizeMake(d->n_in / 32, d->T, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
 }
 
@@ -1363,14 +1363,14 @@ static bool ml_mm_dot(id<MTLComputeCommandEncoder> enc, const ml_mat *w, id<MTLB
                       id<MTLBuffer> y, NSUInteger yoff, uint32_t y_stride, uint32_t T, const ml_mm_args *a) {
     // neither the rows nor their scales a power of two apart: that halved the speed
     ml_dot_args d = { w->n_in, w->n_out, T, w->n_in + 32, w->n_in / 32 + 12, y_stride, 0, 0 };
-    const NSUInteger per = d.row + (NSUInteger)d.srow * 4, xs = (NSUInteger)d.row * T;
-    if (per * T > g_dot_x.length || per * 64 > g_mm_unp.length) return false;
+    const NSUInteger per = d.row + (NSUInteger)d.srow * 4, xs = (NSUInteger)d.row * sg_dot_rows(T);
+    if (per * sg_dot_rows(T) > g_dot_x.length || per * 64 > g_mm_unp.length) return false;
     const uint32_t fit = (uint32_t)(g_mm_unp.length / per) / 64 * 64, parts = (w->n_out + fit - 1) / fit;
     const uint32_t step = ((w->n_out + parts - 1) / parts + 63) & ~63u;
     ml_dot_x(enc, &d, x, xoff, x_stride);
     for (uint32_t r0 = 0; r0 < w->n_out; r0 += step) {
         d.n_out = w->n_out - r0 < step ? w->n_out - r0 : step;
-        const NSUInteger ws = (NSUInteger)d.row * d.n_out;
+        const NSUInteger ws = (NSUInteger)d.row * sg_dot_rows(d.n_out);
         [enc setComputePipelineState:g_dotw];
         [enc setBuffer:w->buf offset:w->off + (NSUInteger)r0 * w->row_bytes atIndex:0];
         [enc setBuffer:g_mm_unp offset:0 atIndex:1];
@@ -1393,20 +1393,21 @@ static bool ml_mm_dot(id<MTLComputeCommandEncoder> enc, const ml_mat *w, id<MTLB
 // The kernel against the CPU on random int8 operands, tile edges included.
 // grouped: two experts share the rows, the tokens come through a list.
 static bool ml_dot_check(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLComputePipelineState> ps, bool grouped) {
-    const ml_dot_args d = { 320, 136, 130, 352, 22, 140, grouped, 0 };
+    const ml_dot_args d = { 320, 136, 130, 352, 22, 140, grouped ? 3 : 0, 0 };
+    const uint32_t wr = sg_dot_rows(d.n_out), xr = sg_dot_rows(d.T);
     const struct { uint64_t addr; uint32_t t0, cnt; } grp[2] = { { 0, 0, 37 }, { 0, 37, 93 } };
     uint32_t list[130];
     for (uint32_t t = 0; t < 130; t++) list[t] = grouped ? t * 7 % 130 : t;
     const uint32_t ng = grouped ? 2 : 1;
-    id<MTLBuffer> w = [dev newBufferWithLength:d.row * d.n_out * ng options:0], x = [dev newBufferWithLength:d.row * d.T options:0];
-    id<MTLBuffer> ws = [dev newBufferWithLength:d.srow * d.n_out * 4 * ng options:0], xs = [dev newBufferWithLength:d.srow * d.T * 4 options:0];
+    id<MTLBuffer> w = [dev newBufferWithLength:d.row * wr * ng options:0], x = [dev newBufferWithLength:d.row * xr options:0];
+    id<MTLBuffer> ws = [dev newBufferWithLength:d.srow * wr * 4 * ng options:0], xs = [dev newBufferWithLength:d.srow * xr * 4 options:0];
     id<MTLBuffer> y = [dev newBufferWithLength:d.y_stride * d.T * 4 options:0];
     if (w == nil || x == nil || ws == nil || xs == nil || y == nil) return false;
     int8_t *W = [w contents], *X = [x contents];
     float *SW = [ws contents], *SX = [xs contents], *Y = [y contents];
     for (size_t i = 0; i < w.length; i++) W[i] = (int8_t)((int)arc4random_uniform(255) - 127);
     for (size_t i = 0; i < x.length; i++) X[i] = (int8_t)((int)arc4random_uniform(255) - 127);
-    for (size_t i = 0; i < ws.length / 4; i++) SW[i] = (float)(1 + arc4random_uniform(1000)) * 1e-5f;
+    for (size_t i = 0; i < ws.length / 4; i++) SW[i] = sg_dot_even((float)(1 + arc4random_uniform(1000)) * 1e-5f);
     for (size_t i = 0; i < xs.length / 4; i++) SX[i] = (float)(1 + arc4random_uniform(1000)) * 1e-5f;
     for (size_t i = 0; i < y.length / 4; i++) Y[i] = 12345.0f;
     id<MTLCommandBuffer> cb = [q commandBuffer];
@@ -1424,9 +1425,9 @@ static bool ml_dot_check(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLCompute
             double f = 0, mag = 0;
             for (uint32_t b = 0; r < d.n_out && b < d.n_in / 32; b++) {
                 int m = 0;
-                const size_t rw = r + (grouped && t >= 37 ? d.n_out : 0), tx = list[t];
-                for (uint32_t k = 0; k < 32; k++) m += W[rw * d.row + b * 32 + k] * X[tx * d.row + b * 32 + k];
-                const double v = (double)m * SW[rw * d.srow + b] * SX[tx * d.srow + b];
+                const size_t rw = r + (grouped && t >= 37 ? wr : 0), tx = list[t];
+                for (uint32_t k = 0; k < 32; k++) m += W[sg_dot_at(d.row, rw, b, k)] * X[grouped ? tx * d.row + b * 32 + k : sg_dot_at(d.row, tx, b, k)];
+                const double v = (double)m * SW[sg_dot_scale(d.srow, rw, b)] * SX[grouped ? tx * d.srow + b : sg_dot_scale(d.srow, tx, b)];
                 f += v; mag += fabs(v);
             }
             const float got = Y[t * d.y_stride + r];
@@ -6390,12 +6391,12 @@ static bool ml_mmg_dot(id<MTLComputeCommandEncoder> enc, const ml_mat *geom, id<
                        id<MTLBuffer> y, uint32_t y_stride, bool gather, id<MTLBuffer> tok_idx) {
     if (g_dotg == nil || g_dot_x == nil || g_mm_unp == nil || geom->n_in % 32 != 0 || x_stride % 4 != 0) return false;
     const ml_mm_args a = { geom->type, geom->n_in, geom->n_out, 0, x_stride, y_stride, gather, 0, geom->row_bytes };
-    const ml_dot_args d = { geom->n_in, geom->n_out, rows, geom->n_in + 32, geom->n_in / 32 + 12, y_stride, gather, 0 };
+    const ml_dot_args d = { geom->n_in, geom->n_out, rows, geom->n_in + 32, geom->n_in / 32 + 12, y_stride, (gather ? 1u : 0u) | 2u, 0 };
     const NSUInteger per = d.row + (NSUInteger)d.srow * 4;
-    const uint32_t batch = (uint32_t)(g_mm_unp.length / (per * d.n_out));
-    if (per * rows > g_dot_x.length || batch == 0) return false;
+    const uint32_t batch = (uint32_t)(g_mm_unp.length / (per * sg_dot_rows(d.n_out)));
+    if (per * sg_dot_rows(rows) > g_dot_x.length || batch == 0) return false;
     if (fresh_x) ml_dot_x(enc, &d, x, 0, x_stride);
-    const NSUInteger ws = (NSUInteger)d.row * d.n_out * batch;
+    const NSUInteger ws = (NSUInteger)d.row * sg_dot_rows(d.n_out) * batch;
     const ml_mm_group *g = (const ml_mm_group *)((const char *)[grp contents] + goff);
     for (uint32_t i = 0; i < ng; i += batch) {
         const uint32_t n = ng - i < batch ? ng - i : batch;
@@ -6414,7 +6415,7 @@ static bool ml_mmg_dot(id<MTLComputeCommandEncoder> enc, const ml_mat *geom, id<
         [enc setBuffer:y offset:0 atIndex:2];
         [enc setBytes:&d length:sizeof(d) atIndex:3];
         [enc setBuffer:g_mm_unp offset:ws atIndex:4];
-        [enc setBuffer:g_dot_x offset:(NSUInteger)d.row * rows atIndex:5];
+        [enc setBuffer:g_dot_x offset:(NSUInteger)d.row * sg_dot_rows(rows) atIndex:5];
         [enc setBuffer:grp offset:goff + i * sizeof(ml_mm_group) atIndex:6];
         [enc setBuffer:tok_idx offset:0 atIndex:7];
         [enc dispatchThreadgroups:MTLSizeMake((d.n_out + 127) / 128, (most + 31) / 32, n) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];

@@ -1191,7 +1191,7 @@ static id<MTLComputePipelineState> G_dot;   // nil: no usable 8-bit kernel
 static id<MTLComputePipelineState> G_dotx;  // the same for the experts of a tile
 typedef struct { uint32_t least, per[2], batches[2], in32[2], out[2]; } gx_xd_args;
 typedef struct { uint32_t e, s0, cnt, pad; } gx_xtile;
-static struct { void *x; NSUInteger xo; uint32_t n_in, T; } G_dx;   // what S.dx holds
+static struct { void *x; NSUInteger xo; uint32_t n_in, T, how; } G_dx;   // what S.dx holds
 static uint32_t G_dot_min = 256;            // shortest tile that goes through it (GX_DOT_MIN), GX_DOT=0: none
 static bool x_same;                         // the next product reads the same x as the last one
 #define SAME (x_same = true)
@@ -1204,8 +1204,8 @@ static bool dotx_check(id<MTLComputePipelineState> ps) {
     const gx_xtile tl[NT + 1] = { { 9, 0, 0, 0 }, { 1, 0, 32, 0 }, { 1, 32, 3, 0 }, { 2, 35, 17, 0 }, { 3, 52, 32, 0 }, { 3, 84, 6, 0 } };   // experts 1.., one tile before them
     const uint32_t from[4] = { 0, 1, 3, 4 };
     gx_dot_args d = dot_args(NI, NX);
-    d.n_out = NR; d.y_stride = NR + 8; d.gather = 1; d.pad = 1;
-    const size_t nw = 3 * NR;
+    d.n_out = NR; d.y_stride = NR + 8; d.gather = 3; d.pad = 1;
+    const size_t nw = 3 * sg_dot_rows(NR);
     id<MTLBuffer> w = [G_dev newBufferWithLength:nw * (d.row + d.srow * 4) options:0], x = [G_dev newBufferWithLength:NX * (d.row + d.srow * 4) options:0],
                   y = [G_dev newBufferWithLength:NX * d.y_stride * 4 options:0], tk = [G_dev newBufferWithLength:NX * 4 options:0];
     if (w == nil || x == nil || y == nil || tk == nil) return false;
@@ -1214,7 +1214,7 @@ static bool dotx_check(id<MTLComputePipelineState> ps) {
     uint32_t *K = tk.contents;
     for (size_t i = 0; i < nw * d.row; i++) W[i] = (int8_t)((int)arc4random_uniform(255) - 127);
     for (size_t i = 0; i < (size_t)NX * d.row; i++) X[i] = (int8_t)((int)arc4random_uniform(255) - 127);
-    for (size_t i = 0; i < nw * d.srow; i++) WS[i] = (float)(1 + arc4random_uniform(1000)) * 1e-5f;
+    for (size_t i = 0; i < nw * d.srow; i++) WS[i] = sg_dot_even((float)(1 + arc4random_uniform(1000)) * 1e-5f);
     for (size_t i = 0; i < (size_t)NX * d.srow; i++) XS[i] = (float)(1 + arc4random_uniform(1000)) * 1e-3f;
     for (uint32_t i = 0; i < NX; i++) K[i] = (i * 37 + 5) % NX;
     for (size_t i = 0; i < (size_t)NX * d.y_stride; i++) Y[i] = 12345.0f;
@@ -1228,12 +1228,12 @@ static bool dotx_check(id<MTLComputePipelineState> ps) {
     [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
     if (cb.status != MTLCommandBufferStatusCompleted) return false;
     for (int t = 1; t <= NT; t++) for (uint32_t j = 0; j < tl[t].cnt; j++) for (uint32_t r = 0; r < d.y_stride; r++) {
-        const size_t rw = (size_t)(tl[t].e - 1) * NR + r, tx = K[tl[t].s0 + j];
+        const size_t rw = (size_t)(tl[t].e - 1) * sg_dot_rows(NR) + r, tx = K[tl[t].s0 + j];
         double f = 0, mag = 0;
         for (uint32_t b = 0; r < NR && b < NI / 32; b++) {
             int m = 0;
-            for (uint32_t k = 0; k < 32; k++) m += W[rw * d.row + b * 32 + k] * X[tx * d.row + b * 32 + k];
-            const double v = (double)m * WS[rw * d.srow + b] * XS[tx * d.srow + b];
+            for (uint32_t k = 0; k < 32; k++) m += W[sg_dot_at(d.row, rw, b, k)] * X[tx * d.row + b * 32 + k];
+            const double v = (double)m * WS[sg_dot_scale(d.srow, rw, b)] * XS[tx * d.srow + b];
             f += v; mag += fabs(v);
         }
         const float got = Y[(tl[t].s0 + j) * d.y_stride + r];
@@ -1257,7 +1257,7 @@ static void dot_open(void) {
     G_dot = sg_dot_make(G_dev, G_lib0, false);
     if (G_dot == nil) return;
     const gx_dot_args d = dot_args((uint32_t)wide, 0);
-    NSUInteger dx = (NSUInteger)M.tile * (d.row + (NSUInteger)d.srow * 4);
+    NSUInteger dx = (NSUInteger)sg_dot_rows(M.tile) * (d.row + (NSUInteger)d.srow * 4);
     if (M.n_exp && (getenv("GX_DOTX") == NULL || atoi(getenv("GX_DOTX")) != 0)) {
         char why[160] = "wrong results";
         uint32_t ff = 0;
@@ -1267,7 +1267,7 @@ static void dot_open(void) {
         if (G_dotx == nil) fprintf(stderr, "genx: no 8-bit expert kernel (%s): fp16 instead\n", why);
         else {
             const gx_dot_args f = dot_args(ff, 0);
-            const NSUInteger s = (NSUInteger)M.tile * M.n_used, b = s * (f.row + (NSUInteger)f.srow * 4);
+            const NSUInteger s = (NSUInteger)M.tile * M.n_used, b = (NSUInteger)sg_dot_rows((uint32_t)s) * (f.row + (NSUInteger)f.srow * 4);
             if (b > dx) dx = b;
             S.dt = vram((s / 32 + 257) * 16); S.ex = vram(257 * 4); S.first = vram(257 * 4); S.xi = vram(2 * 257 * 24);
         }
@@ -1404,12 +1404,12 @@ static void mvd_open(void) {
     if (ok) fprintf(stderr, "genx: %u 8-bit writing kernels checked in %.2f s\n", ok, now_s() - t0);
 }
 static void dot_x(id<MTLBuffer> x, NSUInteger xo, uint32_t xs, const gx_dot_args *d) {   // d->T rows of x into S.dx, unless they are there
-    if (G_dx.x == (__bridge void *)x && G_dx.xo == xo && G_dx.n_in == d->n_in && G_dx.T == d->T) return;
+    if (G_dx.x == (__bridge void *)x && G_dx.xo == xo && G_dx.n_in == d->n_in && G_dx.T == d->T && G_dx.how == (d->gather & 2)) return;
     [E setComputePipelineState:P(P_DOTX, 0)];
     [E setBuffer:x offset:xo * 4 atIndex:0]; [E setBuffer:S.dx offset:0 atIndex:1]; [E setBytes:&xs length:4 atIndex:2];
-    [E setBytes:d length:sizeof(*d) atIndex:3]; [E setBuffer:S.dx offset:(NSUInteger)d->row * d->T atIndex:4];
+    [E setBytes:d length:sizeof(*d) atIndex:3]; [E setBuffer:S.dx offset:(NSUInteger)d->row * sg_dot_rows(d->T) atIndex:4];
     [E dispatchThreads:MTLSizeMake(d->n_in / 32, d->T, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-    G_dx.x = (__bridge void *)x; G_dx.xo = xo; G_dx.n_in = d->n_in; G_dx.T = d->T;
+    G_dx.x = (__bridge void *)x; G_dx.xo = xo; G_dx.n_in = d->n_in; G_dx.T = d->T; G_dx.how = d->gather & 2;
     tp("int8 activations", 0);
 }
 // false: not a product for this path, nothing was encoded
@@ -1418,15 +1418,15 @@ static bool mm_dot(const gx_w *w, id<MTLBuffer> x, NSUInteger xo, uint32_t xs, i
     x_same = false;
     if (G_dot == nil || T < G_dot_min || w->n_in % 32 || w->n_in < 256 || w->n_out < 64 || xs % 4) return false;
     gx_dot_args d = dot_args(w->n_in, T);
-    const NSUInteger per = d.row + (NSUInteger)d.srow * 4, xsc = (NSUInteger)d.row * T;
-    if (per * T > S.dx.length || per * 64 > S.dw.length) return false;
+    const NSUInteger per = d.row + (NSUInteger)d.srow * 4, xsc = (NSUInteger)d.row * sg_dot_rows(T);
+    if (per * sg_dot_rows(T) > S.dx.length || per * 64 > S.dw.length) return false;
     d.y_stride = ys;
     dot_x(x, xo, xs, &d);
     const uint32_t fit = (uint32_t)(S.dw.length / per) / 64 * 64, parts = (w->n_out + fit - 1) / fit, step = ((w->n_out + parts - 1) / parts + 63) & ~63u;
     const gx_mat_args a = margs(w, T, xs, ys, 0);
     for (uint32_t r0 = 0; r0 < w->n_out; r0 += step) {
         d.n_out = w->n_out - r0 < step ? w->n_out - r0 : step;
-        const NSUInteger ws = (NSUInteger)d.row * d.n_out;
+        const NSUInteger ws = (NSUInteger)d.row * sg_dot_rows(d.n_out);
         [E setComputePipelineState:P(P_DOTW, w->l.type)];
         [E setBuffer:w->r.buf offset:w->r.off + (NSUInteger)r0 * w->l.row_bytes atIndex:0]; [E setBuffer:S.dw offset:0 atIndex:1];
         [E setBytes:&a length:sizeof(a) atIndex:2]; [E setBytes:&d length:sizeof(d) atIndex:3]; [E setBuffer:S.dw offset:ws atIndex:4];
@@ -1990,7 +1990,7 @@ static bool xdot_args(const gx_layer *L, uint32_t T, gx_xd_args *d) {
         const uint32_t in = ws[k]->n_in, out = ws[k]->n_out;
         const gx_dot_args a = dot_args(in, 0);
         if (in % 32 || in < 256 || out < 64) return false;
-        const uint32_t per = (uint32_t)(S.dw.length / ((a.row + (NSUInteger)a.srow * 4) * out));
+        const uint32_t per = (uint32_t)(S.dw.length / ((a.row + (NSUInteger)a.srow * 4) * sg_dot_rows(out)));
         if (per == 0) return false;
         d->per[k] = per < M.n_exp ? per : M.n_exp; d->batches[k] = (M.n_exp + d->per[k] - 1) / d->per[k];
         d->in32[k] = in / 32; d->out[k] = out;
@@ -2003,10 +2003,11 @@ static bool xdot_args(const gx_layer *L, uint32_t T, gx_xd_args *d) {
 static void xdot(const gx_w *w, gx_ref sc, id<MTLBuffer> x, uint32_t rows, id<MTLBuffer> y, bool gather, int k, const gx_xd_args *p, bool same) {
     if (!same) G_dx.x = NULL;
     gx_dot_args d = dot_args(w->n_in, rows);
+    d.gather = 2;
     dot_x(x, 0, gather ? nst() : w->n_in, &d);
     const gx_mat_args a = margs(w, rows, 0, w->n_out, sc.buf ? 2u : 0);
-    d.n_out = w->n_out; d.y_stride = w->n_out; d.gather = gather;
-    const NSUInteger ws = (NSUInteger)d.row * d.n_out * p->per[k];
+    d.n_out = w->n_out; d.y_stride = w->n_out; d.gather = 2u | gather;
+    const NSUInteger ws = (NSUInteger)d.row * sg_dot_rows(d.n_out) * p->per[k];
     NSUInteger xi = k ? p->batches[0] * 24ul : 0;
     for (uint32_t b = 0; b < p->batches[k]; b++, xi += 24) {
         d.pad = b * p->per[k];
@@ -2018,7 +2019,7 @@ static void xdot(const gx_w *w, gx_ref sc, id<MTLBuffer> x, uint32_t rows, id<MT
         [E dispatchThreadgroupsWithIndirectBuffer:S.xi indirectBufferOffset:xi threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
         [E setComputePipelineState:G_dotx];
         [E setBuffer:S.dw offset:0 atIndex:0]; [E setBuffer:S.dx offset:0 atIndex:1]; [E setBuffer:y offset:0 atIndex:2]; [E setBytes:&d length:sizeof(d) atIndex:3];
-        [E setBuffer:S.dw offset:ws atIndex:4]; [E setBuffer:S.dx offset:(NSUInteger)d.row * rows atIndex:5];
+        [E setBuffer:S.dw offset:ws atIndex:4]; [E setBuffer:S.dx offset:(NSUInteger)d.row * sg_dot_rows(rows) atIndex:5];
         [E setBuffer:S.dt offset:0 atIndex:6]; [E setBuffer:S.tok offset:0 atIndex:7]; [E setBuffer:S.first offset:0 atIndex:8];
         [E dispatchThreadgroupsWithIndirectBuffer:S.xi indirectBufferOffset:xi + 12 threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     }

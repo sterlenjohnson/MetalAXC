@@ -3236,6 +3236,18 @@ kernel void mm_fp(device const half4 *z     [[buffer(0)]],
 // The 8-bit path (src/dotpatch.c): weights and activations as int8 with one
 // scale per 32 values, multiplied by the GPU's own dot instruction.
 typedef struct { uint n_in, n_out, T, row, srow, y_stride, gather, pad; } dot_args;   // row: bytes, srow: scales a row
+// Rows lie in panels of 64: block 0 of all 64 rows, 32 bytes each, then block 1. So the lanes of a
+// wave read neighbouring bytes; with whole rows every lane read a cache line of its own, which cost
+// a sixth of the speed. An expert's rows are rounded up to whole panels. Activations of the expert
+// path lie row after row instead (gather & 2): its tokens come from a list.
+static inline ulong dot_row(uint r, uint row) { return (ulong)(r & ~63u) * (row / 16) + (r & 63) * 2; }   // in uint4, a block is 128 on
+static inline ulong dot_scale(uint r, uint srow) { return (ulong)(r & ~63u) * srow + (r & 63); }          // a block is 64 on
+static inline uint dot_rows(uint n) { return (n + 63) & ~63u; }
+// The products start at the bits of this float, so that their sum is a float already, that much too large:
+// one multiply-add takes it off again and scales. Exact, as a weight's scale has two spare bits.
+constant uint DOT_BASE = 0x4b400000u;   // 12582912
+static inline float dot_even(float s) { return as_type<float>(as_type<uint>(s) & ~3u); }
+static inline uint dot_at(uint r, uint n) { return (r >> 2 & 1) * (n / 2) + (r >> 3) * 4 + (r & 3); }   // row r of n in threadgroup memory: fours without a bank conflict
 
 static inline float dot_pack(thread const float4 *v, thread uint4 *o) {
     float4 m4 = 0.0f;
@@ -3254,8 +3266,8 @@ kernel void dot_w(device const uchar *w [[buffer(0)]], device uint4 *z [[buffer(
     deq16h(mm_ty(a.type), row, g.x * 32 + 16, h + 4);
     float4 v[8]; uint4 o[2];
     MM_UN for (uint i = 0; i < 8; i++) v[i] = float4(h[i]);
-    zs[(ulong)g.y * d.srow + g.x] = dot_pack(v, o);
-    device uint4 *q = z + (ulong)g.y * (d.row / 16) + g.x * 2;
+    zs[dot_scale(g.y, d.srow) + g.x * 64] = dot_even(dot_pack(v, o));
+    device uint4 *q = z + dot_row(g.y, d.row) + g.x * 128;
     q[0] = o[0]; q[1] = o[1];
 }
 
@@ -3264,14 +3276,14 @@ typedef struct { ulong addr; uint t0, cnt; } dot_group;   // mm_group
 kernel void dot_wg(device const dot_group *grp [[buffer(0)]], device uint4 *z [[buffer(1)]], constant mm_args &a [[buffer(2)]],
                    constant dot_args &d [[buffer(3)]], device float *zs [[buffer(4)]], uint3 g [[thread_position_in_grid]]) {
     device const uchar *row = (device const uchar *)grp[g.z].addr + (ulong)g.y * a.row_bytes;
-    const ulong at = (ulong)g.z * d.n_out + g.y;
+    const uint at = g.z * dot_rows(d.n_out) + g.y;
     half4 h[8];
     deq16h(mm_ty(a.type), row, g.x * 32, h);
     deq16h(mm_ty(a.type), row, g.x * 32 + 16, h + 4);
     float4 v[8]; uint4 o[2];
     MM_UN for (uint i = 0; i < 8; i++) v[i] = float4(h[i]);
-    zs[at * d.srow + g.x] = dot_pack(v, o);
-    device uint4 *q = z + at * (d.row / 16) + g.x * 2;
+    zs[dot_scale(at, d.srow) + g.x * 64] = dot_even(dot_pack(v, o));
+    device uint4 *q = z + dot_row(at, d.row) + g.x * 128;
     q[0] = o[0]; q[1] = o[1];
 }
 
@@ -3281,53 +3293,55 @@ kernel void dot_x(device const float *x [[buffer(0)]], device uint4 *z [[buffer(
     device const float4 *p = (device const float4 *)(x + (ulong)g.y * x_stride) + g.x * 8;
     float4 v[8]; uint4 o[2];
     MM_UN for (uint i = 0; i < 8; i++) v[i] = p[i];
-    zs[(ulong)g.y * d.srow + g.x] = dot_pack(v, o);
-    device uint4 *q = z + (ulong)g.y * (d.row / 16) + g.x * 2;
+    const bool flat = d.gather & 2;
+    zs[flat ? (ulong)g.y * d.srow + g.x : dot_scale(g.y, d.srow) + g.x * 64] = dot_pack(v, o);
+    device uint4 *q = z + (flat ? (ulong)g.y * (d.row / 16) + g.x * 2 : dot_row(g.y, d.row) + g.x * 128);
     q[0] = o[0]; q[1] = o[1];
 }
 
 // 64 rows x 64 tokens, 64 threads with 8 x 8 outputs each. NEVER run this as
 // compiled: the fma() calls work on packed int8 and only mean something once
-// sg_dot_patch has turned all 512 of them into dot products. The scaling step
-// subtracts, so its sign bit tells it apart.
+// sg_dot_patch has turned all 512 of them into dot products. The two scaling
+// steps subtract, so their sign bit tells them apart.
 kernel void mm_dot(device const uint4 *w [[buffer(0)]], device const uint4 *x [[buffer(1)]], device float *y [[buffer(2)]],
                    constant dot_args &a [[buffer(3)]], device const float *ws [[buffer(4)]], device const float *xs [[buffer(5)]],
                    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float lw[64 * 9], lx[64 * 9], sw[64], sx[64];
-    const uint r0 = tg.x * 64, t0 = tg.y * 64, tr = (tid & 7) * 8, tt = (tid >> 3) * 8;
-    const uint rr = min(r0 + tid, a.n_out - 1), rt = min(t0 + tid, a.T - 1), nb = a.n_in / 32;
-    device const uint4 *wp = w + (ulong)rr * (a.row / 16), *xp = x + (ulong)rt * (a.row / 16);
-    device const float *wsp = ws + (ulong)rr * a.srow, *xsp = xs + (ulong)rt * a.srow;
-    float acc[8][8];   // minus the sum
+    threadgroup float4 lw[8 * 16], lx[8 * 16], sw[16], sx[16];
+    const uint r0 = tg.x * 64, t0 = tg.y * 64, tr = tid & 7, tt = tid >> 3, nb = a.n_in / 32, hf = tid & 1;
+    device const uint4 *wp = w + dot_row(r0, a.row) + tid, *xp = x + dot_row(t0, a.row) + tid;   // a thread stages half a block of rows tid / 2 and 32 + tid / 2
+    device const float *wsp = ws + dot_scale(r0, a.srow) + tid, *xsp = xs + dot_scale(t0, a.srow) + tid;
+    float acc[8][8];
     MM_UN for (uint j = 0; j < 8; j++) MM_UN for (uint i = 0; i < 8; i++) acc[j][i] = 0.0f;
     for (uint b = 0; b < nb; b++) {
         float4 vw[2], vx[2];
-        MM_UN for (uint i = 0; i < 2; i++) { vw[i] = as_type<float4>(wp[b * 2 + i]); vx[i] = as_type<float4>(xp[b * 2 + i]); }
-        const float s0 = wsp[b], s1 = xsp[b];
-        MM_UN for (uint i = 0; i < 8; i++) lw[tid * 9 + i] = vw[i / 4][i & 3];
-        MM_UN for (uint i = 0; i < 8; i++) lx[tid * 9 + i] = vx[i / 4][i & 3];
-        sw[tid] = s0; sx[tid] = s1;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        threadgroup const float *wq = lw + tr * 9, *xq = lx + tt * 9;
-        float h[8][8];
-        MM_UN for (uint j = 0; j < 8; j++) MM_UN for (uint i = 0; i < 8; i++) h[j][i] = 0.0f;
-        MM_UN for (uint k = 0; k < 8; k++) {
-            float wv[8], xv[8];
-            MM_UN for (uint i = 0; i < 8; i++) wv[i] = wq[i * 9 + k];
-            MM_UN for (uint j = 0; j < 8; j++) xv[j] = xq[j * 9 + k];
-            MM_UN for (uint j = 0; j < 8; j++) MM_UN for (uint i = 0; i < 8; i++) h[j][i] = fma(wv[i], xv[j], h[j][i]);
+        MM_UN for (uint q = 0; q < 2; q++) { vw[q] = as_type<float4>(wp[b * 128 + q * 64]); vx[q] = as_type<float4>(xp[b * 128 + q * 64]); }
+        const float s0 = wsp[b * 64], s1 = xsp[b * 64];
+        MM_UN for (uint q = 0; q < 2; q++) {
+            const uint at = hf * 256 + dot_at(tid / 2 + q * 32, 64);
+            MM_UN for (uint i = 0; i < 4; i++) { ((threadgroup float *)lw)[i * 64 + at] = vw[q][i]; ((threadgroup float *)lx)[i * 64 + at] = vx[q][i]; }
         }
-        float cw[8], cx[8];
-        MM_UN for (uint i = 0; i < 8; i++) { cw[i] = sw[tr + i]; cx[i] = sx[tt + i]; }
+        ((threadgroup float *)sw)[dot_at(tid, 64)] = s0; ((threadgroup float *)sx)[dot_at(tid, 64)] = s1;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // A real loop, one of its steps for all 64 sums: unrolled, the compiler makes one sum after the
+        // other, eight products that wait for each other, and needs 220 registers in place of 168.
+        const float base = as_type<float>(DOT_BASE | a.T >> 31);   // not a constant to the compiler
+        float h[8][8];
+        MM_UN for (uint j = 0; j < 8; j++) MM_UN for (uint i = 0; i < 8; i++) h[j][i] = base;
+        _Pragma("clang loop unroll(disable)") for (uint k = 0; k < 8; k++) {
+            const float4 w0 = lw[k * 16 + tr], w1 = lw[k * 16 + 8 + tr], x0 = lx[k * 16 + tt], x1 = lx[k * 16 + 8 + tt];
+            MM_UN for (uint j = 0; j < 8; j++) { const float xv = j < 4 ? x0[j & 3] : x1[j & 3];
+                MM_UN for (uint i = 0; i < 8; i++) h[j][i] = fma(i < 4 ? w0[i & 3] : w1[i & 3], xv, h[j][i]); }
+        }
+        const float4 cw[2] = { sw[tr], sw[8 + tr] }, cx[2] = { sx[tt], sx[8 + tt] }, cb[2] = { cw[0] * base, cw[1] * base };
         MM_UN for (uint j = 0; j < 8; j++) MM_UN for (uint i = 0; i < 8; i++) {
-            const float p = float(as_type<int>(h[j][i])) * cw[i];
-            acc[j][i] = fma(-p, cx[j], acc[j][i]);
+            const float p = fma(-h[j][i], cw[i / 4][i & 3], cb[i / 4][i & 3]);   // minus the sum
+            acc[j][i] = fma(-p, cx[j / 4][j & 3], acc[j][i]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    MM_UN for (uint j = 0; j < 8; j++) if (t0 + tt + j < a.T) {
-        device float *o = y + (ulong)(t0 + tt + j) * a.y_stride + r0 + tr;
-        MM_UN for (uint i = 0; i < 8; i++) if (r0 + tr + i < a.n_out) o[i] = -acc[j][i];
+    MM_UN for (uint j = 0; j < 8; j++) if (t0 + tt * 8 + j < a.T) {
+        device float *o = y + (ulong)(t0 + tt * 8 + j) * a.y_stride + r0 + tr * 8;
+        MM_UN for (uint i = 0; i < 8; i++) if (r0 + tr * 8 + i < a.n_out) o[i] = acc[j][i];
     }
 }
 
@@ -3339,48 +3353,49 @@ kernel void mm_dotg(device const uint4 *w [[buffer(0)]], device const uint4 *x [
                     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     const uint first = grp[tg.z].t0, cnt = grp[tg.z].cnt;
     if (tg.y * 32 >= cnt) return;
-    threadgroup float lw[128 * 9], lx[32 * 9], sw[128], sx[32];
-    const uint r0 = tg.x * 128, t0 = tg.y * 32, tr = (tid % 16) * 8, tt = (tid / 16) * 8, nb = a.n_in / 32;
-    // a thread stages two rows and half a token. Written with these arrays it
-    // runs at 6.0 TFLOP/s, with separate variables for the two rows at 4.3.
+    threadgroup float4 lw[8 * 32], lx[8 * 8], sw[32], sx[8];
+    const uint r0 = tg.x * 128, t0 = tg.y * 32, tr = tid % 16, tt = tid / 16, nb = a.n_in / 32, hf = tid & 1;
+    // a thread stages half a block of four rows and of one token
     device const uint4 *wp[2]; device const float *wsp[2];
     MM_UN for (uint q = 0; q < 2; q++) {
-        const ulong r = (ulong)tg.z * a.n_out + min(r0 + tid * 2 + q, a.n_out - 1);
-        wp[q] = w + r * (a.row / 16); wsp[q] = ws + r * a.srow;
+        const uint r = tg.z * dot_rows(a.n_out) + min(r0 + q * 64, (a.n_out - 1) & ~63u);
+        wp[q] = w + dot_row(r, a.row) + tid; wsp[q] = ws + dot_scale(r, a.srow) + tid;
     }
-    const uint hf = tid & 1, rt = first + min(t0 + tid / 2, cnt - 1), xt = a.gather ? tok_idx[rt] : rt;
+    const uint rt = first + min(t0 + tid / 2, cnt - 1), xt = a.gather & 1 ? tok_idx[rt] : rt;
     device const uint4 *xp = x + (ulong)xt * (a.row / 16) + hf;
     device const float *xsp = xs + (ulong)xt * a.srow;
-    float acc[8][8];   // minus the sum
+    float acc[8][8];
     MM_UN for (uint j = 0; j < 8; j++) MM_UN for (uint i = 0; i < 8; i++) acc[j][i] = 0.0f;
     for (uint b = 0; b < nb; b++) {
-        float4 vw[2][2]; float s0[2];
-        MM_UN for (uint q = 0; q < 2; q++) { vw[q][0] = as_type<float4>(wp[q][b * 2]); vw[q][1] = as_type<float4>(wp[q][b * 2 + 1]); s0[q] = wsp[q][b]; }
+        float4 vw[4]; float s0[2];
+        MM_UN for (uint q = 0; q < 4; q++) vw[q] = as_type<float4>(wp[q / 2][b * 128 + (q & 1) * 64]);
+        MM_UN for (uint q = 0; q < 2; q++) s0[q] = wsp[q][b * 64];
         const float4 vx = as_type<float4>(xp[b * 2]); const float s1 = xsp[b];
-        MM_UN for (uint i = 0; i < 4; i++) lx[tid / 2 * 9 + hf * 4 + i] = vx[i];
-        if (hf == 0) sx[tid / 2] = s1;
-        MM_UN for (uint q = 0; q < 2; q++) { MM_UN for (uint i = 0; i < 8; i++) lw[(tid * 2 + q) * 9 + i] = vw[q][i / 4][i & 3]; sw[tid * 2 + q] = s0[q]; }
+        MM_UN for (uint i = 0; i < 4; i++) ((threadgroup float *)lx)[(hf * 4 + i) * 32 + dot_at(tid / 2, 32)] = vx[i];
+        if (hf == 0) ((threadgroup float *)sx)[dot_at(tid / 2, 32)] = s1;
+        MM_UN for (uint q = 0; q < 4; q++) MM_UN for (uint i = 0; i < 4; i++) ((threadgroup float *)lw)[(hf * 4 + i) * 128 + dot_at(tid / 2 + q * 32, 128)] = vw[q][i];
+        MM_UN for (uint q = 0; q < 2; q++) ((threadgroup float *)sw)[dot_at(tid + q * 64, 128)] = s0[q];
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        threadgroup const float *wq = lw + tr * 9, *xq = lx + tt * 9;
+        // A real loop, one of its steps for all 64 sums: unrolled, the compiler makes one sum after the
+        // other, eight products that wait for each other, and needs 220 registers in place of 168.
+        const float base = as_type<float>(DOT_BASE | a.T >> 31);   // not a constant to the compiler
         float h[8][8];
-        MM_UN for (uint j = 0; j < 8; j++) MM_UN for (uint i = 0; i < 8; i++) h[j][i] = 0.0f;
-        MM_UN for (uint k = 0; k < 8; k++) {
-            float wv[8], xv[8];
-            MM_UN for (uint i = 0; i < 8; i++) wv[i] = wq[i * 9 + k];
-            MM_UN for (uint j = 0; j < 8; j++) xv[j] = xq[j * 9 + k];
-            MM_UN for (uint j = 0; j < 8; j++) MM_UN for (uint i = 0; i < 8; i++) h[j][i] = fma(wv[i], xv[j], h[j][i]);
+        MM_UN for (uint j = 0; j < 8; j++) MM_UN for (uint i = 0; i < 8; i++) h[j][i] = base;
+        _Pragma("clang loop unroll(disable)") for (uint k = 0; k < 8; k++) {
+            const float4 w0 = lw[k * 32 + tr], w1 = lw[k * 32 + 16 + tr], x0 = lx[k * 8 + tt], x1 = lx[k * 8 + 4 + tt];
+            MM_UN for (uint j = 0; j < 8; j++) { const float xv = j < 4 ? x0[j & 3] : x1[j & 3];
+                MM_UN for (uint i = 0; i < 8; i++) h[j][i] = fma(i < 4 ? w0[i & 3] : w1[i & 3], xv, h[j][i]); }
         }
-        float cw[8], cx[8];
-        MM_UN for (uint i = 0; i < 8; i++) { cw[i] = sw[tr + i]; cx[i] = sx[tt + i]; }
+        const float4 cw[2] = { sw[tr], sw[16 + tr] }, cx[2] = { sx[tt], sx[4 + tt] }, cb[2] = { cw[0] * base, cw[1] * base };
         MM_UN for (uint j = 0; j < 8; j++) MM_UN for (uint i = 0; i < 8; i++) {
-            const float p = float(as_type<int>(h[j][i])) * cw[i];
-            acc[j][i] = fma(-p, cx[j], acc[j][i]);
+            const float p = fma(-h[j][i], cw[i / 4][i & 3], cb[i / 4][i & 3]);   // minus the sum
+            acc[j][i] = fma(-p, cx[j / 4][j & 3], acc[j][i]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    MM_UN for (uint j = 0; j < 8; j++) if (t0 + tt + j < cnt) {
-        device float *o = y + (ulong)(first + t0 + tt + j) * a.y_stride + r0 + tr;
-        MM_UN for (uint i = 0; i < 8; i++) if (r0 + tr + i < a.n_out) o[i] = -acc[j][i];
+    MM_UN for (uint j = 0; j < 8; j++) if (t0 + tt * 8 + j < cnt) {
+        device float *o = y + (ulong)(first + t0 + tt * 8 + j) * a.y_stride + r0 + tr * 8;
+        MM_UN for (uint i = 0; i < 8; i++) if (r0 + tr * 8 + i < a.n_out) o[i] = acc[j][i];
     }
 }
 

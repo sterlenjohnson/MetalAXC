@@ -1133,7 +1133,7 @@ What the measurements say about RDNA1 behind Metal:
 - **No help where the arithmetic is the limit**: reading two chunks of weights at once in `gx_mvd` gains
   nothing, four lose 25%; the 8 reads of `t_attn_pair` (Qwen4) in one go gain 4% of that kernel.
 - **Where it ends.** The 8-bit product runs at 4.5 to 4.9 TMAC/s; larger scale blocks, other
-  staging sizes, other orders and paddings gain nothing. Unpacking weights to int8 moves 330 GB/s,
+  staging sizes, other orders and paddings gain nothing. (It was not the end: 10n.) Unpacking weights to int8 moves 330 GB/s,
   all the VRAM has.
 - **A timer has to be like the engine**: private buffers (a shared one is read over PCIe), the
   same row padding, fast math off, the same threads per group, bursts of 30 ms and more. Each of
@@ -1246,6 +1246,54 @@ kernels and once token by token. The mean KL, and the limit in the test:
 A build with the weights' scales 6 % too large fails (Cascade 3: 0.29). The
 first version of the test did not notice that build: 100 tokens are too few
 for the 8-bit path, so the test sets `GX_DOT_MIN=32`.
+
+**The 8-bit product, 1.6 times the work per clock (plan 2.1).** The card can do
+10,240 8-bit multiply-adds a clock (2,560 lanes of four). The kernels did 3,860.
+`make bench-dot` prints that number; it is the same at 489 and at 845 MHz, so
+unlike TMAC/s it does not depend on how hot the laptop is. Three causes, found
+in the machine code of the kernels:
+
+| Change | a clock |
+|---|---:|
+| before | 3,860 |
+| rows in panels of 64, so the lanes of a wave read neighbouring bytes and not 32 cache lines | 4,600 |
+| the inner loop stays a loop to the compiler | 6,100 |
+| the sums start at the bits of 12582912.0 | 6,630 |
+| all three in the engine's kernel | 6,060 |
+
+- **The loop.** Unrolled, the compiler put the eight dot products of one sum
+  one after the other. Each waits for the one before it, about five clocks. It
+  also needed 220 to 236 registers, so only four waves fit on a SIMD. With
+  `unroll(disable)` each step is one product for each of the 64 sums, and 168 to
+  190 registers do.
+- **The base.** The dot product adds to an integer, and the sum had to become a
+  float and be scaled, two instructions. An integer added to the bits of
+  12582912.0 is a float already, that much too large, and one multiply-add takes
+  it off and scales. It is exact when the scale has two spare bits at the end,
+  so the scales of the weights are rounded that way (2e-7 of their value).
+- Rows are rounded up to whole panels, for each expert too. The activations of
+  the expert kernels stay row after row: their tokens come from a list.
+- **No gain:** other orders of the blocks (5 % either way), barriers to steer
+  the compiler (it removes them), sharing operands between lanes. A
+  `simd_shuffle` goes through the memory hardware (`ds_bpermute`).
+
+Whole models, 2,000 tokens, A B B A, the same texts in all runs:
+
+| Model | reading before | now | | J a token |
+|---|---:|---:|---:|---:|
+| Qwen3.5 4B | 835 | **1,037** | +24.2 % | -22 % |
+| Cascade 3 30B | 766 | **948** | +23.7 % | -11 % |
+| Qwen4 35B UD-IQ2_XS | 606 | **730** | +20.4 % | +3 % |
+
+Writing is unchanged. The gates (block): Qwen3.5 0.0006, Ornith 1.5 0.0011,
+Cascade 3 0.0072, Qwen3.6 0.0053, gpt-oss 0.0026, all under their limits. Qwen4,
+100 positions after a prompt of 1,900 tokens, against its fp16 kernels: KL
+0.0049, the old 8-bit kernels 0.0047. The expert kernel gives the same bits as
+before; in the dense one the last rounding falls elsewhere.
+
+`make test-accuracy` for Qwen4 needs the file its reference was made with. The
+copy with the BF16 n-gram table stands at 0.0107 with old and new kernels, over
+the limit of 0.01, because its table is another one.
 
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that

@@ -119,6 +119,13 @@ build/sengine_inlined.metal: src/sengine.metal src/quant_tables.h | build
 bench-attn: build/bench_attn build/sengine_inlined.metal
 	./build/bench_attn build/sengine_inlined.metal 1 0 17 0 350 0 512 0 509 1003 512 3000
 
+# The 8-bit prompt product alone, checked against the CPU: MACs a clock do not depend on heat.
+build/bench_dot: tests/bench_dot.m src/dotpatch.c src/dotmake.h | build
+	$(CC) -O2 -Wall -Wextra -Wno-deprecated-declarations -fobjc-arc -Isrc -o $@ tests/bench_dot.m src/dotpatch.c $(FRAMEWORKS) -framework IOKit
+
+bench-dot: build/bench_dot build/sengine_inlined.metal
+	lockf /private/tmp/sengine-gpu.lock ./build/bench_dot build/sengine_inlined.metal mm_dot 512 64 64 64
+
 # Key block selection against a CPU sort: GPU, no model file.
 build/bench_select: tests/bench_select.m | build
 	$(CC) -O2 -Wall -Wextra -fobjc-arc -o $@ $< $(FRAMEWORKS)
@@ -176,4 +183,4 @@ clean:
 
 -include $(wildcard build/*.d)
 
-.PHONY: all clean test test-serve test-accuracy test-model test-dequant test-ple-cache test-core test-dspark test-kvq bench-attn bench-select bench-genx
+.PHONY: all clean test test-serve test-accuracy test-model test-dequant test-ple-cache test-core test-dspark test-kvq bench-attn bench-dot bench-select bench-genx
