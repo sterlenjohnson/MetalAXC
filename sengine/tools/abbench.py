@@ -2,13 +2,15 @@
 """Compare two builds or settings of MetalAXC on one model: A B B A, each run from cool.
 
     tools/abbench.py MODEL.gguf [--a "BIN VAR=VALUE .. [ARGS]"] [--b "BIN VAR=VALUE .. [ARGS]"]
-        [--prompt 2000] [--gen 128] [--text FILE] [--draft FILE] [--order ABBA] [--out DIR]
+        [--prompt 2000] [--gen 128] [--text FILE] [--draft FILE] [--order ABBA] [--out DIR] [--hot SECONDS]
 
 BIN is build/metalaxc if left out; ARGS go to it (--tile 512). The prompt is the first --prompt tokens of --text (a
 manual page that every Mac has). Prints tok/s, clock, watts and joules a token of every
 run, then B against A, and says whether both wrote the same text. Read the text: it is in
 --out, with the logs. A run that was clamped is done again, twice at most. The engine's
 pacing is off (SG_PACE=0) unless a side sets SG_PACE; the clock shows heat instead.
+--hot 240 compares them on a hot Mac instead: side A runs for that long first, then the
+order follows without a break, and clamped runs count. Use long runs (--prompt 12000 --gen 400).
 Needs pgctl (PowerGovernor); raises the fans while it runs and gives them back.
 Exit status: 0, 1 a run failed, 75 the Mac did not cool down or stay unclamped.
 """
@@ -48,8 +50,13 @@ def low_power():
     return re.search(r'lowpowermode\s+1', out('pmset', '-g')) is not None
 
 
+def levels():
+    """macOS's heat levels of CPU, GPU and I/O"""
+    return tuple(int(x) for x in out('sysctl', '-n', *(f'machdep.xcpm.{k}_thermal_level' for k in ('cpu', 'gpu', 'io'))).split()) or (0, 0, 0)
+
+
 def level():
-    return int(out('sysctl', '-n', 'machdep.xcpm.cpu_thermal_level') or 0)
+    return levels()[0]
 
 
 def wait_cool(celsius, most):
@@ -63,7 +70,7 @@ def wait_cool(celsius, most):
 
 
 class Watch(threading.Thread):
-    """a sample a second: time, GPU clock, watts, C, busy %, CPU watts, CPU heat level"""
+    """a sample a second: time, GPU clock, watts, C, busy %, CPU watts, heat level of CPU, GPU, I/O, CPU limit %, low power mode"""
 
     def __init__(self):
         super().__init__(daemon=True)
@@ -74,9 +81,9 @@ class Watch(threading.Thread):
             t = time.time()
             try:
                 cpu = json.loads(out('pgctl', 'telemetry')).get('cpuWatts', 0)
-                self.rows.append((t, *gpu(), cpu, level()))
-                self.limit = min(self.limit, speed_limit())
-                self.lpm = self.lpm or low_power()
+                self.rows.append((t, *gpu(), cpu, *levels(), speed_limit(), low_power()))
+                self.limit = min(self.limit, self.rows[-1][9])
+                self.lpm = self.lpm or self.rows[-1][10]
             except (ValueError, OSError, subprocess.SubprocessError) as e:
                 print('sample failed:', e, file=sys.stderr)
             self.done.wait(max(0, 1 - (time.time() - t)))
@@ -114,7 +121,7 @@ def speeds(log, a):
 
 def one(name, side, a, ids, k):
     base = os.path.join(a.out, f'{k}{name}')
-    if not wait_cool(a.cool, a.wait):
+    if not a.hot and not wait_cool(a.cool, a.wait):
         print(f'still {gpu()[2]} C, heat level {level()} after {a.wait} s', file=sys.stderr)
         sys.exit(75)
     cmd, env = command(side, a, ids, base + '.ids')
@@ -143,7 +150,7 @@ def one(name, side, a, ids, k):
          'read_j': (pw + pc) * t[0] / a.prompt, 'write_j': (dw + dc) * t[1] / a.gen if a.gen else 0,
          'peak_c': max((x[3] for x in w.rows), default=0), 'level': max((x[6] for x in w.rows), default=0), 'limit': w.limit,
          'text': hashlib.md5(open(base + '.ids', 'rb').read()).hexdigest()[:8]}
-    r['bad'] = ', '.join(x for x, y in (('low power mode', w.lpm), (f'CPU limited to {w.limit} %', w.limit < 90)) if y)
+    r['bad'] = '' if a.hot else ', '.join(x for x, y in (('low power mode', w.lpm), (f'CPU limited to {w.limit} %', w.limit < 90)) if y)
     print(f"{name}  read {r['read']:7.1f} tok/s {pm:5.0f} MHz {pw:3.0f}+{pc:2.0f} W {r['read_j']:6.3f} J | write {r['write']:6.2f} tok/s "
           f"{dm:5.0f} MHz {dw:3.0f}+{dc:2.0f} W {r['write_j']:5.2f} J | {r['peak_c']} C, text {r['text']}{'  DISCARDED: ' + r['bad'] if r['bad'] else ''}", flush=True)
     return r
@@ -161,6 +168,7 @@ def main():
     p.add_argument('--order', default='ABBA')
     p.add_argument('--cool', type=int, default=64, help='start a run at this GPU temperature or below')
     p.add_argument('--wait', type=int, default=300, help='seconds to wait for that')
+    p.add_argument('--hot', type=int, default=0, metavar='SECONDS', help='heat up with side A for this long, then run without cooling')
     p.add_argument('--out', default='/private/tmp/abbench')
     a = p.parse_args()
     a.model = os.path.abspath(a.model)
@@ -175,6 +183,10 @@ def main():
     ids = ' '.join(ids[:a.prompt])
     good = {'A': [], 'B': []}
     try:
+        end = time.time() + a.hot
+        while time.time() < end:
+            print('heating: ', end='')
+            one('A', a.a, a, ids, 'heat')
         for k, name in enumerate(a.order):
             for again in range(3):
                 subprocess.run(['pgctl', 'announce', '600'], stdout=subprocess.DEVNULL)

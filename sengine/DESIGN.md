@@ -1839,6 +1839,20 @@ same picture; Qwen4, means while the card is busy:
 - `sg_pace` looks at the CPU's level, so it begins to pause after 10 to 12 s, about 20 s before
   the card is slowed down.
 
+**Measuring hot (plan 1.4 and 1.5).** `tools/soakbench.py` is the ten-minute run through the server
+(4.5). `tools/abbench.py --hot 240` compares two builds or settings on a hot Mac: side A runs for
+240 s, then A B B A follow without a break. Qwen4, 12,000 tokens read and 400 written:
+
+| | A | B | |
+|---|---|---|---|
+| the same build twice: reading, tok/s | 398, 420 | 400, 404 | -1.7 % |
+| writing | 28.8, 29.6 | 29.3, 29.7 | +1.0 % |
+| B with DFlash 2: writing | 29.7, 29.9 | 39.5, 39.2 | **+32 %** |
+| J a written token | 1.18 | 0.88 | -26 % |
+
+So a difference under 2 % says nothing, as with cool runs. Two runs of the soak itself have not
+been compared yet; its minutes 2 to 10 lie within 4 % of their mean, but for one at 6 %.
+
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
 its quality was not checked. Its branch for this card switches the 8-bit prompt

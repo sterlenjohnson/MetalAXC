@@ -455,6 +455,7 @@ make test-kvq        # 8-bit and 4-bit attention memory
 make test-dspark     # DSpark drafters against the CPU
 make bench-attn      # attention kernels
 python3 tools/abbench.py MODEL.gguf --a 'build/metalaxc' --b 'OTHER_BUILD VAR=1'   # two builds or settings, A B B A, cool
+python3 tools/soakbench.py MODEL.gguf   # ten minutes through the server: speed, watts and joules a token of every minute
 make bench-dot       # the 8-bit prompt product: work per clock, checked against the CPU
 make bench-select    # block selection for long contexts, checked against a CPU sort
 make test-dequant    # weight formats against ggml (needs a llama.cpp build)
