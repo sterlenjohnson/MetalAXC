@@ -1671,6 +1671,12 @@ Written tokens, A B B A, the same text: 36.5 -> 37.0 tok/s after 2,000, 35.3 -> 
 - What a session run prints as wall time has the saving of the session in it, 0.4 s at
   30,000 tokens and 1.1 at 128,000.
 
+**Blocks of 4,096 prompt tokens, once more (plan 2.6).** `SG_TILE=4096` for Qwen4 with a prompt
+of 16,384 tokens and 128 written ones, A B B A: reading 690 -> 674 tok/s, writing after it
+35.8 -> 32.7. The larger blocks halve what is copied to VRAM (35.6 -> 20.9 GiB), but the copies
+run beside the GPU's work and hold nothing up any more, while the buffers take 0.5 GiB from the
+experts. 2,048 stays.
+
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
 its quality was not checked. Its branch for this card switches the 8-bit prompt
