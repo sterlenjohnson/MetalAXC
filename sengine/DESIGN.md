@@ -1957,6 +1957,25 @@ a slowed CPU is not what makes the gap. Where it goes, mean ms, hot:
 - **Drafted steps** idle for 2.4 to 2.8 ms, 5.2 % hot. The next draft is encoded ahead already for
   every number of accepted tokens; not tried further.
 
+**Prompt kernels by joules (plan 2.9): the fastest cool one stays.** A hot card gets 32 W whatever
+it runs, so TMAC/s at 32 W is the measure. The 8-bit product (2,560 x 9,728, 512 tokens) in groups of
+other sizes, two runs each in the order 1 2 3 4 4 3 2 1, results checked against the CPU:
+
+| Rows x tokens a group | MACs a clock | hot, TMAC/s | pJ a MAC |
+|---|---:|---:|---:|
+| 64 x 64 (`mm_dot`) | 5,900 | 2.43 | 13.2 |
+| 64 x 128 | 5,080 | 2.52 | 12.7 |
+| 128 x 64 | 4,720 | 2.28 | 14.1 |
+| 128 x 128 | 4,240 | 2.45 | 13.1 |
+
+- Larger groups read each row and token from memory less often but do less a clock; at a fixed
+  wattage the two nearly cancel. 64 x 128 is 3.5 % better hot, under 2 % of a whole prompt, and 14 %
+  slower a clock when cool. Not worth a second kernel and a switch.
+- **8-bit attention** against fp16, Qwen4, 12,000 tokens, hot, A B B A: 420 and 417 tok/s, 0.097 and
+  0.098 J a token. Its cool gain (+8 % at 2,000 tokens, 2.3) is within the noise here, but it costs nothing.
+- The goal of 5 % fewer joules a prompt token is not reached. No kernel here is better hot and
+  worse cool by enough to need a hot mode (4.9).
+
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
 its quality was not checked. Its branch for this card switches the 8-bit prompt
