@@ -2057,6 +2057,27 @@ Quality of MetalAXC on the same file: KL 0.0086 against the reference (limit 0.0
 in long texts are found. The reported number is higher at 2,048 tokens. Whether it holds is what
 5.1 answers.
 
+**The whole plan, before and after (plan 5.3).** Commit `b80348e` against the final build, the same text,
+each run from cool, both sides on 2026-12-27; tok/s:
+
+| Qwen4 `UD-IQ2_XS` | reading | writing after it | J a prompt token |
+|---|---|---|---|
+| 2,048 tokens (A B B A) | 609 -> **782** (+28 %) | 36.0 -> 38.2 | 0.097 -> 0.078 |
+| 30,000 (A B B A) | 473 -> **602** (+27 %) | 31.1 -> 36.1 | 0.112 -> 0.092 |
+| 131,000 (one run each) | 336 -> **414** (+23 %) | 24.1 -> 27.2 | 0.122 -> 0.101 |
+
+- The 17 other models with 2,048 tokens: reading +15 % (Inkling 2) to +51 % (LFM2.5 8B), about a third for
+  most; writing +0 to +8 %. Over 1,000 tok/s: OLMoE 3,043, Qwen3.5 2B 2,749, LFM2.5 8B 2,470, LFM2.5
+  24B 1,423, Qwen3.5 4B 1,106, gpt-oss 1,082, Cascade 3 1,050. Qwen4 misses its goals of 800 and 1,000.
+- With DFlash 2, after 2,000 tokens: Qwen4 51 -> 65, Qwen3.5 4B 97 -> 131, Ornith 1.5 62 -> 76.
+- macOS slows the Mac down within any prompt of 30,000 tokens, so those runs count here with the
+  slowdown in them (`abbench.py` throws them out). A run started warm read 30,000 at 523 in place of 602.
+- A build measured twice with other texts gives other writing speeds when experts lie in RAM:
+  Cascade 3 wrote 74 on the text of 2026-12-26 and writes 28 here, in the old build too.
+- Server test, plain Qwen4: 18 of 19. One saved answer (a Fibonacci function) comes in other
+  words, also right. With `SG_RPDOT=0` it is the saved one, with all kernels in higher precision the
+  new one again: two answers the model finds nearly equal. `tests/answers.json` is unchanged.
+
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
 its quality was not checked. Its branch for this card switches the 8-bit prompt
