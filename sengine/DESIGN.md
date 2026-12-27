@@ -2017,6 +2017,10 @@ after each); minutes 6 to 10:
 - So a soak finds differences above 10 % only. The 3 % asked of it (1.4) is not reached for Qwen4;
   Ornith 1.5 repeated within 2 %. Smaller ones need `abbench.py --hot`, which alternates.
 
+**No separate hot mode (plan 4.9).** It was meant for settings that are better hot and worse cool. Steps
+2.9, 2.10, 3.8, 3.9 and 3.10 found none: the kernels, block sizes and draft lengths that win cool also
+win hot. The one setting that did depend on heat, the pauses, is gone (4.3b).
+
 **The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
 reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
 its quality was not checked. Its branch for this card switches the 8-bit prompt
