@@ -1243,6 +1243,13 @@ kernels and once token by token. The mean KL, and the limit in the test:
 | Cascade 3 30B | 0.0057 | 0.0071 | 0.015 |
 | Qwen3.6 35B | 0.0060 | 0.0049 | 0.015 |
 
+Gemma 4 26B was added later: 0.028 in a block, 0.022 for one token and also
+with every 8-bit kernel off, limit 0.04. That is four times the others', so not
+the kernels' rounding; the reason is open. Its reference was read in one block,
+one token at a time took llama.cpp 25 s each here. On a raw man page Gemma
+writes loops, and so it should: llama.cpp's loss on the same 100 tokens is 6.78,
+ours 6.82. Judge its texts on ordinary prose.
+
 A build with the weights' scales 6 % too large fails (Cascade 3: 0.29). The
 first version of the test did not notice that build: 100 tokens are too few
 for the 8-bit path, so the test sets `GX_DOT_MIN=32`.
