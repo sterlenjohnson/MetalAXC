@@ -1247,6 +1247,21 @@ A build with the weights' scales 6 % too large fails (Cascade 3: 0.29). The
 first version of the test did not notice that build: 100 tokens are too few
 for the 8-bit path, so the test sets `GX_DOT_MIN=32`.
 
+**The Linux number, rechecked from the source (`tools/linux/`).** PolyStrata
+reported 996 to 1,020 tok/s for reading Qwen4 on this laptop, with a note that
+its quality was not checked. Its branch for this card switches the 8-bit prompt
+kernel on for gfx1011, but the list in `i8_mma.cuh` that gives the kernel its
+body (`I8M_DOT4`) does not name gfx1011, and without a body the experts'
+products are left out. That is read from the source, not run: it needs Linux.
+
+- `polystrata-i8m-gfx1011.patch` adds gfx1011 and gfx1012 to the list. It
+  applies to the branch `gfx1011-rdna1-support`.
+- `polystrata_check.py OLD NEW --ids FILE -- ARGUMENTS`, run in Linux, compares
+  the logits after four prompts read by the prompt path with those of the same
+  prompts read one token at a time, for both builds and with that kernel off,
+  then times both. Tested here with a stand-in engine only.
+- Until it has run, the README does not compare MetalAXC with that number.
+
 ## 11. Milestones
 
 | # | Deliverable | Acceptance |
