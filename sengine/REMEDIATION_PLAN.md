@@ -74,6 +74,8 @@ Phase 4 result: both native backends use the shared strict parser and build succ
 
 Phase 5.1 result: the existing `guard-keep` and `guard-drop` logs record four completed turns and `0 layers left`; current source contains `ml_sv_even` and the missing-chunk guard from `8422f67`. No new GPU reproducer was run because the doctor reports resets and heat level 104.
 
+Phase 5.2 result: no residual missing-chunk failure was demonstrated, so no production fix was made. The existing mitigation remains unchanged; host and real-model metadata checks pass, while the GPU reproducer is skipped for the documented device state.
+
 ## 4. Phase 0 — baseline, triage, and test infrastructure
 
 ### 0.1 Pin the baseline and preserve local work
