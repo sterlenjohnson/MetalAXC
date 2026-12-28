@@ -80,6 +80,8 @@ Phase 5.3 result: `make test` and `make test-sanitize` pass after all changes. T
 
 Phase 6.1 result: the independent follow-up reviewer approved the branch. Integer-valued request validation, missing-chunk regression coverage, full location-index testing, and the truncated fixture were all verified; no unintended stride or pointer/index changes were found.
 
+Phase 6.2 result: final `make test`, `make test-sanitize`, `make test-core`, backend build, real Qwen4 model check, and tokenizer round trip all pass. `tests/test_missing_chunk.py` passes syntax checking and exits 77 without MODEL. GPU-only integration remains skipped for the documented reset and thermal state.
+
 ## 4. Phase 0 — baseline, triage, and test infrastructure
 
 ### 0.1 Pin the baseline and preserve local work
