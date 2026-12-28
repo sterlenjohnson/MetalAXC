@@ -21,7 +21,7 @@ i9-9880H, 16 GB of RAM and a Radeon Pro 5600M with 8 GB.
 - **It runs models larger than this Mac's memory.** The main one, Qwen4-35B-A3B, is a
   22.8 GiB file. From a cool start it reads prompts at up to 780 tokens per second and writes 38;
   on a hot Mac 340 and 30.
-- **It is faster than llama.cpp here** on all 18 models compared, at a 2,048-token prompt.
+- **It is faster than llama.cpp here** on all 19 models compared, at a 2,048-token prompt.
 - **It works with your apps** through the OpenAI, Anthropic and Ollama APIs. Tool calls
   were tested with the first two.
 - **It reads pictures**, and with some models video and sound.
@@ -29,7 +29,7 @@ i9-9880H, 16 GB of RAM and a Radeon Pro 5600M with 8 GB.
   on the models that have a drafter.
 - **Heat is the limit.** Full speed lasts 30 to 40 seconds from a cool start; see [Limits](#limits).
 
-The code also calls it sengine, its working name. This page describes 2026-12-27. The reasons and measurements are in
+The code also calls it sengine, its working name. This page describes 2026-12-28. The reasons and measurements are in
 [`DESIGN.md`](DESIGN.md).
 
 ## Speed
@@ -115,13 +115,17 @@ flash attention off (two to three times faster here than on).
 | Bonsai 8B, 1-bit | 624 | 202 | 115.2 | 31.9 |
 | Qwen3.5 4B | 1,106 | 393 | 85.4 | 37.5 |
 | Qwen3.5 2B | 2,749 | 980 | 179.0 | 58.6 |
+| Qwen3.5 0.8B ‖ | 5,493 | 1,644 | 289 | 137 |
 | Dory 2 4B, 2 loops | 870 | 107 | 65.0 | 10.5 |
 | Dory 2 4B, 3 loops | 659 | 78 | 49.5 | 7.5 |
 | Dory 2 4B, 4 loops | 530 | 63 | 40.3 | 6.0 |
 
 ¶ Its 26.8 GB fit neither on the card nor in RAM, so a part of the experts is read from the SSD for every
-token. Measured on 2026-12-27 on both sides, llama.cpp `fd36a77cf` with `--moe-cache-fit` and a local patch, the same tokens.
+token. Measured on 2026-12-27 on both sides, llama.cpp `fd36a77cf` with `--moe-cache-fit` and a local patch, the same tokens,
+MetalAXC with 4.5 GiB of experts in RAM. It now takes up to 6.5, which writes about as fast.
 Start the server with `--ctx 8192` for it: that is what was tested, and a longer context takes room from the experts.
+
+‖ Measured on 2026-12-28 on both sides, two runs each, llama.cpp `fd36a77cf`.
 
 Long prompts, 16,384 tokens, 64 written, one run each after the same three minutes of rest. These are
 from 2026-12-26, before the latest speedups, and were not measured again.
@@ -366,6 +370,7 @@ license, on its page.
 | Qwen3.6 35B-A3B | Qwen (Alibaba) | `UD-IQ3_XXS`, `UD-IQ2_M` † | [unsloth](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) |
 | Qwen3.5 4B | Qwen (Alibaba) | `Q4_K_M` | [unsloth](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF) |
 | Qwen3.5 2B | Qwen (Alibaba) | `Q4_K_M` | [unsloth](https://huggingface.co/unsloth/Qwen3.5-2B-GGUF) |
+| Qwen3.5 0.8B | Qwen (Alibaba) | `Q4_K_M` | [unsloth](https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF) |
 | Gemma 4 26B-A4B | Google | `qat-UD-Q4_K_XL` | [unsloth](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF) |
 | Gemma 4 12B | Google | `qat-UD-Q4_K_XL` | [unsloth](https://huggingface.co/unsloth/gemma-4-12B-it-qat-GGUF) |
 | gpt-oss 20B | OpenAI | `Q4_K_M` | [unsloth](https://huggingface.co/unsloth/gpt-oss-20b-GGUF) |
