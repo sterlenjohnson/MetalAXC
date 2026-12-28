@@ -285,13 +285,20 @@ static bool parse_shard(sg_gguf *g, sg_shard *s, uint32_t shard_idx,
     if (keep_kv) {
         for (uint64_t i = 0; i < n_kv; i++) {
             if (g->kv[i].key.len == strlen("general.alignment") &&
-                memcmp(g->kv[i].key.data, "general.alignment", g->kv[i].key.len) == 0 &&
-                g->kv[i].value.type == SG_GGUF_TYPE_UINT32) {
+                memcmp(g->kv[i].key.data, "general.alignment", g->kv[i].key.len) == 0) {
+                if (g->kv[i].value.type != SG_GGUF_TYPE_UINT32) {
+                    set_err(err, errlen, "%s: general.alignment is not uint32", s->path);
+                    return false;
+                }
                 alignment = g->kv[i].value.v.u32;
             }
         }
     }
     g->alignment = shard_idx == 0 ? alignment : g->alignment;
+    if (g->alignment == 0 || g->alignment % 8 != 0) {
+        set_err(err, errlen, "%s: invalid general.alignment", s->path);
+        return false;
+    }
 
     for (uint64_t i = 0; i < n_tensors; i++) {
         sg_gguf_tensor_info *t = &g->tensors[*cursor];
@@ -315,13 +322,23 @@ static bool parse_shard(sg_gguf *g, sg_shard *s, uint32_t shard_idx,
             set_err(err, errlen, "%s: truncated tensor info", s->path);
             return false;
         }
+        if (t->offset % g->alignment != 0) {
+            set_err(err, errlen, "%s: tensor offset is not aligned", s->path);
+            return false;
+        }
         t->shard = shard_idx;
         (*cursor)++;
     }
 
     const uint64_t header_len = (uint64_t)(r.p - s->map);
-    const uint64_t align = g->alignment ? g->alignment : 32;
-    s->data_offset = (header_len + align - 1) / align * align;
+    const uint64_t align = g->alignment;
+    uint64_t data_offset = 0;
+    if (__builtin_add_overflow(header_len, align - 1, &data_offset)) {
+        set_err(err, errlen, "%s: data offset overflow", s->path);
+        return false;
+    }
+    data_offset -= data_offset % align;
+    s->data_offset = data_offset;
     if (s->data_offset > s->size) {
         set_err(err, errlen, "%s: data offset beyond file size", s->path);
         return false;

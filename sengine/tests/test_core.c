@@ -519,6 +519,61 @@ static void test_model_metadata(void) {
     }
 }
 
+typedef enum { MT_BAD_ALIGNMENT, MT_TRUNCATED, MT_OVERFLOW, MT_UNKNOWN_TYPE, MT_OUT_OF_BOUNDS } malformed_tensor_kind;
+
+static void write_malformed_tensor_fixture(const char *path, malformed_tensor_kind kind) {
+    FILE *f = fopen(path, "wb");
+    if (f == NULL) return;
+    wr_u32(f, 0x46554747u);
+    wr_u32(f, 3);
+    wr_u64(f, 1);
+    wr_u64(f, 1);
+    wr_cstr(f, "general.alignment");
+    wr_u32(f, SG_GGUF_TYPE_UINT32);
+    wr_u32(f, 32);
+    wr_cstr(f, "bad.weight");
+    wr_u32(f, kind == MT_OVERFLOW ? 2 : 1);
+    if (kind == MT_OVERFLOW) {
+        wr_u64(f, UINT64_MAX);
+        wr_u64(f, 2);
+    } else {
+        wr_u64(f, 4);
+    }
+    wr_u32(f, kind == MT_UNKNOWN_TYPE ? 999 : SG_GGML_TYPE_F32);
+    wr_u64(f, kind == MT_BAD_ALIGNMENT ? 1 : kind == MT_OUT_OF_BOUNDS ? 1024 : 0);
+    while (ftell(f) % 32 != 0) fputc(0, f);
+    const size_t payload = kind == MT_TRUNCATED ? 8 : 32;
+    for (size_t i = 0; i < payload; i++) fputc(0, f);
+    fclose(f);
+}
+
+static void test_malformed_tensors(void) {
+    static const struct { malformed_tensor_kind kind; const char *name; bool open_ok; } cases[] = {
+        { MT_BAD_ALIGNMENT, "misaligned tensor offset", false },
+        { MT_TRUNCATED, "truncated tensor data", true },
+        { MT_OVERFLOW, "overflowing tensor dimensions", true },
+        { MT_UNKNOWN_TYPE, "unknown tensor type", true },
+        { MT_OUT_OF_BOUNDS, "tensor offset beyond file", true },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char path[] = "/tmp/sg_bad_tensor_XXXXXX";
+        int fd = mkstemp(path);
+        CHECK(fd >= 0, "create malformed fixture %s", cases[i].name);
+        if (fd < 0) continue;
+        close(fd);
+        write_malformed_tensor_fixture(path, cases[i].kind);
+        char err[256] = "";
+        sg_gguf *g = sg_gguf_open(path, err, sizeof(err));
+        CHECK((g != NULL) == cases[i].open_ok, "unexpected open result for %s: %s", cases[i].name, err);
+        if (g != NULL) {
+            const sg_gguf_tensor_info *t = sg_gguf_tensor_at(g, 0);
+            CHECK(t != NULL && sg_gguf_tensor_data(g, t) == NULL, "invalid tensor data accepted: %s", cases[i].name);
+            sg_gguf_close(g);
+        }
+        unlink(path);
+    }
+}
+
 static void test_sampler_and_safety(void) {
     // 1. sg_slab_take alignment wraparound must fail cleanly.
     sg_slab sl = { .size = 1024, .used = UINT64_MAX - 8 };
@@ -634,6 +689,7 @@ int main(void) {
     test_cpu_and_dequant();
     test_gguf_and_tokenizer();
     test_model_metadata();
+    test_malformed_tensors();
     test_sampler_and_safety();
     test_lookup();
     if (failures == 0) printf("test_core: OK\n");
