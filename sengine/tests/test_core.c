@@ -608,6 +608,24 @@ static void test_malformed_tensors(void) {
     }
 }
 
+static void test_routing_shape(void) {
+    sg_hparams h = { 0 };
+    CHECK(!sg_model_routing_shape_ok(NULL), "NULL routing shape rejected");
+    CHECK(!sg_model_routing_shape_ok(&h), "zero experts rejected");
+    h.n_expert = 256;
+    h.n_expert_used = 1;
+    CHECK(sg_model_routing_shape_ok(&h), "256 experts with one used accepted");
+    h.n_expert_used = 8;
+    CHECK(sg_model_routing_shape_ok(&h), "eight used experts accepted");
+    h.n_expert_used = 0;
+    CHECK(!sg_model_routing_shape_ok(&h), "zero used experts rejected");
+    h.n_expert_used = 9;
+    CHECK(!sg_model_routing_shape_ok(&h), "more than eight used experts rejected");
+    h.n_expert = 128;
+    h.n_expert_used = 1;
+    CHECK(!sg_model_routing_shape_ok(&h), "non-256 expert count rejected");
+}
+
 static void test_sampler_and_safety(void) {
     // 1. sg_slab_take alignment wraparound must fail cleanly.
     sg_slab sl = { .size = 1024, .used = UINT64_MAX - 8 };
@@ -724,6 +742,7 @@ int main(void) {
     test_gguf_and_tokenizer();
     test_model_metadata();
     test_malformed_tensors();
+    test_routing_shape();
     test_sampler_and_safety();
     test_lookup();
     if (failures == 0) printf("test_core: OK\n");

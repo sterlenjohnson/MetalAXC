@@ -75,6 +75,7 @@ typedef struct {
 } sg_model;
 
 bool sg_model_init(sg_model *m, sg_gguf *g, char *err, size_t errlen);
+bool sg_model_routing_shape_ok(const sg_hparams *h);
 
 const sg_gguf_tensor_info *sg_model_find(const sg_model *m, const char *name);
 const sg_gguf_tensor_info *sg_model_findf(const sg_model *m, const char *fmt, ...);

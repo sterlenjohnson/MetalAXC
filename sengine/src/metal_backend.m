@@ -2320,11 +2320,10 @@ static bool ml_diff_ok(const char *name, const ml_diff *d, uint32_t n) {
 // A model outside that shape would make kernels return early (stale outputs)
 // or overflow host arrays, so refuse it up front.
 static bool ml_shape_ok(const sg_hparams *h) {
-    if (h->n_expert != 256 ||   // loc is filled n_expert apart and read 256 apart
-        h->n_expert_used == 0 || h->n_expert_used > 8 || h->n_expert_used > h->n_expert) {
+    if (!sg_model_routing_shape_ok(h)) {   // loc and the kernels use a 256-expert stride
+        const uint32_t ne = h != NULL ? h->n_expert : 0, nu = h != NULL ? h->n_expert_used : 0;
         fprintf(stderr, "metal: unsupported routing shape %u experts / %u used "
-                        "(need 256 experts, 1 to 8 used)\n",
-                h->n_expert, h->n_expert_used);
+                        "(need 256 experts, 1 to 8 used)\n", ne, nu);
         return false;
     }
     return true;
@@ -11871,6 +11870,9 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
 int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n_gen,
                    const uint32_t *oracle_in, uint32_t ub, const uint32_t *prompt_in,
                    uint32_t n_prompt_in) {
+    // Reject unsupported routing shapes before device/store allocation. The
+    // location tables and several decode paths are hard-coded to 256 experts.
+    if (m == NULL || !ml_shape_ok(&m->hp)) return 1;
     @autoreleasepool {
         NSError *err = nil;
         id<MTLDevice> dev = pick_device();

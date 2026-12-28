@@ -305,6 +305,11 @@ bool sg_model_init(sg_model *m, sg_gguf *g, char *err, size_t errlen) {
     return true;
 }
 
+bool sg_model_routing_shape_ok(const sg_hparams *h) {
+    return h != NULL && h->n_expert == 256 && h->n_expert_used > 0 &&
+           h->n_expert_used <= 8 && h->n_expert_used <= h->n_expert;
+}
+
 // ---- tensor access -------------------------------------------------------
 
 const sg_gguf_tensor_info *sg_model_find(const sg_model *m, const char *name) {
