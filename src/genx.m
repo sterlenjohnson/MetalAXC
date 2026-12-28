@@ -436,13 +436,13 @@ static void disk_show(uint32_t tokens) {
         (double)G_dk.file / tokens, G_dk.fill * 1e3 / tokens);
 }
 // GX_RAM_GIB, or what is available now but 6 GiB: the system counts memory as available that it has to swap
-// for (10 GiB of experts swapped out gigabytes and wrote a quarter as fast as 3). And never more than
-// the card can map (GX_MAPPED), so that the CPU has nothing to copy.
+// for (10 GiB of experts swapped out gigabytes and wrote a quarter as fast as 3). 6.5 GiB at most, as
+// Qwen4 has: of the pools past what the card can map (GX_MAPPED) the CPU copies what a token needs.
 static uint64_t ram_room(void) {
     if (getenv("GX_RAM_GIB")) return (uint64_t)(atof(getenv("GX_RAM_GIB")) * 1073741824.0);
     int level = 50; uint64_t mem = 16ull << 30; size_t a = sizeof(level), b = sizeof(mem);
     sysctlbyname("kern.memorystatus_level", &level, &a, NULL, 0); sysctlbyname("hw.memsize", &mem, &b, NULL, 0);
-    const uint64_t have = mem / 100 * (uint64_t)level, keep = 6ull << 30, most = 9ull << 29;
+    const uint64_t have = mem / 100 * (uint64_t)level, keep = 6ull << 30, most = 13ull << 29;
     const uint64_t room = have > keep + (1ull << 30) ? have - keep : 1ull << 30;
     return room < most ? room : most;
 }

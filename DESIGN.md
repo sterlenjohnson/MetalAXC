@@ -2157,13 +2157,25 @@ RAM and 21 from the file.
 
 **What made it faster**
 - *Less RAM.* The first version took all the memory macOS calls available but 2.5 GiB. That was up to 10 GiB, and macOS
-  swapped out gigabytes for it. Now it leaves 6 GiB and takes 4.5 at most. Nothing is swapped, and
+  swapped out gigabytes for it. With 6 GiB left alone and 4.5 taken at most, nothing is swapped, and
   a 2,600-token prompt reads at 225 tok/s in place of 60 to 160.
 - *No copying.* 4.5 GiB of pools fit into what the card can map in one submission, so the CPU no longer copies about 130 MB a
   token into a small buffer (`G_bo.map`). With the CPU slowed to 20 % by heat, 60 tokens after 100, one run each:
   5.3 -> 6.3 tok/s with 3 GiB of pools, 5.6 -> 5.8 with 5.
 - *No gain, taken out:* a spinning wait in place of the event listener, smaller pieces of an expert, and
   computing the experts in VRAM while the CPU reads the others.
+
+**More RAM (2026-12-28).** The most it takes is now 6.5 GiB, as with Qwen4, and still 6 GiB stay free. 2,048 tokens read
+and 128 written, two runs each, no swapping in any:
+
+| RAM for experts | from the file, a token | time to bring them | writes |
+|---:|---:|---:|---:|
+| 4.5 GiB | 25.2 | 21.5 ms | 9.85, 9.75 |
+| 5.5 | 22.1 | 19.9 ms | 10.00, 9.77 |
+| 6.5 | 19.1 | 18.9 ms | 10.26, 9.74 |
+
+The gain in writing is within the scatter: most of a token's time is the card's work. In the server a prompt of 6,177 tokens
+went through with at least 181 MiB of VRAM free. The table against llama.cpp below was measured with 4.5.
 
 **A GPU reset.** With 7.4 GiB for the model the server had 20 to 47 MiB of VRAM free. In a prompt of 5,245
 tokens one command buffer stood still for 15 seconds, and macOS reset the card. The report shows no wait on
@@ -2184,6 +2196,13 @@ read and 128 written, the same tokens, A B B A with about 6 minutes of rest befo
 
 The writing includes the 2 seconds of moving experts after the prompt; without them it is about 11.5 tok/s. On a
 hot Mac the server wrote 5 to 9. The guess before the port was 12 to 15.
+
+## 10q. The smallest one, Qwen3.5 0.8B (2026-12-28)
+
+`Q4_K_M` of unsloth, 0.5 GB, ran without a change. 2,048 tokens read and 128 written: 5,506 and 5,481 tok/s read, 283 and 294
+written; llama.cpp (`fd36a77cf`, flash attention off, blocks of 2,048) 1,644 and 137. 16,384 tokens: 4,171 and 244. KL
+against llama.cpp over 100 tokens 0.0010 in blocks and 0.0004 one at a time, 0.00001 in blocks without the 8-bit kernels.
+It makes mistakes of its own: asked to rename a variable in a file, it copied the file unchanged.
 
 ## 11. Milestones
 
