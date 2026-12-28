@@ -82,6 +82,8 @@ Phase 6.1 result: the independent follow-up reviewer approved the branch. Intege
 
 Phase 6.2 result: final `make test`, `make test-sanitize`, `make test-core`, backend build, real Qwen4 model check, and tokenizer round trip all pass. `tests/test_missing_chunk.py` passes syntax checking and exits 77 without MODEL. GPU-only integration remains skipped for the documented reset and thermal state.
 
+Phase 6.3 result: `README.md` now documents the isolated sanitizer target and the opt-in missing-chunk regression target. The plan is complete; GPU-only tests remain explicitly skipped rather than reported as passing.
+
 ## 4. Phase 0 — baseline, triage, and test infrastructure
 
 ### 0.1 Pin the baseline and preserve local work
