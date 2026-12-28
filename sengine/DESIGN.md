@@ -454,7 +454,7 @@ sequential. The record's MoE cache review is the prior art.
 
 `src/genx.{m,metal}` runs other GGUF models with shared kernels; an
 architecture only fills a layer table. Families: qwen3, qwen35, qwen35moe,
-gemma4 (dense), olmoe, lfm2/lfm2moe, nemotron_h_moe.
+gemma4 (dense), olmoe, lfm2/lfm2moe, nemotron_h_moe, nemochonk (10p) and those of 10h.
 
 - Rows are repacked at load (`gx_format.c`) into aligned arrays: main bits,
   extra bits, small scales, fp16 scales. Prompt tiles run fp16 matrix kernels
@@ -2123,6 +2123,67 @@ default below 64k. One text a length, so small differences between the rows mean
 Qwen4's accuracy test (8-bit rows, limit 0.01), the build before against this one, on the same day: plain
 0.0092 -> 0.0093, drafted steps 0.0105 -> 0.0093. That is scatter, not a gain, and this model sits close
 to its limit either way.
+
+## 10p. Mistral 5 Nano, a model too big for card and RAM (2026-12-27)
+
+`NemoChonk-Nano-95B-A7B-Preview` (GGUF architecture `nemochonk`), `UD-IQ2_XXS`, 26.8 GB: 40 layers, 14,336
+experts with 21.7 GiB between them, 280 used for a token. It runs in `genx`.
+
+**What is new in the graph**
+- Three residual streams with read, write and mix weights a layer (`hc()`, `gx_hc`).
+- 32 recurrent layers, Dory 2's kind with 128 keys and 64 values a head (`gx_gdp_wide`), and 8 attention
+  layers with 16 query heads on one shared key and value head, without positions.
+- Experts that work on a narrow projection (768 wide) of the state before the mixer.
+- Past 2,048 tokens a token attends to the 2,048 keys that a small index scores highest (`attend_top`).
+- The activation is `(16 tanh(max(x, 0) / 16))^2`. The 16 is not in the file, llama.cpp has it in its code;
+  without it the KL was 0.61.
+
+**Experts in three places.** What fits neither in VRAM nor in RAM stays in the file (`M.disk`). While a token
+is written the card stops after each router, the CPU reads the missing experts into the RAM pool in the
+place of those not used for longest, and the card goes on. Prompt blocks get their experts through a
+ring of four 48 MiB buffers. After a prompt the most used experts move into VRAM: that takes 1.5 to 3 seconds and
+raises the share of uses served by VRAM from 15 to 75 %. Of the 280, about 210 then come from VRAM, 48 from
+RAM and 21 from the file.
+
+**Accuracy** against llama.cpp: 100 tokens KL 0.0012 at the full block size; the saved gate 0.0043 in blocks and
+0.0025 one token at a time (limit 0.01); 2,600 tokens 0.0091, the same before and after position 2,048.
+
+**Two faults found by comparing with llama.cpp**
+- `gx_ix_score` held all 128 values of a key in registers. The driver's compiler then lost parts of the products, and the
+  scores were 2 to 23 % wrong. It reads four values at a time now. `make bench-genx ARGS=index` checks
+  scores, choice and attention against the CPU.
+- Blocks whose token count times 10 is no multiple of 64 gave changing results: the kernel that counts experts read an
+  argument that another product had overwritten.
+
+**What made it faster**
+- *Less RAM.* The first version took all the memory macOS calls available but 2.5 GiB. That was up to 10 GiB, and macOS
+  swapped out gigabytes for it. Now it leaves 6 GiB and takes 4.5 at most. Nothing is swapped, and
+  a 2,600-token prompt reads at 225 tok/s in place of 60 to 160.
+- *No copying.* 4.5 GiB of pools fit into what the card can map in one submission, so the CPU no longer copies about 130 MB a
+  token into a small buffer (`G_bo.map`). With the CPU slowed to 20 % by heat, 60 tokens after 100, one run each:
+  5.3 -> 6.3 tok/s with 3 GiB of pools, 5.6 -> 5.8 with 5.
+- *No gain, taken out:* a spinning wait in place of the event listener, smaller pieces of an expert, and
+  computing the experts in VRAM while the CPU reads the others.
+
+**A GPU reset.** With 7.4 GiB for the model the server had 20 to 47 MiB of VRAM free. In a prompt of 5,245
+tokens one command buffer stood still for 15 seconds, and macOS reset the card. The report shows no wait on
+another queue, but page-table and paging work at that moment. So the likely cause is the driver moving
+buffers out; this was not tried a second time. This model now gets 7.15 GiB, which leaves 277 MiB, and the
+same prompt runs through with no command buffer over 1.7 s.
+
+**In the server.** Chat, tool calls and their results work. Thinking `off` starts the answer after a finished
+thought of one sentence; after an empty one the model often thought aloud in its answer.
+
+**Against llama.cpp** (`fd36a77cf` with the `top_k_mask` patch, `--moe-cache-fit -fitt 350 -fa off -t 8`), 2,048 tokens
+read and 128 written, the same tokens, A B B A with about 6 minutes of rest before each run (66 to 68 C, CPU not limited):
+
+| | reads | writes |
+|---|---:|---:|
+| MetalAXC | 360, 346 | 9.9, 9.4 |
+| llama.cpp | 98, 87 | 7.1, 5.3 |
+
+The writing includes the 2 seconds of moving experts after the prompt; without them it is about 11.5 tok/s. On a
+hot Mac the server wrote 5 to 9. The guess before the port was 12 to 15.
 
 ## 11. Milestones
 

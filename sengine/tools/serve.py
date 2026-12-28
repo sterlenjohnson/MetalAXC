@@ -44,6 +44,8 @@ MARKS = ('<|im_start|>', '<|im_end|>', '<|endoftext|>', '<think>', '</think>', '
 GEMMA = ('<|turn>', '<turn|>', '<eos>', '<|channel>', '<channel|>', '<|tool_call>', '<tool_call|>')   # Gemma 4's marks for the same things
 INKLING = ('<|message_user|>', '<|message_model|>', '<|message_system|>', '<|message_tool|>', '<|content_text|>', '<|content_image|>', '<|content_thinking|>',
            '<|content_xml|>', '<|content_invoke_tool_json|>', '<|end_message|>', '<|content_model_end_sampling|>')   # Inkling 2: an answer is several messages
+MISTRAL = ('<s>', '</s>', '[INST]', '[/INST]', '[SYSTEM_PROMPT]', '[/SYSTEM_PROMPT]', '[AVAILABLE_TOOLS]', '[/AVAILABLE_TOOLS]', '[MODEL_SETTINGS]', '[/MODEL_SETTINGS]',
+           '[TOOL_RESULTS]', '[/TOOL_RESULTS]', '[TOOL_CALLS]', '[ARGS]', '[THINK]', '[/THINK]')   # Mistral 5: a call ends where the next one or the answer's end begins
 IM_START = IM_END = END_TEXT = THINK = END_THINK = CALL = END_CALL = None   # their token ids: read_vocab
 SEE = []    # ids of the marks before and after a picture
 HEAR = []   # the same for a sound
@@ -181,7 +183,8 @@ def read_vocab(path):
     else:
         out = [bytes(byte[c] for c in t) if all(c in byte for c in t) else t.encode() for t in items]
     ink = arch.startswith('inkling2')
-    marks = GEMMA if gemma else INKLING if ink else MARKS
+    mistral = arch == 'nemochonk'
+    marks = GEMMA if gemma else INKLING if ink else MISTRAL if mistral else MARKS
     more = ('<bos>', '<|think|>', '<|tool>', '<tool|>', '<|"|>', '<|tool_response>', '<tool_response|>') if gemma else ()
     where = {t: i for i, t in enumerate(items) if t in marks or t in more or t == '<|endoftext|>'}
     lacks = [t for t in marks + more if t not in where and t != '<|endoftext|>']
@@ -192,6 +195,10 @@ def read_vocab(path):
         CALL, END_CALL = where['<|content_invoke_tool_json|>'], where['<|end_message|>']
         ends = ('<|content_model_end_sampling|>', '<|endoftext|>')
         SWITCH.update({where['<|message_model|>']: 'none', where['<|end_message|>']: 'none', where['<|content_text|>']: 'text', where['<|content_thinking|>']: 'reasoning', CALL: 'call'})
+    elif mistral:
+        THINK, END_THINK, CALL, END_CALL = where['[THINK]'], where['[/THINK]'], where['[TOOL_CALLS]'], None
+        ends = ('</s>',)
+        SWITCH.update({THINK: 'reasoning', END_THINK: 'text', CALL: 'call'})
     else:
         IM_START, IM_END, END_TEXT, THINK, END_THINK, CALL, END_CALL = (where.get(t) for t in marks)
         ends = (*marks[1:3], '<|tool_response>')
@@ -890,6 +897,48 @@ def render_inkling2(engine, req, said):
     return (ids if told else ids + effort) + head, head
 
 
+def render_mistral5(engine, req, said):
+    enc, ms = engine.encode, order_tools(req['messages'])
+
+    def part(mark, text):
+        return [ID['[' + mark + ']']] + enc(text) + [ID['[/' + mark + ']']]
+    ids, first = [ID['<s>']], True
+    for i, m in enumerate(ms):
+        after = i > 0 and ms[i - 1]['role'] == m['role']
+        end = i + 1 == len(ms) or ms[i + 1]['role'] != m['role']
+        if m['role'] == 'system':
+            ids += part('SYSTEM_PROMPT', m['content'])
+        elif m['role'] == 'tool':
+            ids += part('TOOL_RESULTS', m['content'])
+        elif m['role'] == 'user':
+            if first:
+                first = False
+                if req['tools']:
+                    specs = [{'type': 'function', 'function': {'name': f['name'], 'description': f.get('description') or '', 'parameters': f.get('parameters') or {}}} for f in (t['function'] for t in req['tools'])]
+                    ids += part('AVAILABLE_TOOLS', json.dumps(specs, ensure_ascii=False))
+                ids += part('MODEL_SETTINGS', json.dumps({'reasoning_effort': {'off': 'low', 'low': 'low', 'high': 'high', 'xhigh': 'max'}[req['effort']]}))
+            if after:
+                continue   # went out with the first of them
+            run = [m['content']]
+            while i + len(run) < len(ms) and ms[i + len(run)]['role'] == 'user':
+                run.append(ms[i + len(run)]['content'])
+            ids += part('INST', '\n\n'.join(t for t in run if t))
+        else:
+            reasoning = (m.get('reasoning') or '').strip()
+            raw = said.get(turn_key(reasoning, m['content'], m['calls']))
+            if raw is None and not reasoning and (m['content'].strip() or m['calls']):
+                raw = said.get(turn_key(None, m['content'], m['calls']))
+            if raw is None:
+                raw = part('THINK', reasoning) if reasoning else []
+                raw += enc(m['content'] if reasoning else m['content'].rstrip(' '))
+                for c in m['calls']:
+                    raw += [CALL] + enc(c['name']) + [ID['[ARGS]']] + enc(json.dumps(c['args'], ensure_ascii=False))
+            ids += raw + ([ID['</s>']] if end else [])
+    # after an empty thought it often thinks aloud in the answer, after this one it answers
+    head = [THINK] + enc('The request is clear. I will give the final answer now.') + [END_THINK] if req['effort'] == 'off' else []
+    return ids + head, head
+
+
 def gemma_args(text):
     """The arguments of a call in Gemma 4's notation: {key:<|"|>text<|"|>,n:3,list:[..]}"""
     at, Q = 0, '<|"|>'
@@ -960,6 +1009,7 @@ FORMATS = {
     'gemma4': (render_gemma4, None, '', 1.0, 0.95, 64),
     'inkling2': (render_inkling2, None, '', 1.0, 1.0, 0),
     'inkling2_loop': (render_inkling2, None, '', 1.0, 1.0, 0),
+    'nemochonk': (render_mistral5, None, '', 1.0, 1.0, 0),   # Mistral 5
     'dory2': (render_dory2, 'dory2-4b', '4B', 1.0, 0.95, 0),
     'nemotron_h': (render_nemotron, None, '', 0.6, 0.95, 0),
     'nemotron_h_moe': (render_nemotron, None, '', 0.6, 0.95, 0),
@@ -973,6 +1023,13 @@ def looping(ids, n=256, period=8):
 
 
 def parse_call(text, tools):
+    if '[ARGS]' in ID:
+        name, _, args = text.partition('[ARGS]')
+        try:
+            args = json.loads(args or '{}')
+        except ValueError:
+            return None
+        return {'id': 'call_' + uuid.uuid4().hex[:24], 'name': name.strip(), 'args': args} if name.strip() and isinstance(args, dict) else None
     if '<|message_model|>' in ID:
         try:
             c = json.loads(text)
@@ -1087,14 +1144,14 @@ class Server:
                             stopped = True
                             break
                         n_think += mode == 'reasoning'
-                        if mode == 'call' and t == END_CALL:
+                        if mode == 'call' and t == (CALL if END_CALL is None else END_CALL):
                             c = parse_call(call.decode('utf8', 'replace'), req['tools'])
                             mode = 'text'
                             if c is not None:
                                 calls.append(c)
                                 yield 'call', c
                             else:   # not a call after all: show it
-                                s = say((self.vocab[CALL] + call + self.vocab[END_CALL]).decode('utf8', 'replace'), True)
+                                s = say((self.vocab[CALL] + call + (b'' if END_CALL is None else self.vocab[END_CALL])).decode('utf8', 'replace'), True)
                                 if s:
                                     yield mode, s
                                 if stopped:
@@ -1117,7 +1174,11 @@ class Server:
                                 yield mode, s
                             if stopped:
                                 break
-                if mode == 'call' and call and not stopped:
+                c = parse_call(call.decode('utf8', 'replace'), req['tools']) if mode == 'call' and END_CALL is None and end is not None and end[1] == 'stop' and not stopped else None
+                if c is not None:
+                    calls.append(c)
+                    yield 'call', c
+                elif mode == 'call' and call and not stopped:
                     mode = 'text'
                     s = say((self.vocab[CALL] + call).decode('utf8', 'replace'), True)
                     if s:

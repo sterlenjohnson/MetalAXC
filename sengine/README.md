@@ -21,7 +21,7 @@ i9-9880H, 16 GB of RAM and a Radeon Pro 5600M with 8 GB.
 - **It runs models larger than this Mac's memory.** The main one, Qwen4-35B-A3B, is a
   22.8 GiB file. From a cool start it reads prompts at up to 780 tokens per second and writes 38;
   on a hot Mac 340 and 30.
-- **It is faster than llama.cpp here** on all 17 models compared, at a 2,048-token prompt.
+- **It is faster than llama.cpp here** on all 18 models compared, at a 2,048-token prompt.
 - **It works with your apps** through the OpenAI, Anthropic and Ollama APIs. Tool calls
   were tested with the first two.
 - **It reads pictures**, and with some models video and sound.
@@ -102,6 +102,7 @@ flash attention off (two to three times faster here than on).
 | Qwen3.6 35B | 970 | 70 | 40.7 | 9.2 |
 | Cascade 3 30B | 1,050 | 223 | 28.8 | 19.0 |
 | Inkling 2 Mini 26B | 404 | 73 (one run) | 31.2 | 7.4 |
+| Mistral 5 Nano 95B ¶ | 353 | 93 | 9.7 | 6.2 |
 | LFM2.5 24B | 1,423 | 397 | 112.7 | 47.4 |
 | LFM2.5 8B | 2,470 | 767 | 182.9 | 70.4 |
 | OLMoE 7B | 3,043 | 763 | 195.7 | 56.3 |
@@ -117,6 +118,10 @@ flash attention off (two to three times faster here than on).
 | Dory 2 4B, 2 loops | 870 | 107 | 65.0 | 10.5 |
 | Dory 2 4B, 3 loops | 659 | 78 | 49.5 | 7.5 |
 | Dory 2 4B, 4 loops | 530 | 63 | 40.3 | 6.0 |
+
+¶ Its 26.8 GB fit neither on the card nor in RAM, so a part of the experts is read from the SSD for every
+token. Measured on 2026-12-27 on both sides, llama.cpp `fd36a77cf` with `--moe-cache-fit` and a local patch, the same tokens.
+Start the server with `--ctx 8192` for it: that is what was tested, and a longer context takes room from the experts.
 
 Long prompts, 16,384 tokens, 64 written, one run each after the same three minutes of rest. These are
 from 2026-12-26, before the latest speedups, and were not measured again.
@@ -364,6 +369,7 @@ license, on its page.
 | Gemma 4 26B-A4B | Google | `qat-UD-Q4_K_XL` | [unsloth](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF) |
 | Gemma 4 12B | Google | `qat-UD-Q4_K_XL` | [unsloth](https://huggingface.co/unsloth/gemma-4-12B-it-qat-GGUF) |
 | gpt-oss 20B | OpenAI | `Q4_K_M` | [unsloth](https://huggingface.co/unsloth/gpt-oss-20b-GGUF) |
+| Mistral 5 Nano 95B-A7B (NemoChonk Nano Preview) | Mistral AI | `UD-IQ2_XXS` | [unsloth](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF) |
 | Inkling 2 Mini 26B | Thinking Machines | `UD-Q2_K_XL` | [unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) |
 | Nemotron Cascade 3 30B-A3B | NVIDIA | `LayerFit-Q2_0`, `LayerFit-Q2_0_M` | [netprojects](https://huggingface.co/netprojects/Nemotron-Labs-Cascade-3-30B-A3B-GGUF) |
 | Nemotron Dory 2 4B | NVIDIA | `Q4_K_M` | [maternion](https://huggingface.co/maternion/Nemotron-Labs-Dory2.0-4B-GGUF) |
