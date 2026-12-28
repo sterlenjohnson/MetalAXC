@@ -247,27 +247,27 @@ Baseline result for this planning pass: `make test` passed at `f2de5d4` (PLE cac
 
 **Commit:** `sengine: 4.4 verify native serve changes`.
 
-## 9. Phase 5 — separate known missing-chunk defect and integration
+## 9. Phase 5 — verify the separate missing-chunk mitigation and integration
 
-### 5.1 Reproduce the known defect independently
+### 5.1 Check the known defect against current HEAD
 
 - Use the existing scratch reproducer/notes, not the old report's speculation.
-- Capture the exact prompt/decode state, host-chunk give-back, and failing layer/expert.
-- Keep this work in a separate branch or clearly separated commit.
+- Current HEAD already contains mitigation from commit `8422f67` (`ml_sv_even` and the missing-chunk guard); determine whether a residual defect remains rather than assuming the fix is absent.
+- Capture the exact prompt/decode state and host-chunk give-back if the reproducer still fails. Keep this work in a separate branch or clearly separated commit.
 
-**Test:** deterministic reproducer fails before the fix and is documented.
+**Test:** the current mitigation passes the reproducer, or a deterministic residual failure is documented.
 
-**Commit:** `sengine: 5.1 add missing-chunk reproducer`.
+**Commit:** `sengine: 5.1 record missing-chunk verification`.
 
-### 5.2 Fix and regression-test the missing-chunk path
+### 5.2 Fix only a reproduced residual defect
 
-- Fix the cause identified by the reproducer; do not reopen unrelated stride or sampler work here.
-- Add a multi-turn/host-chunk give-back regression test.
+- If the current mitigation passes, add the multi-turn/host-chunk give-back regression test and change no production code.
+- If it fails, fix the cause identified by the reproducer; do not reopen unrelated stride or sampler work here.
 - Run `SG_SERVE_CHECK=1` where supported and the normal serve tests.
 
-**Test:** reproducer passes before/after comparison and the multi-turn suite passes.
+**Test:** reproducer passes before/after comparison and the multi-turn suite passes; a no-fix-needed result is recorded explicitly.
 
-**Commit:** `sengine: 5.2 fix missing expert chunk regression`.
+**Commit:** `sengine: 5.2 verify missing expert chunk regression`.
 
 ### 5.3 Full integration matrix
 
