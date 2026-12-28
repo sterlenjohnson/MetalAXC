@@ -1,6 +1,6 @@
 # sengine remediation plan
 
-Status: **phase 4 complete; phase 5 starting**
+Status: **phase 5 in progress**
 Baseline: `f2de5d4` (`main`, local branch ahead of `origin/main`)
 Execution branch: `sengine-remediation` in `/Users/sterlenjohnson/Projects/Intel-Mac-llama-remediation`
 Checkpoints: 0.1 baseline and 0.2 triage are recorded in `c26953d`/`49cb1e7`; 0.3 sanitizer target is `269c7a5`; 1.1/1.2/1.3 are `32b5ea9`/`849c934`/`b4daa5e`; 2.1/2.2 are `e9aea33`/`771ddf7`; 3.1/3.2 are `e861336`/`8e1cf20`; 4.1/4.2/4.3 are `265779a`/`fbb7370`/`d8a46c0`.
@@ -71,6 +71,8 @@ Phase 2 result: adversarial UTF-8 and full-cache PLE regressions pass under norm
 Phase 3 result: the 256-expert invariant is enforced at both Metal store/test entry points, with host routing-shape tests and a successful backend build. The real Qwen4 model check passes. GPU expert/KV/DSpark integration is **skipped** because the doctor still reports GPU resets and heat level 104.
 
 Phase 4 result: both native backends use the shared strict parser and build successfully. Parser, sampler, Python parity, host, and sanitizer tests pass. Real-model native serve integration is **skipped** for the same doctor-reported GPU reset and thermal reasons.
+
+Phase 5.1 result: the existing `guard-keep` and `guard-drop` logs record four completed turns and `0 layers left`; current source contains `ml_sv_even` and the missing-chunk guard from `8422f67`. No new GPU reproducer was run because the doctor reports resets and heat level 104.
 
 ## 4. Phase 0 — baseline, triage, and test infrastructure
 
