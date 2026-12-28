@@ -12730,6 +12730,7 @@ static int ml_mv_bench(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> 
 }
 
 int sg_metal_test(sg_model *m) {
+    if (m == NULL || !ml_shape_ok(&m->hp)) return 1;
     @autoreleasepool {
         NSError *err = nil;
         id<MTLDevice> dev = pick_device();

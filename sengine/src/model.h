@@ -27,7 +27,7 @@ typedef struct {
     float    rope_freq_base;
     float    eps;
 
-    uint32_t n_expert;
+    uint32_t n_expert;      // Metal store/kernels require exactly 256 (see sg_model_routing_shape_ok)
     uint32_t n_expert_used;
     uint32_t n_ff_exp;
     uint32_t n_ff_shexp;
