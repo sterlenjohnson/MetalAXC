@@ -1,9 +1,9 @@
 # sengine remediation plan
 
-Status: **phase 5 in progress**
+Status: **phase 5 complete; phase 6 starting**
 Baseline: `f2de5d4` (`main`, local branch ahead of `origin/main`)
 Execution branch: `sengine-remediation` in `/Users/sterlenjohnson/Projects/Intel-Mac-llama-remediation`
-Checkpoints: 0.1 baseline and 0.2 triage are recorded in `c26953d`/`49cb1e7`; 0.3 sanitizer target is `269c7a5`; 1.1/1.2/1.3 are `32b5ea9`/`849c934`/`b4daa5e`; 2.1/2.2 are `e9aea33`/`771ddf7`; 3.1/3.2 are `e861336`/`8e1cf20`; 4.1/4.2/4.3 are `265779a`/`fbb7370`/`d8a46c0`.
+Checkpoints: 0.1 baseline and 0.2 triage are recorded in `c26953d`/`49cb1e7`; 0.3 sanitizer target is `269c7a5`; 1.1/1.2/1.3 are `32b5ea9`/`849c934`/`b4daa5e`; 2.1/2.2 are `e9aea33`/`771ddf7`; 3.1/3.2 are `e861336`/`8e1cf20`; 4.1/4.2/4.3 are `265779a`/`fbb7370`/`d8a46c0`; 5.1/5.2 are `cfec7df`/`da63535`.
 Scope: the incomplete C/Metal review in `.scratch/sengine/pi/report.md`, re-checked against the current tree. The old report is evidence to triage, not a list of confirmed bugs to fix blindly.
 
 ## 1. Goal and non-goals
@@ -75,6 +75,8 @@ Phase 4 result: both native backends use the shared strict parser and build succ
 Phase 5.1 result: the existing `guard-keep` and `guard-drop` logs record four completed turns and `0 layers left`; current source contains `ml_sv_even` and the missing-chunk guard from `8422f67`. No new GPU reproducer was run because the doctor reports resets and heat level 104.
 
 Phase 5.2 result: no residual missing-chunk failure was demonstrated, so no production fix was made. The existing mitigation remains unchanged; host and real-model metadata checks pass, while the GPU reproducer is skipped for the documented device state.
+
+Phase 5.3 result: `make test` and `make test-sanitize` pass after all changes. The rebuilt backend passes the real Qwen4 model and tokenizer round-trip checks. Real-model accuracy, server, multi-conversation, restart, and long-context GPU tests remain **skipped** because the doctor reports GPU resets and heat level 104.
 
 ## 4. Phase 0 — baseline, triage, and test infrastructure
 
