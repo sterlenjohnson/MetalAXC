@@ -210,9 +210,13 @@ test-sanitize:
 test-model: $(TARGET)
 	lockf -t 0 /private/tmp/sengine-gpu.lock python3 tests/test_model.py $(MODEL)
 
+# Opt-in GPU regression: force host chunks back during four serve turns.
+test-missing-chunk: $(TARGET)
+	lockf -t 0 /private/tmp/sengine-gpu.lock python3 tests/test_missing_chunk.py $(MODEL)
+
 clean:
 	rm -rf $(BUILD_DIR)
 
 -include $(wildcard $(BUILD_DIR)/*.d)
 
-.PHONY: all clean test test-sanitize test-serve test-accuracy test-model test-dequant test-ple-cache test-core test-skim test-dspark test-kvq bench-attn bench-dot bench-joule bench-select bench-genx
+.PHONY: all clean test test-sanitize test-serve test-accuracy test-model test-missing-chunk test-dequant test-ple-cache test-core test-skim test-dspark test-kvq bench-attn bench-dot bench-joule bench-select bench-genx

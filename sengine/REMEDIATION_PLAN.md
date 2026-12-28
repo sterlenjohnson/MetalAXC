@@ -74,7 +74,7 @@ Phase 4 result: both native backends use the shared strict parser and build succ
 
 Phase 5.1 result: the existing `guard-keep` and `guard-drop` logs record four completed turns and `0 layers left`; current source contains `ml_sv_even` and the missing-chunk guard from `8422f67`. No new GPU reproducer was run because the doctor reports resets and heat level 104.
 
-Phase 5.2 result: no residual missing-chunk failure was demonstrated, so no production fix was made. The existing mitigation remains unchanged; host and real-model metadata checks pass, while the GPU reproducer is skipped for the documented device state.
+Phase 5.2 result: added `tests/test_missing_chunk.py` and `make test-missing-chunk`. The opt-in test forces `SG_RAM_DROP=4`, runs four serve turns, verifies the give-back path and checks for missing-chunk/non-finite errors. No production fix was needed; the GPU execution is skipped for the documented device state. The script passes syntax checking and exits 77 when MODEL is absent.
 
 Phase 5.3 result: `make test` and `make test-sanitize` pass after all changes. The rebuilt backend passes the real Qwen4 model and tokenizer round-trip checks. Real-model accuracy, server, multi-conversation, restart, and long-context GPU tests remain **skipped** because the doctor reports GPU resets and heat level 104.
 
