@@ -1,9 +1,9 @@
 # sengine remediation plan
 
-Status: **phase 2 complete; phase 3 starting**
+Status: **phase 3 complete; phase 4 starting**
 Baseline: `f2de5d4` (`main`, local branch ahead of `origin/main`)
 Execution branch: `sengine-remediation` in `/Users/sterlenjohnson/Projects/Intel-Mac-llama-remediation`
-Checkpoints: 0.1 baseline and 0.2 triage are recorded in `c26953d`/`49cb1e7`; 0.3 sanitizer target is `269c7a5`; 1.1/1.2/1.3 are `32b5ea9`/`849c934`/`b4daa5e`; 2.1/2.2 are `e9aea33`/`771ddf7`.
+Checkpoints: 0.1 baseline and 0.2 triage are recorded in `c26953d`/`49cb1e7`; 0.3 sanitizer target is `269c7a5`; 1.1/1.2/1.3 are `32b5ea9`/`849c934`/`b4daa5e`; 2.1/2.2 are `e9aea33`/`771ddf7`; 3.1/3.2 are `e861336`/`8e1cf20`.
 Scope: the incomplete C/Metal review in `.scratch/sengine/pi/report.md`, re-checked against the current tree. The old report is evidence to triage, not a list of confirmed bugs to fix blindly.
 
 ## 1. Goal and non-goals
@@ -67,6 +67,8 @@ Execution result for 0.4: `make test-core`, `make test-ple-cache`, `make test-sk
 Phase 1 result: host and sanitizer suites pass after each subphase. `build/metalaxc model` passes for the local Qwen4 UD-IQ2_XS model, including PLE and derived-dimension checks. `make test-model` and `make test-accuracy` are **skipped**: `tools/doctor.py` reports 12 GPU resets since startup and heat level 104, so the GPU is not ready for a safe integration run.
 
 Phase 2 result: adversarial UTF-8 and full-cache PLE regressions pass under normal and sanitizer builds. The real Qwen4 tokenizer round trip (`hello, world! café`) passes. GPU accuracy/integration remains skipped for the same doctor-reported reset and thermal reasons.
+
+Phase 3 result: the 256-expert invariant is enforced at both Metal store/test entry points, with host routing-shape tests and a successful backend build. The real Qwen4 model check passes. GPU expert/KV/DSpark integration is **skipped** because the doctor still reports GPU resets and heat level 104.
 
 ## 4. Phase 0 — baseline, triage, and test infrastructure
 
