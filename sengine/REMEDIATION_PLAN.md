@@ -1,9 +1,9 @@
 # sengine remediation plan
 
-Status: **phase 5 complete; phase 6 starting**
+Status: **complete; independent review approved**
 Baseline: `f2de5d4` (`main`, local branch ahead of `origin/main`)
 Execution branch: `sengine-remediation` in `/Users/sterlenjohnson/Projects/Intel-Mac-llama-remediation`
-Checkpoints: 0.1 baseline and 0.2 triage are recorded in `c26953d`/`49cb1e7`; 0.3 sanitizer target is `269c7a5`; 1.1/1.2/1.3 are `32b5ea9`/`849c934`/`b4daa5e`; 2.1/2.2 are `e9aea33`/`771ddf7`; 3.1/3.2 are `e861336`/`8e1cf20`; 4.1/4.2/4.3 are `265779a`/`fbb7370`/`d8a46c0`; 5.1/5.2 are `cfec7df`/`da63535`.
+Checkpoints: 0.1 baseline and 0.2 triage are recorded in `c26953d`/`49cb1e7`; 0.3 sanitizer target is `269c7a5`; 1.1/1.2/1.3 are `32b5ea9`/`849c934`/`b4daa5e`; 2.1/2.2 are `e9aea33`/`771ddf7`; 3.1/3.2 are `e861336`/`8e1cf20`; 4.1/4.2/4.3 are `265779a`/`fbb7370`/`d8a46c0`; 5.1/5.2 are `cfec7df`/`da63535`. Review follow-ups are `d8d6a14`, `a265de7`, `0d16918`, and `6442de5`.
 Scope: the incomplete C/Metal review in `.scratch/sengine/pi/report.md`, re-checked against the current tree. The old report is evidence to triage, not a list of confirmed bugs to fix blindly.
 
 ## 1. Goal and non-goals
@@ -77,6 +77,8 @@ Phase 5.1 result: the existing `guard-keep` and `guard-drop` logs record four co
 Phase 5.2 result: added `tests/test_missing_chunk.py` and `make test-missing-chunk`. The opt-in test forces `SG_RAM_DROP=4`, runs four serve turns, verifies the give-back path and checks for missing-chunk/non-finite errors. No production fix was needed; the GPU execution is skipped for the documented device state. The script passes syntax checking and exits 77 when MODEL is absent.
 
 Phase 5.3 result: `make test` and `make test-sanitize` pass after all changes. The rebuilt backend passes the real Qwen4 model and tokenizer round-trip checks. Real-model accuracy, server, multi-conversation, restart, and long-context GPU tests remain **skipped** because the doctor reports GPU resets and heat level 104.
+
+Phase 6.1 result: the independent follow-up reviewer approved the branch. Integer-valued request validation, missing-chunk regression coverage, full location-index testing, and the truncated fixture were all verified; no unintended stride or pointer/index changes were found.
 
 ## 4. Phase 0 — baseline, triage, and test infrastructure
 
