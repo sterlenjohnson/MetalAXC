@@ -463,7 +463,8 @@ was the same.
 
 - **One GPU.** Only the Radeon Pro 5600M (8 GB) in a Mac with 16 GB of RAM is
   tested. Without a discrete AMD GPU it stops with a message; on another one it
-  warns.
+  warns. If you have another Intel Mac with AMD graphics, please
+  [add your results and share your performance](CONTRIBUTING.md#share-your-performance).
 - **Models:** Qwen4-35B-A3B is the main one. The server also has chat formats
   for the Qwen3.5 and Qwen3.6 family, Gemma 4, Inkling 2 Mini, Dory 2 and Cascade 3, which are
   newer and less tested. gpt-oss, OLMoE, LFM2.5 and Bonsai 8B run from the command line only.
