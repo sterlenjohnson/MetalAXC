@@ -1,0 +1,139 @@
+// Scalar float kernels. See cpu.h.
+
+#include "cpu.h"
+
+#include <dispatch/dispatch.h>
+#include <math.h>
+#include <stdatomic.h>
+#include <stddef.h>
+#include <stdlib.h>
+
+static bool mv_rows(const sg_matrix *m, const float *x, float *y, uint32_t from, uint32_t to) {
+    float *row = malloc((size_t)m->n_in * sizeof(float));
+    if (row == NULL) {
+        return false;
+    }
+    const uint8_t *w = m->data;
+    bool ok = true;
+    for (uint32_t o = from; o < to && ok; o++) {
+        ok = sg_dequant_row(m->type, w + (size_t)o * m->row_bytes, row, m->n_in);
+        if (ok) y[o] = sg_dot(row, x, m->n_in);
+    }
+    free(row);
+    return ok;
+}
+
+// Rows are independent, so large matrices are shared out to the cores: same bits.
+bool sg_mv(const sg_matrix *m, const float *x, float *y) {
+    enum { PART = 64 };
+    if (m->n_out <= PART || (uint64_t)m->n_in * m->n_out < 1u << 18) {
+        return mv_rows(m, x, y, 0, m->n_out);
+    }
+    __block _Atomic bool ok = true;
+    dispatch_apply((m->n_out + PART - 1) / PART, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        const uint32_t from = (uint32_t)i * PART, to = m->n_out - from < PART ? m->n_out : from + PART;
+        if (!mv_rows(m, x, y, from, to)) atomic_store_explicit(&ok, false, memory_order_relaxed);
+    });
+    return atomic_load(&ok);
+}
+
+void sg_rmsnorm(float *out, const float *x, const float *w, uint32_t n, float eps) {
+    float sum = 0.0f;
+    for (uint32_t i = 0; i < n; i++) {
+        sum += x[i] * x[i];
+    }
+    const float scale = 1.0f / sqrtf(sum / (float)n + eps);
+    for (uint32_t i = 0; i < n; i++) {
+        out[i] = x[i] * scale * (w ? w[i] : 1.0f);
+    }
+}
+
+void sg_grouped_rmsnorm(float *out, const float *x, const float *w,
+                        uint32_t n, uint32_t hc, float eps) {
+    for (uint32_t s = 0; s < hc; s++) {
+        const float *xs = x + (size_t)s * n;
+        float *os = out + (size_t)s * n;
+        float sum = 0.0f;
+        for (uint32_t i = 0; i < n; i++) {
+            sum += xs[i] * xs[i];
+        }
+        const float scale = 1.0f / sqrtf(sum / (float)n + eps);
+        for (uint32_t i = 0; i < n; i++) {
+            os[i] = xs[i] * scale * (w ? w[(size_t)s * n + i] : 1.0f);
+        }
+    }
+}
+
+void sg_l2norm(float *out, const float *x, uint32_t n, float eps) {
+    float sum = 0.0f;
+    for (uint32_t i = 0; i < n; i++) {
+        sum += x[i] * x[i];
+    }
+    // 1 / sqrt(sum + eps), as llama.cpp's build_gdn_l2_norm; ggml's L2_NORM
+    // (1 / max(norm, eps)) differs when a head's norm is small
+    const float scale = 1.0f / sqrtf(sum + eps);
+    for (uint32_t i = 0; i < n; i++) {
+        out[i] = x[i] * scale;
+    }
+}
+
+void sg_softmax(float *x, uint32_t n) {
+    float mx = x[0];
+    for (uint32_t i = 1; i < n; i++) {
+        if (x[i] > mx) mx = x[i];
+    }
+    float sum = 0.0f;
+    for (uint32_t i = 0; i < n; i++) {
+        x[i] = expf(x[i] - mx);
+        sum += x[i];
+    }
+    const float inv = 1.0f / sum;
+    for (uint32_t i = 0; i < n; i++) {
+        x[i] *= inv;
+    }
+}
+
+void sg_silu(float *x, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+        x[i] = x[i] / (1.0f + expf(-x[i]));
+    }
+}
+
+void sg_sigmoid(float *x, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+        x[i] = 1.0f / (1.0f + expf(-x[i]));
+    }
+}
+
+void sg_softplus(float *x, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+        // log(1 + exp(x)), stable for large x
+        x[i] = x[i] > 20.0f ? x[i] : log1pf(expf(x[i]));
+    }
+}
+
+float sg_dot(const float *a, const float *b, uint32_t n) {
+    float s = 0.0f;
+    for (uint32_t i = 0; i < n; i++) {
+        s += a[i] * b[i];
+    }
+    return s;
+}
+
+void sg_axpy(float *y, const float *x, float a, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+        y[i] += a * x[i];
+    }
+}
+
+void sg_add(float *y, const float *x, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+        y[i] += x[i];
+    }
+}
+
+void sg_scale(float *x, float s, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+        x[i] *= s;
+    }
+}

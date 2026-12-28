@@ -1,0 +1,12 @@
+--- a/engine/src/kernels/cuda/i8_mma.cuh
++++ b/engine/src/kernels/cuda/i8_mma.cuh
+@@ -197,7 +197,8 @@
+ #define I8M_WMMA 0
+ #define I8M_DOT4 1
+ #elif defined(__HIPCC__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1033__) || \
+-                             defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__) || defined(__gfx1010__))
++                             defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__) || defined(__gfx1010__) || \
++                             defined(__gfx1011__) || defined(__gfx1012__))
+ // gfx1010 (RDNA1) has no dot instructions: its __dp4a is the SDWA sequence (hip_compat/intrinsics.hpp, change 1 of
+ // STRATA_AMD_COMMUNITY_TUNING), and the host takes this body for it while that switch is on (i8m_card())
+ #define I8M_DOT4 1
