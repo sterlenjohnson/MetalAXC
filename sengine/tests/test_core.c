@@ -630,6 +630,8 @@ static void test_serve_protocol(void) {
         "G 10 1 1 5 42 1 1 2", "G 10 1 1 5 42 1 x",
         "G 10 1 1 5 42 1 1 junk", "G 10 1 1 5 42 2 1",
         "G 10 1 1 5 42 1 4294967296", "G 10 1 1 5 42 1 1 2 3",
+        "G 4294967296 1 1 5 42 1 1", "G 10 1 1 4294967296 42 1 1",
+        "G 10 1 1 5 18446744073709551616 1 1",
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
         CHECK(!sg_sv_parse_g(bad[i], ids, 4, &req, err, sizeof(err)), "invalid G accepted: %s", bad[i]);

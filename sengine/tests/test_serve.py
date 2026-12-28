@@ -212,7 +212,9 @@ check('malformed Host refused with 403', c.getresponse().status == 403)
 c.close()
 
 # 6. Sampling parameter validation
-for bad_body in ({'temperature': -1}, {'top_p': 0}, {'top_p': 1.5}, {'top_k': -1}, {'temperature': float('nan')}):
+for bad_body in ({'temperature': -1}, {'top_p': 0}, {'top_p': 1.5}, {'top_k': -1}, {'temperature': float('nan')},
+                 {'temperature': float('inf')}, {'top_p': float('inf')}, {'top_k': 2**32},
+                 {'seed': -1}, {'seed': 2**64}):
     try:
         serve.request([serve.msg('user', 'hi')], bad_body, 'off', 10)
         check(f'reject invalid {bad_body}', False)
