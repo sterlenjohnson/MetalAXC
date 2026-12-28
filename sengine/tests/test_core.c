@@ -657,6 +657,26 @@ static void test_serve_protocol(void) {
     CHECK(sg_sv_sample(all_nonfinite, 2, 1, 1, 0, &sample_rng) == 0, "all non-finite logits are safe");
 }
 
+static void test_expert_index(void) {
+    typedef struct { uint32_t layer, expert; } index_record;
+    enum { N_LAYER = 3 };
+    index_record records[N_LAYER * SG_EXPERT_STRIDE];
+    for (uint32_t il = 0; il < N_LAYER; il++) {
+        for (uint32_t e = 0; e < SG_EXPERT_STRIDE; e++) {
+            records[sg_expert_index(il, e)] = (index_record){ il, e };
+        }
+    }
+    for (uint32_t il = 0; il < N_LAYER; il++) {
+        for (uint32_t e = 0; e < SG_EXPERT_STRIDE; e++) {
+            const index_record *r = &records[sg_expert_index(il, e)];
+            CHECK(r->layer == il && r->expert == e, "location index layer %u expert %u", il, e);
+        }
+    }
+    CHECK(sg_expert_index(1, 0) == SG_EXPERT_STRIDE, "second layer starts at fixed stride");
+    CHECK(sg_expert_index(2, SG_EXPERT_STRIDE - 1) == 2 * SG_EXPERT_STRIDE + SG_EXPERT_STRIDE - 1,
+          "last location index");
+}
+
 static void test_routing_shape(void) {
     sg_hparams h = { 0 };
     CHECK(!sg_model_routing_shape_ok(NULL), "NULL routing shape rejected");
@@ -792,6 +812,7 @@ int main(void) {
     test_model_metadata();
     test_malformed_tensors();
     test_serve_protocol();
+    test_expert_index();
     test_routing_shape();
     test_sampler_and_safety();
     test_lookup();

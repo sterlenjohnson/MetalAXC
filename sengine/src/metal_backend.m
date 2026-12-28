@@ -3087,7 +3087,7 @@ static bool ml_ffn_compute(ml_ctx *C, ml_layer *L, ml_act *A) {
                 ml_store *S = L->store;
                 const uint32_t c = P.cls;
                 const uint64_t rec = S->cls[c].slot_bytes;
-                const ml_loc *l = &S->loc[(size_t)L->il * 256 + topk[i]];
+                const ml_loc *l = &S->loc[sg_expert_index(L->il, topk[i])];
                 bool resident = l->tier == 1 && l->slot < S->cls[c].n_slots;
                 uint32_t slot = l->slot;
                 if (resident) {
@@ -3294,7 +3294,7 @@ static bool ml_ffn_begin(ml_ctx *C, ml_layer *L, ml_act *A, ml_ffn_pend *pd) {
                 pr[1][ss->n++] = probs[i];
                 continue;
             }
-            const ml_loc *l = &S->loc[(size_t)L->il * 256 + topk[i]];
+            const ml_loc *l = &S->loc[sg_expert_index(L->il, topk[i])];
             bool resident = l->tier == 1 && l->slot < S->cls[c].n_slots;
             uint32_t slot = l->slot;
             if (resident) {
@@ -4125,7 +4125,7 @@ static bool ml_host_take(ml_store *S, uint64_t bytes, uint64_t *off) {
 
 // Expert views inside a resident slot: the record is [gate | up | down].
 static bool ml_store_expert_mats(ml_store *S, ml_layer *L, uint32_t e, ml_mat out[3]) {
-    const ml_loc *l = &S->loc[(size_t)L->il * 256 + e];
+    const ml_loc *l = &S->loc[sg_expert_index(L->il, e)];
     if (l->tier != 1) return false;
     const uint64_t rec = S->cls[l->cls].slot_bytes;
     for (int t = 0; t < 3; t++) {
@@ -4157,7 +4157,7 @@ static void ml_store_poison(ml_store *S, uint32_t il, const char *where) {
 // One routing of expert e at layer il; halves every count each decay_every.
 static void ml_freq_bump(ml_store *S, uint32_t il, uint32_t e) {
     if (S->freq == NULL) return;
-    uint16_t *f = &S->freq[(size_t)il * 256 + e];
+    uint16_t *f = &S->freq[sg_expert_index(il, e)];
     if (*f < UINT16_MAX) (*f)++;
     if (++S->visits % S->decay_every == 0) {
         for (size_t i = 0; i < (size_t)S->n_layer * 256; i++) S->freq[i] >>= 1;
@@ -4189,7 +4189,7 @@ static bool ml_cache_plan_build(ml_store *S, uint32_t il, const uint32_t *expert
     uint32_t n_taken = 0;
     for (uint32_t j = 0; j < n; j++) {
         const uint32_t e = experts[j];
-        ml_loc *l = &S->loc[(size_t)il * 256 + e];
+        ml_loc *l = &S->loc[sg_expert_index(il, e)];
         if (l->tier == 1 && l->slot < S->cls[c].n_slots) {
             ml_slot *sl = &S->slots[c][l->slot];
             if (sl->valid && sl->own.layer == il && sl->own.expert == e) {
@@ -4204,7 +4204,7 @@ static bool ml_cache_plan_build(ml_store *S, uint32_t il, const uint32_t *expert
     }
     for (uint32_t j = 0; j < n; j++) {
         const uint32_t e = experts[j];
-        ml_loc *l = &S->loc[(size_t)il * 256 + e];
+        ml_loc *l = &S->loc[sg_expert_index(il, e)];
         bool resident = false;
         if (l->tier == 1 && l->slot < S->cls[c].n_slots) {
             const ml_slot *sl = &S->slots[c][l->slot];
@@ -4248,7 +4248,7 @@ static bool ml_cache_plan_build(ml_store *S, uint32_t il, const uint32_t *expert
             continue;
         }
         if (cold && victim >= 0 && P->n_cold < ML_CACHE_BATCH &&
-            S->freq[(size_t)il * 256 + e] <= best_f) {
+            S->freq[sg_expert_index(il, e)] <= best_f) {
             // not hotter than the coldest resident: run it from host memory
             P->cold[P->n_cold++] = e;
             continue;
@@ -4312,7 +4312,7 @@ static void ml_cache_encode_blits(ml_store *S, const ml_cache_plan *P, id<MTLCom
         const uint32_t n_src = P->n_plan + P->n_cold;
         for (uint32_t b = 0; b < n_src; b++) {
             const uint32_t e = b < P->n_plan ? P->plan[b].expert : P->cold[b - P->n_plan];
-            const ml_loc *l = &S->loc[(size_t)P->il * 256 + e];
+            const ml_loc *l = &S->loc[sg_expert_index(P->il, e)];
             src[b] = ml_host_ptr(S, l->host_off);
         }
         if (ml_parallel_copy() && n_src > 1) {
@@ -4353,7 +4353,7 @@ static void ml_cache_commit_plan(ml_store *S, ml_cache_plan *P) {
         uint32_t idx[ML_CACHE_BATCH], nw = 0;
         for (uint32_t b = 0; b < P->n_plan; b++) {
             if (P->plan[b].victim < 0) continue;
-            const ml_loc *l = &S->loc[(size_t)P->il * 256 + P->plan[b].expert];
+            const ml_loc *l = &S->loc[sg_expert_index(P->il, P->plan[b].expert)];
             dst[nw] = ml_host_ptr(S, l->host_off);
             idx[nw++] = b;
         }
@@ -4372,7 +4372,7 @@ static void ml_cache_commit_plan(ml_store *S, ml_cache_plan *P) {
     }
     for (uint32_t b = 0; b < P->n_plan; b++) {
         const uint32_t e = P->plan[b].expert;
-        ml_loc *l = &S->loc[(size_t)P->il * 256 + e];
+        ml_loc *l = &S->loc[sg_expert_index(P->il, e)];
         S->gen++;
         S->misses++;
         S->miss_cls[c]++;
@@ -4381,7 +4381,7 @@ static void ml_cache_commit_plan(ml_store *S, ml_cache_plan *P) {
         if (P->plan[b].victim >= 0) {
             ml_slot *vs = &S->slots[c][P->plan[b].victim];
             const ml_owner old = vs->own;
-            ml_loc *vl = &S->loc[(size_t)old.layer * 256 + old.expert];
+            ml_loc *vl = &S->loc[sg_expert_index(old.layer, old.expert)];
             vl->tier = 0;
             vl->host_off = l->host_off;
             if (P->plan[b].dest != (uint32_t)P->plan[b].victim) {
@@ -4428,12 +4428,12 @@ static bool ml_cache_fetch(ml_store *S, id<MTLCommandQueue> q, uint32_t il, uint
 }
 
 static void ml_cache_pin(ml_store *S, uint32_t il, uint32_t e) {
-    const ml_loc *l = &S->loc[(size_t)il * 256 + e];
+    const ml_loc *l = &S->loc[sg_expert_index(il, e)];
     S->slots[l->cls][l->slot].pinned = true;
 }
 
 static void ml_cache_unpin(ml_store *S, uint32_t il, uint32_t e) {
-    const ml_loc *l = &S->loc[(size_t)il * 256 + e];
+    const ml_loc *l = &S->loc[sg_expert_index(il, e)];
     S->slots[l->cls][l->slot].pinned = false;
 }
 
@@ -4594,7 +4594,7 @@ static bool ml_ffn_batch(ml_ctx *C, ml_layer *L, ml_store *S, ml_batch *B, uint3
     uint32_t miss[256], n_miss = 0, hit[256], n_hit = 0;
     for (uint32_t e = 0; e < ne; e++) {
         if (counts[e] == 0) continue;
-        const ml_loc *l = &S->loc[(size_t)L->il * 256 + e];
+        const ml_loc *l = &S->loc[sg_expert_index(L->il, e)];
         if (l->tier == 1) hit[n_hit++] = e; else miss[n_miss++] = e;
     }
 
@@ -4608,7 +4608,7 @@ static bool ml_ffn_batch(ml_ctx *C, ml_layer *L, ml_store *S, ml_batch *B, uint3
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         for (uint32_t i = 0; i < n_hit; i++) {
             const uint32_t e = hit[i];
-            const ml_loc *l = &S->loc[(size_t)L->il * 256 + e];
+            const ml_loc *l = &S->loc[sg_expert_index(L->il, e)];
             ml_mat w[3];
             for (int t = 0; t < 3; t++) {
                 w[t] = L->geom[t];
@@ -4625,7 +4625,7 @@ static bool ml_ffn_batch(ml_ctx *C, ml_layer *L, ml_store *S, ml_batch *B, uint3
             id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
             if (r0 > 0) [be waitForFence:S->fence];
             for (uint32_t r = r0; r < r1; r++) {
-                const ml_loc *l = &S->loc[(size_t)L->il * 256 + miss[r]];
+                const ml_loc *l = &S->loc[sg_expert_index(L->il, miss[r])];
                 const NSUInteger hoff = (NSUInteger)(l->host_off % ML_HOST_CHUNK);
                 id<MTLBuffer> hsrc = S->host_chunks[l->host_off / ML_HOST_CHUNK];
                 [be copyFromBuffer:hsrc sourceOffset:hoff toBuffer:S->ring
@@ -4769,11 +4769,11 @@ static uint32_t ml_store_check(ml_store *S, id<MTLCommandQueue> q, sg_model *m,
     const uint32_t n_exp = h->n_expert;
     uint32_t bad = 0, bad_map = 0, bad_crc = 0;
 
-    uint64_t *host_offs = malloc((size_t)h->n_layer_all * n_exp * sizeof(uint64_t));
+    uint64_t *host_offs = malloc((size_t)h->n_layer_all * SG_EXPERT_STRIDE * sizeof(uint64_t));
     uint32_t n_host = 0;
     for (uint32_t il = 0; il < S->n_load; il++) {
         for (uint32_t e = 0; e < n_exp; e++) {
-            const ml_loc *l = &S->loc[(size_t)il * n_exp + e];
+            const ml_loc *l = &S->loc[sg_expert_index(il, e)];
             if (l->tier == 1) {
                 const ml_slot *sl = &S->slots[l->cls][l->slot];
                 if (!sl->valid || sl->own.layer != il || sl->own.expert != e) bad_map++;
@@ -4787,7 +4787,7 @@ static uint32_t ml_store_check(ml_store *S, id<MTLCommandQueue> q, sg_model *m,
     free(host_offs);
 
     for (uint32_t il = 0; il < S->n_load; il++) {
-        const ml_loc *l0 = &S->loc[(size_t)il * n_exp];
+        const ml_loc *l0 = S->loc + sg_expert_index(il, 0);
         for (int t = 0; t < 3; t++) {
             ml_proj pr;
             if (ml_proj_get(m, il, t, &pr)) ml_prefault(pr.data, pr.proj_bytes * n_exp);
@@ -5244,7 +5244,7 @@ static bool ml_mtp_init(ml_ctx *C, ml_mtp *M, ml_layer *L, ml_layer_state *ST, m
     M->L = L;
     M->ST = ST;
     for (uint32_t e = 0; e < h->n_expert; e++) {
-        const ml_loc *l = &S->loc[(size_t)il * 256 + e];
+        const ml_loc *l = &S->loc[sg_expert_index(il, e)];
         if (l->tier == 0) M->chunk_mask |= 1ull << (l->host_off / ML_HOST_CHUNK);
     }
     M->idx_dummy = ml_alloc(C->dev, (size_t)h->n_layer_all * h->indexer_head_size);
@@ -6075,7 +6075,7 @@ static void ml_t_stage_init(ml_ctx *C, ml_store *S, ml_tile *B) {
     uint64_t rec = 0;
     for (uint32_t il = 0; il < h->n_layer; il++) {
         uint32_t cold = 0;
-        for (uint32_t e = 0; e < h->n_expert; e++) cold += S->loc[(size_t)il * 256 + e].tier != 1;
+        for (uint32_t e = 0; e < h->n_expert; e++) cold += S->loc[sg_expert_index(il, e)].tier != 1;
         if (cold > maxcold) maxcold = cold;
         const uint64_t r = S->cls[S->cls_of_layer[il]].slot_bytes;
         if (r > rec) rec = r;
@@ -6268,7 +6268,7 @@ static void ml_ram_left(const ml_ctx *C, const ml_store *S, const bool *not, uin
     static bool known = false;
     if (!known) {
         for (uint32_t i = 0; i < S->n_load * C->h->n_expert; i++)
-            if (S->loc[i].tier == 0) n[S->loc[i].host_off / ML_HOST_CHUNK][S->cls_of_layer[i / C->h->n_expert]]++;
+            if (S->loc[i].tier == 0) n[S->loc[i].host_off / ML_HOST_CHUNK][S->cls_of_layer[i / SG_EXPERT_STRIDE]]++;
         known = true;
     }
     *have = *room = 1;
@@ -6418,7 +6418,7 @@ static void ml_t_stage(ml_ctx *C, ml_store *S, ml_tile *B, uint32_t il, uint32_t
     uint32_t j = 0, n_late = 0;
     uint16_t late[256 * 2];
     for (uint32_t e = 0; e < C->h->n_expert; e++) {
-        const ml_loc *l = &S->loc[(size_t)il * 256 + e];
+        const ml_loc *l = &S->loc[sg_expert_index(il, e)];
         B->stg_idx[b][e] = -1;
         if (l->tier == 1 || j >= B->stg_cap) continue;
         if (ml_tile_warming && g_ram.gone[l->host_off / ML_HOST_CHUNK]) continue;
@@ -6504,7 +6504,7 @@ static void ml_t_seed_layer(ml_ctx *C, ml_store *S, ml_tile *B, uint32_t il) {
     const uint32_t c = S->cls_of_layer[il], ne = C->h->n_expert;
     const uint64_t rec = S->cls[c].slot_bytes;
     const float *f = S->pfreq + (size_t)il * 256;
-    ml_loc *loc = S->loc + (size_t)il * 256;
+    ml_loc *loc = S->loc + sg_expert_index(il, 0);
     id<MTLCommandBuffer> cb = nil;
     id<MTLBlitCommandEncoder> out = nil;
     uint32_t in_e[256], n = 0;
@@ -6694,7 +6694,7 @@ static bool ml_t_ffn(ml_ctx *C, ml_layer *L, ml_store *S, ml_tile *B, uint32_t T
         for (uint32_t r = 0; r < k; r++) pf[tk[t * k + r]] += w;
     }
     for (uint32_t e = 0; e < ne && !ml_tile_warming; e++) {
-        S->usage[(size_t)L->il * 256 + e] += counts[e];
+        S->usage[sg_expert_index(L->il, e)] += counts[e];
     }
     off[0] = 0;
     for (uint32_t e = 0; e < ne; e++) { off[e + 1] = off[e] + counts[e]; cur[e] = off[e]; }
@@ -6728,7 +6728,7 @@ static bool ml_t_ffn(ml_ctx *C, ml_layer *L, ml_store *S, ml_tile *B, uint32_t T
     if (demand < 0) demand = getenv("SG_TILE_DEMAND") == NULL || atoi(getenv("SG_TILE_DEMAND")) != 0;
     const bool dem = demand && !staged_l && B->stq != nil && B->stg[sb] != nil;
     for (uint32_t e = 0; e < ne && g_ram.n_gone > 0; e++) {
-        const ml_loc *l = &S->loc[(size_t)L->il * 256 + e];
+        const ml_loc *l = &S->loc[sg_expert_index(L->il, e)];
         if (counts[e] == 0 || l->tier == 1 || (staged_l && B->stg_idx[sb][e] >= 0) || !g_ram.gone[l->host_off / ML_HOST_CHUNK]) continue;
         if (ml_tile_warming || (dem && g_ram.bounce != nil && B->stg_all)) continue;
         fprintf(stderr, "tile: layer %u expert %u is in a chunk that was given back\n", L->il, e);
@@ -6747,7 +6747,7 @@ static bool ml_t_ffn(ml_ctx *C, ml_layer *L, ml_store *S, ml_tile *B, uint32_t T
     uint16_t from_file[256 * 2];   // expert, staging slot
     for (uint32_t e = 0; e < ne; e++) {
         if (counts[e] == 0) continue;
-        const ml_loc *l = &S->loc[(size_t)L->il * 256 + e];
+        const ml_loc *l = &S->loc[sg_expert_index(L->il, e)];
         uint64_t base;
         if (l->tier == 1) {
             base = S->arena.gpuAddress + S->cls[c].base + (uint64_t)l->slot * rec;
@@ -7225,7 +7225,7 @@ static void *ml_keepalive_main(void *arg) {
 
 // GPU virtual address of expert e of layer il in its current home.
 static uint64_t ml_xaddr(const ml_store *S, uint32_t il, uint32_t e) {
-    const ml_loc *l = &S->loc[(size_t)il * 256 + e];
+    const ml_loc *l = &S->loc[sg_expert_index(il, e)];
     if (l->tier == 1) {
         const uint32_t c = S->cls_of_layer[il];
         return S->arena.gpuAddress + S->cls[c].base + (uint64_t)l->slot * S->cls[c].slot_bytes;
@@ -7244,10 +7244,10 @@ static void ml_xtab_sync(ml_ctx *C, const ml_store *S) {
         const uint32_t c = S->cls_of_layer[il];
         const uint64_t base = arena + S->cls[c].base, rec = S->cls[c].slot_bytes;
         for (uint32_t e = 0; e < C->h->n_expert; e++) {
-            const ml_loc *l = &S->loc[(size_t)il * 256 + e];
+            const ml_loc *l = &S->loc[sg_expert_index(il, e)];
             // a missing record: some resident's address, and the token runs again (ml_ram_redo)
             const uint64_t at = l->tier == 1 ? 0 : chunk[l->host_off / ML_HOST_CHUNK];
-            tab[(size_t)il * 256 + e] = l->tier == 1 ? base + (uint64_t)l->slot * rec : at == 0 ? base : at + l->host_off % ML_HOST_CHUNK;
+            tab[sg_expert_index(il, e)] = l->tier == 1 ? base + (uint64_t)l->slot * rec : at == 0 ? base : at + l->host_off % ML_HOST_CHUNK;
         }
     }
 }
@@ -7278,7 +7278,7 @@ static void ml_onecb_map(ml_ctx *C, const ml_store *S) {
     for (uint32_t il = 0; il < h->n_layer; il++) {
         const uint32_t c = S->cls_of_layer[il];
         for (uint32_t e = 0; e < h->n_expert; e++) {
-            const ml_loc *l = &S->loc[(size_t)il * 256 + e];
+            const ml_loc *l = &S->loc[sg_expert_index(il, e)];
             if (l->tier == 0 && !g_ram.gone[l->host_off / ML_HOST_CHUNK]) C->cls_chunks[c] |= 1ull << (l->host_off / ML_HOST_CHUNK);
         }
     }
@@ -7732,7 +7732,7 @@ static void ml_promo_commit(ml_store *S, const ml_cache_plan *P) {
     const uint64_t rec = S->cls[c].slot_bytes;
     for (uint32_t b = 0; b < P->n_plan; b++) {
         const uint32_t e = P->plan[b].expert;
-        ml_loc *l = &S->loc[(size_t)P->il * 256 + e];
+        ml_loc *l = &S->loc[sg_expert_index(P->il, e)];
         S->gen++;
         S->misses++;
         S->miss_cls[c]++;
@@ -7741,7 +7741,7 @@ static void ml_promo_commit(ml_store *S, const ml_cache_plan *P) {
         if (P->plan[b].victim >= 0) {
             ml_slot *vs = &S->slots[c][P->plan[b].victim];
             const ml_owner old = vs->own;
-            ml_loc *vl = &S->loc[(size_t)old.layer * 256 + old.expert];
+            ml_loc *vl = &S->loc[sg_expert_index(old.layer, old.expert)];
             vl->tier = 0;
             vl->host_off = l->host_off;
             if (P->plan[b].dest != (uint32_t)P->plan[b].victim) {
@@ -7824,10 +7824,10 @@ static bool ml_cpu_layer(ml_ctx *C, ml_store *S, const ml_layer *L, const float 
     const uint64_t tlo = C->promo_temp.gpuAddress, thi = tlo + C->promo_temp.length;
     for (uint32_t j = 0; j < k; j++) {
         if (ri[j] >= h->n_expert) return false;
-        const ml_loc *l = &S->loc[(size_t)il * 256 + ri[j]];
+        const ml_loc *l = &S->loc[sg_expert_index(il, ri[j])];
         const uint64_t a = tab[ri[j]];
         if ((a >= alo && a < ahi) || (a >= tlo && a < thi)) continue;
-        if (((const uint8_t *)[C->cpu_pref contents])[(size_t)il * 256 + ri[j]] == 0) continue;
+        if (((const uint8_t *)[C->cpu_pref contents])[sg_expert_index(il, ri[j])] == 0) continue;
         if (cold++ >= C->cpu_max) continue;
         const uint8_t *rec = (const uint8_t *)[S->host_chunks[l->host_off / ML_HOST_CHUNK] contents] +
                              l->host_off % ML_HOST_CHUNK;
@@ -7905,7 +7905,7 @@ static bool ml_promo_plan(ml_ctx *C, ml_store *S) {
         const uint32_t c = S->cls_of_layer[il];
         for (uint32_t j = 0; j < (ri2 != NULL ? 2 * k : k); j++) {
             const uint32_t e = j < k ? ri[(size_t)il * k + j] : ri2[(size_t)il * k + j - k];
-            const ml_loc *l = &S->loc[(size_t)il * 256 + e];
+            const ml_loc *l = &S->loc[sg_expert_index(il, e)];
             if (l->tier == 1 && !S->slots[c][l->slot].pinned && n_pin < 3 * ML_PROMO_MAX) {
                 S->slots[c][l->slot].pinned = true;
                 pinned[n_pin][0] = c;
@@ -7916,7 +7916,7 @@ static bool ml_promo_plan(ml_ctx *C, ml_store *S) {
     for (uint32_t il = 0; C->few_ri != NULL && il < h->n_layer; il++)
         for (uint32_t j = 0; j < C->few_n_pin; j++) {
             const uint32_t e = C->few_pin[(size_t)il * C->few_n_pin + j], c = S->cls_of_layer[il];
-            const ml_loc *l = &S->loc[(size_t)il * 256 + e];
+            const ml_loc *l = &S->loc[sg_expert_index(il, e)];
             if (l->tier != 1 || S->slots[c][l->slot].pinned) continue;
             S->slots[c][l->slot].pinned = true;
             pinned[n_pin][0] = c;
@@ -7937,7 +7937,7 @@ static bool ml_promo_plan(ml_ctx *C, ml_store *S) {
         const uint64_t *capt = C->capture ? cap0 + (size_t)il * k : NULL;
         for (uint32_t j = 0; j < k; j++) {
             const uint32_t e = ri[(size_t)il * k + j];
-            const bool res = S->loc[(size_t)il * 256 + e].tier == 1;
+            const bool res = S->loc[sg_expert_index(il, e)].tier == 1;
             if (capt != NULL && !res && capt[j] == 0) continue;
             fill[n_list] = false;
             capv[n_list] = capt != NULL ? capt[j] : 0;
@@ -7953,7 +7953,7 @@ static bool ml_promo_plan(ml_ctx *C, ml_store *S) {
         // list's free entries
         for (uint32_t j = 0; ri2 != NULL && j < k && n_list < 8; j++) {
             const uint32_t e = ri2[(size_t)il * k + j];
-            if (S->loc[(size_t)il * 256 + e].tier == 1) continue;
+            if (S->loc[sg_expert_index(il, e)].tier == 1) continue;
             bool dup = false;
             for (uint32_t q = 0; q < k; q++) if (ri[(size_t)il * k + q] == e) dup = true;
             for (uint32_t q = 0; q < n_list; q++) if (list[q] == e) dup = true;
@@ -7975,7 +7975,7 @@ static bool ml_promo_plan(ml_ctx *C, ml_store *S) {
         if (!ml_cache_plan_build(S, il, list, n_list, &P, S->cold_on)) { ok = false; break; }
         const uint64_t arena = S->arena.gpuAddress + S->cls[c].base;
         for (uint32_t b = 0; b < P.n_plan; b++) {
-            const ml_loc *l = &S->loc[(size_t)il * 256 + P.plan[b].expert];
+            const ml_loc *l = &S->loc[sg_expert_index(il, P.plan[b].expert)];
             const uint64_t host = S->host_chunks[l->host_off / ML_HOST_CHUNK].gpuAddress +
                                   l->host_off % ML_HOST_CHUNK;
             uint64_t temp = 0;
@@ -8412,7 +8412,7 @@ static bool ml_ram_set(ml_ctx *C, ml_store *S, uint32_t want) {
     memset(C->cls_chunks, 0, sizeof(C->cls_chunks));
     for (uint32_t i = 0; i < S->n_load * C->h->n_expert; i++) {
         if (S->loc[i].tier != 0) continue;
-        const uint32_t c = S->cls_of_layer[i / 256], ch = (uint32_t)(S->loc[i].host_off / ML_HOST_CHUNK);
+        const uint32_t c = S->cls_of_layer[i / SG_EXPERT_STRIDE], ch = (uint32_t)(S->loc[i].host_off / ML_HOST_CHUNK);
         tab[i] = chunk[ch] != 0 ? chunk[ch] + S->loc[i].host_off % ML_HOST_CHUNK : S->arena.gpuAddress + S->cls[c].base;
         if (chunk[ch] != 0) C->cls_chunks[c] |= 1ull << ch;
     }
@@ -8643,8 +8643,8 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
         for (uint32_t il = 0; il < h->n_layer; il++) {
             const uint32_t c = S->cls_of_layer[il];
             for (uint32_t e = 0; e < h->n_expert; e++) {
-                const uint32_t f = S->freq != NULL ? S->freq[(size_t)il * 256 + e] : 0;
-                pref[(size_t)il * 256 + e] = S->cold_on && f + 1 <= fmin[c];
+                const uint32_t f = S->freq != NULL ? S->freq[sg_expert_index(il, e)] : 0;
+                pref[sg_expert_index(il, e)] = S->cold_on && f + 1 <= fmin[c];
             }
         }
     }
@@ -8893,14 +8893,14 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
         const uint32_t c = S->cls_of_layer[il];
         for (uint32_t j = 0; j < k; j++) {
             const uint32_t e = ri[(size_t)il * k + j];
-            if (S->loc[(size_t)il * 256 + e].tier == 1) {
+            if (S->loc[sg_expert_index(il, e)].tier == 1) {
                 if (C->promo_ents == nil) S->hits++;
             } else {
                 S->cold_runs++;
                 S->bytes_cold += S->cls[c].slot_bytes;
             }
             if (C->promo_ents == nil) ml_freq_bump(S, il, e);
-            S->usage[(size_t)il * 256 + e]++;
+            S->usage[sg_expert_index(il, e)]++;
         }
     }
     // SG_ROUTE_DUMP=file: per token, every layer's top-k (uint32 n_layer x k);
@@ -8921,7 +8921,7 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
             }
             for (uint32_t il = 0; il < h->n_layer; il++)
                 for (uint32_t e = 0; e < 256; e++) {
-                    const uint8_t r = S->loc[(size_t)il * 256 + e].tier == 1;
+                    const uint8_t r = S->loc[sg_expert_index(il, e)].tier == 1;
                     fwrite(&r, 1, 1, rdump);
                 }
         }
@@ -8936,7 +8936,7 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
                 bool in = false;
                 const uint32_t kp = (uint32_t)C->pred_stat;
                 for (uint32_t q = 0; q < kp; q++) in |= pi[(size_t)il * kp + q] == e;
-                const bool cold = cap ? cap[(size_t)il * k + j] != 0 : S->loc[(size_t)il * 256 + e].tier != 1;
+                const bool cold = cap ? cap[(size_t)il * k + j] != 0 : S->loc[sg_expert_index(il, e)].tier != 1;
                 C->pred_n++; C->pred_hit += in;
                 C->pred_cold += cold; C->pred_cold_hit += cold && in;
             }
@@ -8965,7 +8965,7 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
             for (uint32_t j = 0; j < k; j++) {
                 if (cap[il * k + j] <= 1) continue;
                 n_cap++;
-                const ml_loc *l = &S->loc[(size_t)il * 256 + ri[il * k + j]];
+                const ml_loc *l = &S->loc[sg_expert_index(il, ri[il * k + j])];
                 const uint8_t *src = (const uint8_t *)[S->host_chunks[l->host_off / ML_HOST_CHUNK] contents]
                                    + l->host_off % ML_HOST_CHUNK;
                 const uint8_t *got = (const uint8_t *)[rb contents] + (cap[il * k + j] - C->promo_temp.gpuAddress);
@@ -9321,7 +9321,7 @@ static bool ml_few_plan(ml_ctx *C, ml_store *S, ml_few *F, uint32_t keep) {
         static int touch = -1;
         if (touch < 0) touch = getenv("SG_FEW_TOUCH") == NULL || atoi(getenv("SG_FEW_TOUCH")) != 0;
         for (uint32_t j = 0; j < ng && touch; j++) {
-            const ml_loc *l = &S->loc[(size_t)il * 256 + e[j].e];
+            const ml_loc *l = &S->loc[sg_expert_index(il, e[j].e)];
             if (l->tier == 1 && cnt[j] > 0) S->slots[c][l->slot].use_gen = ++S->gen;
         }
         uint32_t m = 0;
@@ -9337,7 +9337,7 @@ static bool ml_few_plan(ml_ctx *C, ml_store *S, ml_few *F, uint32_t keep) {
         for (uint32_t j = 0; j < ng; j++) {
             F->n_exp++;
             if (e[j].cap != 0) { F->n_cold++; S->cold_runs++; S->bytes_cold += S->cls[c].slot_bytes; }
-            S->usage[(size_t)il * 256 + e[j].e] += cnt[j];
+            S->usage[sg_expert_index(il, e[j].e)] += cnt[j];
             uint32_t extra = cnt[j];
             for (uint32_t q = 0; q < k; q++) if (ri[(size_t)il * k + q] == e[j].e && extra > 0) extra--;   // the planner counts its list
             while (extra-- > 0) ml_freq_bump(S, il, e[j].e);
@@ -12123,7 +12123,7 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
                (unsigned long long)sg_slab_remaining(&arena));
 
         // ---- placement: loc[41][256], VRAM slots first, the rest to host ----
-        const uint32_t n_rec = h->n_layer_all * n_exp;
+        const uint32_t n_rec = h->n_layer_all * SG_EXPERT_STRIDE;
         S.loc = calloc(n_rec, sizeof(ml_loc));
         // SG_USAGE=file: expert use counts of earlier runs. The most used
         // experts of each layer start in VRAM; without it, the first ones.
@@ -12174,7 +12174,7 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
             for (uint32_t o = 0; o < n_exp; o++) {
                 if (cold && (o >= per_layer + keep) != (pass == 1)) continue;
                 const uint32_t e = by_use[o];
-                ml_loc *l = &S.loc[(size_t)il * n_exp + e];
+                ml_loc *l = &S.loc[sg_expert_index(il, e)];
                 if (pass == 0 && il < h->n_layer && layer_slots < per_layer &&
                     S.cls_used[c] < S.cls[c].n_slots - 2) {
                     layer_slots++;
@@ -12195,7 +12195,7 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
         }
         }
         uint32_t n_vram = 0, n_host = 0;
-        for (uint32_t i = 0; i < n_load * n_exp; i++) {
+        for (uint32_t i = 0; i < n_load * SG_EXPERT_STRIDE; i++) {
             if (S.loc[i].tier) n_vram++; else n_host++;
         }
         printf("placement: %u vram, %u host (%.2f GiB host records), host pool %.2f GiB\n",
@@ -12290,7 +12290,7 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
             uint32_t rank_of[256], slot_of_rank[256];
             uint32_t n_vram_e = 0;
             for (uint32_t e = 0; e < n_exp; e++) {
-                const ml_loc *l = &S.loc[(size_t)il * n_exp + e];
+                const ml_loc *l = &S.loc[sg_expert_index(il, e)];
                 if (l->tier == 1) {
                     rank_of[e] = n_vram_e;
                     slot_of_rank[n_vram_e] = l->slot;
@@ -12317,7 +12317,7 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
                     while (n > 0) {   // a chunk spans several experts and may start inside one
                         const uint64_t e = off / proj_bytes, in = off % proj_bytes;
                         const size_t k = n < proj_bytes - in ? n : (size_t)(proj_bytes - in);
-                        const ml_loc *l = &Sp->loc[(size_t)il * n_exp + e];
+                        const ml_loc *l = &Sp->loc[sg_expert_index(il, e)];
                         uint8_t *rec_p;
                         if (l->tier == 1) {
                             if ((uint64_t)(rank_p[e] + 1) * rec > stage_len) {
@@ -12384,12 +12384,12 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
                 bool differs[256] = { false };
                 bool *dp = differs;
                 dispatch_apply(n_exp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t e) {
-                    const ml_loc *l = &Sp->loc[(size_t)il * n_exp + e];
+                    const ml_loc *l = &Sp->loc[sg_expert_index(il, e)];
                     dp[e] = l->tier == 0 && memcmp(ml_host_ptr(Sp, l->host_off) + off0,
                                                    data + e * proj_bytes, proj_bytes) != 0;
                 });
                 for (uint32_t e = 0; e < n_exp; e++) {
-                    const ml_loc *l = &S.loc[(size_t)il * n_exp + e];
+                    const ml_loc *l = &S.loc[sg_expert_index(il, e)];
                     if (differs[e]) {
                         if (n_bad < 6) {
                             const uint8_t *hh = ml_host_ptr(&S, l->host_off) + proj_off;
@@ -12413,7 +12413,7 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
             seed = seed * 1664525u + 1013904223u;
             const uint32_t il = seed % h->n_layer_all;
             const uint32_t e = (seed >> 8) % n_exp;
-            const ml_loc *l = &S.loc[(size_t)il * n_exp + e];
+            const ml_loc *l = &S.loc[sg_expert_index(il, e)];
             if (l->tier != 1) continue;
             const uint32_t c = l->cls;
             const uint64_t rec = slot_bytes[c];
@@ -12471,7 +12471,7 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
         }
         for (uint32_t il = 0; il < h->n_layer_all; il++) {
             for (uint32_t e = 0; e < n_exp; e++) {
-                const ml_loc *l = &S.loc[(size_t)il * n_exp + e];
+                const ml_loc *l = &S.loc[sg_expert_index(il, e)];
                 if (l->tier == 1) {
                     S.slots[l->cls][l->slot] = (ml_slot){ { (uint16_t)il, (uint16_t)e },
                                                          true, false, 0 };

@@ -11,6 +11,11 @@
 
 #define SG_MAX_LAYERS    64
 #define SG_MAX_PLE_HEADS 64
+#define SG_EXPERT_STRIDE 256u
+
+static inline size_t sg_expert_index(uint32_t layer, uint32_t expert) {
+    return (size_t)layer * SG_EXPERT_STRIDE + expert;
+}
 
 typedef struct {
     uint32_t n_layer;       // trunk layers (block_count - nextn_predict_layers)

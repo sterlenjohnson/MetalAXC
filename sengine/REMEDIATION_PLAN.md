@@ -68,7 +68,7 @@ Phase 1 result: host and sanitizer suites pass after each subphase. `build/metal
 
 Phase 2 result: adversarial UTF-8 and full-cache PLE regressions pass under normal and sanitizer builds. The real Qwen4 tokenizer round trip (`hello, world! café`) passes. GPU accuracy/integration remains skipped for the same doctor-reported reset and thermal reasons.
 
-Phase 3 result: the 256-expert invariant is enforced at both Metal store/test entry points, with host routing-shape tests and a successful backend build. The real Qwen4 model check passes. GPU expert/KV/DSpark integration is **skipped** because the doctor still reports GPU resets and heat level 104.
+Phase 3 result: the 256-expert invariant is enforced at both Metal store/test entry points. A shared `sg_expert_index` helper now covers the location and fixed-stride tables, with a full-table host indexing regression and a successful backend build. The real Qwen4 model check passes. GPU expert/KV/DSpark integration is **skipped** because the doctor still reports GPU resets and heat level 104.
 
 Phase 4 result: both native backends use the shared strict parser and build successfully. Parser, sampler, Python parity, host, and sanitizer tests pass. Real-model native serve integration is **skipped** for the same doctor-reported GPU reset and thermal reasons.
 
