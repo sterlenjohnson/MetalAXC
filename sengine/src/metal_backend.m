@@ -10324,13 +10324,15 @@ static int ml_serve(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST0, m
             continue;
         }
         if (line[0] != 'G') SV_FAIL("unknown request");
-        char *q = line + 1;
-        uint32_t max_new = (uint32_t)strtoul(q, &q, 10);
-        const double temp = strtod(q, &q), top_p = strtod(q, &q);
-        const uint32_t top_k = (uint32_t)strtoul(q, &q, 10);
-        uint64_t rng = strtoull(q, &q, 10) * 0x9E3779B97F4A7C15ull + 0x2545F4914F6CDD1Dull;
+        sg_sv_request req;
+        char perr[128];
+        if (!sg_sv_parse_g(line, prompt, g_ctx, &req, perr, sizeof(perr))) SV_FAIL(perr);
+        uint32_t max_new = req.max_new;
+        const double temp = req.temp, top_p = req.top_p;
+        const uint32_t top_k = req.top_k;
+        uint64_t rng = req.seed * 0x9E3779B97F4A7C15ull + 0x2545F4914F6CDD1Dull;
         if (rng == 0) rng = 1;
-        const uint32_t n_prompt = (uint32_t)strtoul(q, &q, 10);
+        const uint32_t n_prompt = req.n_prompt;
         // one position for the stop token, two that decode may write ahead
         if (n_prompt == 0 || g_ctx < 4 || n_prompt > g_ctx - 4) {
             fprintf(out, "D too_long 0 0 0 0\n");
@@ -10339,10 +10341,7 @@ static int ml_serve(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST0, m
         }
         bool ids_ok = true;
         for (uint32_t i = 0; i < n_prompt; i++) {
-            char *e;
-            prompt[i] = (uint32_t)strtoul(q, &e, 10);
-            if (e == q || (prompt[i] >= h->n_vocab && !sg_see_known(prompt[i]))) ids_ok = false;
-            q = e;
+            if (prompt[i] >= h->n_vocab && !sg_see_known(prompt[i])) ids_ok = false;
         }
         if (!ids_ok) SV_FAIL("bad token ids");
         if (max_new == 0 || max_new > g_ctx - n_prompt - 3) max_new = g_ctx - n_prompt - 3;

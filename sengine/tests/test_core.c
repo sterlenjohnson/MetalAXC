@@ -608,6 +608,36 @@ static void test_malformed_tensors(void) {
     }
 }
 
+static void test_serve_protocol(void) {
+    uint32_t ids[4] = { 0 };
+    sg_sv_request req;
+    char err[128];
+    const char *valid = "G 10 0.7 0.9 5 42 3 1 2 3";
+    CHECK(sg_sv_parse_g(valid, ids, 4, &req, err, sizeof(err)), "valid G request: %s", err);
+    CHECK(req.max_new == 10 && req.temp == 0.7 && req.top_p == 0.9 && req.top_k == 5 &&
+          req.seed == 42 && req.n_prompt == 3 && ids[0] == 1 && ids[1] == 2 && ids[2] == 3,
+          "valid G fields and ids");
+    const char *empty = "G 0 0 1 0 0 0";
+    CHECK(sg_sv_parse_g(empty, ids, 4, &req, err, sizeof(err)) && req.n_prompt == 0,
+          "empty prompt request parses for backend range check");
+    const char *bad[] = {
+        "G 10 nan 0.9 5 42 1 1", "G 10 1 nan 5 42 1 1",
+        "G 10 inf 0.9 5 42 1 1", "G 10 1 inf 5 42 1 1",
+        "G -1 1 1 5 42 1 1", "G 10 -1 1 5 42 1 1",
+        "G 10 1 0 5 42 1 1", "G 10 1 1.1 5 42 1 1",
+        "G 10 1 1 -1 42 1 1", "G 10 1 1 5 -1 1 1",
+        "G 10 1 1 5 42 -1", "G 10 1 1 5 42 1",
+        "G 10 1 1 5 42 1 1 2", "G 10 1 1 5 42 1 x",
+        "G 10 1 1 5 42 1 1 junk", "G 10 1 1 5 42 2 1",
+        "G 10 1 1 5 42 1 4294967296", "G 10 1 1 5 42 1 1 2 3",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+        CHECK(!sg_sv_parse_g(bad[i], ids, 4, &req, err, sizeof(err)), "invalid G accepted: %s", bad[i]);
+    CHECK(!sg_sv_parse_g("G 10 1 1 5 42 2 1 2", ids, 1, &req, err, sizeof(err)),
+          "prompt capacity overflow rejected");
+
+}
+
 static void test_routing_shape(void) {
     sg_hparams h = { 0 };
     CHECK(!sg_model_routing_shape_ok(NULL), "NULL routing shape rejected");
@@ -742,6 +772,7 @@ int main(void) {
     test_gguf_and_tokenizer();
     test_model_metadata();
     test_malformed_tensors();
+    test_serve_protocol();
     test_routing_shape();
     test_sampler_and_safety();
     test_lookup();

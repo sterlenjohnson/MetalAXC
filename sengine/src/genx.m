@@ -3889,19 +3889,20 @@ int gx_serve(const char *path) { @autoreleasepool {
         }
         if (line[0] == 'V' || line[0] == 'M' || line[0] == 'A') { sg_see_request(line, out); continue; }
         if (line[0] != 'G') { fprintf(out, "F unknown request\n"); fflush(out); return 1; }
-        char *q = line + 1;
-        uint32_t max_new = (uint32_t)strtoul(q, &q, 10);
-        const double temp = strtod(q, &q), top_p = strtod(q, &q);
-        const uint32_t top_k = (uint32_t)strtoul(q, &q, 10);
-        uint64_t rng = strtoull(q, &q, 10) * 0x9E3779B97F4A7C15ull + 0x2545F4914F6CDD1Dull;
+        sg_sv_request req;
+        char perr[128];
+        if (!sg_sv_parse_g(line, prompt, M.n_ctx, &req, perr, sizeof(perr))) {
+            fprintf(out, "F %s\n", perr); fflush(out); return 1;
+        }
+        uint32_t max_new = req.max_new;
+        const double temp = req.temp, top_p = req.top_p;
+        const uint32_t top_k = req.top_k;
+        uint64_t rng = req.seed * 0x9E3779B97F4A7C15ull + 0x2545F4914F6CDD1Dull;
         if (rng == 0) rng = 1;
-        const uint32_t np = (uint32_t)strtoul(q, &q, 10);
+        const uint32_t np = req.n_prompt;
         if (np == 0 || np >= M.n_ctx) { fprintf(out, "D too_long 0 0 0 0\n"); fflush(out); continue; }
         for (uint32_t i = 0; i < np; i++) {
-            char *e;
-            prompt[i] = (uint32_t)strtoul(q, &e, 10);
-            if (e == q || (prompt[i] >= M.n_vocab && !sg_see_known(prompt[i]))) { fprintf(out, "F bad token ids\n"); fflush(out); return 1; }
-            q = e;
+            if (prompt[i] >= M.n_vocab && !sg_see_known(prompt[i])) { fprintf(out, "F bad token ids\n"); fflush(out); return 1; }
         }
         uint32_t common = 0, pos = 0;
         while (common < live && common < np && toks[common] == prompt[common]) common++;

@@ -1,7 +1,10 @@
 #include "serve_io.h"
 
+#include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
+#include <stdio.h>
 #include <poll.h>
 #include <stdlib.h>
 #include <string.h>
@@ -45,6 +48,84 @@ bool sg_sv_cancelled(sg_sv_in *I) {
     if (I->eof) return true;
     if (I->n < 2 || I->buf[0] != 'X' || I->buf[1] != '\n') return false;
     sg_sv_drop(I, 2);
+    return true;
+}
+
+static bool sv_error(char *err, size_t errlen, const char *what) {
+    if (err != NULL && errlen > 0) snprintf(err, errlen, "invalid serve request: %s", what);
+    return false;
+}
+
+static void sv_space(const char **p) {
+    while (**p == ' ' || **p == '\t' || **p == '\r') (*p)++;
+}
+
+static bool sv_separator(const char **p) {
+    if (**p != ' ' && **p != '\t' && **p != '\r') return false;
+    sv_space(p);
+    return true;
+}
+
+static bool sv_u64(const char **p, uint64_t max, uint64_t *out) {
+    const char *start = *p;
+    if (!isdigit((unsigned char)*start)) return false;
+    errno = 0;
+    char *end = NULL;
+    const unsigned long long v = strtoull(start, &end, 10);
+    if (errno == ERANGE || end == start || (uint64_t)v > max) return false;
+    *out = (uint64_t)v;
+    *p = end;
+    return true;
+}
+
+static bool sv_double(const char **p, double *out) {
+    const char *start = *p;
+    if (!isdigit((unsigned char)*start) && *start != '.' && *start != '+' && *start != '-' &&
+        *start != 'n' && *start != 'N' && *start != 'i' && *start != 'I') return false;
+    errno = 0;
+    char *end = NULL;
+    const double v = strtod(start, &end);
+    if (end == start || errno == ERANGE || !isfinite(v)) return false;
+    *out = v;
+    *p = end;
+    return true;
+}
+
+// Parses `G max temp top_p top_k seed n_prompt id...` without changing the
+// backend-specific vocabulary checks. The caller supplies the ID array.
+bool sg_sv_parse_g(const char *line, uint32_t *ids, uint32_t ids_cap,
+                   sg_sv_request *out, char *err, size_t errlen) {
+    if (line == NULL || out == NULL) return sv_error(err, errlen, "missing request");
+    const char *q = line;
+    if (*q++ != 'G' || !sv_separator(&q)) return sv_error(err, errlen, "expected G fields");
+    sg_sv_request r = { 0 };
+    uint64_t v = 0;
+    if (!sv_u64(&q, UINT32_MAX, &v)) return sv_error(err, errlen, "max_new");
+    r.max_new = (uint32_t)v;
+    if (!sv_separator(&q)) return sv_error(err, errlen, "max_new separator");
+    if (!sv_double(&q, &r.temp) || r.temp < 0) return sv_error(err, errlen, "temperature");
+    if (!sv_separator(&q)) return sv_error(err, errlen, "temperature separator");
+    if (!sv_double(&q, &r.top_p) || r.top_p <= 0 || r.top_p > 1) return sv_error(err, errlen, "top_p");
+    if (!sv_separator(&q)) return sv_error(err, errlen, "top_p separator");
+    if (!sv_u64(&q, UINT32_MAX, &v)) return sv_error(err, errlen, "top_k");
+    r.top_k = (uint32_t)v;
+    if (!sv_separator(&q)) return sv_error(err, errlen, "top_k separator");
+    if (!sv_u64(&q, UINT64_MAX, &r.seed)) return sv_error(err, errlen, "seed");
+    if (!sv_separator(&q)) return sv_error(err, errlen, "seed separator");
+    if (!sv_u64(&q, UINT32_MAX, &v)) return sv_error(err, errlen, "prompt length");
+    r.n_prompt = (uint32_t)v;
+    if (r.n_prompt > ids_cap || (r.n_prompt > 0 && ids == NULL)) return sv_error(err, errlen, "prompt capacity");
+    if (r.n_prompt > 0) {
+        if (!sv_separator(&q)) return sv_error(err, errlen, "prompt ids");
+        for (uint32_t i = 0; i < r.n_prompt; i++) {
+            if (!sv_u64(&q, UINT32_MAX, &v)) return sv_error(err, errlen, "token id");
+            ids[i] = (uint32_t)v;
+            if (i + 1 < r.n_prompt && !sv_separator(&q)) return sv_error(err, errlen, "token separator");
+        }
+    }
+    sv_space(&q);
+    if (*q != '\0') return sv_error(err, errlen, "trailing fields");
+    *out = r;
     return true;
 }
 
