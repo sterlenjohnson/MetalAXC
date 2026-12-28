@@ -152,23 +152,34 @@ static double sv_rand01(uint64_t *rng) {
 
 // Draws from m weights p, largest first: the shortest head that holds top_p of them.
 static uint32_t sv_draw(const double *p, uint32_t m, double top_p, uint64_t *rng) {
+    if (m == 0) return 0;
     double sum = 0, cum = 0;
     for (uint32_t i = 0; i < m; i++) sum += p[i];
     uint32_t keep = 0;
     while (keep < m && (keep == 0 || cum < top_p * sum)) cum += p[keep++];
     double r = sv_rand01(rng) * cum;
     for (uint32_t i = 0; i < keep; i++) if ((r -= p[i]) < 0) return i;
-    return keep - 1;
+    return keep == 0 ? 0 : keep - 1;
+}
+
+static uint32_t sv_argmax_safe(const float *lg, uint32_t n) {
+    if (lg == NULL) return 0;
+    uint32_t best = 0;
+    bool have = false;
+    for (uint32_t v = 0; v < n; v++) {
+        if (!isfinite(lg[v])) continue;
+        if (!have || lg[v] > lg[best]) { best = v; have = true; }
+    }
+    return have ? best : 0;
 }
 
 // Temperature, top-k, top-p; temp <= 0: the most likely token.
 uint32_t sg_sv_sample(const float *lg, uint32_t n, double temp, double top_p, uint32_t top_k, uint64_t *rng) {
     if (n == 0) return 0;
-    if (temp <= 0) {
-        uint32_t b = 0;
-        for (uint32_t v = 1; v < n; v++) if (lg[v] > lg[b]) b = v;
-        return b;
-    }
+    if (lg == NULL || rng == NULL || !isfinite(temp) || temp < 0 ||
+        !isfinite(top_p) || top_p <= 0 || top_p > 1) return sv_argmax_safe(lg, n);
+    for (uint32_t v = 0; v < n; v++) if (!isfinite(lg[v])) return sv_argmax_safe(lg, n);
+    if (temp <= 0) return sv_argmax_safe(lg, n);
     enum { KMAX = 64 };
     if (top_k > 0 && top_k <= KMAX) {
         const uint32_t k = top_k;
@@ -202,9 +213,7 @@ uint32_t sg_sv_sample(const float *lg, uint32_t n, double temp, double top_p, ui
     if (cands == NULL || probs == NULL) {
         if (cands != stack_c) free(cands);
         if (probs != stack_p) free(probs);
-        uint32_t b = 0;
-        for (uint32_t v = 1; v < n; v++) if (lg[v] > lg[b]) b = v;
-        return b;
+        return sv_argmax_safe(lg, n);
     }
     uint32_t w = 0;
     for (uint32_t v = 0; v < n && w < cand_n; v++) {
@@ -215,9 +224,9 @@ uint32_t sg_sv_sample(const float *lg, uint32_t n, double temp, double top_p, ui
         }
     }
     if (w == 0) {
-        cands[0].val = max_l;
-        cands[0].id  = 0;
-        for (uint32_t v = 1; v < n; v++) if (lg[v] == max_l) { cands[0].id = v; break; }
+        const uint32_t best = sv_argmax_safe(lg, n);
+        cands[0].val = lg[best];
+        cands[0].id  = best;
         w = 1;
     }
     qsort(cands, w, sizeof(sv_cand), sv_cand_desc);

@@ -636,6 +636,18 @@ static void test_serve_protocol(void) {
     CHECK(!sg_sv_parse_g("G 10 1 1 5 42 2 1 2", ids, 1, &req, err, sizeof(err)),
           "prompt capacity overflow rejected");
 
+    float sample_lg[4] = { 1, 2, 3, 4 };
+    uint64_t sample_rng = 1;
+    CHECK(sg_sv_sample(sample_lg, 4, NAN, 1, 0, &sample_rng) == 3, "NaN temperature uses safe argmax");
+    CHECK(sg_sv_sample(sample_lg, 4, 1, NAN, 0, &sample_rng) == 3, "NaN top_p uses safe argmax");
+    CHECK(sg_sv_sample(sample_lg, 4, 1, 0, 0, &sample_rng) == 3, "zero top_p uses safe argmax");
+    CHECK(sg_sv_sample(sample_lg, 4, -1, 1, 0, &sample_rng) == 3, "negative temperature uses safe argmax");
+    float nonfinite_lg[4] = { NAN, 1, 2, 3 };
+    CHECK(sg_sv_sample(nonfinite_lg, 4, 1, 1, 0, &sample_rng) == 3, "non-finite logits use finite argmax");
+    CHECK(sg_sv_sample(NULL, 4, 1, 1, 0, &sample_rng) == 0, "NULL logits are safe");
+    CHECK(sg_sv_sample(sample_lg, 4, 1, 1, 0, NULL) == 3, "NULL RNG uses safe argmax");
+    float all_nonfinite[2] = { NAN, NAN };
+    CHECK(sg_sv_sample(all_nonfinite, 2, 1, 1, 0, &sample_rng) == 0, "all non-finite logits are safe");
 }
 
 static void test_routing_shape(void) {
