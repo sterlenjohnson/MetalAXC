@@ -1,7 +1,9 @@
 # sengine remediation plan
 
-Status: **planning document; implementation subphases are not complete**
+Status: **phase 0 complete; phase 1 starting**
 Baseline: `f2de5d4` (`main`, local branch ahead of `origin/main`)
+Execution branch: `sengine-remediation` in `/Users/sterlenjohnson/Projects/Intel-Mac-llama-remediation`
+Checkpoints: 0.1 baseline and 0.2 triage are recorded in `c26953d`/`49cb1e7`; 0.3 sanitizer target is `269c7a5`.
 Scope: the incomplete C/Metal review in `.scratch/sengine/pi/report.md`, re-checked against the current tree. The old report is evidence to triage, not a list of confirmed bugs to fix blindly.
 
 ## 1. Goal and non-goals
@@ -59,6 +61,8 @@ git diff --check
 ```
 
 Baseline result for this planning pass: `make test` passed at `f2de5d4` (PLE cache, core, server, and skim). No real-model or GPU test was run.
+
+Execution result for 0.4: `make test-core`, `make test-ple-cache`, `make test-skim`, `make test-serve`, and `make test-sanitize` all passed in the isolated worktree. The sanitizer target uses `build/sanitize`; normal build artifacts remain separate.
 
 ## 4. Phase 0 — baseline, triage, and test infrastructure
 
