@@ -78,8 +78,26 @@ int main(int argc, char **argv) {
                     const float d = *(const __fp16 *)b;
                     const int c = i % 32;
                     dec[t][i] = fmt == 2 ? (int8_t)b[4 + c] * d : (((b[2 + c / 2] >> (c & 1 ? 4 : 0)) & 15) - 8) * d;
-                    eq = fmax(eq, fabs(dec[t][i] - xs[i]) / fmax(d, 1e-9));
+                    eq = fmax(eq, fabs(dec[t][i] - xs[i]) / fmax(fabsf(d), 1e-9));
                     if (t == 0) el = fmax(el, fabs(((float *)back.contents)[i] - dec[t][i]));
+                }
+            }
+            // q4: no block may be further off than with the plain rule, step = max / 8
+            double se = 0, sp = 0;
+            int worse = 0;
+            for (int t = 0; fmt == 1 && t < 2; t++) {
+                const float *xs = x[t].contents;
+                for (int i = 0; i < ROWS * KVD; i += 32) {
+                    float mx = 0;
+                    double e = 0, p = 0;
+                    for (int j = i; j < i + 32; j++) mx = fmaxf(mx, fabsf(xs[j]));
+                    const float d = (__fp16)(mx / 8);
+                    for (int j = i; j < i + 32; j++) {
+                        const float r = fminf(fmaxf(roundf(xs[j] / d), -8), 7) * d - xs[j], g = dec[t][j] - xs[j];
+                        p += r * r; e += g * g;
+                    }
+                    worse += e > p * 1.0001;
+                    se += e; sp += p;
                 }
             }
             double ea = 0, *s = malloc(n_sel * sizeof(double));
@@ -99,9 +117,9 @@ int main(int argc, char **argv) {
                     ea = fmax(ea, fabs(r - ((float *)out.contents)[h * HD + d]));
                 }
             }
-            // q4 clips +max to 7 steps, so its error reaches a whole step
-            const int ok = eq <= (fmt == 1 ? 1.01 : 0.57) && el < 1e-6 && ea < 1e-4;
+            const int ok = (fmt == 1 ? worse == 0 : eq <= 0.57) && el < 1e-6 && ea < 1e-4;
             printf("fmt %u: store error %.3f steps, load vs bytes %.1e, attention %.1e  %s\n", fmt, eq, el, ea, ok ? "ok" : "BAD");
+            if (fmt == 1) printf("       rms error %.3f of the plain rule's, %d blocks worse\n", sqrt(se / sp), worse);
             bad += !ok;
             free(s); free(dec[0]); free(dec[1]);
         }

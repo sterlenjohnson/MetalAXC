@@ -367,7 +367,7 @@ sequential. The record's MoE cache review is the prior art.
   and fp16 on 1079; mean KL is 0.0078 for both.
 - KV rows live in VRAM only. `SG_KV_TYPE=f32|q4|q8` picks the row format:
   q8 by default (36 bytes per 32 values, mean logit cos 0.9997 against f32),
-  q4 past 64k positions (0.9967). `SG_KV_HOST=1` keeps the older f32 copy in
+  q4 past 64k positions (0.9967 with the plain rule; since 2026-12-27 it stores closer, see 10o). `SG_KV_HOST=1` keeps the older f32 copy in
   host memory, which the grouped path needs. `SG_KV_GIB` overrides the
   computed KV/SSM VRAM reserve.
 - Decode does not need the prompt tile's buffers (0.73 GiB at 2048 tokens, plus
@@ -2092,6 +2092,37 @@ products are left out. That is read from the source, not run: it needs Linux.
   prompts read one token at a time, for both builds and with that kernel off,
   then times both. Tested here with a stand-in engine only.
 - Until it has run, the README does not compare MetalAXC with that number.
+
+## 10o. A closer 4-bit attention memory (2026-12-27)
+
+Qwen4 keeps its keys and values in 8 bits, and in 4 bits past 64k positions. A paper on keeping that
+memory small (arXiv 2612.40502) was the reason to look at the 4-bit rows again. They take half the VRAM
+of the 8-bit ones (18 against 36 bytes for 32 values).
+
+- **Before:** the step of a block of 32 values came from its largest value alone.
+- **Now (`KVQ_FIT=2`):** 16 candidate steps of both signs are tried, the one with the smallest squared
+  error is refitted by least squares. In `make test-kvq` the rms error is 0.879 of the plain rule's and
+  no block is worse. The format on the card is the same, so nothing that reads it changed.
+- **The 8-bit rows gained too:** the compiler took the reciprocal of the step in half precision, 4e-4 off,
+  so codes near .5 went to the wrong side. With the step widened by its bits the KL on new text went from
+  0.0120 to 0.0097 (24k).
+- **Copy test:** a text with 480 tokens to be copied from far back, and new text after it. Top tokens
+  that are right, and the KL against the reference (f32 at 24k, 8-bit at 72k):
+
+| Rows | 24k: copied | KL copied | KL new text | 72k: copied | KL copied | KL new text |
+|---|---:|---:|---:|---:|---:|---:|
+| f32 | 474 | 0 | 0 | | | |
+| 8-bit | 474 | | 0.0097 | 471 | 0 | 0 |
+| 4-bit, plain rule | 473 | 0.0030 | 0.0210 | 471 | 0.0043 | 0.0219 |
+| 4-bit, now | 472 | 0.0023 | 0.0168 | 472 | 0.0033 | 0.0140 |
+
+So 4 bits copy as well as 8 (the counts differ by what one text gives), and the new rows are 20 to 36 %
+closer in every column. For new text they are still further from f32 than 8 bits, so 8 bits stay the
+default below 64k. One text a length, so small differences between the rows mean nothing.
+
+Qwen4's accuracy test (8-bit rows, limit 0.01), the build before against this one, on the same day: plain
+0.0092 -> 0.0093, drafted steps 0.0105 -> 0.0093. That is scatter, not a gain, and this model sits close
+to its limit either way.
 
 ## 11. Milestones
 

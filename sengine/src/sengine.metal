@@ -794,8 +794,44 @@ static inline float4 kv_elem4(device const float *pf, uint fmt, uint kv_dim, ulo
     return (float4(w & 0xF, (w >> 4) & 0xF, (w >> 8) & 0xF, w >> 12) - 8.0f) * d;
 }
 
-// Quantize one 32-value block of a row: tg.x = block, tg.y = row. The scale is
-// the block's max magnitude over 8 (codes in [-8, 7]) or 127.
+// Quantize one 32-value block of a row: tg.x = block, tg.y = row. The q8 scale
+// is the block's max magnitude over 127. The q4 codes are [-8, 7], so its scale
+// has a sign: the largest value gets code -8 and is not clipped to 7 steps.
+// KVQ_FIT 1 stops there; 2 (default) also tries smaller steps of both signs,
+// keeps the one with the least squared error and refits it to its codes.
+#ifndef KVQ_FIT
+#define KVQ_FIT 2
+#endif
+static inline float kvq_widen(half h) {   // normal numbers; smaller ones count as 0
+    const uint b = as_type<ushort>(h), e = (b >> 10) & 31;
+    return e == 0 ? 0.0f : as_type<float>(((b & 0x8000) << 16) | ((e + 112) << 23) | ((b & 0x3FF) << 13));
+}
+static inline float kvq_err(float x, float d) {
+    const float e = clamp(round(x / d), -8.0f, 7.0f) * d - x;
+    return simd_sum(e * e);
+}
+static inline half kvq_scale4(float x, float mx) {
+#if KVQ_FIT == 0
+    return half(mx / 8.0f);
+#else
+    const float top = simd_max(x) >= mx ? -mx / 8.0f : mx / 8.0f;
+    float best = kvq_widen(half(top));
+    if (best == 0.0f) return 0.0h;
+#if KVQ_FIT == 2
+    float eb = kvq_err(x, best);
+    for (uint i = 1; i < 16; i++) {
+        const float d = kvq_widen(half(((i & 1) ? -top : top) * (1.0f - 0.05f * float(i / 2))));
+        if (d == 0.0f) continue;
+        const float e = kvq_err(x, d);
+        if (e < eb) { eb = e; best = d; }
+    }
+    const float c = clamp(round(x / best), -8.0f, 7.0f), cc = simd_sum(c * c);
+    const float d = cc > 0.0f ? kvq_widen(half(simd_sum(c * x) / cc)) : 0.0f;
+    if (d != 0.0f && kvq_err(x, d) < eb) best = d;
+#endif
+    return half(best);
+#endif
+}
 kernel void kvq_store(device const float *src [[buffer(0)]],
                       device uchar       *dst [[buffer(1)]],
                       constant uint      &kv_dim [[buffer(2)]],
@@ -810,8 +846,10 @@ kernel void kvq_store(device const float *src [[buffer(0)]],
     device const float *x = src + (ulong)tg.y * kv_dim + tg.x * 32;
     st[lane] = x[lane];
     const float mx = simd_max(fabs(st[lane]));
-    const half d = half(mx / (fmt == 2 ? 127.0f : 8.0f));
-    const float inv = float(d) > 0.0f ? 1.0f / float(d) : 0.0f;
+    const half d = fmt == 2 ? half(mx / 127.0f) : kvq_scale4(st[lane], mx);
+    // The step is widened by its bits: from float(d) the compiler takes the
+    // reciprocal in half precision, 4e-4 off, and codes near .5 go astray.
+    const float df = kvq_widen(d), inv = df != 0.0f ? 1.0f / df : 0.0f;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     device uchar *o = dst + ((ulong)row * nb + tg.x) * kv_block(fmt);
     if (lane == 0) *(device half *)o = d;
