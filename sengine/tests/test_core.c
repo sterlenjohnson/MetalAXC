@@ -4,6 +4,7 @@
 #include "cpu.h"
 #include "dequant.h"
 #include "gguf.h"
+#include "gguf_writer.h"
 #include "lookup.h"
 #include "model.h"
 #include "serve_io.h"
@@ -407,6 +408,117 @@ static void write_shard(const char *path, const char *name, float v) {
     fclose(f);
 }
 
+typedef enum {
+    MF_VALID, MF_NEGATIVE, MF_OVERSIZE, MF_DERIVED_OVERFLOW, MF_ROPE_NEGATIVE,
+    MF_RATIO_OVERSIZE, MF_PLE_LAYER, MF_PLE_WRONG_TYPE, MF_PLE_HEAD_OVERFLOW, MF_PLE_NGRAM_ZERO
+} model_fixture_kind;
+
+static void fixture_ple(gg_writer *w, model_fixture_kind kind) {
+    uint32_t layers[1] = { kind == MF_PLE_LAYER ? 1 : 0 };
+    gw_kv_u32_arr(w, "qwen4exp.ple.layers", layers, 1);
+    uint32_t ngram = kind == MF_PLE_HEAD_OVERFLOW ? 4 : 2;
+    uint32_t heads = kind == MF_PLE_HEAD_OVERFLOW ? 0x55555556u : 1;
+    if (kind == MF_PLE_NGRAM_ZERO) ngram = 0;
+    gw_kv_u32(w, "qwen4exp.ple.ngram_size", ngram);
+    gw_kv_u32(w, "qwen4exp.ple.heads_per_ngram", heads);
+    gw_kv_u32(w, "qwen4exp.ple.conv_kernel", 4);
+    gw_kv_u32(w, "qwen4exp.embedding_length_per_layer_input", 4);
+    gw_kv_u32(w, "qwen4exp.ple.eos_token_id", 0);
+    uint32_t offsets[2] = { 0, 0 }, vocab[2] = { 1, 1 }, mul[8] = { 1, 1, 1, 1, 1, 1, 1, 1 };
+    if (kind == MF_PLE_WRONG_TYPE) {
+        float bad_offsets[2] = { 0, 0 };
+        gw_kv_f32_arr(w, "qwen4exp.ple.head_offsets", bad_offsets, 2);
+    } else {
+        gw_kv_u32_arr(w, "qwen4exp.ple.head_offsets", offsets, 2);
+    }
+    gw_kv_u32_arr(w, "qwen4exp.ple.head_vocab_sizes", vocab, 2);
+    gw_kv_u32_arr(w, "qwen4exp.ple.layer_multipliers", mul, 8);
+}
+
+static bool write_model_fixture(const char *path, model_fixture_kind kind) {
+    gg_writer w = { 0 };
+    float data[32] = { 0 };
+    gw_kv_u32(&w, "qwen4exp.block_count", 1);
+    if (kind == MF_NEGATIVE) gw_kv_i32(&w, "qwen4exp.embedding_length", -1);
+    else if (kind == MF_OVERSIZE) gw_kv_u64(&w, "qwen4exp.embedding_length", UINT64_MAX);
+    else gw_kv_u32(&w, "qwen4exp.embedding_length", kind == MF_DERIVED_OVERFLOW ? 65536 : 4);
+    gw_kv_u32(&w, "qwen4exp.attention.head_count", 1);
+    gw_kv_u32(&w, "qwen4exp.attention.head_count_kv", 1);
+    gw_kv_u32(&w, "qwen4exp.attention.key_length", 4);
+    gw_kv_u32(&w, "qwen4exp.attention.value_length", 4);
+    gw_kv_f32(&w, "qwen4exp.attention.layer_norm_rms_epsilon", 1e-5f);
+    gw_kv_u32(&w, "qwen4exp.rope.dimension_count", 4);
+    gw_kv_f32(&w, "qwen4exp.rope.freq_base", 10000.0f);
+    if (kind == MF_ROPE_NEGATIVE) {
+        int32_t sections[4] = { -1, 2, 0, 0 };
+        gw_kv_i32_arr(&w, "qwen4exp.rope.dimension_sections", sections, 4);
+    } else {
+        uint32_t sections[4] = { 2, 2, 0, 0 };
+        gw_kv_u32_arr(&w, "qwen4exp.rope.dimension_sections", sections, 4);
+    }
+    gw_kv_u32(&w, "qwen4exp.expert_count", 256);
+    gw_kv_u32(&w, "qwen4exp.expert_used_count", 1);
+    gw_kv_u32(&w, "qwen4exp.expert_feed_forward_length", 4);
+    gw_kv_u32(&w, "qwen4exp.expert_shared_feed_forward_length", 4);
+    gw_kv_u32(&w, "qwen4exp.hyper_connection.count", kind == MF_DERIVED_OVERFLOW ? 65536 : 1);
+    gw_kv_u32(&w, "qwen4exp.hyper_connection.low_rank", 1);
+    gw_kv_u32(&w, "qwen4exp.ssm.conv_kernel", 4);
+    gw_kv_u32(&w, "qwen4exp.ssm.inner_size", 4);
+    gw_kv_u32(&w, "qwen4exp.ssm.state_size", 4);
+    gw_kv_u32(&w, "qwen4exp.ssm.time_step_rank", 1);
+    gw_kv_u32(&w, "qwen4exp.ssm.group_count", 1);
+    gw_kv_u32(&w, "qwen4exp.attention.indexer.head_count", 1);
+    gw_kv_u32(&w, "qwen4exp.attention.indexer.key_length", 4);
+    gw_kv_u32(&w, "qwen4exp.attention.indexer.top_k", 1);
+    if (kind == MF_RATIO_OVERSIZE) {
+        uint64_t ratios[1] = { UINT64_MAX };
+        gw_kv_u64_arr(&w, "qwen4exp.attention.compress_ratios", ratios, 1);
+    }
+    if (kind == MF_PLE_LAYER || kind == MF_PLE_WRONG_TYPE || kind == MF_PLE_HEAD_OVERFLOW || kind == MF_PLE_NGRAM_ZERO)
+        fixture_ple(&w, kind);
+    gw_tensor(&w, "token_embd.weight", SG_GGML_TYPE_F32, 4, 8, data, sizeof(data));
+    return gw_write(&w, path);
+}
+
+static void test_model_metadata(void) {
+    static const struct { model_fixture_kind kind; const char *name; bool valid; } cases[] = {
+        { MF_VALID, "valid metadata", true },
+        { MF_NEGATIVE, "negative scalar", false },
+        { MF_OVERSIZE, "overflowing scalar", false },
+        { MF_DERIVED_OVERFLOW, "overflowing derived dimension", false },
+        { MF_ROPE_NEGATIVE, "negative RoPE section", false },
+        { MF_RATIO_OVERSIZE, "overflowing compression ratio", false },
+        { MF_PLE_LAYER, "PLE layer outside model", false },
+        { MF_PLE_WRONG_TYPE, "non-integer PLE array", false },
+        { MF_PLE_HEAD_OVERFLOW, "overflowing PLE head count", false },
+        { MF_PLE_NGRAM_ZERO, "zero PLE n-gram", false },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char path[] = "/tmp/sg_model_fixture_XXXXXX";
+        int fd = mkstemp(path);
+        CHECK(fd >= 0, "create model fixture %s", cases[i].name);
+        if (fd < 0) continue;
+        close(fd);
+        CHECK(write_model_fixture(path, cases[i].kind), "write model fixture %s", cases[i].name);
+        char err[256] = "";
+        sg_gguf *g = sg_gguf_open(path, err, sizeof(err));
+        CHECK(g != NULL, "open model fixture %s: %s", cases[i].name, err);
+        if (g != NULL) {
+            sg_model m;
+            bool ok = sg_model_init(&m, g, err, sizeof(err));
+            if (cases[i].valid) {
+                CHECK(ok, "valid model rejected: %s", err);
+                if (ok) CHECK(m.hp.n_embd_out == 4 && m.hp.ssm_conv_dim == 12 && m.hp.n_vocab == 8,
+                              "valid derived dimensions");
+            } else {
+                CHECK(!ok, "invalid model accepted: %s", cases[i].name);
+            }
+            sg_gguf_close(g);
+        }
+        unlink(path);
+    }
+}
+
 static void test_sampler_and_safety(void) {
     // 1. sg_slab_take alignment wraparound must fail cleanly.
     sg_slab sl = { .size = 1024, .used = UINT64_MAX - 8 };
@@ -521,6 +633,7 @@ int main(void) {
     test_slab();
     test_cpu_and_dequant();
     test_gguf_and_tokenizer();
+    test_model_metadata();
     test_sampler_and_safety();
     test_lookup();
     if (failures == 0) printf("test_core: OK\n");
