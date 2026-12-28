@@ -176,7 +176,7 @@ static void test_gguf_and_tokenizer(void) {
         b2u[b] = printable ? (uint32_t)b : (uint32_t)(256 + next++);
     }
 
-    const uint32_t n_vocab = 263;
+    const uint32_t n_vocab = 267;
     const uint32_t n_merges = 4;
     const uint32_t n_tensors = 2;
     const uint32_t n_kv = 4;
@@ -215,6 +215,16 @@ static void test_gguf_and_tokenizer(void) {
         const char bad_utf8[1] = { (char)0xE0 };   // 262: truncated 3-byte UTF-8 sequence
         wr_str(f, bad_utf8, 1);
     }
+    {
+        const char multi[] = { (char)0xC3, (char)0xA9, (char)0xC3, (char)0xA9 }; // 263: two code points
+        const char overlong[] = { (char)0xC1, (char)0x81 };                       // 264: overlong 'A'
+        const char surrogate[] = { (char)0xED, (char)0xA0, (char)0x80 };          // 265: surrogate
+        const char too_large[] = { (char)0xF4, (char)0x90, (char)0x80, (char)0x80 }; // 266: above U+10FFFF
+        wr_str(f, multi, sizeof(multi));
+        wr_str(f, overlong, sizeof(overlong));
+        wr_str(f, surrogate, sizeof(surrogate));
+        wr_str(f, too_large, sizeof(too_large));
+    }
 
     // KV 2: tokenizer.ggml.token_type
     wr_cstr(f, "tokenizer.ggml.token_type");
@@ -225,6 +235,10 @@ static void test_gguf_and_tokenizer(void) {
     wr_u32(f, 3);   // <|eos|> CONTROL
     wr_u32(f, 4);   // <|user|> USER_DEFINED
     wr_u32(f, 1);   // bad_utf8 NORMAL
+    wr_u32(f, 1);   // multi-codepoint token NORMAL
+    wr_u32(f, 1);   // overlong token NORMAL
+    wr_u32(f, 1);   // surrogate token NORMAL
+    wr_u32(f, 1);   // out-of-range token NORMAL
 
     // KV 3: tokenizer.ggml.merges
     wr_cstr(f, "tokenizer.ggml.merges");
@@ -360,6 +374,26 @@ static void test_gguf_and_tokenizer(void) {
             dec = sg_tokenizer_decode(tok, &bad_id, 1, true, &dlen);
             CHECK(dec != NULL && dlen == 1 && (uint8_t)dec[0] == 0xE0,
                   "truncated utf8 token decoded safely (len=%zu)", dlen);
+            free(dec);
+
+            const uint32_t multi_id = 263, overlong_id = 264;
+            dec = sg_tokenizer_decode(tok, &multi_id, 1, true, &dlen);
+            CHECK(dec != NULL && dlen == 2 && (uint8_t)dec[0] == 0xE9 && (uint8_t)dec[1] == 0xE9,
+                  "multi-codepoint token decoded safely (len=%zu)", dlen);
+            free(dec);
+            dec = sg_tokenizer_decode(tok, &overlong_id, 1, true, &dlen);
+            CHECK(dec != NULL && dlen == 2 && (uint8_t)dec[0] == 0xC1 && (uint8_t)dec[1] == 0x81,
+                  "overlong UTF-8 remains invalid bytes (len=%zu)", dlen);
+            free(dec);
+
+            const uint32_t surrogate_id = 265, too_large_id = 266;
+            dec = sg_tokenizer_decode(tok, &surrogate_id, 1, true, &dlen);
+            CHECK(dec != NULL && dlen == 3 && (uint8_t)dec[0] == 0xED && (uint8_t)dec[2] == 0x80,
+                  "surrogate UTF-8 remains invalid bytes (len=%zu)", dlen);
+            free(dec);
+            dec = sg_tokenizer_decode(tok, &too_large_id, 1, true, &dlen);
+            CHECK(dec != NULL && dlen == 4 && (uint8_t)dec[0] == 0xF4 && (uint8_t)dec[3] == 0x80,
+                  "out-of-range UTF-8 remains invalid bytes (len=%zu)", dlen);
             free(dec);
 
             sg_tokenizer_free(tok);
