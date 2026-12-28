@@ -111,7 +111,7 @@ test-ple-cache: $(BUILD_DIR)/test_ple_cache
 	./$(BUILD_DIR)/test_ple_cache
 
 # The reader, tokenizer, slab, dequantizer and sampler: no model file, no GPU.
-CORE_TEST_OBJS := $(addprefix $(BUILD_DIR)/,test_core.o slab.o cpu.o dequant.o gguf.o tokenizer.o serve_io.o lookup.o)
+CORE_TEST_OBJS := $(addprefix $(BUILD_DIR)/,test_core.o slab.o cpu.o dequant.o gguf.o model.o tokenizer.o serve_io.o lookup.o)
 $(BUILD_DIR)/test_core: $(CORE_TEST_OBJS)
 	$(CC) -o $@ $(CORE_TEST_OBJS) $(LDFLAGS)
 

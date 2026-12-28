@@ -253,22 +253,30 @@ const sg_gguf_tensor_info *sg_model_findf(const sg_model *m, const char *fmt, ..
 
 bool sg_model_matrix_at(const sg_model *m, const sg_gguf_tensor_info *t,
                         uint32_t row0, uint32_t n_rows, sg_matrix *out) {
-    if (t == NULL || t->n_dims < 2) {
+    if (m == NULL || out == NULL || t == NULL || t->n_dims < 2 || t->n_dims > SG_GGUF_MAX_DIMS ||
+        t->dims[0] == 0 || t->dims[0] > UINT32_MAX || n_rows == 0) {
+        return false;
+    }
+    uint32_t block = 0, bytes = 0;
+    if (!sg_ggml_type_traits(t->type, &block, &bytes) || block == 0 || t->dims[0] % block != 0) {
         return false;
     }
     // rows = everything after ne0: 2-D [ne0, ne1] or expert stacks [ne0, ne1, n_expert]
     uint64_t total_rows = 1;
     for (uint32_t d = 1; d < t->n_dims; d++) {
-        total_rows *= t->dims[d];
+        if (t->dims[d] == 0 || __builtin_mul_overflow(total_rows, t->dims[d], &total_rows)) {
+            return false;
+        }
     }
-    if ((uint64_t)row0 + n_rows > total_rows) {
+    if ((uint64_t)row0 > total_rows || (uint64_t)n_rows > total_rows - row0) {
         return false;
     }
     const uint64_t nbytes = sg_gguf_tensor_nbytes(t);
-    if (nbytes == 0) {
+    if (nbytes == 0 || nbytes == UINT64_MAX || nbytes % total_rows != 0) {
         return false;
     }
     const uint64_t row_bytes = nbytes / total_rows;
+    if (row_bytes == 0) return false;
     const uint8_t *data = sg_gguf_tensor_data(m->g, t);
     if (data == NULL) {
         return false;
@@ -282,18 +290,16 @@ bool sg_model_matrix_at(const sg_model *m, const sg_gguf_tensor_info *t,
 }
 
 bool sg_model_matrix(const sg_model *m, const char *name, sg_matrix *out) {
+    if (m == NULL) return false;
     const sg_gguf_tensor_info *t = sg_model_find(m, name);
-    return t != NULL && sg_model_matrix_at(m, t, 0, (uint32_t)t->dims[1], out);
+    return t != NULL && t->n_dims >= 2 && t->dims[1] <= UINT32_MAX &&
+           sg_model_matrix_at(m, t, 0, (uint32_t)t->dims[1], out);
 }
 
 bool sg_model_vector(const sg_model *m, const sg_gguf_tensor_info *t, float *dst) {
-    if (t == NULL) {
-        return false;
-    }
-    uint64_t n = 1;
-    for (uint32_t d = 0; d < t->n_dims; d++) {
-        n *= t->dims[d];
-    }
+    if (m == NULL || t == NULL || dst == NULL) return false;
+    const uint64_t n = sg_gguf_tensor_nelements(t);
+    if (n == 0 || n == UINT64_MAX) return false;
     const void *data = sg_gguf_tensor_data(m->g, t);
     return data != NULL && sg_dequant_row(t->type, data, dst, n);
 }

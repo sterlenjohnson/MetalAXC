@@ -5,6 +5,7 @@
 #include "dequant.h"
 #include "gguf.h"
 #include "lookup.h"
+#include "model.h"
 #include "serve_io.h"
 #include "slab.h"
 #include "tokenizer.h"
@@ -272,6 +273,53 @@ static void test_gguf_and_tokenizer(void) {
             const float *db = sg_gguf_tensor_data(g, tb);
             CHECK(da != NULL && da[0] == 1.0f && da[3] == 4.0f, "tensor alpha data");
             CHECK(db != NULL && db[0] == 5.0f && db[3] == 8.0f, "tensor beta data");
+        }
+
+        // Tensor shape and size validation is part of the public reader/model API.
+        {
+            sg_model model = { .g = g };
+            sg_gguf_tensor_info valid = *ta;
+            valid.n_dims = 2;
+            valid.dims[0] = 4;
+            valid.dims[1] = 1;
+            CHECK(sg_gguf_tensor_nelements(&valid) == 4, "valid tensor element count");
+            CHECK(sg_gguf_tensor_nbytes(&valid) == 16, "valid tensor byte count");
+
+            sg_matrix mat = { 0 };
+            float dst[4] = { 0 };
+            CHECK(sg_model_matrix_at(&model, &valid, 0, 1, &mat) && mat.n_in == 4 && mat.row_bytes == 16,
+                  "valid matrix view");
+            CHECK(sg_model_vector(&model, &valid, dst) && dst[0] == 1.0f && dst[3] == 4.0f,
+                  "valid vector view");
+
+            sg_gguf_tensor_info bad = valid;
+            bad.n_dims = 0;
+            CHECK(sg_gguf_tensor_nelements(&bad) == UINT64_MAX, "zero-rank tensor rejected");
+            CHECK(sg_gguf_tensor_nbytes(&bad) == UINT64_MAX, "zero-rank byte count rejected");
+            CHECK(!sg_model_vector(&model, &bad, dst), "zero-rank vector rejected");
+
+            bad = valid;
+            bad.dims[0] = 0;
+            CHECK(sg_gguf_tensor_nelements(&bad) == UINT64_MAX, "zero dimension rejected");
+            CHECK(!sg_model_vector(&model, &bad, dst), "zero-dimension vector rejected");
+
+            bad = valid;
+            bad.dims[0] = UINT64_MAX;
+            bad.dims[1] = 2;
+            CHECK(sg_gguf_tensor_nelements(&bad) == UINT64_MAX, "overflowing element count rejected");
+            CHECK(sg_gguf_tensor_nbytes(&bad) == UINT64_MAX, "overflowing byte count rejected");
+            CHECK(!sg_model_matrix_at(&model, &bad, 0, 1, &mat), "overflowing matrix rejected");
+            CHECK(!sg_model_vector(&model, &bad, dst), "overflowing vector rejected");
+
+            bad = valid;
+            bad.type = SG_GGML_TYPE_Q8_0;
+            bad.dims[0] = 31;
+            CHECK(sg_gguf_tensor_nbytes(&bad) == UINT64_MAX, "partial quantization block rejected");
+            CHECK(!sg_model_vector(&model, &bad, dst), "partial-block vector rejected");
+
+            bad = valid;
+            bad.type = 999;
+            CHECK(sg_gguf_tensor_data(g, &bad) == NULL, "unknown tensor type has no data pointer");
         }
 
         sg_tokenizer *tok = sg_tokenizer_init(g, err, sizeof(err));
