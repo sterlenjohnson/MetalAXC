@@ -278,6 +278,31 @@ mark = serve.Pictures.MARK
 got = serve.from_responses({'instructions': 'a' + mark, 'input': 'b' + mark}, ds)[0]
 check('no picture mark from instructions or input', mark not in str([m['content'] for m in got['messages']]), got)
 
+# 11. Mistral 5: marks as their names, text as it is
+class Plain:
+    encode = staticmethod(lambda t: [t] if t else [])
+
+
+was = dict(serve.ID), serve.CALL, serve.THINK, serve.END_THINK
+serve.ID.clear()
+serve.ID.update({x: x for x in serve.MISTRAL})
+serve.CALL, serve.THINK, serve.END_THINK = '[TOOL_CALLS]', '[THINK]', '[/THINK]'
+call = {'id': 'c1', 'name': 'read', 'args': {'path': 'a'}}
+req = {'messages': [serve.msg('system', 'S'), serve.msg('user', 'A'), serve.msg('user', 'B'), serve.msg('assistant', 'C ', calls=[call]), serve.msg('tool', 'R'), serve.msg('user', 'D')],
+       'tools': tools, 'effort': 'xhigh'}
+ids, head = serve.render_mistral5(Plain, req, {})
+got = ''.join(ids)
+settings = '[MODEL_SETTINGS]{"reasoning_effort": "max"}[/MODEL_SETTINGS]'
+check('mistral 5: system text, tools and settings before the first question', got.startswith('<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{"type": "function"') and f'[/AVAILABLE_TOOLS]{settings}[INST]A\n\nB[/INST]' in got, got)
+check('mistral 5: a call and its result', '[/INST]C[TOOL_CALLS]read[ARGS]{"path": "a"}</s>[TOOL_RESULTS]R[/TOOL_RESULTS][INST]D[/INST]' in got and got.count('MODEL_SETTINGS') == 2 and head == [], got)
+ids, head = serve.render_mistral5(Plain, {'messages': [serve.msg('user', 'A')], 'tools': [], 'effort': 'off'}, {})
+check('mistral 5: without thinking the answer starts after a finished thought', ''.join(ids).startswith('<s>[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]A[/INST][THINK]') and head[-1] == '[/THINK]' and ids[-len(head):] == head, ids)
+c = serve.parse_call('read[ARGS]{"path": "a", "n": 3}', tools)
+check('mistral 5: a call is read, half of one is none', c['name'] == 'read' and c['args'] == {'path': 'a', 'n': 3} and serve.parse_call('read[ARGS]{"path": "a', tools) is None, c)
+serve.ID.clear()
+serve.ID.update(was[0])
+serve.CALL, serve.THINK, serve.END_THINK = was[1:]
+
 # Clean up test servers and temp directory
 for eng, srv in servers:
     srv.shutdown()

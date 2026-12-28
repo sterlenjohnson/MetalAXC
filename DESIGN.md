@@ -367,7 +367,7 @@ sequential. The record's MoE cache review is the prior art.
   and fp16 on 1079; mean KL is 0.0078 for both.
 - KV rows live in VRAM only. `SG_KV_TYPE=f32|q4|q8` picks the row format:
   q8 by default (36 bytes per 32 values, mean logit cos 0.9997 against f32),
-  q4 past 64k positions (0.9967). `SG_KV_HOST=1` keeps the older f32 copy in
+  q4 past 64k positions (0.9967 with the plain rule; since 2026-12-27 it stores closer, see 10o). `SG_KV_HOST=1` keeps the older f32 copy in
   host memory, which the grouped path needs. `SG_KV_GIB` overrides the
   computed KV/SSM VRAM reserve.
 - Decode does not need the prompt tile's buffers (0.73 GiB at 2048 tokens, plus
@@ -454,7 +454,7 @@ sequential. The record's MoE cache review is the prior art.
 
 `src/genx.{m,metal}` runs other GGUF models with shared kernels; an
 architecture only fills a layer table. Families: qwen3, qwen35, qwen35moe,
-gemma4 (dense), olmoe, lfm2/lfm2moe, nemotron_h_moe.
+gemma4 (dense), olmoe, lfm2/lfm2moe, nemotron_h_moe, nemochonk (10p) and those of 10h.
 
 - Rows are repacked at load (`gx_format.c`) into aligned arrays: main bits,
   extra bits, small scales, fp16 scales. Prompt tiles run fp16 matrix kernels
@@ -2092,6 +2092,98 @@ products are left out. That is read from the source, not run: it needs Linux.
   prompts read one token at a time, for both builds and with that kernel off,
   then times both. Tested here with a stand-in engine only.
 - Until it has run, the README does not compare MetalAXC with that number.
+
+## 10o. A closer 4-bit attention memory (2026-12-27)
+
+Qwen4 keeps its keys and values in 8 bits, and in 4 bits past 64k positions. A paper on keeping that
+memory small (arXiv 2612.40502) was the reason to look at the 4-bit rows again. They take half the VRAM
+of the 8-bit ones (18 against 36 bytes for 32 values).
+
+- **Before:** the step of a block of 32 values came from its largest value alone.
+- **Now (`KVQ_FIT=2`):** 16 candidate steps of both signs are tried, the one with the smallest squared
+  error is refitted by least squares. In `make test-kvq` the rms error is 0.879 of the plain rule's and
+  no block is worse. The format on the card is the same, so nothing that reads it changed.
+- **The 8-bit rows gained too:** the compiler took the reciprocal of the step in half precision, 4e-4 off,
+  so codes near .5 went to the wrong side. With the step widened by its bits the KL on new text went from
+  0.0120 to 0.0097 (24k).
+- **Copy test:** a text with 480 tokens to be copied from far back, and new text after it. Top tokens
+  that are right, and the KL against the reference (f32 at 24k, 8-bit at 72k):
+
+| Rows | 24k: copied | KL copied | KL new text | 72k: copied | KL copied | KL new text |
+|---|---:|---:|---:|---:|---:|---:|
+| f32 | 474 | 0 | 0 | | | |
+| 8-bit | 474 | | 0.0097 | 471 | 0 | 0 |
+| 4-bit, plain rule | 473 | 0.0030 | 0.0210 | 471 | 0.0043 | 0.0219 |
+| 4-bit, now | 472 | 0.0023 | 0.0168 | 472 | 0.0033 | 0.0140 |
+
+So 4 bits copy as well as 8 (the counts differ by what one text gives), and the new rows are 20 to 36 %
+closer in every column. For new text they are still further from f32 than 8 bits, so 8 bits stay the
+default below 64k. One text a length, so small differences between the rows mean nothing.
+
+Qwen4's accuracy test (8-bit rows, limit 0.01), the build before against this one, on the same day: plain
+0.0092 -> 0.0093, drafted steps 0.0105 -> 0.0093. That is scatter, not a gain, and this model sits close
+to its limit either way.
+
+## 10p. Mistral 5 Nano, a model too big for card and RAM (2026-12-27)
+
+`NemoChonk-Nano-95B-A7B-Preview` (GGUF architecture `nemochonk`), `UD-IQ2_XXS`, 26.8 GB: 40 layers, 14,336
+experts with 21.7 GiB between them, 280 used for a token. It runs in `genx`.
+
+**What is new in the graph**
+- Three residual streams with read, write and mix weights a layer (`hc()`, `gx_hc`).
+- 32 recurrent layers, Dory 2's kind with 128 keys and 64 values a head (`gx_gdp_wide`), and 8 attention
+  layers with 16 query heads on one shared key and value head, without positions.
+- Experts that work on a narrow projection (768 wide) of the state before the mixer.
+- Past 2,048 tokens a token attends to the 2,048 keys that a small index scores highest (`attend_top`).
+- The activation is `(16 tanh(max(x, 0) / 16))^2`. The 16 is not in the file, llama.cpp has it in its code;
+  without it the KL was 0.61.
+
+**Experts in three places.** What fits neither in VRAM nor in RAM stays in the file (`M.disk`). While a token
+is written the card stops after each router, the CPU reads the missing experts into the RAM pool in the
+place of those not used for longest, and the card goes on. Prompt blocks get their experts through a
+ring of four 48 MiB buffers. After a prompt the most used experts move into VRAM: that takes 1.5 to 3 seconds and
+raises the share of uses served by VRAM from 15 to 75 %. Of the 280, about 210 then come from VRAM, 48 from
+RAM and 21 from the file.
+
+**Accuracy** against llama.cpp: 100 tokens KL 0.0012 at the full block size; the saved gate 0.0043 in blocks and
+0.0025 one token at a time (limit 0.01); 2,600 tokens 0.0091, the same before and after position 2,048.
+
+**Two faults found by comparing with llama.cpp**
+- `gx_ix_score` held all 128 values of a key in registers. The driver's compiler then lost parts of the products, and the
+  scores were 2 to 23 % wrong. It reads four values at a time now. `make bench-genx ARGS=index` checks
+  scores, choice and attention against the CPU.
+- Blocks whose token count times 10 is no multiple of 64 gave changing results: the kernel that counts experts read an
+  argument that another product had overwritten.
+
+**What made it faster**
+- *Less RAM.* The first version took all the memory macOS calls available but 2.5 GiB. That was up to 10 GiB, and macOS
+  swapped out gigabytes for it. Now it leaves 6 GiB and takes 4.5 at most. Nothing is swapped, and
+  a 2,600-token prompt reads at 225 tok/s in place of 60 to 160.
+- *No copying.* 4.5 GiB of pools fit into what the card can map in one submission, so the CPU no longer copies about 130 MB a
+  token into a small buffer (`G_bo.map`). With the CPU slowed to 20 % by heat, 60 tokens after 100, one run each:
+  5.3 -> 6.3 tok/s with 3 GiB of pools, 5.6 -> 5.8 with 5.
+- *No gain, taken out:* a spinning wait in place of the event listener, smaller pieces of an expert, and
+  computing the experts in VRAM while the CPU reads the others.
+
+**A GPU reset.** With 7.4 GiB for the model the server had 20 to 47 MiB of VRAM free. In a prompt of 5,245
+tokens one command buffer stood still for 15 seconds, and macOS reset the card. The report shows no wait on
+another queue, but page-table and paging work at that moment. So the likely cause is the driver moving
+buffers out; this was not tried a second time. This model now gets 7.15 GiB, which leaves 277 MiB, and the
+same prompt runs through with no command buffer over 1.7 s.
+
+**In the server.** Chat, tool calls and their results work. Thinking `off` starts the answer after a finished
+thought of one sentence; after an empty one the model often thought aloud in its answer.
+
+**Against llama.cpp** (`fd36a77cf` with the `top_k_mask` patch, `--moe-cache-fit -fitt 350 -fa off -t 8`), 2,048 tokens
+read and 128 written, the same tokens, A B B A with about 6 minutes of rest before each run (66 to 68 C, CPU not limited):
+
+| | reads | writes |
+|---|---:|---:|
+| MetalAXC | 360, 346 | 9.9, 9.4 |
+| llama.cpp | 98, 87 | 7.1, 5.3 |
+
+The writing includes the 2 seconds of moving experts after the prompt; without them it is about 11.5 tok/s. On a
+hot Mac the server wrote 5 to 9. The guess before the port was 12 to 15.
 
 ## 11. Milestones
 

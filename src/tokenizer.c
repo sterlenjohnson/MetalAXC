@@ -18,7 +18,7 @@ typedef struct {
 
 struct sg_tokenizer {
     const sg_gguf *g;
-    bool tekken, o200k;   // splitter, see split_match
+    bool tekken, o200k, num3;   // splitter, see split_match
     bool whole;           // merges only cut what is no token
     bool plain;           // Gemma 4: tokens are plain UTF-8 with U+2581 for a space and <0xXX> for other bytes
     uint32_t       n_vocab;
@@ -212,7 +212,7 @@ static size_t contraction(const uint32_t *cps, size_t n, size_t i) {
 
 // o200k ("gpt-4o", "inkling2"): as tekken, but a contraction stays with its word
 // and up to 3 digits stay together.
-static size_t split_match(const uint32_t *cps, size_t n, size_t i, bool tekken, bool o200k) {
+static size_t split_match(const uint32_t *cps, size_t n, size_t i, bool tekken, bool o200k, bool num3) {
     const uint32_t c = cps[i];
 
     if (tekken) {
@@ -248,6 +248,10 @@ static size_t split_match(const uint32_t *cps, size_t n, size_t i, bool tekken, 
     // 3. digits
     if (cp_is_number(c)) {
         size_t j = i + 1;
+        if (num3) {   // groups of 3 counted from the right
+            while (j < n && cp_is_number(cps[j])) j++;
+            return (j - i) % 3 ? (j - i) % 3 : 3;
+        }
         while (o200k && j < n && j < i + 3 && cp_is_number(cps[j])) j++;
         return j - i;
     }
@@ -480,7 +484,7 @@ static void encode_raw(const sg_tokenizer *t, const char *s, size_t n,
     const size_t nc = utf8_decode(s, n, cps, off);
     size_t i = 0;
     while (i < nc) {
-        size_t m = split_match(cps, nc, i, t->tekken || t->o200k, t->o200k);
+        size_t m = split_match(cps, nc, i, t->tekken || t->o200k, t->o200k, t->num3);
         if (m == 0) m = 1;
         encode_piece(t, s + off[i], off[i + m] - off[i], out, n_out, cap);
         i += m;
@@ -517,6 +521,8 @@ sg_tokenizer *sg_tokenizer_init(const sg_gguf *g, char *err, size_t errlen) {
     if (pre != NULL && pre->type == SG_GGUF_TYPE_STRING) {
         const sg_str p = pre->v.str;
         t->tekken = (p.len == 6 && memcmp(p.data, "tekken", 6) == 0) || (p.len == 7 && memcmp(p.data, "pixtral", 7) == 0);
+        t->num3 = p.len == 11 && memcmp(p.data, "tekken-num3", 11) == 0;   // Mistral 5
+        t->tekken = t->tekken || t->num3;
         const bool ink = p.len == 8 && memcmp(p.data, "inkling2", 8) == 0;
         t->o200k = ink || (p.len == 6 && memcmp(p.data, "gpt-4o", 6) == 0);
         t->whole = t->tekken || ink;
