@@ -1,3 +1,8 @@
 build/
 __pycache__/
 .scratch_backup/
+
+# Local planning notes and optional agent examples.
+PLAN.md
+REMEDIATION_PLAN.md
+examples/
