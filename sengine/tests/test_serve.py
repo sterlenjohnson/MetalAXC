@@ -214,12 +214,21 @@ c.close()
 # 6. Sampling parameter validation
 for bad_body in ({'temperature': -1}, {'top_p': 0}, {'top_p': 1.5}, {'top_k': -1}, {'temperature': float('nan')},
                  {'temperature': float('inf')}, {'top_p': float('inf')}, {'top_k': 2**32},
-                 {'seed': -1}, {'seed': 2**64}):
+                 {'seed': -1}, {'seed': 2**64}, {'top_k': 1.5}, {'seed': 1.5}):
     try:
         serve.request([serve.msg('user', 'hi')], bad_body, 'off', 10)
         check(f'reject invalid {bad_body}', False)
     except serve.Bad:
         check(f'reject invalid {bad_body}', True)
+
+for bad_max in (1.5, True):
+    try:
+        serve.request([serve.msg('user', 'hi')], {}, 'off', bad_max)
+        check(f'reject fractional max_tokens {bad_max}', False)
+    except serve.Bad:
+        check(f'reject fractional max_tokens {bad_max}', True)
+req = serve.request([serve.msg('user', 'hi')], {'top_k': 1.0, 'seed': 2.0}, 'off', 3.0)
+check('integer-valued floats accepted', req['top_k'] == 1 and req['seed'] == 2 and req['max'] == 3)
 
 # 7. Responses API deep-copy isolation
 class DummySv:

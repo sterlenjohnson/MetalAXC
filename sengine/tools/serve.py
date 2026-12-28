@@ -1274,6 +1274,8 @@ def request(messages, body, effort, max_new, tools=(), stop=None, model=None):
         v = body.get(key)
         if v is None:
             return default
+        if kind is int and (isinstance(v, bool) or (isinstance(v, float) and not v.is_integer())):
+            raise Bad(f'{key} must be an integer')
         try:
             x = kind(v)
         except (TypeError, ValueError, OverflowError):
@@ -1289,6 +1291,8 @@ def request(messages, body, effort, max_new, tools=(), stop=None, model=None):
     temp = num('temperature', None, float)
     top_p = num('top_p', None, float)
     top_k = num('top_k', None, int)
+    if isinstance(max_new, bool) or (isinstance(max_new, float) and not max_new.is_integer()):
+        raise Bad('max_tokens must be an integer')
     try:
         max_i = int(max_new or 0)
     except (TypeError, ValueError, OverflowError):
