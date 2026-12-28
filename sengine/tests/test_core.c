@@ -571,12 +571,13 @@ static void write_malformed_tensor_fixture(const char *path, malformed_tensor_ki
         wr_u64(f, UINT64_MAX);
         wr_u64(f, 2);
     } else {
-        wr_u64(f, 4);
+        wr_u64(f, kind == MT_TRUNCATED ? 1 : 4);
     }
     wr_u32(f, kind == MT_UNKNOWN_TYPE ? 999 : SG_GGML_TYPE_F32);
     wr_u64(f, kind == MT_BAD_ALIGNMENT ? 1 : kind == MT_OUT_OF_BOUNDS ? 1024 : 0);
     while (ftell(f) % 32 != 0) fputc(0, f);
-    const size_t payload = kind == MT_TRUNCATED ? 8 : 32;
+    // One F32 element needs four bytes; the truncated fixture supplies only two.
+    const size_t payload = kind == MT_TRUNCATED ? 2 : 32;
     for (size_t i = 0; i < payload; i++) fputc(0, f);
     fclose(f);
 }
@@ -601,6 +602,8 @@ static void test_malformed_tensors(void) {
         CHECK((g != NULL) == cases[i].open_ok, "unexpected open result for %s: %s", cases[i].name, err);
         if (g != NULL) {
             const sg_gguf_tensor_info *t = sg_gguf_tensor_at(g, 0);
+            if (cases[i].kind == MT_TRUNCATED && t != NULL)
+                CHECK(sg_gguf_tensor_nbytes(t) == 4, "truncated fixture requires four bytes");
             CHECK(t != NULL && sg_gguf_tensor_data(g, t) == NULL, "invalid tensor data accepted: %s", cases[i].name);
             sg_gguf_close(g);
         }
