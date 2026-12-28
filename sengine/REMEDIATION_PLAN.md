@@ -1,9 +1,9 @@
 # sengine remediation plan
 
-Status: **phase 0 complete; phase 1 starting**
+Status: **phase 1 complete; phase 2 starting**
 Baseline: `f2de5d4` (`main`, local branch ahead of `origin/main`)
 Execution branch: `sengine-remediation` in `/Users/sterlenjohnson/Projects/Intel-Mac-llama-remediation`
-Checkpoints: 0.1 baseline and 0.2 triage are recorded in `c26953d`/`49cb1e7`; 0.3 sanitizer target is `269c7a5`.
+Checkpoints: 0.1 baseline and 0.2 triage are recorded in `c26953d`/`49cb1e7`; 0.3 sanitizer target is `269c7a5`; 1.1/1.2/1.3 are `32b5ea9`/`849c934`/`b4daa5e`.
 Scope: the incomplete C/Metal review in `.scratch/sengine/pi/report.md`, re-checked against the current tree. The old report is evidence to triage, not a list of confirmed bugs to fix blindly.
 
 ## 1. Goal and non-goals
@@ -63,6 +63,8 @@ git diff --check
 Baseline result for this planning pass: `make test` passed at `f2de5d4` (PLE cache, core, server, and skim). No real-model or GPU test was run.
 
 Execution result for 0.4: `make test-core`, `make test-ple-cache`, `make test-skim`, `make test-serve`, and `make test-sanitize` all passed in the isolated worktree. The sanitizer target uses `build/sanitize`; normal build artifacts remain separate.
+
+Phase 1 result: host and sanitizer suites pass after each subphase. `build/metalaxc model` passes for the local Qwen4 UD-IQ2_XS model, including PLE and derived-dimension checks. `make test-model` and `make test-accuracy` are **skipped**: `tools/doctor.py` reports 12 GPU resets since startup and heat level 104, so the GPU is not ready for a safe integration run.
 
 ## 4. Phase 0 — baseline, triage, and test infrastructure
 
