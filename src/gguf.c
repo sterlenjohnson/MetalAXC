@@ -285,13 +285,20 @@ static bool parse_shard(sg_gguf *g, sg_shard *s, uint32_t shard_idx,
     if (keep_kv) {
         for (uint64_t i = 0; i < n_kv; i++) {
             if (g->kv[i].key.len == strlen("general.alignment") &&
-                memcmp(g->kv[i].key.data, "general.alignment", g->kv[i].key.len) == 0 &&
-                g->kv[i].value.type == SG_GGUF_TYPE_UINT32) {
+                memcmp(g->kv[i].key.data, "general.alignment", g->kv[i].key.len) == 0) {
+                if (g->kv[i].value.type != SG_GGUF_TYPE_UINT32) {
+                    set_err(err, errlen, "%s: general.alignment is not uint32", s->path);
+                    return false;
+                }
                 alignment = g->kv[i].value.v.u32;
             }
         }
     }
     g->alignment = shard_idx == 0 ? alignment : g->alignment;
+    if (g->alignment == 0 || g->alignment % 8 != 0) {
+        set_err(err, errlen, "%s: invalid general.alignment", s->path);
+        return false;
+    }
 
     for (uint64_t i = 0; i < n_tensors; i++) {
         sg_gguf_tensor_info *t = &g->tensors[*cursor];
@@ -315,13 +322,23 @@ static bool parse_shard(sg_gguf *g, sg_shard *s, uint32_t shard_idx,
             set_err(err, errlen, "%s: truncated tensor info", s->path);
             return false;
         }
+        if (t->offset % g->alignment != 0) {
+            set_err(err, errlen, "%s: tensor offset is not aligned", s->path);
+            return false;
+        }
         t->shard = shard_idx;
         (*cursor)++;
     }
 
     const uint64_t header_len = (uint64_t)(r.p - s->map);
-    const uint64_t align = g->alignment ? g->alignment : 32;
-    s->data_offset = (header_len + align - 1) / align * align;
+    const uint64_t align = g->alignment;
+    uint64_t data_offset = 0;
+    if (__builtin_add_overflow(header_len, align - 1, &data_offset)) {
+        set_err(err, errlen, "%s: data offset overflow", s->path);
+        return false;
+    }
+    data_offset -= data_offset % align;
+    s->data_offset = data_offset;
     if (s->data_offset > s->size) {
         set_err(err, errlen, "%s: data offset beyond file size", s->path);
         return false;
@@ -476,19 +493,24 @@ const char *sg_gguf_shard_path(const sg_gguf *g, uint32_t shard) {
 }
 
 uint64_t sg_gguf_tensor_file_offset(const sg_gguf *g, const sg_gguf_tensor_info *t) {
-    if (t == NULL || t->shard >= (uint32_t)g->n_shards) {
+    if (g == NULL || t == NULL || t->shard >= (uint32_t)g->n_shards) {
         return UINT64_MAX;
     }
-    return g->shards[t->shard].data_offset + t->offset;
+    const sg_shard *s = &g->shards[t->shard];
+    if (s->data_offset > s->size || t->offset > s->size - s->data_offset) {
+        return UINT64_MAX;
+    }
+    return s->data_offset + t->offset;
 }
 
 const void *sg_gguf_tensor_data(const sg_gguf *g, const sg_gguf_tensor_info *t) {
-    if (t == NULL || t->shard >= (uint32_t)g->n_shards) {
+    if (g == NULL || t == NULL || t->shard >= (uint32_t)g->n_shards) {
         return NULL;
     }
     const sg_shard *s = &g->shards[t->shard];
     const uint64_t nbytes = sg_gguf_tensor_nbytes(t);
-    if (t->offset > s->size - s->data_offset || nbytes > s->size - s->data_offset - t->offset) {
+    if (nbytes == 0 || nbytes == UINT64_MAX || s->data_offset > s->size ||
+        t->offset > s->size - s->data_offset || nbytes > s->size - s->data_offset - t->offset) {
         return NULL;
     }
     return s->map + s->data_offset + t->offset;
@@ -559,19 +581,22 @@ bool sg_ggml_type_traits(uint32_t type, uint32_t *block, uint32_t *bytes) {
 }
 
 uint64_t sg_gguf_tensor_nelements(const sg_gguf_tensor_info *t) {
+    if (t == NULL || t->n_dims == 0 || t->n_dims > SG_GGUF_MAX_DIMS) return UINT64_MAX;
     uint64_t n = 1;
     for (uint32_t d = 0; d < t->n_dims; d++) {
-        if (__builtin_mul_overflow(n, t->dims[d], &n)) return UINT64_MAX;   // no file holds it
+        if (t->dims[d] == 0 || __builtin_mul_overflow(n, t->dims[d], &n)) return UINT64_MAX;
     }
     return n;
 }
 
 uint64_t sg_gguf_tensor_nbytes(const sg_gguf_tensor_info *t) {
+    if (t == NULL) return UINT64_MAX;
     uint32_t block = 0, bytes = 0;
     if (!sg_ggml_type_traits(t->type, &block, &bytes)) {
-        return 0;
+        return 0;   // unknown type: no storage layout
     }
     const uint64_t n = sg_gguf_tensor_nelements(t);
+    if (n == UINT64_MAX || block == 0 || n % block != 0) return UINT64_MAX;
     uint64_t size;
-    return __builtin_mul_overflow(n / block, (uint64_t)bytes, &size) || n == UINT64_MAX ? UINT64_MAX : size;
+    return __builtin_mul_overflow(n / block, (uint64_t)bytes, &size) ? UINT64_MAX : size;
 }
