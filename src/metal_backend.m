@@ -21,6 +21,7 @@
 #include "tokenizer.h"
 #include "gx_format.h"
 #include "cpu.h"
+#include "cpu_budget.h"
 #include "cpu_expert.h"
 #include "dequant.h"
 #include "dflash.h"
@@ -4317,7 +4318,7 @@ static void ml_cache_encode_blits(ml_store *S, const ml_cache_plan *P, id<MTLCom
         }
         if (ml_parallel_copy() && n_src > 1) {
             const uint8_t *const *srcp = src;   // blocks cannot capture arrays
-            dispatch_apply(n_src, DISPATCH_APPLY_AUTO, ^(size_t b) {
+            sg_cpu_apply(SG_CPU_PHASE_DECODE, n_src, ^(size_t b) {
                 memcpy(st + b * rec, srcp[b], (size_t)rec);
             });
         } else {
@@ -4361,7 +4362,7 @@ static void ml_cache_commit_plan(ml_store *S, ml_cache_plan *P) {
         if (ml_parallel_copy() && nw > 1) {
             uint8_t *const *dstp = dst;          // blocks cannot capture arrays
             const uint32_t *idxp = idx;
-            dispatch_apply(nw, DISPATCH_APPLY_AUTO, ^(size_t i) {
+            sg_cpu_apply(SG_CPU_PHASE_DECODE, nw, ^(size_t i) {
                 memcpy(dstp[i], bounce + (size_t)idxp[i] * bounce_stride, (size_t)rec);
             });
         } else {
@@ -6157,7 +6158,7 @@ static void ml_ram_stage(ml_ctx *C, ml_store *S, ml_tile *B, int b, uint32_t il,
                 const NSUInteger at = (NSUInteger)slot * ML_RAM_BATCH * st;
                 [g_ram.cb[slot] waitUntilCompleted];
                 uint8_t *const p = (uint8_t *)[g_ram.bounce contents] + at;
-                dispatch_apply(k, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t j) {
+                sg_cpu_apply(SG_CPU_PHASE_PREFILL, k, ^(size_t j) {
                     if (!ml_rec_read(C, il, l[(i + j) * 2], p + j * st)) g_ram.failed = true;
                 });
                 last = [q commandBuffer];
@@ -6187,7 +6188,7 @@ static bool ml_t_from_file(ml_ctx *C, ml_store *S, ml_tile *B, int b, uint32_t i
     __block _Atomic bool ok = true;
     for (uint32_t i = 0; i < n && ok; i += most) @autoreleasepool {
         const uint32_t k = n - i < most ? n - i : most;
-        dispatch_apply(k, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t j) {
+        sg_cpu_apply(SG_CPU_PHASE_PREFILL, k, ^(size_t j) {
             if (!ml_rec_read(C, il, list[(i + j) * 2], p + j * st)) ok = false;
         });
         id<MTLCommandBuffer> cb = [C->queue commandBuffer];
@@ -6930,6 +6931,7 @@ static bool ml_prefill_tile(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state
     const uint32_t n = h->n_embd, hc = h->n_hc, hcd = h->n_embd_out, k = h->n_expert_used;
     const uint32_t lr = h->n_hc_lr, lrh = lr + hc;
     if (T == 0 || T > B->cap) return false;
+    sg_cpu_set_phase(SG_CPU_PHASE_PREFILL, pos0 + T, T);
     const sg_gguf_tensor_info *te = sg_model_find(C->m, "token_embd.weight");
     const uint64_t row_bytes = sg_gguf_tensor_nbytes(te) / te->dims[1];
     const uint8_t *emb_tab = sg_gguf_tensor_data(C->m->g, te);
@@ -8377,7 +8379,7 @@ static bool ml_ram_sort(ml_ctx *C, ml_store *S, const bool *leave) {
         }
     }
     __block _Atomic bool ok = true;
-    dispatch_apply(n_in, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t j) {
+    sg_cpu_apply(SG_CPU_PHASE_DECODE, n_in, ^(size_t j) {
         uint8_t *to = ml_host_ptr(S, S->loc[in[j]].host_off);
         if (src[j] != NULL) memcpy(to, src[j], S->cls[S->cls_of_layer[in[j] / ne]].slot_bytes);
         else if (!ml_rec_read(C, in[j] / ne, in[j] % ne, to)) ok = false;
@@ -8494,7 +8496,7 @@ static int ml_ram_redo(ml_ctx *C, ml_store *S, uint32_t a, uint32_t b, uint32_t 
     }
     __block _Atomic bool ok = true;
     const uint32_t *m = miss;
-    dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t q) {
+    sg_cpu_apply(SG_CPU_PHASE_DECODE, n, ^(size_t q) {
         if (!ml_rec_read(C, m[q] / ne, m[q] % ne, ml_host_ptr(S, S->loc[m[q]].host_off))) ok = false;
     });
     g_ram.n_load += n;
@@ -8546,6 +8548,7 @@ static bool ml_token_onecb(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state 
                            ml_out_head *H, const ml_tok2 *tk2) {
     const sg_hparams *h = C->h;
     const uint32_t k = h->n_expert_used, idx_dim = h->indexer_head_size;
+    sg_cpu_set_phase(SG_CPU_PHASE_DECODE, pos + 1, 1);
     id<MTLBuffer> ti = A->topk_i, tp = A->topk_p;
     ml_io_flush(C);
     const double t0 = now_s();

@@ -1,4 +1,5 @@
 #include "pace.h"
+#include "cpu_budget.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,7 +26,15 @@ void sg_pace(double busy_s) {
         if (a != NULL) after = atof(a);
     }
     run += busy_s;
-    if (share == 1) return;
+    if (share == 1) {
+        const double breath = sg_cpu_thermal_breath(busy_s);
+        if (breath > 0.001) {
+            if (!told) { told = 1; printf("pace: dynamic thermal breath active\n"); fflush(stdout); }
+            const struct timespec t = { (time_t)breath, (long)((breath - (double)(time_t)breath) * 1e9) };
+            nanosleep(&t, NULL);
+        }
+        return;
+    }
     // Above 100 the clocks drop, with or without low power mode. macOS 26.7 shows
     // 100 from the first seconds of any GPU load, and more only after heavy CPU load.
     if (automatic ? xcpm("machdep.xcpm.cpu_thermal_level") <= 100 : run < after) return;

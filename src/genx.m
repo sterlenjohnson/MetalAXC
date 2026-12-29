@@ -22,6 +22,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 #include "pace.h"
+#include "cpu_budget.h"
 #include "serve_io.h"
 #include "tokenizer.h"
 #include "dequant.h"
@@ -2425,7 +2426,7 @@ static void bounce_fill(const gx_layer *L, uint32_t T) {
     }
     const uint32_t *const ld = load;
     const uint32_t K = L->gate.on ? 3 : 2;
-    if (n) dispatch_apply(n * 2 * K, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t j) {   // halves of an expert's matrices
+    if (n) sg_cpu_apply(T > 1 ? SG_CPU_PHASE_PREFILL : SG_CPU_PHASE_DECODE, n * 2 * K, ^(size_t j) {   // halves of an expert's matrices
         const int k = (int)(j % K);
         const gx_w *w = k == 0 ? &L->up : k == 1 ? &L->down : &L->gate;
         const uint32_t c = (uint32_t)(j / K / 2), half = w->n_out / 2, r0 = j / K % 2 ? half : 0, r1 = j / K % 2 ? w->n_out : half;
@@ -2493,7 +2494,7 @@ static void load_run(const gx_layer *L, uint32_t parts, const uint32_t *need, id
         if (n && m == 0) die("experts", "too big for the loader");
         uint8_t *b = G_ld.b[k].contents;
         const gx_piece *q = p + i;
-        if (m) dispatch_apply(m, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t j) {
+        if (m) sg_cpu_apply(SG_CPU_PHASE_PREFILL, m, ^(size_t j) {
             const gx_w *w = q[j].w;
             if (q[j].slot < L->n_ram) memcpy(b + q[j].off, (const uint8_t *)w->host.contents + q[j].slot * w->stride, w->stride);
             else expert_load(w, q[j].e, 0, w->n_out, b + q[j].off);
@@ -3002,6 +3003,7 @@ static void nemo5_layer(const gx_layer *L, uint32_t pos0, uint32_t T, gx_upd *u)
 static void room_for(uint32_t T);
 static bool G_written;   // gx_encode leaves the commit to the caller; only for a step that is one command buffer
 static id<MTLCommandBuffer> gx_encode(id<MTLBuffer> ids, uint32_t idx0, uint32_t pos0, uint32_t T, uint32_t out_idx, bool all, bool want) {
+    sg_cpu_set_phase(T > 1 ? SG_CPU_PHASE_PREFILL : SG_CPU_PHASE_DECODE, pos0 + T, T);
     room_for(T);
     const uint32_t n = M.n_embd;
     G_px.x = NULL; px_new = x_same = false; had_key = -1;   // nothing is packed yet: the last step may have ended before its reader
@@ -3242,7 +3244,7 @@ static void swap_run(const gx_swap *w, uint32_t n) {
         uint8_t *to = G_mv.in[k].contents;
         const uint8_t *from = G_mv.out[o].contents;
         const uint64_t *ot = G_mv.off[k], *of = G_mv.off[o];
-        dispatch_apply((size_t)(nn + no) * 3, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t p) {
+        sg_cpu_apply(SG_CPU_PHASE_DECODE, (size_t)(nn + no) * 3, ^(size_t p) {
             const bool in = p < (size_t)nn * 3;
             const size_t j = in ? p : p - (size_t)nn * 3;
             const gx_swap *b = in ? new : old;
@@ -3305,7 +3307,7 @@ static void disk_follow(void) {
         }
     }
     G_dk.clock += 1002;
-    if (n) dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+    if (n) sg_cpu_apply(SG_CPU_PHASE_PREFILL, n, ^(size_t i) {
         const gx_w *ws[3] = { &mv[i].L->up, &mv[i].L->down, &mv[i].L->gate };
         for (int k = 0; k < 3; k++) if (ws[k]->on) expert_load(ws[k], mv[i].e, 0, ws[k]->n_out, (uint8_t *)ws[k]->host.contents + mv[i].slot * ws[k]->stride);
     });

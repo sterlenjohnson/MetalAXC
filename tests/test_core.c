@@ -2,6 +2,7 @@
 // No model file and no GPU required.
 
 #include "cpu.h"
+#include "cpu_budget.h"
 #include "dequant.h"
 #include "gguf.h"
 #include "gguf_writer.h"
@@ -13,6 +14,7 @@
 
 #include <fcntl.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -809,6 +811,79 @@ static void test_lookup(void) {
     lk_free(&l); lk_free(&k);
 }
 
+static void cpu_for_inc(void *ctx, size_t idx) {
+    _Atomic uint32_t *seen = (_Atomic uint32_t *)ctx;
+    atomic_fetch_add(&seen[idx], 1);
+}
+
+static void test_cpu_budget(void) {
+    sg_cpu_target t = { 0 };
+    CHECK(sg_cpu_parse_spec("4.5", &t) && t.active && t.threads == 5 &&
+          fabs(t.duty - 0.9) < 1e-6 && fabs(t.eff_cpus - 4.5) < 1e-6, "parse 4.5 -> 5w @ 90%%");
+    CHECK(sg_cpu_parse_spec("8@50", &t) && t.active && t.threads == 8 &&
+          fabs(t.duty - 0.5) < 1e-6 && fabs(t.eff_cpus - 4.0) < 1e-6, "parse 8@50 -> 8w @ 50%%");
+    CHECK(sg_cpu_parse_spec("8@50%", &t) && t.active && t.threads == 8 &&
+          fabs(t.duty - 0.5) < 1e-6, "parse 8@50%%");
+    CHECK(sg_cpu_parse_spec("8@0.5", &t) && t.active && t.threads == 8 &&
+          fabs(t.duty - 0.5) < 1e-6, "parse 8@0.5");
+    CHECK(sg_cpu_parse_spec("0", &t) && !t.active, "parse 0 -> off");
+    CHECK(sg_cpu_parse_spec("off", &t) && !t.active, "parse off -> off");
+    const char *bad_specs[] = { "", "0@50", "17", "17@50", "8@101", "8@0.01", "-1", "nan", "8@bad", "4.5x" };
+    for (size_t i = 0; i < sizeof(bad_specs) / sizeof(bad_specs[0]); i++) {
+        CHECK(!sg_cpu_parse_spec(bad_specs[i], &t), "reject invalid cpu spec %s", bad_specs[i]);
+    }
+
+    // Dynamic context curve: prefill > decode, and longer context scales down.
+    sg_cpu_dyn_state st = { 0 };
+    sg_cpu_dyn_in in = {
+        .phase = SG_CPU_PHASE_PREFILL, .style = SG_CPU_STYLE_THREADS,
+        .active_ctx = 2048, .max_threads = 8, .min_cpus = 1.0,
+        .gpu_temp_c = 60, .xcpm_cpu = 80, .xcpm_gpu = 80, .now_s = 10.0,
+    };
+    sg_cpu_target p_short = { 0 }, p_med = { 0 }, p_long = { 0 }, d_short = { 0 }, d_long = { 0 };
+    sg_cpu_dynamic_compute(&in, &st, &p_short);
+    in.active_ctx = 16384; sg_cpu_dynamic_compute(&in, &st, &p_med);
+    in.active_ctx = 65536; sg_cpu_dynamic_compute(&in, &st, &p_long);
+    in.phase = SG_CPU_PHASE_DECODE; in.active_ctx = 2048; sg_cpu_dynamic_compute(&in, &st, &d_short);
+    in.active_ctx = 65536; sg_cpu_dynamic_compute(&in, &st, &d_long);
+    CHECK(p_short.eff_cpus > p_med.eff_cpus && p_med.eff_cpus > p_long.eff_cpus,
+          "prefill scales down with context length");
+    CHECK(p_short.eff_cpus > d_short.eff_cpus && p_long.eff_cpus > d_long.eff_cpus && d_short.eff_cpus > d_long.eff_cpus,
+          "prefill > decode and decode scales down with context");
+
+    // Thermal step-down is immediate; step-up requires 15s below hysteresis threshold.
+    st = (sg_cpu_dyn_state){ 0 };
+    in.phase = SG_CPU_PHASE_PREFILL; in.active_ctx = 16384;
+    in.gpu_temp_c = 77; in.xcpm_cpu = 120; in.now_s = 20.0;
+    sg_cpu_target hot = { 0 }, hold = { 0 }, recovered = { 0 };
+    sg_cpu_dynamic_compute(&in, &st, &hot);
+    CHECK(st.band == 2 && hot.eff_cpus < p_med.eff_cpus, "hot band steps down immediately");
+    in.gpu_temp_c = 62; in.xcpm_cpu = 85; in.now_s = 25.0;
+    sg_cpu_dynamic_compute(&in, &st, &hold);
+    CHECK(st.band == 2, "hysteresis holds cool-down before 15s");
+    in.now_s = 41.0;
+    sg_cpu_dynamic_compute(&in, &st, &recovered);
+    CHECK(st.band == 0 && fabs(recovered.eff_cpus - p_med.eff_cpus) < 1e-6, "recovers after 15s cool hold");
+
+    // Duty style holds threads=max_threads and varies duty %.
+    st = (sg_cpu_dyn_state){ 0 };
+    in.style = SG_CPU_STYLE_DUTY; in.max_threads = 8; in.active_ctx = 16384;
+    in.gpu_temp_c = 60; in.xcpm_cpu = 80; in.now_s = 50.0;
+    sg_cpu_target duty_t = { 0 };
+    sg_cpu_dynamic_compute(&in, &st, &duty_t);
+    CHECK(duty_t.threads == 8 && duty_t.duty < 0.65 && duty_t.duty > 0.45,
+          "duty style keeps 8 threads and modulates duty");
+
+    // sg_cpu_for runs every index exactly once.
+    enum { N_ITEMS = 256 };
+    _Atomic uint32_t seen[N_ITEMS];
+    for (size_t i = 0; i < N_ITEMS; i++) atomic_init(&seen[i], 0);
+    sg_cpu_for(SG_CPU_PHASE_PREFILL, N_ITEMS, cpu_for_inc, seen);
+    bool all_once = true;
+    for (size_t i = 0; i < N_ITEMS; i++) if (atomic_load(&seen[i]) != 1) all_once = false;
+    CHECK(all_once, "sg_cpu_for executes every index once");
+}
+
 int main(void) {
     test_slab();
     test_cpu_and_dequant();
@@ -820,6 +895,7 @@ int main(void) {
     test_routing_shape();
     test_sampler_and_safety();
     test_lookup();
+    test_cpu_budget();
     if (failures == 0) printf("test_core: OK\n");
     return failures == 0 ? 0 : 1;
 }

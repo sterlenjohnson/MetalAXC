@@ -23,7 +23,8 @@ MLIB   := $(BUILD_DIR)/metalaxc.metallib
 SRCS   := $(wildcard src/*.c)
 OBJS   := $(SRCS:src/%.c=$(BUILD_DIR)/%.o)
 OBJS   += $(patsubst src/%.m,$(BUILD_DIR)/%.o,$(wildcard src/*.m))
-FRAMEWORKS := -framework Metal -framework Foundation -framework ImageIO -framework CoreGraphics -framework AVFoundation -framework CoreMedia -framework AudioToolbox -framework Accelerate
+IOKIT_FW   := -framework IOKit -framework CoreFoundation
+FRAMEWORKS := -framework Metal -framework Foundation -framework ImageIO -framework CoreGraphics -framework AVFoundation -framework CoreMedia -framework AudioToolbox -framework Accelerate $(IOKIT_FW)
 
 all: $(TARGET)
 
@@ -103,17 +104,17 @@ $(BUILD_DIR)/test_%.o: tests/test_%.c | $(BUILD_DIR)
 $(BUILD_DIR)/test_%.o: tests/test_%.m | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Isrc -fobjc-arc -Wno-deprecated-declarations -c -o $@ $<
 
-PLE_TEST_OBJS := $(addprefix $(BUILD_DIR)/,test_ple_cache.o ple_cache.o model.o gguf.o dequant.o cpu.o)
+PLE_TEST_OBJS := $(addprefix $(BUILD_DIR)/,test_ple_cache.o ple_cache.o model.o gguf.o dequant.o cpu.o cpu_budget.o)
 $(BUILD_DIR)/test_ple_cache: $(PLE_TEST_OBJS)
-	$(CC) -o $@ $(PLE_TEST_OBJS) $(LDFLAGS)
+	$(CC) -o $@ $(PLE_TEST_OBJS) $(LDFLAGS) $(IOKIT_FW)
 
 test-ple-cache: $(BUILD_DIR)/test_ple_cache
 	./$(BUILD_DIR)/test_ple_cache
 
 # The reader, tokenizer, slab, dequantizer and sampler: no model file, no GPU.
-CORE_TEST_OBJS := $(addprefix $(BUILD_DIR)/,test_core.o slab.o cpu.o dequant.o gguf.o model.o tokenizer.o serve_io.o lookup.o)
+CORE_TEST_OBJS := $(addprefix $(BUILD_DIR)/,test_core.o slab.o cpu.o cpu_budget.o dequant.o gguf.o model.o tokenizer.o serve_io.o lookup.o)
 $(BUILD_DIR)/test_core: $(CORE_TEST_OBJS)
-	$(CC) -o $@ $(CORE_TEST_OBJS) $(LDFLAGS)
+	$(CC) -o $@ $(CORE_TEST_OBJS) $(LDFLAGS) $(IOKIT_FW)
 
 $(BUILD_DIR)/test_dattn: $(addprefix $(BUILD_DIR)/,test_dattn.o dattn.o dotmake.o dotpatch.o)
 	$(CC) -o $@ $^ $(FRAMEWORKS)
