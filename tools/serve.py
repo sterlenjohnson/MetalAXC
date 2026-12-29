@@ -1274,7 +1274,12 @@ def request(messages, body, effort, max_new, tools=(), stop=None, model=None):
         v = body.get(key)
         if v is None:
             return default
-        x = kind(v)
+        if kind is int and (isinstance(v, bool) or (isinstance(v, float) and not v.is_integer())):
+            raise Bad(f'{key} must be an integer')
+        try:
+            x = kind(v)
+        except (TypeError, ValueError, OverflowError):
+            raise Bad(f'{key} must be a number')
         if kind is float and not math.isfinite(x):
             raise Bad(f'{key} must be finite')
         return x
@@ -1286,19 +1291,27 @@ def request(messages, body, effort, max_new, tools=(), stop=None, model=None):
     temp = num('temperature', None, float)
     top_p = num('top_p', None, float)
     top_k = num('top_k', None, int)
-    max_i = int(max_new or 0)
+    if isinstance(max_new, bool) or (isinstance(max_new, float) and not max_new.is_integer()):
+        raise Bad('max_tokens must be an integer')
+    try:
+        max_i = int(max_new or 0)
+    except (TypeError, ValueError, OverflowError):
+        raise Bad('max_tokens must be an integer')
     if temp is not None and temp < 0:
         raise Bad('temperature must be >= 0')
     if top_p is not None and not (0 < top_p <= 1):
         raise Bad('top_p must be in (0, 1]')
-    if top_k is not None and top_k < 0:
-        raise Bad('top_k must be >= 0')
-    if max_i < 0:
-        raise Bad('max_tokens must be >= 0')
+    if top_k is not None and not (0 <= top_k <= 0xFFFFFFFF):
+        raise Bad('top_k must be in [0, 2^32-1]')
+    if not (0 <= max_i <= 0xFFFFFFFF):
+        raise Bad('max_tokens must be in [0, 2^32-1]')
+    seed = int(num('seed', time.time_ns() % 2**32))
+    if not (0 <= seed <= 0xFFFFFFFFFFFFFFFF):
+        raise Bad('seed must be in [0, 2^64-1]')
     stop = [stop] if isinstance(stop, str) else [s for s in stop or [] if s]
     return {'messages': messages, 'tools': list(tools), 'effort': effort, 'max': max_i, 'stop': stop,
             'temp': temp, 'top_p': top_p, 'top_k': top_k,   # None: the model's own
-            'seed': int(num('seed', time.time_ns() % 2**32))}
+            'seed': seed}
 
 
 def func_tools(tools):

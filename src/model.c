@@ -2,6 +2,7 @@
 
 #include "model.h"
 
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -13,16 +14,16 @@ static const sg_gguf_value *find_v(const sg_gguf *g, const char *key) {
 }
 
 static bool scalar_u64(const sg_gguf_value *v, uint64_t *out) {
-    if (v == NULL) return false;
+    if (v == NULL || out == NULL) return false;
     switch (v->type) {
     case SG_GGUF_TYPE_UINT8:   *out = v->v.u8;  return true;
-    case SG_GGUF_TYPE_INT8:    *out = (uint64_t)v->v.i8;  return true;
+    case SG_GGUF_TYPE_INT8:    if (v->v.i8 < 0) return false; *out = (uint64_t)v->v.i8;  return true;
     case SG_GGUF_TYPE_UINT16:  *out = v->v.u16; return true;
-    case SG_GGUF_TYPE_INT16:   *out = (uint64_t)v->v.i16; return true;
+    case SG_GGUF_TYPE_INT16:   if (v->v.i16 < 0) return false; *out = (uint64_t)v->v.i16; return true;
     case SG_GGUF_TYPE_UINT32:  *out = v->v.u32; return true;
-    case SG_GGUF_TYPE_INT32:   *out = (uint64_t)(int64_t)v->v.i32; return true;
+    case SG_GGUF_TYPE_INT32:   if (v->v.i32 < 0) return false; *out = (uint64_t)(int64_t)v->v.i32; return true;
     case SG_GGUF_TYPE_UINT64:  *out = v->v.u64; return true;
-    case SG_GGUF_TYPE_INT64:   *out = (uint64_t)v->v.i64; return true;
+    case SG_GGUF_TYPE_INT64:   if (v->v.i64 < 0) return false; *out = (uint64_t)v->v.i64; return true;
     default: return false;
     }
 }
@@ -44,13 +45,23 @@ static bool need_u32(const sg_gguf *g, const char *key, uint32_t *out, char *err
         snprintf(err, errlen, "missing or non-integer metadata %s", key);
         return false;
     }
+    if (v > UINT32_MAX) {
+        snprintf(err, errlen, "metadata %s is greater than UINT32_MAX", key);
+        return false;
+    }
     *out = (uint32_t)v;
     return true;
 }
 
-static bool opt_u32(const sg_gguf *g, const char *key, uint32_t *out) {
+// Missing optional values leave out unchanged; present invalid values are errors.
+static bool opt_u32(const sg_gguf *g, const char *key, uint32_t *out, char *err, size_t errlen) {
+    const sg_gguf_value *value = find_v(g, key);
+    if (value == NULL) return true;
     uint64_t v = 0;
-    if (!scalar_u64(find_v(g, key), &v)) return false;
+    if (!scalar_u64(value, &v) || v > UINT32_MAX) {
+        snprintf(err, errlen, "invalid optional integer metadata %s", key);
+        return false;
+    }
     *out = (uint32_t)v;
     return true;
 }
@@ -61,7 +72,12 @@ static bool need_f32(const sg_gguf *g, const char *key, float *out, char *err, s
         snprintf(err, errlen, "missing or non-numeric metadata %s", key);
         return false;
     }
-    *out = (float)v;
+    const float f = (float)v;
+    if (!isfinite(v) || !isfinite(f)) {
+        snprintf(err, errlen, "non-finite metadata %s", key);
+        return false;
+    }
+    *out = f;
     return true;
 }
 
@@ -82,15 +98,26 @@ static const sg_gguf_value *arr_int(const sg_gguf *g, const char *key) {
     }
 }
 
-static uint64_t arr_u64(const sg_gguf_value *arr, uint64_t i) {
-    uint64_t v = 0;
-    scalar_u64(&arr->v.arr.items[i], &v);
-    return v;
+static bool arr_u64(const sg_gguf_value *arr, uint64_t i, uint64_t *out) {
+    if (arr == NULL || out == NULL || i >= arr->v.arr.n) return false;
+    return scalar_u64(&arr->v.arr.items[i], out);
+}
+
+static bool mul_u32(uint32_t a, uint32_t b, uint32_t *out) {
+    return !__builtin_mul_overflow(a, b, out) && *out != 0;
+}
+
+static bool add_u32(uint32_t a, uint32_t b, uint32_t *out) {
+    return !__builtin_add_overflow(a, b, out) && *out != 0;
 }
 
 // ---- init ----------------------------------------------------------------
 
 bool sg_model_init(sg_model *m, sg_gguf *g, char *err, size_t errlen) {
+    if (m == NULL || g == NULL) {
+        snprintf(err, errlen, "model and GGUF pointers are required");
+        return false;
+    }
     memset(m, 0, sizeof(*m));
     m->g = g;
     sg_hparams *h = &m->hp;
@@ -101,7 +128,7 @@ bool sg_model_init(sg_model *m, sg_gguf *g, char *err, size_t errlen) {
         return false;
     }
     uint32_t nextn = 0;
-    opt_u32(g, "qwen4exp.nextn_predict_layers", &nextn);
+    if (!opt_u32(g, "qwen4exp.nextn_predict_layers", &nextn, err, errlen)) return false;
     if (nextn >= h->n_layer_all) {
         snprintf(err, errlen, "nextn_predict_layers %u >= block_count", nextn);
         return false;
@@ -123,7 +150,12 @@ bool sg_model_init(sg_model *m, sg_gguf *g, char *err, size_t errlen) {
         return false;
     }
     for (int i = 0; i < 4; i++) {
-        h->rope_sections[i] = (uint32_t)sections->v.arr.items[i].v.i32;
+        uint64_t v = 0;
+        if (!arr_u64(sections, (uint64_t)i, &v) || v > UINT32_MAX) {
+            snprintf(err, errlen, "invalid qwen4exp.rope.dimension_sections entry %d", i);
+            return false;
+        }
+        h->rope_sections[i] = (uint32_t)v;
     }
 
     if (!need_u32(g, "qwen4exp.expert_count", &h->n_expert, err, errlen)) return false;
@@ -133,16 +165,24 @@ bool sg_model_init(sg_model *m, sg_gguf *g, char *err, size_t errlen) {
 
     if (!need_u32(g, "qwen4exp.hyper_connection.count", &h->n_hc, err, errlen)) return false;
     if (!need_u32(g, "qwen4exp.hyper_connection.low_rank", &h->n_hc_lr, err, errlen)) return false;
-    h->n_embd_out = h->n_hc * h->n_embd;
+    if (!mul_u32(h->n_hc, h->n_embd, &h->n_embd_out)) {
+        snprintf(err, errlen, "hyper-connection output dimension overflow or zero");
+        return false;
+    }
 
     if (!need_u32(g, "qwen4exp.ssm.conv_kernel", &h->ssm_d_conv, err, errlen)) return false;
     if (!need_u32(g, "qwen4exp.ssm.inner_size", &h->ssm_d_inner, err, errlen)) return false;
     if (!need_u32(g, "qwen4exp.ssm.state_size", &h->ssm_d_state, err, errlen)) return false;
     if (!need_u32(g, "qwen4exp.ssm.time_step_rank", &h->ssm_dt_rank, err, errlen)) return false;
     if (!need_u32(g, "qwen4exp.ssm.group_count", &h->ssm_n_group, err, errlen)) return false;
-    h->ssm_d_key    = h->ssm_d_state * h->ssm_n_group;
-    h->ssm_d_value  = h->ssm_d_state * h->ssm_dt_rank;
-    h->ssm_conv_dim = 2 * h->ssm_d_key + h->ssm_d_value;
+    uint32_t double_key = 0;
+    if (!mul_u32(h->ssm_d_state, h->ssm_n_group, &h->ssm_d_key) ||
+        !mul_u32(h->ssm_d_state, h->ssm_dt_rank, &h->ssm_d_value) ||
+        !mul_u32(2, h->ssm_d_key, &double_key) ||
+        !add_u32(double_key, h->ssm_d_value, &h->ssm_conv_dim)) {
+        snprintf(err, errlen, "SSM derived dimension overflow or zero");
+        return false;
+    }
 
     if (!need_u32(g, "qwen4exp.attention.indexer.head_count", &h->indexer_n_head, err, errlen)) return false;
     if (!need_u32(g, "qwen4exp.attention.indexer.key_length", &h->indexer_head_size, err, errlen)) return false;
@@ -160,7 +200,7 @@ bool sg_model_init(sg_model *m, sg_gguf *g, char *err, size_t errlen) {
         }
     } else {
         uint32_t interval = 4;
-        opt_u32(g, "qwen4exp.full_attention_interval", &interval);
+        if (!opt_u32(g, "qwen4exp.full_attention_interval", &interval, err, errlen)) return false;
         if (interval == 0) interval = 4;
         for (uint32_t i = 0; i < h->n_layer_all; i++) {
             h->is_recr[i] = i < h->n_layer && (i + 1) % interval != 0;
@@ -172,52 +212,80 @@ bool sg_model_init(sg_model *m, sg_gguf *g, char *err, size_t errlen) {
         snprintf(err, errlen, "qwen4exp.attention.compress_ratios malformed");
         return false;
     }
-    if (ratios != NULL && ratios->v.arr.n >= h->n_layer_all) {
+    if (ratios != NULL) {
+        if (ratios->v.arr.n < h->n_layer_all) {
+            snprintf(err, errlen, "qwen4exp.attention.compress_ratios is shorter than block_count");
+            return false;
+        }
         for (uint32_t i = 0; i < h->n_layer_all; i++) {
-            h->compress_ratio[i] = (uint32_t)arr_u64(ratios, i);
+            uint64_t v = 0;
+            if (!arr_u64(ratios, i, &v) || v > UINT32_MAX) {
+                snprintf(err, errlen, "invalid compression ratio at layer %u", i);
+                return false;
+            }
+            h->compress_ratio[i] = (uint32_t)v;
         }
     }
 
     // PLE
     const sg_gguf_value *ple_layers = arr_int(g, "qwen4exp.ple.layers");
+    if (ple_layers == NULL && find_v(g, "qwen4exp.ple.layers") != NULL) {
+        snprintf(err, errlen, "qwen4exp.ple.layers is not an integer array");
+        return false;
+    }
     if (ple_layers != NULL && ple_layers->v.arr.n > 0) {
-        h->has_ple     = true;
-        h->ple_layer   = (uint32_t)arr_u64(ple_layers, 0);
+        uint64_t layer = 0;
+        if (!arr_u64(ple_layers, 0, &layer) || layer >= h->n_layer_all || layer > UINT32_MAX) {
+            snprintf(err, errlen, "PLE layer is outside the model");
+            return false;
+        }
+        h->has_ple   = true;
+        h->ple_layer = (uint32_t)layer;
         if (!need_u32(g, "qwen4exp.ple.ngram_size", &h->ple_ngram, err, errlen)) return false;
         if (!need_u32(g, "qwen4exp.ple.heads_per_ngram", &h->ple_heads_per_ngram, err, errlen)) return false;
         if (!need_u32(g, "qwen4exp.ple.conv_kernel", &h->ple_conv_kernel, err, errlen)) return false;
         if (!need_u32(g, "qwen4exp.embedding_length_per_layer_input", &h->ple_head_dim, err, errlen)) return false;
         if (!need_u32(g, "qwen4exp.ple.eos_token_id", &h->ple_eos_token, err, errlen)) return false;
-        opt_u32(g, "qwen4exp.ple.image_token_id", &h->ple_image_token);
-        h->ple_n_heads = (h->ple_ngram - 1) * h->ple_heads_per_ngram;
-        if (h->ple_ngram > 8) {   // context arrays and ple_layer_multipliers hold 8
-            snprintf(err, errlen, "PLE n-gram size %u is more than 8", h->ple_ngram);
+        if (!opt_u32(g, "qwen4exp.ple.image_token_id", &h->ple_image_token, err, errlen)) return false;
+        if (h->ple_ngram < 2 || h->ple_ngram > 8 || h->ple_heads_per_ngram == 0) {
+            snprintf(err, errlen, "PLE n-gram size or head multiplier out of range");
             return false;
         }
-        if (h->ple_n_heads == 0 || h->ple_n_heads > SG_MAX_PLE_HEADS) {
-            snprintf(err, errlen, "PLE head count %u out of range", h->ple_n_heads);
+        if (!mul_u32(h->ple_ngram - 1, h->ple_heads_per_ngram, &h->ple_n_heads) ||
+            h->ple_n_heads > SG_MAX_PLE_HEADS) {
+            snprintf(err, errlen, "PLE head count overflow or out of range");
             return false;
         }
-        const sg_gguf_value *off = find_v(g, "qwen4exp.ple.head_offsets");
-        const sg_gguf_value *vsz = find_v(g, "qwen4exp.ple.head_vocab_sizes");
-        const sg_gguf_value *mul = find_v(g, "qwen4exp.ple.layer_multipliers");
+        if (h->ple_conv_kernel == 0 || h->ple_head_dim == 0) {
+            snprintf(err, errlen, "PLE convolution kernel and head dimension must be nonzero");
+            return false;
+        }
+        const sg_gguf_value *off = arr_int(g, "qwen4exp.ple.head_offsets");
+        const sg_gguf_value *vsz = arr_int(g, "qwen4exp.ple.head_vocab_sizes");
+        const sg_gguf_value *mul = arr_int(g, "qwen4exp.ple.layer_multipliers");
         if (off == NULL || vsz == NULL || mul == NULL ||
-            off->type != SG_GGUF_TYPE_ARRAY || vsz->type != SG_GGUF_TYPE_ARRAY ||
-            mul->type != SG_GGUF_TYPE_ARRAY ||
-            off->v.arr.n < h->ple_n_heads || vsz->v.arr.n < h->ple_n_heads) {
-            snprintf(err, errlen, "PLE metadata incomplete");
+            off->v.arr.n < h->ple_n_heads || vsz->v.arr.n < h->ple_n_heads ||
+            mul->v.arr.n < h->ple_ngram) {
+            snprintf(err, errlen, "PLE metadata incomplete or not an integer array");
             return false;
         }
         for (uint32_t i = 0; i < h->ple_n_heads; i++) {
-            h->ple_head_offsets[i] = arr_u64(off, i);
-            h->ple_head_vocab[i]   = arr_u64(vsz, i);
-            if (h->ple_head_vocab[i] == 0) {
-                snprintf(err, errlen, "PLE head %u has an empty vocabulary", i);
+            uint64_t offset = 0, vocab = 0;
+            if (!arr_u64(off, i, &offset) || !arr_u64(vsz, i, &vocab) || vocab == 0 ||
+                offset > UINT64_MAX - (vocab - 1)) {
+                snprintf(err, errlen, "invalid PLE head %u vocabulary or offset", i);
                 return false;
             }
+            h->ple_head_offsets[i] = offset;
+            h->ple_head_vocab[i]   = vocab;
         }
-        for (uint64_t i = 0; i < mul->v.arr.n && i < 8; i++) {
-            h->ple_layer_multipliers[i] = arr_u64(mul, i);
+        for (uint32_t i = 0; i < h->ple_ngram; i++) {
+            uint64_t v = 0;
+            if (!arr_u64(mul, i, &v)) {
+                snprintf(err, errlen, "invalid PLE layer multiplier %u", i);
+                return false;
+            }
+            h->ple_layer_multipliers[i] = v;
         }
     } else if (sg_gguf_find_tensor(g, "per_layer_token_embd.weight") != NULL) {
         // never silently run without a component the weights expect
@@ -227,13 +295,19 @@ bool sg_model_init(sg_model *m, sg_gguf *g, char *err, size_t errlen) {
 
     // vocab from the embedding tensor
     const sg_gguf_tensor_info *te = sg_gguf_find_tensor(g, "token_embd.weight");
-    if (te == NULL || te->n_dims < 2) {
-        snprintf(err, errlen, "token_embd.weight missing");
+    if (te == NULL || te->n_dims < 2 || te->n_dims > SG_GGUF_MAX_DIMS ||
+        te->dims[0] == 0 || te->dims[0] > UINT32_MAX || te->dims[1] == 0 || te->dims[1] > UINT32_MAX) {
+        snprintf(err, errlen, "token_embd.weight missing or has an invalid vocabulary dimension");
         return false;
     }
     h->n_vocab = (uint32_t)te->dims[1];
 
     return true;
+}
+
+bool sg_model_routing_shape_ok(const sg_hparams *h) {
+    return h != NULL && h->n_expert == SG_EXPERT_STRIDE && h->n_expert_used > 0 &&
+           h->n_expert_used <= 8 && h->n_expert_used <= h->n_expert;
 }
 
 // ---- tensor access -------------------------------------------------------
@@ -253,22 +327,30 @@ const sg_gguf_tensor_info *sg_model_findf(const sg_model *m, const char *fmt, ..
 
 bool sg_model_matrix_at(const sg_model *m, const sg_gguf_tensor_info *t,
                         uint32_t row0, uint32_t n_rows, sg_matrix *out) {
-    if (t == NULL || t->n_dims < 2) {
+    if (m == NULL || out == NULL || t == NULL || t->n_dims < 2 || t->n_dims > SG_GGUF_MAX_DIMS ||
+        t->dims[0] == 0 || t->dims[0] > UINT32_MAX || n_rows == 0) {
+        return false;
+    }
+    uint32_t block = 0, bytes = 0;
+    if (!sg_ggml_type_traits(t->type, &block, &bytes) || block == 0 || t->dims[0] % block != 0) {
         return false;
     }
     // rows = everything after ne0: 2-D [ne0, ne1] or expert stacks [ne0, ne1, n_expert]
     uint64_t total_rows = 1;
     for (uint32_t d = 1; d < t->n_dims; d++) {
-        total_rows *= t->dims[d];
+        if (t->dims[d] == 0 || __builtin_mul_overflow(total_rows, t->dims[d], &total_rows)) {
+            return false;
+        }
     }
-    if ((uint64_t)row0 + n_rows > total_rows) {
+    if ((uint64_t)row0 > total_rows || (uint64_t)n_rows > total_rows - row0) {
         return false;
     }
     const uint64_t nbytes = sg_gguf_tensor_nbytes(t);
-    if (nbytes == 0) {
+    if (nbytes == 0 || nbytes == UINT64_MAX || nbytes % total_rows != 0) {
         return false;
     }
     const uint64_t row_bytes = nbytes / total_rows;
+    if (row_bytes == 0) return false;
     const uint8_t *data = sg_gguf_tensor_data(m->g, t);
     if (data == NULL) {
         return false;
@@ -282,18 +364,16 @@ bool sg_model_matrix_at(const sg_model *m, const sg_gguf_tensor_info *t,
 }
 
 bool sg_model_matrix(const sg_model *m, const char *name, sg_matrix *out) {
+    if (m == NULL) return false;
     const sg_gguf_tensor_info *t = sg_model_find(m, name);
-    return t != NULL && sg_model_matrix_at(m, t, 0, (uint32_t)t->dims[1], out);
+    return t != NULL && t->n_dims >= 2 && t->dims[1] <= UINT32_MAX &&
+           sg_model_matrix_at(m, t, 0, (uint32_t)t->dims[1], out);
 }
 
 bool sg_model_vector(const sg_model *m, const sg_gguf_tensor_info *t, float *dst) {
-    if (t == NULL) {
-        return false;
-    }
-    uint64_t n = 1;
-    for (uint32_t d = 0; d < t->n_dims; d++) {
-        n *= t->dims[d];
-    }
+    if (m == NULL || t == NULL || dst == NULL) return false;
+    const uint64_t n = sg_gguf_tensor_nelements(t);
+    if (n == 0 || n == UINT64_MAX) return false;
     const void *data = sg_gguf_tensor_data(m->g, t);
     return data != NULL && sg_dequant_row(t->type, data, dst, n);
 }
