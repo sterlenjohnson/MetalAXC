@@ -24,10 +24,14 @@
 
 #define SG_CPU_MAX_POOL 16u
 
-static double mono_s(void) {
+static uint64_t mono_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static double mono_s(void) {
+    return (double)mono_ns() * 1e-9;
 }
 
 static void sleep_s(double sec) {
@@ -158,79 +162,86 @@ static double lerp(double a, double b, double t) {
     return a + (b - a) * t;
 }
 
-static double context_base_cpus(sg_cpu_phase phase, uint32_t ctx, uint32_t max_t) {
-    const double cap = max_t > 0 ? (double)max_t : 8.0;
-    if (phase == SG_CPU_PHASE_LOAD) return cap;
-    if (phase == SG_CPU_PHASE_DECODE) {
-        // Short ctx: 2.0t, medium (16k): 1.5t, long (64k+): 1.0t
-        double base;
-        if (ctx <= 4096u) base = 2.0;
-        else if (ctx <= 32768u) base = lerp(2.0, 1.5, (double)(ctx - 4096u) / (32768.0 - 4096.0));
-        else if (ctx <= 65536u) base = lerp(1.5, 1.0, (double)(ctx - 32768u) / 32768.0);
-        else base = 1.0;
-        return base > cap ? cap : base;
-    }
-    // Prefill: short (<=4k): min(6.0, cap), medium (16k): 4.5, long (64k+): 3.0
-    double p_short = cap < 6.0 ? cap : 6.0;
-    double p_med   = cap < 4.5 ? cap : 4.5;
-    double p_long  = cap < 3.0 ? cap : 3.0;
-    if (ctx <= 4096u) return p_short;
-    if (ctx <= 16384u) return lerp(p_short, p_med, (double)(ctx - 4096u) / (16384.0 - 4096.0));
-    if (ctx <= 65536u) return lerp(p_med, p_long, (double)(ctx - 16384u) / (65536.0 - 16384.0));
-    return p_long;
+static double clamp01(double x) {
+    return x < 0.0 ? 0.0 : x > 1.0 ? 1.0 : x;
 }
 
-static int raw_thermal_band(int gpu_c, int xcpm_cpu, int xcpm_gpu) {
-    const int xcpm = xcpm_cpu > xcpm_gpu ? xcpm_cpu : xcpm_gpu;
-    int b = 0;
-    if ((gpu_c >= 80) || (xcpm > 130)) b = 3;
-    else if ((gpu_c >= 75) || (xcpm > 115)) b = 2;
-    else if ((gpu_c >= 68) || (xcpm > 100)) b = 1;
-    return b;
+static double context_scale_prefill(uint32_t ctx) {
+    // Log2 ramp: 1.0 at <=2k, ~0.82 at 4k, ~0.65 at 16k, 0.42 at >=64k
+    if (ctx <= 2048u) return 1.0;
+    if (ctx >= 65536u) return 0.42;
+    const double t = (log2((double)ctx) - 11.0) / 5.0;   // 2^11=2048 .. 2^16=65536
+    return lerp(1.0, 0.42, clamp01(t));
 }
 
-// Lower-threshold check with 4C / 8-level hysteresis so step-up does not oscillate.
-static int cool_thermal_band(int gpu_c, int xcpm_cpu, int xcpm_gpu) {
+static double context_base_decode(uint32_t ctx, double cap) {
+    double base;
+    if (ctx <= 4096u) base = 3.5;
+    else if (ctx <= 32768u) base = lerp(3.5, 2.0, (double)(ctx - 4096u) / (32768.0 - 4096.0));
+    else if (ctx <= 65536u) base = lerp(2.0, 1.25, (double)(ctx - 32768u) / 32768.0);
+    else base = 1.25;
+    return base > cap ? cap : base;
+}
+
+static double raw_thermal_pressure(int gpu_c, int xcpm_cpu, int xcpm_gpu) {
     const int xcpm = xcpm_cpu > xcpm_gpu ? xcpm_cpu : xcpm_gpu;
-    int b = 0;
-    if ((gpu_c >= 76) || (xcpm > 122)) b = 3;
-    else if ((gpu_c >= 71) || (xcpm > 107)) b = 2;
-    else if ((gpu_c >= 64) || (xcpm > 92)) b = 1;
-    return b;
+    const bool have_gpu  = gpu_c >= 0;
+    const bool have_xcpm = xcpm >= 0;
+    const double p_gpu  = have_gpu  ? clamp01(((double)gpu_c - 65.0) / (84.0 - 65.0)) : 0.0;
+    const double p_xcpm = have_xcpm ? clamp01(((double)xcpm  - 95.0) / (150.0 - 95.0)) : 0.0;
+    if (have_gpu && have_xcpm) return 0.65 * p_gpu + 0.35 * p_xcpm;
+    if (have_gpu)  return p_gpu;
+    if (have_xcpm) return p_xcpm;
+    return 0.0;
 }
 
 void sg_cpu_dynamic_compute(const sg_cpu_dyn_in *in, sg_cpu_dyn_state *st, sg_cpu_target *out) {
     if (in == NULL || st == NULL || out == NULL) return;
-    static const double SCALE[4] = { 1.00, 0.75, 0.55, 0.35 };
-    const double HOLD_S = 15.0;
-
-    const int rb = raw_thermal_band(in->gpu_temp_c, in->xcpm_cpu, in->xcpm_gpu);
-    const int cb = cool_thermal_band(in->gpu_temp_c, in->xcpm_cpu, in->xcpm_gpu);
-
-    if (rb > st->band) {
-        // Step down CPU budget immediately when heating up.
-        st->band = rb;
-        st->band_since_s = in->now_s;
-        st->cool_since_s = 0.0;
-    } else if (cb < st->band) {
-        // Require sustained cool readings below hysteresis threshold before stepping back up.
-        if (st->cool_since_s <= 0.0) {
-            st->cool_since_s = in->now_s;
-        } else if (in->now_s - st->cool_since_s >= HOLD_S) {
-            st->band = cb;
-            st->band_since_s = in->now_s;
-            st->cool_since_s = 0.0;
-        }
+    const double raw_p = raw_thermal_pressure(in->gpu_temp_c, in->xcpm_cpu, in->xcpm_gpu);
+    if (!st->initialized) {
+        st->pressure = raw_p;
+        st->last_now_s = in->now_s;
+        st->initialized = true;
     } else {
-        st->cool_since_s = 0.0;
+        double dt = in->now_s - st->last_now_s;
+        if (dt < 0.0) dt = 0.0;
+        st->last_now_s = in->now_s;
+        if (raw_p > st->pressure) {
+            // Fast attack on heating (~2s time constant, min step 0.5 when dt >= 0.5s).
+            const double alpha = dt > 0.0 ? 1.0 - exp(-dt / 2.0) : 0.5;
+            st->pressure += (raw_p - st->pressure) * (alpha < 0.35 && dt >= 0.5 ? 0.35 : alpha);
+        } else if (raw_p < st->pressure) {
+            // Slow release on cooling (~18s time constant) to prevent clock sawtoothing.
+            const double alpha = dt > 0.0 ? 1.0 - exp(-dt / 18.0) : 0.0;
+            st->pressure += (raw_p - st->pressure) * alpha;
+        }
+        st->pressure = clamp01(st->pressure);
     }
+    st->band = st->pressure >= 0.80 ? 3 : st->pressure >= 0.55 ? 2 : st->pressure >= 0.25 ? 1 : 0;
 
-    uint32_t max_t = in->max_threads ? in->max_threads : 8u;
+    uint32_t max_t = in->max_threads ? in->max_threads : SG_CPU_MAX_POOL;
     if (max_t > SG_CPU_MAX_POOL) max_t = SG_CPU_MAX_POOL;
+    // Leave 0.25 core headroom at full burst (e.g. 15.75t on 16t) for Metal command submission.
+    const double peak = max_t >= 4u ? (double)max_t - 0.25 : (double)max_t;
     double min_c = in->min_cpus > 0.0 ? in->min_cpus : 1.0;
-    if (min_c > (double)max_t) min_c = (double)max_t;
+    if (min_c > peak) min_c = peak;
 
-    double eff = context_base_cpus(in->phase, in->active_ctx, max_t) * SCALE[st->band];
+    double eff = peak;
+    if (in->phase == SG_CPU_PHASE_LOAD) {
+        const double load_floor = peak < 4.5 ? peak : 4.5;
+        eff = lerp(peak, load_floor, st->pressure);
+    } else if (in->phase == SG_CPU_PHASE_PREFILL) {
+        const double ctx_s   = context_scale_prefill(in->active_ctx);
+        const double therm_s = lerp(1.0, 0.25, st->pressure);
+        const double p_floor = (peak < 2.0 ? peak : 2.0) > min_c ? (peak < 2.0 ? peak : 2.0) : min_c;
+        eff = peak * ctx_s * therm_s;
+        if (eff < p_floor) eff = p_floor;
+    } else {
+        const double base    = context_base_decode(in->active_ctx, peak);
+        const double therm_s = lerp(1.0, 0.40, st->pressure);
+        eff = base * therm_s;
+        if (eff < min_c) eff = min_c;
+    }
     if (eff < min_c) eff = min_c;
     if (eff > (double)max_t) eff = (double)max_t;
 
@@ -239,7 +250,28 @@ void sg_cpu_dynamic_compute(const sg_cpu_dyn_in *in, sg_cpu_dyn_state *st, sg_cp
     if (in->style == SG_CPU_STYLE_DUTY) {
         out->threads = max_t;
         out->duty = eff / (double)max_t;
-        if (out->duty < 0.10) out->duty = 0.10;
+        if (out->duty < 0.05) out->duty = 0.05;
+        if (out->duty > 1.0) out->duty = 1.0;
+        out->eff_cpus = (double)out->threads * out->duty;
+    } else if (in->style == SG_CPU_STYLE_HYBRID) {
+        // Hybrid: keep wider burst concurrency (up to 16->8w on prefill, 4->2w on decode)
+        // while modulating duty %, gliding smoothly between 15.75t cool and 8@50% hot.
+        uint32_t thr;
+        if (in->phase == SG_CPU_PHASE_DECODE) {
+            uint32_t d_hi = max_t < 4u ? max_t : 4u;
+            uint32_t d_lo = max_t < 2u ? max_t : 2u;
+            thr = (uint32_t)lround(lerp((double)d_hi, (double)d_lo, st->pressure));
+        } else {
+            uint32_t p_lo = max_t >= 8u ? 8u : max_t;
+            thr = (uint32_t)lround(lerp((double)max_t, (double)p_lo, st->pressure));
+        }
+        const uint32_t min_thr = (uint32_t)ceil(eff - 1e-9);
+        if (thr < min_thr) thr = min_thr;
+        if (thr < 1u) thr = 1u;
+        if (thr > max_t) thr = max_t;
+        out->threads = thr;
+        out->duty = eff / (double)thr;
+        if (out->duty < 0.05) out->duty = 0.05;
         if (out->duty > 1.0) out->duty = 1.0;
         out->eff_cpus = (double)out->threads * out->duty;
     } else {
@@ -248,7 +280,7 @@ void sg_cpu_dynamic_compute(const sg_cpu_dyn_in *in, sg_cpu_dyn_state *st, sg_cp
         if (thr > max_t) thr = max_t;
         out->threads = thr;
         out->duty = eff / (double)thr;
-        if (out->duty < 0.10) out->duty = 0.10;
+        if (out->duty < 0.05) out->duty = 0.05;
         if (out->duty > 1.0) out->duty = 1.0;
     }
 }
@@ -278,13 +310,15 @@ typedef struct {
     int              xcpm_gpu;
     sg_cpu_dyn_state dyn_st;
 
-    // CFS-like process-wide CPU quota window
-    pthread_mutex_t quota_mu;
-    double          win_wall_s;
-    double          win_cpu_s;
-    double          pause_until_s;
-    double          trace_wall_s;
-    double          trace_cpu_s;
+    // CFS-like process-wide CPU quota window (lock-free fast path via atomics)
+    pthread_mutex_t  quota_mu;
+    double           win_wall_s;
+    double           win_cpu_s;
+    double           pause_until_s;
+    atomic_uint_fast64_t pause_until_ns;
+    atomic_uint_fast64_t next_quota_ns;
+    double           trace_wall_s;
+    double           trace_cpu_s;
 
     // Persistent worker pool
     pthread_mutex_t pool_mu;
@@ -315,13 +349,14 @@ static void init_once(void) {
     pthread_cond_init(&G.pool_cv, NULL);
     pthread_cond_init(&G.done_cv, NULL);
 
-    G.max_threads = 8;
+    int ncpu = read_xcpm("hw.logicalcpu");
+    G.max_threads = (ncpu >= 1 && ncpu <= (int)SG_CPU_MAX_POOL) ? (uint32_t)ncpu : SG_CPU_MAX_POOL;
     G.min_cpus = 1.0;
     G.period_s = 0.020;   // 20 ms CFS-style window
     G.gpu_temp_c = -1;
     G.xcpm_cpu = -1;
     G.xcpm_gpu = -1;
-    G.decode_utility_qos = true;
+    G.decode_utility_qos = false;
 
     const char *v;
     if ((v = getenv("SG_CPU_MAX_THREADS")) != NULL) {
@@ -336,14 +371,18 @@ static void init_once(void) {
         double ms = atof(v);
         if (isfinite(ms) && ms >= 5.0 && ms <= 200.0) G.period_s = ms * 1e-3;
     }
-    if ((v = getenv("SG_CPU_DECODE_QOS")) != NULL && strcmp(v, "default") == 0) {
-        G.decode_utility_qos = false;
+    if ((v = getenv("SG_CPU_DECODE_QOS")) != NULL) {
+        if (strcmp(v, "utility") == 0) G.decode_utility_qos = true;
+        else if (strcmp(v, "default") == 0) G.decode_utility_qos = false;
     }
     if ((v = getenv("SG_CPU_TRACE")) != NULL && atoi(v) != 0) {
         G.trace = true;
     }
-    if ((v = getenv("SG_CPU_DYNAMIC_STYLE")) != NULL && strcmp(v, "duty") == 0) {
-        G.dyn_style = SG_CPU_STYLE_DUTY;
+    G.dyn_style = SG_CPU_STYLE_HYBRID;
+    if ((v = getenv("SG_CPU_DYNAMIC_STYLE")) != NULL) {
+        if (strcmp(v, "duty") == 0) G.dyn_style = SG_CPU_STYLE_DUTY;
+        else if (strcmp(v, "threads") == 0) G.dyn_style = SG_CPU_STYLE_THREADS;
+        else if (strcmp(v, "hybrid") == 0) G.dyn_style = SG_CPU_STYLE_HYBRID;
     }
     if ((v = getenv("SG_CPU_MODE")) != NULL) {
         if (strcmp(v, "dynamic") == 0) {
@@ -386,10 +425,10 @@ static void init_once(void) {
     G.inited = true;
 
     if (G.enabled && G.trace) {
+        const char *st_name = G.dyn_style == SG_CPU_STYLE_DUTY ? "duty" :
+                              G.dyn_style == SG_CPU_STYLE_HYBRID ? "hybrid" : "threads";
         fprintf(stderr, "cpu_budget: enabled (mode=%s, style=%s, max_t=%u, period=%.0fms)\n",
-                G.dynamic ? "dynamic" : "fixed",
-                G.dyn_style == SG_CPU_STYLE_DUTY ? "duty" : "threads",
-                G.max_threads, G.period_s * 1e3);
+                G.dynamic ? "dynamic" : "fixed", st_name, G.max_threads, G.period_s * 1e3);
     }
 }
 
@@ -454,48 +493,59 @@ double sg_cpu_thermal_breath(double busy_s) {
     if (!G.enabled || !G.dynamic || !(busy_s > 0.0)) return 0.0;
     pthread_mutex_lock(&G.ctrl_mu);
     refresh_sensors_locked(mono_s());
-    const int band = G.dyn_st.band;
+    const double p = G.dyn_st.initialized ? G.dyn_st.pressure : raw_thermal_pressure(G.gpu_temp_c, G.xcpm_cpu, G.xcpm_gpu);
     pthread_mutex_unlock(&G.ctrl_mu);
-    // Only add an inter-tile thermal breath when hot/clamped (keeps cool runs full speed).
-    if (band == 2) return busy_s * 0.10;   // ~91% GPU duty when hot (75-80C)
-    if (band >= 3) return busy_s * 0.25;   // ~80% GPU duty when clamped (>80C / xcpm>130)
-    return 0.0;
+    // Smooth thermal breath only above p=0.55 (hot chassis): 0% -> 15% of busy_s at p=1.0.
+    if (p <= 0.55) return 0.0;
+    return busy_s * 0.15 * clamp01((p - 0.55) / 0.45);
 }
 
-// Enforce process-wide CFS-style quota: allowed CPU time in period = eff_cpus * period_s.
+// Enforce process-wide CFS-style quota with a lock-free atomic fast path so
+// 16-worker inner loops never contend on quota_mu or task_info().
 static void throttle_target(sg_cpu_phase phase, const sg_cpu_target *tgt) {
     if (!tgt->active || tgt->duty >= 0.999) return;
+
+    const uint64_t now_ns = mono_ns();
+    const uint64_t pause_ns = atomic_load_explicit(&G.pause_until_ns, memory_order_relaxed);
+    if (now_ns < pause_ns) {
+        sleep_s((double)(pause_ns - now_ns) * 1e-9);
+        return;
+    }
+    if (now_ns < atomic_load_explicit(&G.next_quota_ns, memory_order_relaxed)) {
+        return;
+    }
+
     double sleep_for = 0.0;
     bool log_now = false;
     double pct_cpu = 0.0;
 
-    pthread_mutex_lock(&G.quota_mu);
-    const double now = mono_s();
+    if (pthread_mutex_trylock(&G.quota_mu) != 0) return;   // another worker is sampling right now
+    const uint64_t cur_ns = mono_ns();
+    const double now = (double)cur_ns * 1e-9;
     const double cpu = sg_cpu_process_time_s();
     const double quota = tgt->eff_cpus * G.period_s;
+    const uint64_t step_ns = (uint64_t)(G.period_s * 0.25 * 1e9);   // sample ~4x per period
 
     if (now < G.pause_until_s) {
-        // Container period quota already exhausted by another worker: pause together until refill.
         sleep_for = G.pause_until_s - now;
     } else {
         const double wall_dt = now - G.win_wall_s;
         const double cpu_dt  = cpu - G.win_cpu_s;
-        if (wall_dt >= G.period_s) {
-            if (cpu_dt > quota * 1.05 && tgt->eff_cpus > 0.0) {
-                const double need_wall = cpu_dt / tgt->eff_cpus;
-                if (need_wall > wall_dt) sleep_for = need_wall - wall_dt;
+        if (cpu_dt > 0.0 && tgt->eff_cpus > 0.0 && (cpu_dt >= quota || wall_dt >= G.period_s)) {
+            const double need_wall = cpu_dt / tgt->eff_cpus;
+            if (need_wall > wall_dt) {
+                sleep_for = need_wall - wall_dt;
                 if (sleep_for > G.period_s) sleep_for = G.period_s;
             }
             G.pause_until_s = now + sleep_for;
             G.win_wall_s    = G.pause_until_s;
             G.win_cpu_s     = cpu;
-        } else if (cpu_dt >= quota) {
-            sleep_for = G.period_s - wall_dt;
-            if (sleep_for < 0.0) sleep_for = 0.0;
-            G.pause_until_s = now + sleep_for;
-            G.win_wall_s    = G.pause_until_s;
-            G.win_cpu_s     = cpu;
+            atomic_store_explicit(&G.pause_until_ns,
+                                  cur_ns + (uint64_t)(sleep_for * 1e9), memory_order_relaxed);
         }
+        atomic_store_explicit(&G.next_quota_ns,
+                              cur_ns + (uint64_t)(sleep_for * 1e9) + (step_ns > 1000000ull ? step_ns : 1000000ull),
+                              memory_order_relaxed);
     }
 
     if (G.trace && now - G.trace_wall_s >= 2.0) {
@@ -509,11 +559,11 @@ static void throttle_target(sg_cpu_phase phase, const sg_cpu_target *tgt) {
 
     if (log_now) {
         static const char *const PN[3] = { "load", "prefill", "decode" };
-        fprintf(stderr, "cpu_budget: phase=%s ctx=%u gpu=%dC xcpm=%d target=%.2ft (%uw @ %.0f%%) actual=%.0f%%\n",
-                PN[phase], G.active_ctx, G.gpu_temp_c, G.xcpm_cpu,
+        fprintf(stderr, "cpu_budget: phase=%s ctx=%u gpu=%dC xcpm=%d p=%.2f target=%.2ft (%uw @ %.0f%%) actual=%.0f%%\n",
+                PN[phase], G.active_ctx, G.gpu_temp_c, G.xcpm_cpu, G.dyn_st.pressure,
                 tgt->eff_cpus, tgt->threads, tgt->duty * 100.0, pct_cpu);
     }
-    if (sleep_for > 0.0002) sleep_s(sleep_for);
+    if (sleep_for > 0.00015) sleep_s(sleep_for);
 }
 
 void sg_cpu_throttle_point(sg_cpu_phase phase) {

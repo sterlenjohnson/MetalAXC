@@ -12230,7 +12230,7 @@ int sg_metal_slabs(sg_model *m, uint32_t headroom_mb, bool wave_test, uint32_t n
             }
             // first touch on several cores: one core faults in 2.6 GB/s
             uint8_t *const touch = p;
-            dispatch_apply(16, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+            sg_cpu_apply(SG_CPU_PHASE_LOAD, 16, ^(size_t i) {
                 memset(touch + i * (len / 16), 1, len / 16);
             });
             if (mlock(p, len) != 0) {

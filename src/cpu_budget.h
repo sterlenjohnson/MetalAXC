@@ -12,11 +12,11 @@
 //   SG_CPU_DECODE=<spec>        e.g. "1.5" (2w @ 75% = 150%) or "4@25" (4w @ 25% = 100%)
 //   SG_CPU_LOAD=<spec>          optional quota during model load (default: unbounded)
 //   SG_CPU_MODE=off|fixed|dynamic
-//   SG_CPU_DYNAMIC_STYLE=threads|duty   (default: threads; "duty" holds N=max_threads and varies % duty)
-//   SG_CPU_MAX_THREADS=N        upper worker cap (default: 8 physical cores, max 16)
+//   SG_CPU_DYNAMIC_STYLE=hybrid|threads|duty (default: hybrid: glides 15.75t -> 8@50% on prefill, 2-4w on decode)
+//   SG_CPU_MAX_THREADS=N        upper worker cap (default: hw.logicalcpu up to 16)
 //   SG_CPU_MIN_THREADS=N        lower effective-CPU floor in dynamic mode (default: 1.0)
 //   SG_CPU_PERIOD_MS=M          CFS-style quota window in ms (default: 20, range 5..200)
-//   SG_CPU_DECODE_QOS=utility|default   lower CPU P-state on decode (default: utility when active)
+//   SG_CPU_DECODE_QOS=default|utility   optional utility QoS on decode (default: default for full TG)
 //   SG_CPU_TRACE=1              log target/actual %CPU, temp, xcpm, and phase periodically
 
 #include <stdbool.h>
@@ -32,6 +32,7 @@ typedef enum {
 typedef enum {
     SG_CPU_STYLE_THREADS = 0,   // N = ceil(eff_cpus), duty = eff_cpus / N
     SG_CPU_STYLE_DUTY    = 1,   // N = max_threads,    duty = eff_cpus / N
+    SG_CPU_STYLE_HYBRID  = 2,   // glides 16w@98% -> 8w@50% on prefill, 2-4w on decode
 } sg_cpu_style;
 
 typedef struct {
@@ -55,8 +56,9 @@ typedef struct {
 
 typedef struct {
     int    band;            // 0=cool, 1=warm, 2=hot, 3=clamped
-    double band_since_s;    // when the current thermal band was entered
-    double cool_since_s;    // when readings first dropped below step-up hysteresis threshold
+    double pressure;        // smoothed continuous thermal pressure in [0.0, 1.0]
+    double last_now_s;      // last update timestamp for asymmetric EMA
+    bool   initialized;
 } sg_cpu_dyn_state;
 
 typedef void (*sg_cpu_fn)(void *ctx, size_t idx);
