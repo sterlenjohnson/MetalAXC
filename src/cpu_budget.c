@@ -167,11 +167,11 @@ static double clamp01(double x) {
 }
 
 static double context_scale_prefill(uint32_t ctx) {
-    // Log2 ramp: 1.0 at <=2k, ~0.82 at 4k, ~0.65 at 16k, 0.42 at >=64k
+    // Log2 ramp: 1.0 at <=2k, ~0.91 at 4k, ~0.73 at 16k, 0.55 at >=64k
     if (ctx <= 2048u) return 1.0;
-    if (ctx >= 65536u) return 0.42;
+    if (ctx >= 65536u) return 0.55;
     const double t = (log2((double)ctx) - 11.0) / 5.0;   // 2^11=2048 .. 2^16=65536
-    return lerp(1.0, 0.42, clamp01(t));
+    return lerp(1.0, 0.55, clamp01(t));
 }
 
 static double context_base_decode(uint32_t ctx, double cap) {
@@ -233,7 +233,8 @@ void sg_cpu_dynamic_compute(const sg_cpu_dyn_in *in, sg_cpu_dyn_state *st, sg_cp
     } else if (in->phase == SG_CPU_PHASE_PREFILL) {
         const double ctx_s   = context_scale_prefill(in->active_ctx);
         const double therm_s = lerp(1.0, 0.25, st->pressure);
-        const double p_floor = (peak < 2.0 ? peak : 2.0) > min_c ? (peak < 2.0 ? peak : 2.0) : min_c;
+        const double floor_base = peak >= 8.0 ? 3.0 : (peak < 2.0 ? peak : 2.0);
+        const double p_floor = floor_base > min_c ? floor_base : min_c;
         eff = peak * ctx_s * therm_s;
         if (eff < p_floor) eff = p_floor;
     } else {
@@ -296,6 +297,7 @@ typedef struct {
     uint32_t      max_threads;
     double        min_cpus;
     double        period_s;
+    double        breath_max;   // opt-in GPU tile breath cap (0 = off)
     bool          decode_utility_qos;
     bool          trace;
     sg_cpu_target fixed[3];     // LOAD, PREFILL, DECODE
@@ -310,10 +312,11 @@ typedef struct {
     int              xcpm_gpu;
     sg_cpu_dyn_state dyn_st;
 
-    // CFS-like process-wide CPU quota window (lock-free fast path via atomics)
+    // CFS-like process-wide CPU quota window with 1-period burst credit (lock-free fast path via atomics)
     pthread_mutex_t  quota_mu;
     double           win_wall_s;
     double           win_cpu_s;
+    double           credit_cpu_s;
     double           pause_until_s;
     atomic_uint_fast64_t pause_until_ns;
     atomic_uint_fast64_t next_quota_ns;
@@ -357,6 +360,7 @@ static void init_once(void) {
     G.xcpm_cpu = -1;
     G.xcpm_gpu = -1;
     G.decode_utility_qos = false;
+    G.breath_max = 0.0;
 
     const char *v;
     if ((v = getenv("SG_CPU_MAX_THREADS")) != NULL) {
@@ -370,6 +374,16 @@ static void init_once(void) {
     if ((v = getenv("SG_CPU_PERIOD_MS")) != NULL) {
         double ms = atof(v);
         if (isfinite(ms) && ms >= 5.0 && ms <= 200.0) G.period_s = ms * 1e-3;
+    }
+    if ((v = getenv("SG_CPU_BREATH")) != NULL && *v != '\0') {
+        if (strcmp(v, "on") == 0 || strcmp(v, "1") == 0) {
+            G.breath_max = 0.15;
+        } else if (strcmp(v, "off") == 0 || strcmp(v, "0") == 0) {
+            G.breath_max = 0.0;
+        } else {
+            double b = atof(v);
+            if (isfinite(b) && b > 0.0 && b <= 0.5) G.breath_max = b;
+        }
     }
     if ((v = getenv("SG_CPU_DECODE_QOS")) != NULL) {
         if (strcmp(v, "utility") == 0) G.decode_utility_qos = true;
@@ -427,8 +441,8 @@ static void init_once(void) {
     if (G.enabled && G.trace) {
         const char *st_name = G.dyn_style == SG_CPU_STYLE_DUTY ? "duty" :
                               G.dyn_style == SG_CPU_STYLE_HYBRID ? "hybrid" : "threads";
-        fprintf(stderr, "cpu_budget: enabled (mode=%s, style=%s, max_t=%u, period=%.0fms)\n",
-                G.dynamic ? "dynamic" : "fixed", st_name, G.max_threads, G.period_s * 1e3);
+        fprintf(stderr, "cpu_budget: enabled (mode=%s, style=%s, max_t=%u, period=%.0fms, breath=%.0f%%)\n",
+                G.dynamic ? "dynamic" : "fixed", st_name, G.max_threads, G.period_s * 1e3, G.breath_max * 100.0);
     }
 }
 
@@ -490,14 +504,14 @@ sg_cpu_target sg_cpu_current_target(sg_cpu_phase phase) {
 
 double sg_cpu_thermal_breath(double busy_s) {
     ensure_init();
-    if (!G.enabled || !G.dynamic || !(busy_s > 0.0)) return 0.0;
+    if (!G.enabled || !G.dynamic || !(G.breath_max > 0.0) || !(busy_s > 0.0)) return 0.0;
     pthread_mutex_lock(&G.ctrl_mu);
     refresh_sensors_locked(mono_s());
     const double p = G.dyn_st.initialized ? G.dyn_st.pressure : raw_thermal_pressure(G.gpu_temp_c, G.xcpm_cpu, G.xcpm_gpu);
     pthread_mutex_unlock(&G.ctrl_mu);
-    // Smooth thermal breath only above p=0.55 (hot chassis): 0% -> 15% of busy_s at p=1.0.
-    if (p <= 0.55) return 0.0;
-    return busy_s * 0.15 * clamp01((p - 0.55) / 0.45);
+    // Opt-in smooth GPU tile breath above p=0.45 (~73 C): ramps 0% -> breath_max before SMC cliff.
+    if (p <= 0.45) return 0.0;
+    return busy_s * G.breath_max * clamp01((p - 0.45) / 0.55);
 }
 
 // Enforce process-wide CFS-style quota with a lock-free atomic fast path so
@@ -532,10 +546,16 @@ static void throttle_target(sg_cpu_phase phase, const sg_cpu_target *tgt) {
         const double wall_dt = now - G.win_wall_s;
         const double cpu_dt  = cpu - G.win_cpu_s;
         if (cpu_dt > 0.0 && tgt->eff_cpus > 0.0 && (cpu_dt >= quota || wall_dt >= G.period_s)) {
-            const double need_wall = cpu_dt / tgt->eff_cpus;
-            if (need_wall > wall_dt) {
-                sleep_for = need_wall - wall_dt;
+            // CFS leaky-bucket with 1-period burst credit: prevents false stalls on short
+            // GPU-staging bursts after idle CPU gaps while holding sustained CPU to eff_cpus.
+            const double earned = wall_dt * tgt->eff_cpus;
+            G.credit_cpu_s += earned - cpu_dt;
+            if (G.credit_cpu_s > quota) G.credit_cpu_s = quota;
+            if (G.credit_cpu_s < 0.0) {
+                sleep_for = (-G.credit_cpu_s) / tgt->eff_cpus;
                 if (sleep_for > G.period_s) sleep_for = G.period_s;
+                G.credit_cpu_s += sleep_for * tgt->eff_cpus;
+                if (G.credit_cpu_s < -quota) G.credit_cpu_s = -quota;
             }
             G.pause_until_s = now + sleep_for;
             G.win_wall_s    = G.pause_until_s;

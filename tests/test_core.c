@@ -896,6 +896,15 @@ static void test_cpu_budget(void) {
     CHECK(hyb_dec.threads >= 2 && hyb_dec.threads <= 4 && hyb_dec.eff_cpus < hyb_hot.eff_cpus,
           "hybrid hot decode stays 2-4w");
 
+    // 128k hot prefill keeps >= 3.0t staging floor and default thermal breath is opt-in (0.0).
+    in.phase = SG_CPU_PHASE_PREFILL; in.active_ctx = 131072;
+    in.gpu_temp_c = 84; in.xcpm_cpu = 150; in.now_s = 100.0;
+    sg_cpu_target hyb_128k = { 0 };
+    sg_cpu_dynamic_compute(&in, &st, &hyb_128k);
+    CHECK(hyb_128k.eff_cpus >= 3.0 && hyb_128k.threads >= 8,
+          "128k hot prefill retains >=3.0t staging floor");
+    CHECK(sg_cpu_thermal_breath(5.0) == 0.0, "thermal breath off unless SG_CPU_BREATH set");
+
     // sg_cpu_for runs every index exactly once.
     enum { N_ITEMS = 256 };
     _Atomic uint32_t seen[N_ITEMS];

@@ -16,6 +16,7 @@
 //   SG_CPU_MAX_THREADS=N        upper worker cap (default: hw.logicalcpu up to 16)
 //   SG_CPU_MIN_THREADS=N        lower effective-CPU floor in dynamic mode (default: 1.0)
 //   SG_CPU_PERIOD_MS=M          CFS-style quota window in ms (default: 20, range 5..200)
+//   SG_CPU_BREATH=0|1|<frac>    opt-in GPU tile thermal breath in dynamic mode (default: 0/off; 1 -> up to 15%)
 //   SG_CPU_DECODE_QOS=default|utility   optional utility QoS on decode (default: default for full TG)
 //   SG_CPU_TRACE=1              log target/actual %CPU, temp, xcpm, and phase periodically
 
