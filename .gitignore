@@ -1,3 +1,7 @@
 build/
 __pycache__/
 .scratch_backup/
+
+# Local planning notes.
+PLAN.md
+REMEDIATION_PLAN.md

@@ -237,6 +237,14 @@ again after it. Turn it off in `opencode.json`:
 "compaction": { "background": false }
 ```
 
+Container clients on macOS
+--------------------------
+
+Docker Desktop and Podman 5 examples that connect Open WebUI to this Mac's
+MetalAXC server are in [`compose/`](compose/). They document the required
+`--listen` and `--allow-host` opt-ins; the normal server invocation remains
+localhost-only.
+
 **Several agents.** `--slots 2 --ctx 65536` keeps two Qwen4 conversations in VRAM,
 65,536 tokens each, for the space of one with 131,072. Requests still run one
 after the other, but neither agent has to read its conversation again after the
