@@ -29,7 +29,7 @@ i9-9880H, 16 GB of RAM and a Radeon Pro 5600M with 8 GB.
   on the models that have a drafter.
 - **Heat is the limit.** Full speed lasts 30 to 40 seconds from a cool start; see [Limits](#limits).
 
-The code also calls it sengine, its working name. This page describes 2026-12-28. The reasons and measurements are in
+The code also calls it sengine, its working name. This page describes 2026-12-29. The reasons and measurements are in
 [`DESIGN.md`](DESIGN.md).
 
 ## Speed
@@ -205,6 +205,8 @@ SG_CTX=32768 SG_SESSION=chat.sess tools/ask.sh $M 'your question' 400
 | `SG_USAGE=file` | Remembers which experts were used and loads those first next time. |
 | `SG_RAM_KEEP=1` | Never gives RAM back to other apps. |
 | `SG_PACE=auto` | Rests a quarter of the time in long prompts once the Mac is hot. A request takes about 5 % longer with it. |
+| `SG_CPU_MODE=dynamic` | Container-style CFS CPU governor that scales threads and duty smoothly on a `.01`–`.99` fractional scale from GPU temperature, `xcpm` thermal state, and context length (default: off). See [CPU budget and heat management](#cpu-budget-and-heat-management). |
+| `SG_CPU_PREFILL`, `SG_CPU_DECODE` | Per-phase CPU budget: fixed fractional (`4.5`, `15.99`, `0.50`), thread@duty (`8@50`, `16@75%`), or dynamic `.01`–`.99` band (`7.01-7.99`, `7.x`, `1.x`). |
 
 Close other GPU-heavy apps first, and run one model at a time.
 
@@ -244,6 +246,44 @@ Docker Desktop and Podman 5 examples that connect Open WebUI to this Mac's
 MetalAXC server are in [`compose/`](compose/). They document the required
 `--listen` and `--allow-host` opt-ins; the normal server invocation remains
 localhost-only.
+
+### CPU budget and heat management
+
+Because the i9-9880H and Radeon Pro 5600M share one heat pipe, unbounded CPU helper threads
+compete with the GPU for the same thermal budget. MetalAXC includes an opt-in Docker/CFS-style
+CPU governor (`src/cpu_budget.*`) with a lock-free atomic quota fast path and 1-period burst
+credit (so short GPU staging copies are not stalled after idle CPU gaps):
+
+```sh
+# Full dynamic mode: glides 15.99t (cool/short) -> >=2.99t prefill, 0.50t decode (hot/long)
+SG_CPU_MODE=dynamic python3 tools/serve.py MODEL.gguf
+
+# Pinned .01-.99 dynamic bands: 8 physical cores on prefill (7.99t -> 7.01t), 2w on decode (1.99t -> 1.01t)
+SG_CPU_PREFILL=7.01-7.99 SG_CPU_DECODE=1.01-1.99 python3 tools/serve.py MODEL.gguf
+
+# Shorthand band syntax ("N.x" expands to N.01..N.99)
+SG_CPU_PREFILL=7.x SG_CPU_DECODE=1.x tools/ask.sh $M 'your question' 400
+SG_CPU_PREFILL=4.x SG_CPU_DECODE=0.x tools/ask.sh $M 'your question' 400
+
+# Fixed fractional cores or explicit thread@duty% limits
+SG_CPU_PREFILL=4.5 SG_CPU_DECODE=1.5 tools/ask.sh $M 'your question' 400
+SG_CPU_PREFILL=8@50 SG_CPU_DECODE=4@25 tools/ask.sh $M 'your question' 400
+```
+
+| Setting | What it does |
+|---|---|
+| `SG_CPU_MODE=off\|fixed\|dynamic` | Enables the CPU governor (`off` by default when no `SG_CPU_*` variable is set). |
+| `SG_CPU_PREFILL`, `SG_CPU_DECODE`, `SG_CPU_LOAD` | Per-phase budget: fixed (`0.01`–`16`, e.g. `4.5`, `15.99`, `0.50`), `threads@duty` (`8@50`, `8@1%`, `16@99%`), or dynamic band (`7.01-7.99`, `7.01..7.99`, `7.x`). |
+| `SG_CPU_DYNAMIC_STYLE=hybrid\|threads\|duty` | How `dynamic` maps effective cores to workers and duty (default: `hybrid`). Every dynamic target snaps to `.01`–`.99` so CFS headroom stays active. |
+| `SG_CPU_MAX_THREADS`, `SG_CPU_MIN_THREADS` | Upper worker cap (default: logical CPUs, up to 16) and lower effective-CPU floor (default: `0.50`, range `0.01`–`16`). |
+| `SG_CPU_PERIOD_MS=n` | CFS quota window in ms (default: `20`, range `5`–`200`). |
+| `SG_CPU_BREATH=0\|1\|<frac>` | Opt-in GPU tile thermal breath in `dynamic` mode (default: `0`/off; `1` ramps up to 15% pause once hot). |
+| `SG_CPU_DECODE_QOS=default\|utility` | Optional utility QoS for decode helper threads (default: `default`). |
+| `SG_CPU_TRACE=1` | Prints target/actual `%CPU`, GPU °C, `xcpm` level, and phase every 2 s to stderr. |
+
+Measured on Qwen4-35B-A3B (`UD-IQ2_XS` Dynamic v3.5, 2026-12-29):
+- **128k (`131,072` + `128` tokens):** `SG_CPU_MODE=dynamic` from a cool start (`60 °C`, `xcpm 58`) read at **426.2 tok/s** (`307.5 s`, 98% GPU busy, 55% avg CPU, `23.5 tok/s` writing); `SG_CPU_PREFILL=7.01-7.99 SG_CPU_DECODE=1.01-1.99` from a warm start (`67 °C`, `xcpm 74`, with 2 GiB OS RAM give-back) wrote at **26.4 tok/s** (`4.84 s`) and read at `301.8 tok/s` (`434.3 s`, 60% avg CPU).
+- **4k back-to-back hot (`81–86 °C`):** `4.x / 0.x` read at **673.7 tok/s** and wrote at **35.0 tok/s**; `dynamic` read at **656.4 tok/s** and wrote at **34.8 tok/s**.
 
 **Several agents.** `--slots 2 --ctx 65536` keeps two Qwen4 conversations in VRAM,
 65,536 tokens each, for the space of one with 131,072. Requests still run one
@@ -471,8 +511,7 @@ was the same.
 
 - **One GPU.** Only the Radeon Pro 5600M (8 GB) in a Mac with 16 GB of RAM is
   tested. Without a discrete AMD GPU it stops with a message; on another one it
-  warns. If you have another Intel Mac with AMD graphics, please
-  [add your results and share your performance](CONTRIBUTING.md#share-your-performance).
+  warns.
 - **Models:** Qwen4-35B-A3B is the main one. The server also has chat formats
   for the Qwen3.5 and Qwen3.6 family, Gemma 4, Inkling 2 Mini, Dory 2 and Cascade 3, which are
   newer and less tested. gpt-oss, OLMoE, LFM2.5 and Bonsai 8B run from the command line only.
@@ -514,6 +553,7 @@ src/sengine.metal     its kernels
 src/dotpatch.c        the 8-bit dot product patch
 src/ple_cache.c       n-gram table reads from the SSD
 src/stream.c          expert reads from the SSD
+src/cpu_budget.*      container-style CFS CPU quota and dynamic thermal/context governor
 src/dflash.*          the DFlash and DFlash 2 drafters
 src/lookup.*          drafts from the text itself
 src/see.c, vision.*, unified.c   pictures, video and sound
@@ -522,6 +562,7 @@ src/cpu.c, forward.c  slow CPU reference used to check the GPU
 src/gguf.c, model.c, tokenizer.c   model file, parameters, tokenizer
 tools/ask.sh          one question, one answer
 tools/serve.py        the HTTP server; service.py runs it in the background, doctor.py checks the Mac
+compose/              macOS Docker Desktop and Podman 5 examples for Open WebUI
 examples/             settings for Pi and OpenCode
 DESIGN.md             design, measurements, what did not work
 ```
