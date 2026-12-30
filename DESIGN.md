@@ -2174,6 +2174,10 @@ and 128 written, two runs each, no swapping in any:
 | 5.5 | 22.1 | 19.9 ms | 10.00, 9.77 |
 | 6.5 | 19.1 | 18.9 ms | 10.26, 9.74 |
 
+Reading gains 7 %: 2,048 tokens at 367, 372 and 372 tok/s with 6.5 GiB against 350, 345, 346 and 344 with 4.5. But the
+first run after the RAM grew read at half the speed (198 and 180), as did the very first one with 4.5 (221), perhaps because
+macOS first has to free that memory. In one of these later runs 760 MB were swapped out, without a slower prompt.
+
 The gain in writing is within the scatter: most of a token's time is the card's work. In the server a prompt of 6,177 tokens
 went through with at least 181 MiB of VRAM free. The table against llama.cpp below was measured with 4.5.
 

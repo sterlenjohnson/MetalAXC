@@ -2,15 +2,19 @@
 // No model file and no GPU required.
 
 #include "cpu.h"
+#include "cpu_budget.h"
 #include "dequant.h"
 #include "gguf.h"
+#include "gguf_writer.h"
 #include "lookup.h"
+#include "model.h"
 #include "serve_io.h"
 #include "slab.h"
 #include "tokenizer.h"
 
 #include <fcntl.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -174,7 +178,7 @@ static void test_gguf_and_tokenizer(void) {
         b2u[b] = printable ? (uint32_t)b : (uint32_t)(256 + next++);
     }
 
-    const uint32_t n_vocab = 263;
+    const uint32_t n_vocab = 267;
     const uint32_t n_merges = 4;
     const uint32_t n_tensors = 2;
     const uint32_t n_kv = 4;
@@ -213,6 +217,16 @@ static void test_gguf_and_tokenizer(void) {
         const char bad_utf8[1] = { (char)0xE0 };   // 262: truncated 3-byte UTF-8 sequence
         wr_str(f, bad_utf8, 1);
     }
+    {
+        const char multi[] = { (char)0xC3, (char)0xA9, (char)0xC3, (char)0xA9 }; // 263: two code points
+        const char overlong[] = { (char)0xC1, (char)0x81 };                       // 264: overlong 'A'
+        const char surrogate[] = { (char)0xED, (char)0xA0, (char)0x80 };          // 265: surrogate
+        const char too_large[] = { (char)0xF4, (char)0x90, (char)0x80, (char)0x80 }; // 266: above U+10FFFF
+        wr_str(f, multi, sizeof(multi));
+        wr_str(f, overlong, sizeof(overlong));
+        wr_str(f, surrogate, sizeof(surrogate));
+        wr_str(f, too_large, sizeof(too_large));
+    }
 
     // KV 2: tokenizer.ggml.token_type
     wr_cstr(f, "tokenizer.ggml.token_type");
@@ -223,6 +237,10 @@ static void test_gguf_and_tokenizer(void) {
     wr_u32(f, 3);   // <|eos|> CONTROL
     wr_u32(f, 4);   // <|user|> USER_DEFINED
     wr_u32(f, 1);   // bad_utf8 NORMAL
+    wr_u32(f, 1);   // multi-codepoint token NORMAL
+    wr_u32(f, 1);   // overlong token NORMAL
+    wr_u32(f, 1);   // surrogate token NORMAL
+    wr_u32(f, 1);   // out-of-range token NORMAL
 
     // KV 3: tokenizer.ggml.merges
     wr_cstr(f, "tokenizer.ggml.merges");
@@ -274,6 +292,53 @@ static void test_gguf_and_tokenizer(void) {
             CHECK(db != NULL && db[0] == 5.0f && db[3] == 8.0f, "tensor beta data");
         }
 
+        // Tensor shape and size validation is part of the public reader/model API.
+        {
+            sg_model model = { .g = g };
+            sg_gguf_tensor_info valid = *ta;
+            valid.n_dims = 2;
+            valid.dims[0] = 4;
+            valid.dims[1] = 1;
+            CHECK(sg_gguf_tensor_nelements(&valid) == 4, "valid tensor element count");
+            CHECK(sg_gguf_tensor_nbytes(&valid) == 16, "valid tensor byte count");
+
+            sg_matrix mat = { 0 };
+            float dst[4] = { 0 };
+            CHECK(sg_model_matrix_at(&model, &valid, 0, 1, &mat) && mat.n_in == 4 && mat.row_bytes == 16,
+                  "valid matrix view");
+            CHECK(sg_model_vector(&model, &valid, dst) && dst[0] == 1.0f && dst[3] == 4.0f,
+                  "valid vector view");
+
+            sg_gguf_tensor_info bad = valid;
+            bad.n_dims = 0;
+            CHECK(sg_gguf_tensor_nelements(&bad) == UINT64_MAX, "zero-rank tensor rejected");
+            CHECK(sg_gguf_tensor_nbytes(&bad) == UINT64_MAX, "zero-rank byte count rejected");
+            CHECK(!sg_model_vector(&model, &bad, dst), "zero-rank vector rejected");
+
+            bad = valid;
+            bad.dims[0] = 0;
+            CHECK(sg_gguf_tensor_nelements(&bad) == UINT64_MAX, "zero dimension rejected");
+            CHECK(!sg_model_vector(&model, &bad, dst), "zero-dimension vector rejected");
+
+            bad = valid;
+            bad.dims[0] = UINT64_MAX;
+            bad.dims[1] = 2;
+            CHECK(sg_gguf_tensor_nelements(&bad) == UINT64_MAX, "overflowing element count rejected");
+            CHECK(sg_gguf_tensor_nbytes(&bad) == UINT64_MAX, "overflowing byte count rejected");
+            CHECK(!sg_model_matrix_at(&model, &bad, 0, 1, &mat), "overflowing matrix rejected");
+            CHECK(!sg_model_vector(&model, &bad, dst), "overflowing vector rejected");
+
+            bad = valid;
+            bad.type = SG_GGML_TYPE_Q8_0;
+            bad.dims[0] = 31;
+            CHECK(sg_gguf_tensor_nbytes(&bad) == UINT64_MAX, "partial quantization block rejected");
+            CHECK(!sg_model_vector(&model, &bad, dst), "partial-block vector rejected");
+
+            bad = valid;
+            bad.type = 999;
+            CHECK(sg_gguf_tensor_data(g, &bad) == NULL, "unknown tensor type has no data pointer");
+        }
+
         sg_tokenizer *tok = sg_tokenizer_init(g, err, sizeof(err));
         CHECK(tok != NULL, "sg_tokenizer_init failed: %s", err);
         if (tok != NULL) {
@@ -311,6 +376,26 @@ static void test_gguf_and_tokenizer(void) {
             dec = sg_tokenizer_decode(tok, &bad_id, 1, true, &dlen);
             CHECK(dec != NULL && dlen == 1 && (uint8_t)dec[0] == 0xE0,
                   "truncated utf8 token decoded safely (len=%zu)", dlen);
+            free(dec);
+
+            const uint32_t multi_id = 263, overlong_id = 264;
+            dec = sg_tokenizer_decode(tok, &multi_id, 1, true, &dlen);
+            CHECK(dec != NULL && dlen == 2 && (uint8_t)dec[0] == 0xE9 && (uint8_t)dec[1] == 0xE9,
+                  "multi-codepoint token decoded safely (len=%zu)", dlen);
+            free(dec);
+            dec = sg_tokenizer_decode(tok, &overlong_id, 1, true, &dlen);
+            CHECK(dec != NULL && dlen == 2 && (uint8_t)dec[0] == 0xC1 && (uint8_t)dec[1] == 0x81,
+                  "overlong UTF-8 remains invalid bytes (len=%zu)", dlen);
+            free(dec);
+
+            const uint32_t surrogate_id = 265, too_large_id = 266;
+            dec = sg_tokenizer_decode(tok, &surrogate_id, 1, true, &dlen);
+            CHECK(dec != NULL && dlen == 3 && (uint8_t)dec[0] == 0xED && (uint8_t)dec[2] == 0x80,
+                  "surrogate UTF-8 remains invalid bytes (len=%zu)", dlen);
+            free(dec);
+            dec = sg_tokenizer_decode(tok, &too_large_id, 1, true, &dlen);
+            CHECK(dec != NULL && dlen == 4 && (uint8_t)dec[0] == 0xF4 && (uint8_t)dec[3] == 0x80,
+                  "out-of-range UTF-8 remains invalid bytes (len=%zu)", dlen);
             free(dec);
 
             sg_tokenizer_free(tok);
@@ -357,6 +442,263 @@ static void write_shard(const char *path, const char *name, float v) {
     while (ftell(f) % 32 != 0) fputc(0, f);
     for (int i = 0; i < 4; i++) fwrite(&v, sizeof(v), 1, f);
     fclose(f);
+}
+
+typedef enum {
+    MF_VALID, MF_NEGATIVE, MF_OVERSIZE, MF_DERIVED_OVERFLOW, MF_ROPE_NEGATIVE,
+    MF_RATIO_OVERSIZE, MF_PLE_LAYER, MF_PLE_WRONG_TYPE, MF_PLE_HEAD_OVERFLOW, MF_PLE_NGRAM_ZERO,
+    MF_ZERO_HEAD
+} model_fixture_kind;
+
+static void fixture_ple(gg_writer *w, model_fixture_kind kind) {
+    uint32_t layers[1] = { kind == MF_PLE_LAYER ? 1 : 0 };
+    gw_kv_u32_arr(w, "qwen4exp.ple.layers", layers, 1);
+    uint32_t ngram = kind == MF_PLE_HEAD_OVERFLOW ? 4 : 2;
+    uint32_t heads = kind == MF_PLE_HEAD_OVERFLOW ? 0x55555556u : 1;
+    if (kind == MF_PLE_NGRAM_ZERO) ngram = 0;
+    gw_kv_u32(w, "qwen4exp.ple.ngram_size", ngram);
+    gw_kv_u32(w, "qwen4exp.ple.heads_per_ngram", heads);
+    gw_kv_u32(w, "qwen4exp.ple.conv_kernel", 4);
+    gw_kv_u32(w, "qwen4exp.embedding_length_per_layer_input", 4);
+    gw_kv_u32(w, "qwen4exp.ple.eos_token_id", 0);
+    uint32_t offsets[2] = { 0, 0 }, vocab[2] = { 1, 1 }, mul[8] = { 1, 1, 1, 1, 1, 1, 1, 1 };
+    if (kind == MF_PLE_WRONG_TYPE) {
+        float bad_offsets[2] = { 0, 0 };
+        gw_kv_f32_arr(w, "qwen4exp.ple.head_offsets", bad_offsets, 2);
+    } else {
+        gw_kv_u32_arr(w, "qwen4exp.ple.head_offsets", offsets, 2);
+    }
+    gw_kv_u32_arr(w, "qwen4exp.ple.head_vocab_sizes", vocab, 2);
+    gw_kv_u32_arr(w, "qwen4exp.ple.layer_multipliers", mul, 8);
+}
+
+static bool write_model_fixture(const char *path, model_fixture_kind kind) {
+    gg_writer w = { 0 };
+    float data[32] = { 0 };
+    gw_kv_u32(&w, "qwen4exp.block_count", 1);
+    if (kind == MF_NEGATIVE) gw_kv_i32(&w, "qwen4exp.embedding_length", -1);
+    else if (kind == MF_OVERSIZE) gw_kv_u64(&w, "qwen4exp.embedding_length", UINT64_MAX);
+    else gw_kv_u32(&w, "qwen4exp.embedding_length", kind == MF_DERIVED_OVERFLOW ? 65536 : 4);
+    gw_kv_u32(&w, "qwen4exp.attention.head_count", kind == MF_ZERO_HEAD ? 0 : 1);
+    gw_kv_u32(&w, "qwen4exp.attention.head_count_kv", 1);
+    gw_kv_u32(&w, "qwen4exp.attention.key_length", 4);
+    gw_kv_u32(&w, "qwen4exp.attention.value_length", 4);
+    gw_kv_f32(&w, "qwen4exp.attention.layer_norm_rms_epsilon", 1e-5f);
+    gw_kv_u32(&w, "qwen4exp.rope.dimension_count", 4);
+    gw_kv_f32(&w, "qwen4exp.rope.freq_base", 10000.0f);
+    if (kind == MF_ROPE_NEGATIVE) {
+        int32_t sections[4] = { -1, 2, 0, 0 };
+        gw_kv_i32_arr(&w, "qwen4exp.rope.dimension_sections", sections, 4);
+    } else {
+        uint32_t sections[4] = { 2, 2, 0, 0 };
+        gw_kv_u32_arr(&w, "qwen4exp.rope.dimension_sections", sections, 4);
+    }
+    gw_kv_u32(&w, "qwen4exp.expert_count", 256);
+    gw_kv_u32(&w, "qwen4exp.expert_used_count", 1);
+    gw_kv_u32(&w, "qwen4exp.expert_feed_forward_length", 4);
+    gw_kv_u32(&w, "qwen4exp.expert_shared_feed_forward_length", 4);
+    gw_kv_u32(&w, "qwen4exp.hyper_connection.count", kind == MF_DERIVED_OVERFLOW ? 65536 : 1);
+    gw_kv_u32(&w, "qwen4exp.hyper_connection.low_rank", 1);
+    gw_kv_u32(&w, "qwen4exp.ssm.conv_kernel", 4);
+    gw_kv_u32(&w, "qwen4exp.ssm.inner_size", 4);
+    gw_kv_u32(&w, "qwen4exp.ssm.state_size", 4);
+    gw_kv_u32(&w, "qwen4exp.ssm.time_step_rank", 1);
+    gw_kv_u32(&w, "qwen4exp.ssm.group_count", 1);
+    gw_kv_u32(&w, "qwen4exp.attention.indexer.head_count", 1);
+    gw_kv_u32(&w, "qwen4exp.attention.indexer.key_length", 4);
+    gw_kv_u32(&w, "qwen4exp.attention.indexer.top_k", 1);
+    if (kind == MF_RATIO_OVERSIZE) {
+        uint64_t ratios[1] = { UINT64_MAX };
+        gw_kv_u64_arr(&w, "qwen4exp.attention.compress_ratios", ratios, 1);
+    }
+    if (kind == MF_PLE_LAYER || kind == MF_PLE_WRONG_TYPE || kind == MF_PLE_HEAD_OVERFLOW || kind == MF_PLE_NGRAM_ZERO)
+        fixture_ple(&w, kind);
+    gw_tensor(&w, "token_embd.weight", SG_GGML_TYPE_F32, 4, 8, data, sizeof(data));
+    return gw_write(&w, path);
+}
+
+static void test_model_metadata(void) {
+    static const struct { model_fixture_kind kind; const char *name; bool valid; } cases[] = {
+        { MF_VALID, "valid metadata", true },
+        { MF_NEGATIVE, "negative scalar", false },
+        { MF_OVERSIZE, "overflowing scalar", false },
+        { MF_DERIVED_OVERFLOW, "overflowing derived dimension", false },
+        { MF_ROPE_NEGATIVE, "negative RoPE section", false },
+        { MF_RATIO_OVERSIZE, "overflowing compression ratio", false },
+        { MF_PLE_LAYER, "PLE layer outside model", false },
+        { MF_PLE_WRONG_TYPE, "non-integer PLE array", false },
+        { MF_PLE_HEAD_OVERFLOW, "overflowing PLE head count", false },
+        { MF_PLE_NGRAM_ZERO, "zero PLE n-gram", false },
+        { MF_ZERO_HEAD, "zero attention head count", false },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char path[] = "/tmp/sg_model_fixture_XXXXXX";
+        int fd = mkstemp(path);
+        CHECK(fd >= 0, "create model fixture %s", cases[i].name);
+        if (fd < 0) continue;
+        close(fd);
+        CHECK(write_model_fixture(path, cases[i].kind), "write model fixture %s", cases[i].name);
+        char err[256] = "";
+        sg_gguf *g = sg_gguf_open(path, err, sizeof(err));
+        CHECK(g != NULL, "open model fixture %s: %s", cases[i].name, err);
+        if (g != NULL) {
+            sg_model m;
+            bool ok = sg_model_init(&m, g, err, sizeof(err));
+            if (cases[i].valid) {
+                CHECK(ok, "valid model rejected: %s", err);
+                if (ok) CHECK(m.hp.n_embd_out == 4 && m.hp.ssm_conv_dim == 12 && m.hp.n_vocab == 8,
+                              "valid derived dimensions");
+            } else {
+                CHECK(!ok, "invalid model accepted: %s", cases[i].name);
+            }
+            sg_gguf_close(g);
+        }
+        unlink(path);
+    }
+}
+
+typedef enum { MT_BAD_ALIGNMENT, MT_TRUNCATED, MT_OVERFLOW, MT_UNKNOWN_TYPE, MT_OUT_OF_BOUNDS } malformed_tensor_kind;
+
+static void write_malformed_tensor_fixture(const char *path, malformed_tensor_kind kind) {
+    FILE *f = fopen(path, "wb");
+    if (f == NULL) return;
+    wr_u32(f, 0x46554747u);
+    wr_u32(f, 3);
+    wr_u64(f, 1);
+    wr_u64(f, 1);
+    wr_cstr(f, "general.alignment");
+    wr_u32(f, SG_GGUF_TYPE_UINT32);
+    wr_u32(f, 32);
+    wr_cstr(f, "bad.weight");
+    wr_u32(f, kind == MT_OVERFLOW ? 2 : 1);
+    if (kind == MT_OVERFLOW) {
+        wr_u64(f, UINT64_MAX);
+        wr_u64(f, 2);
+    } else {
+        wr_u64(f, kind == MT_TRUNCATED ? 1 : 4);
+    }
+    wr_u32(f, kind == MT_UNKNOWN_TYPE ? 999 : SG_GGML_TYPE_F32);
+    wr_u64(f, kind == MT_BAD_ALIGNMENT ? 1 : kind == MT_OUT_OF_BOUNDS ? 1024 : 0);
+    while (ftell(f) % 32 != 0) fputc(0, f);
+    // One F32 element needs four bytes; the truncated fixture supplies only two.
+    const size_t payload = kind == MT_TRUNCATED ? 2 : 32;
+    for (size_t i = 0; i < payload; i++) fputc(0, f);
+    fclose(f);
+}
+
+static void test_malformed_tensors(void) {
+    static const struct { malformed_tensor_kind kind; const char *name; bool open_ok; } cases[] = {
+        { MT_BAD_ALIGNMENT, "misaligned tensor offset", false },
+        { MT_TRUNCATED, "truncated tensor data", true },
+        { MT_OVERFLOW, "overflowing tensor dimensions", true },
+        { MT_UNKNOWN_TYPE, "unknown tensor type", true },
+        { MT_OUT_OF_BOUNDS, "tensor offset beyond file", true },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char path[] = "/tmp/sg_bad_tensor_XXXXXX";
+        int fd = mkstemp(path);
+        CHECK(fd >= 0, "create malformed fixture %s", cases[i].name);
+        if (fd < 0) continue;
+        close(fd);
+        write_malformed_tensor_fixture(path, cases[i].kind);
+        char err[256] = "";
+        sg_gguf *g = sg_gguf_open(path, err, sizeof(err));
+        CHECK((g != NULL) == cases[i].open_ok, "unexpected open result for %s: %s", cases[i].name, err);
+        if (g != NULL) {
+            const sg_gguf_tensor_info *t = sg_gguf_tensor_at(g, 0);
+            if (cases[i].kind == MT_TRUNCATED && t != NULL)
+                CHECK(sg_gguf_tensor_nbytes(t) == 4, "truncated fixture requires four bytes");
+            if (cases[i].kind == MT_OUT_OF_BOUNDS && t != NULL)
+                CHECK(sg_gguf_tensor_file_offset(g, t) == UINT64_MAX, "out-of-bounds file offset rejected");
+            CHECK(t != NULL && sg_gguf_tensor_data(g, t) == NULL, "invalid tensor data accepted: %s", cases[i].name);
+            sg_gguf_close(g);
+        }
+        unlink(path);
+    }
+}
+
+static void test_serve_protocol(void) {
+    uint32_t ids[4] = { 0 };
+    sg_sv_request req;
+    char err[128];
+    const char *valid = "G 10 0.7 0.9 5 42 3 1 2 3";
+    CHECK(sg_sv_parse_g(valid, ids, 4, &req, err, sizeof(err)), "valid G request: %s", err);
+    CHECK(req.max_new == 10 && req.temp == 0.7 && req.top_p == 0.9 && req.top_k == 5 &&
+          req.seed == 42 && req.n_prompt == 3 && ids[0] == 1 && ids[1] == 2 && ids[2] == 3,
+          "valid G fields and ids");
+    const char *empty = "G 0 0 1 0 0 0";
+    CHECK(sg_sv_parse_g(empty, ids, 4, &req, err, sizeof(err)) && req.n_prompt == 0,
+          "empty prompt request parses for backend range check");
+    const char *bad[] = {
+        "G 10 nan 0.9 5 42 1 1", "G 10 1 nan 5 42 1 1",
+        "G 10 inf 0.9 5 42 1 1", "G 10 1 inf 5 42 1 1",
+        "G -1 1 1 5 42 1 1", "G 10 -1 1 5 42 1 1",
+        "G 10 1 0 5 42 1 1", "G 10 1 1.1 5 42 1 1",
+        "G 10 1 1 -1 42 1 1", "G 10 1 1 5 -1 1 1",
+        "G 10 1 1 5 42 -1", "G 10 1 1 5 42 1",
+        "G 10 1 1 5 42 1 1 2", "G 10 1 1 5 42 1 x",
+        "G 10 1 1 5 42 1 1 junk", "G 10 1 1 5 42 2 1",
+        "G 10 1 1 5 42 1 4294967296", "G 10 1 1 5 42 1 1 2 3",
+        "G 4294967296 1 1 5 42 1 1", "G 10 1 1 4294967296 42 1 1",
+        "G 10 1 1 5 18446744073709551616 1 1",
+        "G 1.5 1 1 5 42 1 1", "G 10 1 1 1.5 42 1 1",
+        "G 10 1 1 5 1.5 1 1", "G 10 1 1 5 42 1.5 1",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+        CHECK(!sg_sv_parse_g(bad[i], ids, 4, &req, err, sizeof(err)), "invalid G accepted: %s", bad[i]);
+    CHECK(!sg_sv_parse_g("G 10 1 1 5 42 2 1 2", ids, 1, &req, err, sizeof(err)) && req.n_prompt == 2,
+          "prompt capacity overflow rejected with prompt count preserved");
+
+    float sample_lg[4] = { 1, 2, 3, 4 };
+    uint64_t sample_rng = 1;
+    CHECK(sg_sv_sample(sample_lg, 4, NAN, 1, 0, &sample_rng) == 3, "NaN temperature uses safe argmax");
+    CHECK(sg_sv_sample(sample_lg, 4, 1, NAN, 0, &sample_rng) == 3, "NaN top_p uses safe argmax");
+    CHECK(sg_sv_sample(sample_lg, 4, 1, 0, 0, &sample_rng) == 3, "zero top_p uses safe argmax");
+    CHECK(sg_sv_sample(sample_lg, 4, -1, 1, 0, &sample_rng) == 3, "negative temperature uses safe argmax");
+    float nonfinite_lg[4] = { NAN, 1, 2, 3 };
+    CHECK(sg_sv_sample(nonfinite_lg, 4, 1, 1, 0, &sample_rng) == 3, "non-finite logits use finite argmax");
+    CHECK(sg_sv_sample(NULL, 4, 1, 1, 0, &sample_rng) == 0, "NULL logits are safe");
+    CHECK(sg_sv_sample(sample_lg, 4, 1, 1, 0, NULL) == 3, "NULL RNG uses safe argmax");
+    float all_nonfinite[2] = { NAN, NAN };
+    CHECK(sg_sv_sample(all_nonfinite, 2, 1, 1, 0, &sample_rng) == 0, "all non-finite logits are safe");
+}
+
+static void test_expert_index(void) {
+    typedef struct { uint32_t layer, expert; } index_record;
+    enum { N_LAYER = 3 };
+    index_record records[N_LAYER * SG_EXPERT_STRIDE];
+    for (uint32_t il = 0; il < N_LAYER; il++) {
+        for (uint32_t e = 0; e < SG_EXPERT_STRIDE; e++) {
+            records[sg_expert_index(il, e)] = (index_record){ il, e };
+        }
+    }
+    for (uint32_t il = 0; il < N_LAYER; il++) {
+        for (uint32_t e = 0; e < SG_EXPERT_STRIDE; e++) {
+            const index_record *r = &records[sg_expert_index(il, e)];
+            CHECK(r->layer == il && r->expert == e, "location index layer %u expert %u", il, e);
+        }
+    }
+    CHECK(sg_expert_index(1, 0) == SG_EXPERT_STRIDE, "second layer starts at fixed stride");
+    CHECK(sg_expert_index(2, SG_EXPERT_STRIDE - 1) == 2 * SG_EXPERT_STRIDE + SG_EXPERT_STRIDE - 1,
+          "last location index");
+}
+
+static void test_routing_shape(void) {
+    sg_hparams h = { 0 };
+    CHECK(!sg_model_routing_shape_ok(NULL), "NULL routing shape rejected");
+    CHECK(!sg_model_routing_shape_ok(&h), "zero experts rejected");
+    h.n_expert = 256;
+    h.n_expert_used = 1;
+    CHECK(sg_model_routing_shape_ok(&h), "256 experts with one used accepted");
+    h.n_expert_used = 8;
+    CHECK(sg_model_routing_shape_ok(&h), "eight used experts accepted");
+    h.n_expert_used = 0;
+    CHECK(!sg_model_routing_shape_ok(&h), "zero used experts rejected");
+    h.n_expert_used = 9;
+    CHECK(!sg_model_routing_shape_ok(&h), "more than eight used experts rejected");
+    h.n_expert = 128;
+    h.n_expert_used = 1;
+    CHECK(!sg_model_routing_shape_ok(&h), "non-256 expert count rejected");
 }
 
 static void test_sampler_and_safety(void) {
@@ -469,12 +811,122 @@ static void test_lookup(void) {
     lk_free(&l); lk_free(&k);
 }
 
+static void cpu_for_inc(void *ctx, size_t idx) {
+    _Atomic uint32_t *seen = (_Atomic uint32_t *)ctx;
+    atomic_fetch_add(&seen[idx], 1);
+}
+
+static void test_cpu_budget(void) {
+    sg_cpu_target t = { 0 };
+    CHECK(sg_cpu_parse_spec("4.5", &t) && t.active && t.threads == 5 &&
+          fabs(t.duty - 0.9) < 1e-6 && fabs(t.eff_cpus - 4.5) < 1e-6, "parse 4.5 -> 5w @ 90%%");
+    CHECK(sg_cpu_parse_spec("15.75", &t) && t.active && t.threads == 16 &&
+          fabs(t.eff_cpus - 15.75) < 1e-6 && fabs(t.duty - 15.75 / 16.0) < 1e-6, "parse 15.75 -> 16w @ 98.4%%");
+    CHECK(sg_cpu_parse_spec("8@50", &t) && t.active && t.threads == 8 &&
+          fabs(t.duty - 0.5) < 1e-6 && fabs(t.eff_cpus - 4.0) < 1e-6, "parse 8@50 -> 8w @ 50%%");
+    CHECK(sg_cpu_parse_spec("8@50%", &t) && t.active && t.threads == 8 &&
+          fabs(t.duty - 0.5) < 1e-6, "parse 8@50%%");
+    CHECK(sg_cpu_parse_spec("8@0.5", &t) && t.active && t.threads == 8 &&
+          fabs(t.duty - 0.5) < 1e-6, "parse 8@0.5");
+    CHECK(sg_cpu_parse_spec("0", &t) && !t.active, "parse 0 -> off");
+    CHECK(sg_cpu_parse_spec("off", &t) && !t.active, "parse off -> off");
+    const char *bad_specs[] = { "", "0@50", "17", "17@50", "8@101", "8@0.01", "-1", "nan", "8@bad", "4.5x" };
+    for (size_t i = 0; i < sizeof(bad_specs) / sizeof(bad_specs[0]); i++) {
+        CHECK(!sg_cpu_parse_spec(bad_specs[i], &t), "reject invalid cpu spec %s", bad_specs[i]);
+    }
+
+    // Dynamic v2 context curve: cool 16t starts at 15.75t, prefill > decode, scales down with ctx.
+    sg_cpu_dyn_state st = { 0 };
+    sg_cpu_dyn_in in = {
+        .phase = SG_CPU_PHASE_PREFILL, .style = SG_CPU_STYLE_THREADS,
+        .active_ctx = 2048, .max_threads = 16, .min_cpus = 1.0,
+        .gpu_temp_c = 60, .xcpm_cpu = 80, .xcpm_gpu = 80, .now_s = 10.0,
+    };
+    sg_cpu_target p_short = { 0 }, p_med = { 0 }, p_long = { 0 }, d_short = { 0 }, d_long = { 0 };
+    sg_cpu_dynamic_compute(&in, &st, &p_short);
+    CHECK(fabs(p_short.eff_cpus - 15.75) < 1e-6 && p_short.threads == 16, "cool 16t short prefill uses 15.75t");
+    in.active_ctx = 16384; sg_cpu_dynamic_compute(&in, &st, &p_med);
+    in.active_ctx = 65536; sg_cpu_dynamic_compute(&in, &st, &p_long);
+    in.phase = SG_CPU_PHASE_DECODE; in.active_ctx = 2048; sg_cpu_dynamic_compute(&in, &st, &d_short);
+    in.active_ctx = 65536; sg_cpu_dynamic_compute(&in, &st, &d_long);
+    CHECK(p_short.eff_cpus > p_med.eff_cpus && p_med.eff_cpus > p_long.eff_cpus,
+          "prefill scales down smoothly with context length");
+    CHECK(p_short.eff_cpus > d_short.eff_cpus && p_long.eff_cpus > d_long.eff_cpus && d_short.eff_cpus > d_long.eff_cpus,
+          "prefill > decode and decode scales down with context");
+
+    // Asymmetric EMA: heating attacks quickly, cooling releases slowly.
+    st = (sg_cpu_dyn_state){ 0 };
+    in.phase = SG_CPU_PHASE_PREFILL; in.active_ctx = 16384;
+    in.gpu_temp_c = 60; in.xcpm_cpu = 80; in.now_s = 10.0;
+    sg_cpu_target cool0 = { 0 }, hot1 = { 0 }, cool_fast = { 0 }, cool_later = { 0 };
+    sg_cpu_dynamic_compute(&in, &st, &cool0);
+    in.gpu_temp_c = 82; in.xcpm_cpu = 140; in.now_s = 14.0;
+    sg_cpu_dynamic_compute(&in, &st, &hot1);
+    const double p_hot = st.pressure;
+    CHECK(p_hot > 0.70 && hot1.eff_cpus < cool0.eff_cpus * 0.70, "hot spike attacks rapidly");
+    in.gpu_temp_c = 60; in.xcpm_cpu = 80; in.now_s = 16.0;
+    sg_cpu_dynamic_compute(&in, &st, &cool_fast);
+    CHECK(st.pressure > p_hot * 0.75, "cooling releases slowly over 2s");
+    in.now_s = 60.0;
+    sg_cpu_dynamic_compute(&in, &st, &cool_later);
+    CHECK(st.pressure < 0.15 && cool_later.eff_cpus > hot1.eff_cpus, "recovers smoothly after sustained cooling");
+
+    // Duty style holds threads=max_threads (16) and varies duty %.
+    st = (sg_cpu_dyn_state){ 0 };
+    in.style = SG_CPU_STYLE_DUTY; in.max_threads = 16; in.active_ctx = 16384;
+    in.gpu_temp_c = 74; in.xcpm_cpu = 120; in.now_s = 70.0;
+    sg_cpu_target duty_t = { 0 };
+    sg_cpu_dynamic_compute(&in, &st, &duty_t);
+    CHECK(duty_t.threads == 16 && duty_t.duty < 0.70 && duty_t.duty > 0.25,
+          "duty style keeps 16 threads and modulates duty smoothly");
+
+    // Hybrid style: 16w@98.4% cool prefill, glides down to ~8w@50% hot prefill, 2-4w decode.
+    st = (sg_cpu_dyn_state){ 0 };
+    in.style = SG_CPU_STYLE_HYBRID; in.phase = SG_CPU_PHASE_PREFILL;
+    in.active_ctx = 2048; in.gpu_temp_c = 60; in.xcpm_cpu = 80; in.now_s = 80.0;
+    sg_cpu_target hyb_cool = { 0 }, hyb_hot = { 0 }, hyb_dec = { 0 };
+    sg_cpu_dynamic_compute(&in, &st, &hyb_cool);
+    CHECK(hyb_cool.threads == 16 && fabs(hyb_cool.eff_cpus - 15.75) < 1e-6, "hybrid cool prefill starts at 15.75t");
+    in.active_ctx = 16384; in.gpu_temp_c = 84; in.xcpm_cpu = 150; in.now_s = 90.0;
+    sg_cpu_dynamic_compute(&in, &st, &hyb_hot);
+    CHECK(hyb_hot.threads <= 10 && hyb_hot.threads >= 8 && hyb_hot.duty <= 0.65,
+          "hybrid hot prefill glides to ~8w @ ~45-55%%");
+    in.phase = SG_CPU_PHASE_DECODE;
+    sg_cpu_dynamic_compute(&in, &st, &hyb_dec);
+    CHECK(hyb_dec.threads >= 2 && hyb_dec.threads <= 4 && hyb_dec.eff_cpus < hyb_hot.eff_cpus,
+          "hybrid hot decode stays 2-4w");
+
+    // 128k hot prefill keeps >= 3.0t staging floor and default thermal breath is opt-in (0.0).
+    in.phase = SG_CPU_PHASE_PREFILL; in.active_ctx = 131072;
+    in.gpu_temp_c = 84; in.xcpm_cpu = 150; in.now_s = 100.0;
+    sg_cpu_target hyb_128k = { 0 };
+    sg_cpu_dynamic_compute(&in, &st, &hyb_128k);
+    CHECK(hyb_128k.eff_cpus >= 3.0 && hyb_128k.threads >= 8,
+          "128k hot prefill retains >=3.0t staging floor");
+    CHECK(sg_cpu_thermal_breath(5.0) == 0.0, "thermal breath off unless SG_CPU_BREATH set");
+
+    // sg_cpu_for runs every index exactly once.
+    enum { N_ITEMS = 256 };
+    _Atomic uint32_t seen[N_ITEMS];
+    for (size_t i = 0; i < N_ITEMS; i++) atomic_init(&seen[i], 0);
+    sg_cpu_for(SG_CPU_PHASE_PREFILL, N_ITEMS, cpu_for_inc, seen);
+    bool all_once = true;
+    for (size_t i = 0; i < N_ITEMS; i++) if (atomic_load(&seen[i]) != 1) all_once = false;
+    CHECK(all_once, "sg_cpu_for executes every index once");
+}
+
 int main(void) {
     test_slab();
     test_cpu_and_dequant();
     test_gguf_and_tokenizer();
+    test_model_metadata();
+    test_malformed_tensors();
+    test_serve_protocol();
+    test_expert_index();
+    test_routing_shape();
     test_sampler_and_safety();
     test_lookup();
+    test_cpu_budget();
     if (failures == 0) printf("test_core: OK\n");
     return failures == 0 ? 0 : 1;
 }

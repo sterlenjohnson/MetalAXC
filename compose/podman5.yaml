@@ -1,0 +1,16 @@
+services:
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    ports:
+      - "127.0.0.1:3000:8080"
+    environment:
+      OPENAI_API_BASE_URLS: "http://host.containers.internal:8090/v1"
+      OPENAI_API_KEYS: "local"
+      DEFAULT_MODELS: "qwen4-35b-a3b"
+      ENABLE_PERSISTENT_CONFIG: "false"
+      WEBUI_SECRET_KEY: "${WEBUI_SECRET_KEY:?Set WEBUI_SECRET_KEY to a stable random value}"
+    volumes:
+      - open-webui:/app/backend/data
+
+volumes:
+  open-webui:

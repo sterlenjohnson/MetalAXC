@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""serve.py MODEL.gguf [--port 8090] [--ctx 131072] [--slots N] [--loops N] [--draft FILE] [--mmproj FILE] [--log FILE]
+"""serve.py MODEL.gguf [--port 8090] [--listen ADDRESS] [--allow-host NAME] [--ctx 131072] [--slots N] [--loops N] [--draft FILE] [--mmproj FILE] [--log FILE]
 
 Qwen4, Qwen3.5 and its relatives (Ornith 1.5, Bonsai 2) or Nemotron Dory 2 on MetalAXC behind the APIs that apps already speak, on this machine only:
 
@@ -12,6 +12,9 @@ One engine process, one request at a time. --slots N keeps N conversations in
 VRAM (Qwen4), --ctx tokens each: a request that continues one of them only reads
 its new tokens, and requests of several agents take turns. After an error the
 engine is started again, at most 3 times an hour; after a GPU reset it is not.
+By default this is a localhost-only service. --listen and --allow-host are
+explicit opt-ins for a container client; --listen accepts only a concrete
+private IPv4 address and a non-loopback address requires --allow-host.
 --draft FILE: a DFlash 2 drafter made for the
 model (Qwen4, Qwen3.5 family); the same answers, sooner. --mmproj FILE: the model's
 picture encoder (Qwen3.5 family); requests can then hold pictures, as data, not as
@@ -24,6 +27,7 @@ import codecs
 import collections
 import copy
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -1274,7 +1278,12 @@ def request(messages, body, effort, max_new, tools=(), stop=None, model=None):
         v = body.get(key)
         if v is None:
             return default
-        x = kind(v)
+        if isinstance(v, bool) or (kind is int and isinstance(v, float) and not v.is_integer()):
+            raise Bad(f'{key} must be an integer' if kind is int else f'{key} must be a number')
+        try:
+            x = kind(v)
+        except (TypeError, ValueError, OverflowError):
+            raise Bad(f'{key} must be a number')
         if kind is float and not math.isfinite(x):
             raise Bad(f'{key} must be finite')
         return x
@@ -1286,19 +1295,27 @@ def request(messages, body, effort, max_new, tools=(), stop=None, model=None):
     temp = num('temperature', None, float)
     top_p = num('top_p', None, float)
     top_k = num('top_k', None, int)
-    max_i = int(max_new or 0)
+    if isinstance(max_new, bool) or (isinstance(max_new, float) and not max_new.is_integer()):
+        raise Bad('max_tokens must be an integer')
+    try:
+        max_i = int(max_new or 0)
+    except (TypeError, ValueError, OverflowError):
+        raise Bad('max_tokens must be an integer')
     if temp is not None and temp < 0:
         raise Bad('temperature must be >= 0')
     if top_p is not None and not (0 < top_p <= 1):
         raise Bad('top_p must be in (0, 1]')
-    if top_k is not None and top_k < 0:
-        raise Bad('top_k must be >= 0')
-    if max_i < 0:
-        raise Bad('max_tokens must be >= 0')
+    if top_k is not None and not (0 <= top_k <= 0xFFFFFFFF):
+        raise Bad('top_k must be in [0, 2^32-1]')
+    if not (0 <= max_i <= 0xFFFFFFFF):
+        raise Bad('max_tokens must be in [0, 2^32-1]')
+    seed = int(num('seed', time.time_ns() % 2**32))
+    if not (0 <= seed <= 0xFFFFFFFFFFFFFFFF):
+        raise Bad('seed must be in [0, 2^64-1]')
     stop = [stop] if isinstance(stop, str) else [s for s in stop or [] if s]
     return {'messages': messages, 'tools': list(tools), 'effort': effort, 'max': max_i, 'stop': stop,
             'temp': temp, 'top_p': top_p, 'top_k': top_k,   # None: the model's own
-            'seed': int(num('seed', time.time_ns() % 2**32))}
+            'seed': seed}
 
 
 def func_tools(tools):
@@ -1634,12 +1651,112 @@ def out_ollama(events, body, name, chat):
 
 
 # ---- HTTP -------------------------------------------------------------------------
+DEFAULT_LISTEN = '127.0.0.1'
 LOCAL = ('127.0.0.1', 'localhost', '::1')
+
+
+def _is_private_or_loopback_ipv4(ip):
+    """Whether an IP object is a concrete private or loopback IPv4 address."""
+    return (ip.version == 4 and not ip.is_unspecified and not ip.is_multicast and
+            not ip.is_reserved and not ip.is_link_local and (ip.is_loopback or ip.is_private))
+
+
+def _strip_single_trailing_dot(name):
+    return name[:-1] if name.endswith('.') else name
+
+
+def validate_listen_address(address):
+    """Return a safe, concrete IPv4 listen address.
+
+    Binding to a wildcard or public address would silently change this server
+    from a local service into a network service, so the opt-in address is
+    limited to a specific private or loopback address.
+    """
+    try:
+        ip = ipaddress.ip_address(address)
+    except (TypeError, ValueError):
+        raise ValueError('--listen must be a concrete private IPv4 address, not a hostname or wildcard') from None
+    if not _is_private_or_loopback_ipv4(ip):
+        raise ValueError('--listen must be a concrete private IPv4 address, not a wildcard, public, multicast or reserved address')
+    return str(ip)
+
+
+def validate_allowed_host(host):
+    """Return a normalized request Host name, or None when it is unset."""
+    if host is None:
+        return None
+    if not isinstance(host, str) or not host or host != host.strip() or ':' in host:
+        raise ValueError('--allow-host must be a hostname without a port')
+    if any(ord(c) < 33 or ord(c) > 126 for c in host):
+        raise ValueError('--allow-host must be a hostname without whitespace or control characters')
+    parsed = None
+    try:
+        parsed = urlsplit('//' + host)
+        name = parsed.hostname
+    except ValueError:
+        name = None
+    name = _strip_single_trailing_dot(name).lower() if name else None
+    labels = name.split('.') if name else []
+    if (not name or parsed is None or len(name) > 253 or parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment or
+            any(not label or len(label) > 63 or label[0] == '-' or label[-1] == '-' or not re.fullmatch(r'[A-Za-z0-9-]+', label)
+                for label in labels)):
+        raise ValueError('--allow-host must be a hostname without a port')
+    try:
+        host_ip = ipaddress.ip_address(name)
+    except ValueError:
+        host_ip = None
+    if host_ip is not None and not _is_private_or_loopback_ipv4(host_ip):
+        raise ValueError('--allow-host must not be a wildcard, public, multicast or reserved address')
+    return name
+
+
+def validate_server_options(listen, allowed_host):
+    """Validate the network opt-ins before the model or engine is loaded."""
+    listen = validate_listen_address(listen)
+    allowed_host = validate_allowed_host(allowed_host)
+    if not ipaddress.ip_address(listen).is_loopback and allowed_host is None:
+        raise ValueError('--allow-host is required when --listen is not loopback')
+    return listen, allowed_host
+
+
+def request_host_name(host):
+    """Extract a normalized name from an HTTP Host header."""
+    try:
+        parsed = urlsplit('//' + host)
+        parsed.port  # Force malformed ports to fail rather than matching by name.
+        name = parsed.hostname
+    except (AttributeError, ValueError):
+        raise ValueError('invalid Host') from None
+    if not name or parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment:
+        raise ValueError('invalid Host')
+    return _strip_single_trailing_dot(name).lower()
+
+
+def origin_allowed(origin):
+    """Whether an Origin is empty or a well-formed local browser origin."""
+    if not origin:
+        return True
+    if '?' in origin or '#' in origin:
+        return False
+    try:
+        parsed = urlsplit(origin)
+        port = parsed.port  # A malformed port must not hide behind a local hostname.
+        name = parsed.hostname
+    except (AttributeError, ValueError):
+        return False
+    hostport = parsed.netloc.rsplit(']', 1)[-1]
+    if ':' in hostport and port is None:
+        return False
+    return (parsed.scheme in ('http', 'https') and name in LOCAL and
+            not parsed.username and not parsed.password and not parsed.path and
+            not parsed.query and not parsed.fragment)
 
 
 class Handler(BaseHTTPRequestHandler):
     server_version = 'MetalAXC'
     sv = None
+    listen_host = DEFAULT_LISTEN
+    allowed_host = None
 
     def log_message(self, *a):
         pass
@@ -1663,10 +1780,14 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(code, {'error': {'message': text, 'type': kind, 'code': code}})
 
     def allowed(self):
-        """Web pages must not reach the model: no foreign Origin, and no foreign name for this machine."""
+        """Web pages must not reach the model: Origin stays local; Host may be opted in."""
         origin, host = self.headers.get('Origin'), self.headers.get('Host') or ''
         try:
-            ok = (not origin or urlsplit(origin).hostname in LOCAL) and urlsplit('//' + host).hostname in LOCAL
+            host_name = request_host_name(host)
+            host_ok = (host_name in LOCAL or
+                       (self.listen_host is not None and host_name == self.listen_host) or
+                       (self.allowed_host is not None and host_name == self.allowed_host))
+            ok = origin_allowed(origin) and host_ok
         except ValueError:
             ok = False
         if not ok:
@@ -1833,6 +1954,8 @@ def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument('model')
     a.add_argument('--port', type=int, default=8090)
+    a.add_argument('--listen', default=DEFAULT_LISTEN, help='specific private IPv4 address to listen on; no wildcard addresses (default: 127.0.0.1)')
+    a.add_argument('--allow-host', help='additional HTTP Host name for container clients; required with a non-loopback --listen')
     a.add_argument('--ctx', type=int, default=131072, help='tokens per conversation')
     a.add_argument('--slots', type=int, default=1, help='conversations kept at once (Qwen4), for several agents; slots x ctx <= 131072 fits in 8 GB')
     a.add_argument('--name', help='what the model is called in the APIs')
@@ -1846,6 +1969,10 @@ def main():
     a.add_argument('--log', help='one JSON line per request: tokens, seconds, tok/s')
     a.add_argument('--engine-log', default=os.path.join(here, 'build', 'serve.log'))
     o = a.parse_args()
+    try:
+        listen, allowed_host = validate_server_options(o.listen, o.allow_host)
+    except ValueError as e:
+        a.error(str(e))
     arch, vocab = read_vocab(o.model)
     o.name = o.name or FORMATS[arch][1] or re.sub(r'(-\d{5}-of-\d{5})?\.gguf$', '', os.path.basename(o.model)).lower()
     if arch == 'dory2':
@@ -1870,14 +1997,16 @@ def main():
         a.error('--slots needs a Qwen4 model')
     engine = Engine(o.bin, o.model, o.ctx, o.engine_log, o.slots)
     Handler.sv = Server(engine, arch, vocab, o.log, o.name)
+    Handler.listen_host = listen
+    Handler.allowed_host = allowed_host
     if o.temp is not None:
         Handler.sv.temp = o.temp
-    http = ThreadingHTTPServer(('127.0.0.1', o.port), Handler)   # taken before the model is loaded
+    http = ThreadingHTTPServer((listen, o.port), Handler)   # taken before the model is loaded
     http.daemon_threads = True
     t = time.time()
     try:
         engine.start()
-        print(f'ready in {time.time() - t:.1f} s: http://127.0.0.1:{o.port} ({o.name}, {o.slots} x {engine.ctx} tokens)', flush=True)
+        print(f'ready in {time.time() - t:.1f} s: http://{listen}:{o.port} ({o.name}, {o.slots} x {engine.ctx} tokens)', flush=True)
         http.serve_forever()
     except KeyboardInterrupt:
         pass

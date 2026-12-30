@@ -1,6 +1,7 @@
 #include <dispatch/dispatch.h>
 #include <stdatomic.h>
 #include "ple_cache.h"
+#include "cpu_budget.h"
 
 #include "dequant.h"
 
@@ -268,7 +269,7 @@ static void *ple_io(void *arg) {
         __block atomic_bool failed = false;
         __block _Atomic uint64_t bytes = 0;
         const uint64_t file_size = pc->file_size;
-        dispatch_apply(pc->n_runs, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t r) {
+        sg_cpu_apply(SG_CPU_PHASE_DECODE, pc->n_runs, ^(size_t r) {
             struct iovec iov[PLE_MAX_READS];
             const ple_run *run = &pc->runs[r];
             uint64_t run_bytes = 0;
@@ -621,6 +622,7 @@ static void *ple_gather_work(void *arg) {
         const size_t from = atomic_fetch_add(&g->next, PLE_GATHER_STEP);
         if (from >= g->n) break;
         for (size_t i = from; i < from + PLE_GATHER_STEP && i < g->n; i++) ple_gather_row(g, i, buf);
+        sg_cpu_throttle_point(SG_CPU_PHASE_PREFILL);
     }
     return NULL;
 }
@@ -632,18 +634,27 @@ bool sg_ple_gather_fd(int fd, uint64_t base_off, uint64_t row_bytes, uint32_t ty
                      .rows = rows, .n = n, .dst = dst };
     if (n <= PLE_GATHER_FEW) {
         ple_gather *const pg = &g;
-        dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        sg_cpu_apply(SG_CPU_PHASE_DECODE, n, ^(size_t i) {
             _Alignas(PLE_PAGE) uint8_t buf[2 * PLE_PAGE];
             ple_gather_row(pg, i, buf);
         });
         return !atomic_load(&g.failed);
+    }
+    uint32_t want_th = PLE_GATHER_THREADS;
+    if (sg_cpu_enabled()) {
+        const sg_cpu_target tgt = sg_cpu_current_target(SG_CPU_PHASE_PREFILL);
+        if (tgt.active) {
+            // Keep enough threads for NVMe I/O overlap without waking all 48 threads.
+            const uint32_t cap = tgt.threads * 2u < 4u ? 4u : tgt.threads * 2u;
+            if (cap < want_th) want_th = cap;
+        }
     }
     pthread_t th[PLE_GATHER_THREADS];
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
     uint32_t n_th = 0;
-    while (n_th < PLE_GATHER_THREADS - 1 && pthread_create(&th[n_th], &attr, ple_gather_work, &g) == 0) n_th++;
+    while (n_th + 1 < want_th && pthread_create(&th[n_th], &attr, ple_gather_work, &g) == 0) n_th++;
     pthread_attr_destroy(&attr);
     ple_gather_work(&g);   // also when no thread could be started
     for (uint32_t i = 0; i < n_th; i++) pthread_join(th[i], NULL);

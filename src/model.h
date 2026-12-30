@@ -11,6 +11,11 @@
 
 #define SG_MAX_LAYERS    64
 #define SG_MAX_PLE_HEADS 64
+#define SG_EXPERT_STRIDE 256u
+
+static inline size_t sg_expert_index(uint32_t layer, uint32_t expert) {
+    return (size_t)layer * SG_EXPERT_STRIDE + expert;
+}
 
 typedef struct {
     uint32_t n_layer;       // trunk layers (block_count - nextn_predict_layers)
@@ -27,7 +32,7 @@ typedef struct {
     float    rope_freq_base;
     float    eps;
 
-    uint32_t n_expert;
+    uint32_t n_expert;      // Metal store/kernels require exactly 256 (see sg_model_routing_shape_ok)
     uint32_t n_expert_used;
     uint32_t n_ff_exp;
     uint32_t n_ff_shexp;
@@ -75,6 +80,7 @@ typedef struct {
 } sg_model;
 
 bool sg_model_init(sg_model *m, sg_gguf *g, char *err, size_t errlen);
+bool sg_model_routing_shape_ok(const sg_hparams *h);
 
 const sg_gguf_tensor_info *sg_model_find(const sg_model *m, const char *name);
 const sg_gguf_tensor_info *sg_model_findf(const sg_model *m, const char *fmt, ...);

@@ -74,16 +74,18 @@ elif do == 'status':
     runs = 'state = running' in ctl('print', f'{where}/{LABEL}').stdout
     print('running' if runs else 'not running')
     if runs:
-        port = 8090
+        host, port = '127.0.0.1', 8090
         try:
             with open(PLIST, 'rb') as f:
                 args = plistlib.load(f).get('ProgramArguments') or []
+            if '--listen' in args:
+                host = args[args.index('--listen') + 1]
             if '--port' in args:
                 port = int(args[args.index('--port') + 1])
         except (OSError, ValueError, IndexError, plistlib.InvalidFileException):
             pass
         try:
-            print(urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=5).read().decode())
+            print(urllib.request.urlopen(f'http://{host}:{port}/health', timeout=5).read().decode())
         except OSError as e:
             print(getattr(e, 'read', lambda: str(e).encode())().decode())
 else:

@@ -192,6 +192,40 @@ int main(void) {
         unlink(p2);
     }
 
+    // 6. A full ring with one resident page and the maximum number of misses.
+    // Every requested row must still contain its file bytes after planning.
+    {
+        char p3[] = "/tmp/sengine_ple_evict_XXXXXX";
+        const int pfd = mkstemp(p3);
+        if (pfd < 0) { perror("mkstemp eviction"); return 1; }
+        FILE *pf = fdopen(pfd, "w+b");
+        const uint64_t total_pages = 255;
+        write_rows(pf, 0, total_pages * rows_per_page);
+        fflush(pf);
+        sg_ple_cache *epc = sg_ple_cache_init(p3, ROW / 2, ROW, 0, 128, err, sizeof(err));
+        if (epc == NULL) { fprintf(stderr, "init eviction: %s\n", err); return 1; }
+        uint64_t pre[64];
+        for (uint32_t j = 0; j < 64; j++) pre[j] = (j == 0 ? 0 : j + 1) * rows_per_page;
+        CHECK(sg_ple_cache_fetch_rows(epc, pre, 64) && sg_ple_wait(epc, rows), "fill first half of ring");
+        for (uint32_t j = 0; j < 64; j++) pre[j] = (65 + j) * rows_per_page;
+        CHECK(sg_ple_cache_fetch_rows(epc, pre, 64) && sg_ple_wait(epc, rows), "fill second half of ring");
+        uint64_t req[64];
+        req[0] = rows_per_page - 1;   // pages 0 (hit) and 1 (miss)
+        for (uint32_t j = 1; j < 64; j++) {
+            const uint64_t p = 130 + 2 * (j - 1);
+            req[j] = p * rows_per_page - 1;   // two new pages per row
+        }
+        CHECK(sg_ple_cache_fetch_rows(epc, req, 64) && sg_ple_wait(epc, rows), "full-ring mixed hit/miss fetch");
+        for (uint32_t i = 0; i < 64; i++) {
+            uint8_t want[ROW];
+            const ssize_t got = pread(pfd, want, ROW, ROW / 2 + req[i] * ROW);
+            CHECK(got == ROW && memcmp(rows[i], want, ROW) == 0, "eviction changed row %u", i);
+        }
+        sg_ple_cache_free(epc);
+        fclose(pf);
+        unlink(p3);
+    }
+
     unlink(path);
     if (failures == 0) printf("test_ple_cache: OK\n");
     return failures == 0 ? 0 : 1;

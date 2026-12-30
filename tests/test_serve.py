@@ -35,10 +35,12 @@ log = os.path.join(tmp, 'log')
 servers = []
 
 
-def server():
+def server(listen='127.0.0.1', allowed_host=None, listen_host=None):
     e = serve.Engine(os.path.join(here, 'fake_engine.py'), 'none', 4096, os.path.join(tmp, 'err'), 2)
     sv = serve.Server(e, 'qwen4exp', vocab, log, 'fake')
-    h = serve.ThreadingHTTPServer(('127.0.0.1', 0), type('H', (serve.Handler,), {'sv': sv}))
+    allowed_host = serve.validate_allowed_host(allowed_host)
+    lh = serve.validate_listen_address(listen_host or listen)
+    h = serve.ThreadingHTTPServer((listen, 0), type('H', (serve.Handler,), {'sv': sv, 'listen_host': lh, 'allowed_host': allowed_host}))
     h.daemon_threads = True
     threading.Thread(target=h.serve_forever, daemon=True).start()
     e.start()
@@ -66,6 +68,29 @@ real_sleep = time.sleep
 fast = types.ModuleType('time')
 fast.__dict__.update(time.__dict__, sleep=lambda s: real_sleep(min(s, 0.2)))
 serve.time = fast
+
+# ---- network opt-ins ------------------------------------------------------------
+check('listen default is loopback', serve.validate_server_options(serve.DEFAULT_LISTEN, None) == ('127.0.0.1', None))
+check('a private listen address is accepted', serve.validate_server_options('192.168.65.2', 'host.docker.internal') == ('192.168.65.2', 'host.docker.internal'))
+try:
+    serve.validate_server_options('192.168.65.2', None)
+    check('non-loopback listen requires an allowed Host', False)
+except ValueError:
+    check('non-loopback listen requires an allowed Host', True)
+for unsafe in ('0.0.0.0', '::', '255.255.255.255', '224.0.0.1', '8.8.8.8', 'localhost'):
+    try:
+        serve.validate_listen_address(unsafe)
+        check(f'reject unsafe listen address {unsafe}', False)
+    except ValueError:
+        check(f'reject unsafe listen address {unsafe}', True)
+for bad_host in ('', 'host.docker.internal:8090', ' host.docker.internal', 'host.docker.internal\n',
+                 '0.0.0.0', '8.8.8.8', '224.0.0.1', '-bad.local', 'a..b', 'host.docker.internal..', 'user@host'):
+    try:
+        serve.validate_allowed_host(bad_host)
+        check(f'reject invalid allowed host {bad_host!r}', False)
+    except ValueError:
+        check(f'reject invalid allowed host {bad_host!r}', True)
+check('single trailing dot allowed host normalized', serve.validate_allowed_host('host.docker.internal.') == 'host.docker.internal')
 
 e, port = server()
 check('an answer', says(ask(port, 'hi !one')) == 'ok one')
@@ -110,6 +135,42 @@ check('not JSON: status 400', c.getresponse().status == 400)
 c = http.client.HTTPConnection('127.0.0.1', port)
 c.request('POST', '/v1/chat/completions', '{}', {'Origin': 'https://example.com'})
 check('a web page is refused', c.getresponse().status == 403)
+
+c = http.client.HTTPConnection('127.0.0.1', port)
+c.request('GET', '/health', headers={'Host': 'host.docker.internal'})
+check('default Host refuses a container name', c.getresponse().status == 403)
+c.close()
+
+_, allowed_port = server(allowed_host='host.docker.internal')
+c = http.client.HTTPConnection('127.0.0.1', allowed_port)
+c.request('GET', '/health', headers={'Host': f'host.docker.internal:{allowed_port}'})
+check('opted-in Host succeeds', c.getresponse().status == 200)
+c.close()
+
+c = http.client.HTTPConnection('127.0.0.1', allowed_port)
+c.request('GET', '/health', headers={'Host': 'host.docker.internal', 'Origin': 'https://example.com'})
+check('foreign Origin is refused with an opted-in Host', c.getresponse().status == 403)
+c.close()
+for origin in ('http://localhost:bad', 'http://evil@localhost', 'http://localhost/path',
+               'http://localhost:', 'http://localhost?', 'http://localhost#'):
+    c = http.client.HTTPConnection('127.0.0.1', allowed_port)
+    c.request('GET', '/health', headers={'Host': f'host.docker.internal:{allowed_port}', 'Origin': origin})
+    check(f'malformed local-looking Origin is refused: {origin}', c.getresponse().status == 403)
+    c.close()
+c = http.client.HTTPConnection('127.0.0.1', allowed_port)
+c.request('GET', '/health', headers={'Host': f'host.docker.internal:{allowed_port}', 'Origin': 'http://localhost:8090'})
+check('a well-formed local Origin remains allowed', c.getresponse().status == 200)
+c.close()
+
+_, private_port = server(allowed_host='host.docker.internal', listen_host='192.168.65.2')
+c = http.client.HTTPConnection('127.0.0.1', private_port)
+c.request('GET', '/health', headers={'Host': f'192.168.65.2:{private_port}'})
+check('bound private listen IP is accepted as Host', c.getresponse().status == 200)
+c.close()
+c = http.client.HTTPConnection('127.0.0.1', private_port)
+c.request('GET', '/health', headers={'Host': f'192.168.65.2:{private_port}', 'Origin': 'https://example.com'})
+check('foreign Origin is still refused on bound private listen IP', c.getresponse().status == 403)
+c.close()
 e.p.kill()
 e.p.wait()
 check('killed while idle: starts again', says(ask(port, '!six')) == 'ok six')
@@ -212,12 +273,24 @@ check('malformed Host refused with 403', c.getresponse().status == 403)
 c.close()
 
 # 6. Sampling parameter validation
-for bad_body in ({'temperature': -1}, {'top_p': 0}, {'top_p': 1.5}, {'top_k': -1}, {'temperature': float('nan')}):
+for bad_body in ({'temperature': -1}, {'temperature': True}, {'top_p': 0}, {'top_p': 1.5}, {'top_p': True},
+                 {'top_k': -1}, {'temperature': float('nan')},
+                 {'temperature': float('inf')}, {'top_p': float('inf')}, {'top_k': 2**32},
+                 {'seed': -1}, {'seed': 2**64}, {'top_k': 1.5}, {'seed': 1.5}):
     try:
         serve.request([serve.msg('user', 'hi')], bad_body, 'off', 10)
         check(f'reject invalid {bad_body}', False)
     except serve.Bad:
         check(f'reject invalid {bad_body}', True)
+
+for bad_max in (1.5, True):
+    try:
+        serve.request([serve.msg('user', 'hi')], {}, 'off', bad_max)
+        check(f'reject fractional max_tokens {bad_max}', False)
+    except serve.Bad:
+        check(f'reject fractional max_tokens {bad_max}', True)
+req = serve.request([serve.msg('user', 'hi')], {'top_k': 1.0, 'seed': 2.0}, 'off', 3.0)
+check('integer-valued floats accepted', req['top_k'] == 1 and req['seed'] == 2 and req['max'] == 3)
 
 # 7. Responses API deep-copy isolation
 class DummySv:

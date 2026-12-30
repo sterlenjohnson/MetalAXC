@@ -1,4 +1,5 @@
 #include "stream.h"
+#include "cpu_budget.h"
 
 #include <dispatch/dispatch.h>
 #include <errno.h>
@@ -72,7 +73,7 @@ bool sg_stream_tensor(sg_stream *s, const sg_gguf_tensor_info *t,
     uint8_t *const bufs = s->buf;
     __block _Atomic uint64_t next = 0;
     __block _Atomic bool ok = true;
-    dispatch_apply(READERS, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t w) {
+    sg_cpu_apply(SG_CPU_PHASE_LOAD, READERS, ^(size_t w) {
         uint8_t *const buf = bufs + w * CHUNK;
         for (uint64_t c; atomic_load(&ok) && (c = atomic_fetch_add(&next, 1)) < n_chunks;) {
             const uint64_t at = start + c * CHUNK, end = at + CHUNK < b ? at + CHUNK : b;

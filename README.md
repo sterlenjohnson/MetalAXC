@@ -237,6 +237,14 @@ again after it. Turn it off in `opencode.json`:
 "compaction": { "background": false }
 ```
 
+Container clients on macOS
+--------------------------
+
+Docker Desktop and Podman 5 examples that connect Open WebUI to this Mac's
+MetalAXC server are in [`compose/`](compose/). They document the required
+`--listen` and `--allow-host` opt-ins; the normal server invocation remains
+localhost-only.
+
 **Several agents.** `--slots 2 --ctx 65536` keeps two Qwen4 conversations in VRAM,
 65,536 tokens each, for the space of one with 131,072. Requests still run one
 after the other, but neither agent has to read its conversation again after the
@@ -484,6 +492,8 @@ was the same.
 
 ```sh
 make test            # n-gram cache, and the server against a stand-in engine; no GPU or model
+make test-sanitize   # ASan/UBSan host tests in the separate build/sanitize directory
+make test-missing-chunk MODEL=file.gguf   # optional GPU: four turns with host chunks given back
 make test-model MODEL=file.gguf   # a real model: saved answers, tools, two conversations, restart
 make test-accuracy MODEL=qwen4.gguf DRAFT=drafter.gguf   # against saved results: Qwen4, and the models in tests/ref; under a minute
 make test-kvq        # 8-bit and 4-bit attention memory

@@ -127,23 +127,23 @@ static size_t utf8_decode(const char *s, size_t n, uint32_t *cps, uint32_t *off)
         size_t len = 1;
         if (c < 0x80) {
             cp = c;
-        } else if ((c & 0xE0) == 0xC0 && i + 1 < n && ((unsigned char)s[i + 1] & 0xC0) == 0x80) {
-            cp = ((uint32_t)(c & 0x1F) << 6) | ((unsigned char)s[i + 1] & 0x3F);
-            len = 2;
-        } else if ((c & 0xF0) == 0xE0 && i + 2 < n &&
+        } else if (c >= 0xC2 && c <= 0xDF && i + 1 < n && ((unsigned char)s[i + 1] & 0xC0) == 0x80) {
+            const uint32_t x = ((uint32_t)(c & 0x1F) << 6) | ((unsigned char)s[i + 1] & 0x3F);
+            if (x >= 0x80) { cp = x; len = 2; }
+        } else if (c >= 0xE0 && c <= 0xEF && i + 2 < n &&
                    ((unsigned char)s[i + 1] & 0xC0) == 0x80 && ((unsigned char)s[i + 2] & 0xC0) == 0x80) {
-            cp = ((uint32_t)(c & 0x0F) << 12) |
-                 ((uint32_t)((unsigned char)s[i + 1] & 0x3F) << 6) |
-                 ((unsigned char)s[i + 2] & 0x3F);
-            len = 3;
-        } else if ((c & 0xF8) == 0xF0 && i + 3 < n &&
+            const uint32_t x = ((uint32_t)(c & 0x0F) << 12) |
+                               ((uint32_t)((unsigned char)s[i + 1] & 0x3F) << 6) |
+                               ((unsigned char)s[i + 2] & 0x3F);
+            if (x >= 0x800 && (x < 0xD800 || x > 0xDFFF)) { cp = x; len = 3; }
+        } else if (c >= 0xF0 && c <= 0xF4 && i + 3 < n &&
                    ((unsigned char)s[i + 1] & 0xC0) == 0x80 && ((unsigned char)s[i + 2] & 0xC0) == 0x80 &&
                    ((unsigned char)s[i + 3] & 0xC0) == 0x80) {
-            cp = ((uint32_t)(c & 0x07) << 18) |
-                 ((uint32_t)((unsigned char)s[i + 1] & 0x3F) << 12) |
-                 ((uint32_t)((unsigned char)s[i + 2] & 0x3F) << 6) |
-                 ((unsigned char)s[i + 3] & 0x3F);
-            len = 4;
+            const uint32_t x = ((uint32_t)(c & 0x07) << 18) |
+                               ((uint32_t)((unsigned char)s[i + 1] & 0x3F) << 12) |
+                               ((uint32_t)((unsigned char)s[i + 2] & 0x3F) << 6) |
+                               ((unsigned char)s[i + 3] & 0x3F);
+            if (x >= 0x10000 && x <= 0x10FFFF) { cp = x; len = 4; }
         }
         off[k] = (uint32_t)i;
         cps[k] = cp;

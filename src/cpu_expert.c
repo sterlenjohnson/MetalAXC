@@ -3,6 +3,7 @@
 #include "cpu_expert.h"
 
 #include "cpu.h"
+#include "cpu_budget.h"
 #include "dequant.h"
 #include "quant_tables.h"
 
@@ -123,7 +124,7 @@ bool sg_cpu_experts(uint32_t n, const uint8_t *const (*w)[3], const sg_expert_ge
     __block _Atomic bool ok = true;
     // gate and up: n experts x 2 projections x ff rows
     const uint32_t t1 = (2 * ff + ROWS_PER_TASK - 1) / ROWS_PER_TASK;
-    dispatch_apply((size_t)n * t1, DISPATCH_APPLY_AUTO, ^(size_t task) {
+    sg_cpu_apply(SG_CPU_PHASE_DECODE, (size_t)n * t1, ^(size_t task) {
         const uint32_t e = (uint32_t)(task / t1), r0 = (uint32_t)(task % t1) * ROWS_PER_TASK;
         for (uint32_t r = r0; r < r0 + ROWS_PER_TASK && r < 2 * ff; r++) {
             const uint32_t pj = r < ff ? 0 : 1, row = r % ff;
@@ -138,7 +139,7 @@ bool sg_cpu_experts(uint32_t n, const uint8_t *const (*w)[3], const sg_expert_ge
         for (uint32_t i = 0; i < ff; i++) gu[i] = gu[i] / (1.0f + expf(-gu[i])) * gu[ff + i];
     }
     const uint32_t t2 = (ne + ROWS_PER_TASK - 1) / ROWS_PER_TASK;
-    dispatch_apply((size_t)n * t2, DISPATCH_APPLY_AUTO, ^(size_t task) {
+    sg_cpu_apply(SG_CPU_PHASE_DECODE, (size_t)n * t2, ^(size_t task) {
         const uint32_t e = (uint32_t)(task / t2), r0 = (uint32_t)(task % t2) * ROWS_PER_TASK;
         for (uint32_t r = r0; r < r0 + ROWS_PER_TASK && r < ne; r++) {
             if (!sg_cpu_row_dot(g->type[2], w[e][2] + (uint64_t)r * g->row_bytes[2],
