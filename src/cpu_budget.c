@@ -117,16 +117,17 @@ bool sg_cpu_parse_spec(const char *spec, sg_cpu_target *out) {
         errno = 0;
         const double pct = strtod(at + 1, &end2);
         if (errno == ERANGE || end2 == at + 1 || !isfinite(pct)) return false;
-        if (*end2 == '%') end2++;
+        const bool has_pct = (*end2 == '%');
+        if (has_pct) end2++;
         while (isspace((unsigned char)*end2)) end2++;
         if (*end2 != '\0') return false;
-        // Accept either 0.05..1.0 (fraction) or 5..100 (percent)
-        const double duty = pct > 1.0 ? pct / 100.0 : pct;
-        if (duty < 0.05 || duty > 1.0) return false;
+        // Accept 0.01..1.0 (fraction) or 1%..100% / 1.01..100 (percent)
+        const double duty = has_pct ? (pct / 100.0) : (pct > 1.0 ? pct / 100.0 : pct);
+        if (duty < 0.01 - 1e-9 || duty > 1.0 + 1e-9) return false;
         out->active = true;
         out->threads = (uint32_t)t;
-        out->duty = duty;
-        out->eff_cpus = (double)t * duty;
+        out->duty = duty > 1.0 ? 1.0 : duty < 0.01 ? 0.01 : duty;
+        out->eff_cpus = (double)t * out->duty;
         return true;
     }
     char *end = NULL;
@@ -140,17 +141,61 @@ bool sg_cpu_parse_spec(const char *spec, sg_cpu_target *out) {
         out->active = false;
         return true;
     }
-    if (eff < 0.1 || eff > (double)SG_CPU_MAX_POOL) return false;
-    uint32_t thr = (uint32_t)ceil(eff - 1e-9);
+    if (eff < 0.01 - 1e-9 || eff > (double)SG_CPU_MAX_POOL + 1e-9) return false;
+    const double eff_c = eff < 0.01 ? 0.01 : eff > (double)SG_CPU_MAX_POOL ? (double)SG_CPU_MAX_POOL : eff;
+    uint32_t thr = (uint32_t)ceil(eff_c - 1e-9);
     if (thr < 1) thr = 1;
     if (thr > SG_CPU_MAX_POOL) thr = SG_CPU_MAX_POOL;
-    double duty = eff / (double)thr;
+    double duty = eff_c / (double)thr;
     if (duty > 1.0) duty = 1.0;
-    if (duty < 0.05) duty = 0.05;
+    if (duty < 0.01) duty = 0.01;
     out->active = true;
     out->threads = thr;
     out->duty = duty;
-    out->eff_cpus = eff;
+    out->eff_cpus = eff_c;
+    return true;
+}
+
+bool sg_cpu_parse_range(const char *spec, double *lo_out, double *hi_out) {
+    if (lo_out != NULL) *lo_out = 0.0;
+    if (hi_out != NULL) *hi_out = 0.0;
+    if (spec == NULL || lo_out == NULL || hi_out == NULL) return false;
+    while (isspace((unsigned char)*spec)) spec++;
+    if (*spec == '\0') return false;
+
+    // Shorthand band syntax: "7.x", "7.*", or "7.dyn" -> [7.01, 7.99] (for 0..15).
+    const char *dot = strchr(spec, '.');
+    if (dot != NULL && (strcmp(dot, ".x") == 0 || strcmp(dot, ".*") == 0 || strcmp(dot, ".dyn") == 0)) {
+        char *end = NULL;
+        errno = 0;
+        const unsigned long base = strtoul(spec, &end, 10);
+        if (errno == ERANGE || end == spec || end != dot || base >= SG_CPU_MAX_POOL) return false;
+        *lo_out = (double)base + 0.01;
+        *hi_out = (double)base + 0.99;
+        return true;
+    }
+
+    // Explicit range syntax: "7.01-7.99" or "7.01..7.99".
+    const char *sep = strstr(spec, "..");
+    size_t sep_len = 2;
+    if (sep == NULL) {
+        sep = strchr(spec + 1, '-');   // skip leading sign if any
+        sep_len = 1;
+    }
+    if (sep == NULL) return false;
+
+    char *end1 = NULL, *end2 = NULL;
+    errno = 0;
+    const double lo = strtod(spec, &end1);
+    if (errno == ERANGE || end1 == spec || end1 != sep || !isfinite(lo)) return false;
+    errno = 0;
+    const double hi = strtod(sep + sep_len, &end2);
+    if (errno == ERANGE || end2 == sep + sep_len || !isfinite(hi)) return false;
+    while (isspace((unsigned char)*end2)) end2++;
+    if (*end2 != '\0') return false;
+    if (lo < 0.01 - 1e-9 || hi > (double)SG_CPU_MAX_POOL + 1e-9 || !(lo < hi - 1e-9)) return false;
+    *lo_out = lo < 0.01 ? 0.01 : lo;
+    *hi_out = hi > (double)SG_CPU_MAX_POOL ? (double)SG_CPU_MAX_POOL : hi;
     return true;
 }
 
@@ -164,6 +209,20 @@ static double lerp(double a, double b, double t) {
 
 static double clamp01(double x) {
     return x < 0.0 ? 0.0 : x > 1.0 ? 1.0 : x;
+}
+
+// Quantize to 0.01 resolution while keeping the fractional part strictly on the
+// .01..99 scale (never landing on an exact .00 integer, so CFS headroom stays active).
+static double snap_frac_01_99(double eff, uint32_t max_t) {
+    const int hi = (int)max_t * 100 - 1;   // e.g. 1599 -> 15.99t on 16t hardware
+    int q = (int)llround(eff * 100.0);
+    if (q < 1) q = 1;
+    if (q > hi) q = hi;
+    if (q % 100 == 0) {
+        // Nudge off exact integers onto .99 (or .01 if at 0), preserving fractional headroom.
+        q = (q >= 100) ? (q - 1) : 1;
+    }
+    return (double)q / 100.0;
 }
 
 static double context_scale_prefill(uint32_t ctx) {
@@ -221,47 +280,80 @@ void sg_cpu_dynamic_compute(const sg_cpu_dyn_in *in, sg_cpu_dyn_state *st, sg_cp
 
     uint32_t max_t = in->max_threads ? in->max_threads : SG_CPU_MAX_POOL;
     if (max_t > SG_CPU_MAX_POOL) max_t = SG_CPU_MAX_POOL;
-    // Leave 0.25 core headroom at full burst (e.g. 15.75t on 16t) for Metal command submission.
-    const double peak = max_t >= 4u ? (double)max_t - 0.25 : (double)max_t;
-    double min_c = in->min_cpus > 0.0 ? in->min_cpus : 1.0;
+    // Dynamic .01..99 fractional scale: start at max_t - 0.01 (e.g. 15.99t on 16t)
+    // and glide continuously down in 0.01 steps without landing on whole integers.
+    const double peak = (double)max_t - 0.01;
+    double min_c = in->min_cpus > 0.0 ? in->min_cpus : 0.50;
+    if (min_c < 0.01) min_c = 0.01;
     if (min_c > peak) min_c = peak;
 
     double eff = peak;
-    if (in->phase == SG_CPU_PHASE_LOAD) {
-        const double load_floor = peak < 4.5 ? peak : 4.5;
-        eff = lerp(peak, load_floor, st->pressure);
-    } else if (in->phase == SG_CPU_PHASE_PREFILL) {
-        const double ctx_s   = context_scale_prefill(in->active_ctx);
-        const double therm_s = lerp(1.0, 0.25, st->pressure);
-        const double floor_base = peak >= 8.0 ? 3.0 : (peak < 2.0 ? peak : 2.0);
-        const double p_floor = floor_base > min_c ? floor_base : min_c;
-        eff = peak * ctx_s * therm_s;
-        if (eff < p_floor) eff = p_floor;
+    const bool has_band = (in->range_hi > in->range_lo + 1e-9) && (in->range_lo >= 0.01 - 1e-9);
+    if (has_band) {
+        // Explicit dynamic fractional band (e.g. 7.01..7.99): glide smoothly from hi (cool/short)
+        // to lo (hot/long) across combined thermal (70%) + context (30%) pressure.
+        const double lo = in->range_lo < 0.01 ? 0.01 : in->range_lo;
+        const double hi = in->range_hi > peak ? peak : in->range_hi;
+        const double ctx_p = in->active_ctx <= 2048u ? 0.0 :
+                             in->active_ctx >= 65536u ? 1.0 :
+                             clamp01((log2((double)in->active_ctx) - 11.0) / 5.0);
+        const double u = clamp01(0.70 * st->pressure + 0.30 * ctx_p);
+        eff = hi > lo ? lerp(hi, lo, u) : lo;
+        eff = snap_frac_01_99(eff, max_t);
+        if (eff < lo) eff = snap_frac_01_99(lo, max_t);
+        if (eff > hi) eff = snap_frac_01_99(hi, max_t);
     } else {
-        const double base    = context_base_decode(in->active_ctx, peak);
-        const double therm_s = lerp(1.0, 0.40, st->pressure);
-        eff = base * therm_s;
+        if (in->phase == SG_CPU_PHASE_LOAD) {
+            const double load_floor = peak < 4.50 ? peak : 4.50;
+            eff = lerp(peak, load_floor, st->pressure);
+        } else if (in->phase == SG_CPU_PHASE_PREFILL) {
+            const double ctx_s   = context_scale_prefill(in->active_ctx);
+            const double therm_s = lerp(1.0, 0.25, st->pressure);
+            const double floor_base = peak >= 8.0 ? 2.99 : (peak < 1.99 ? peak : 1.99);
+            const double p_floor = floor_base > min_c ? floor_base : min_c;
+            eff = peak * ctx_s * therm_s;
+            if (eff < p_floor) eff = p_floor;
+        } else {
+            const double base    = context_base_decode(in->active_ctx, peak);
+            const double therm_s = lerp(1.0, 0.40, st->pressure);
+            eff = base * therm_s;
+            if (eff < min_c) eff = min_c;
+        }
         if (eff < min_c) eff = min_c;
+        eff = snap_frac_01_99(eff, max_t);
     }
-    if (eff < min_c) eff = min_c;
-    if (eff > (double)max_t) eff = (double)max_t;
 
     out->active = true;
     out->eff_cpus = eff;
-    if (in->style == SG_CPU_STYLE_DUTY) {
+    if (has_band && (in->range_hi - in->range_lo) <= 1.0 + 1e-6 && in->style != SG_CPU_STYLE_DUTY) {
+        // Single-band .01..99 glide (e.g. 7.01..7.99): hold constant ceil(eff) workers (8w)
+        // so worker count never thrashes while fractional duty slides smoothly.
+        uint32_t thr = (uint32_t)ceil(eff - 1e-9);
+        if (thr < 1u) thr = 1u;
+        if (thr > max_t) thr = max_t;
+        out->threads = thr;
+        out->duty = eff / (double)thr;
+        if (out->duty < 0.01) out->duty = 0.01;
+        if (out->duty > 0.9999) out->duty = 0.9999;
+        out->eff_cpus = (double)out->threads * out->duty;
+    } else if (in->style == SG_CPU_STYLE_DUTY) {
         out->threads = max_t;
         out->duty = eff / (double)max_t;
-        if (out->duty < 0.05) out->duty = 0.05;
-        if (out->duty > 1.0) out->duty = 1.0;
+        if (out->duty < 0.01) out->duty = 0.01;
+        if (out->duty > 0.9999) out->duty = 0.9999;
         out->eff_cpus = (double)out->threads * out->duty;
     } else if (in->style == SG_CPU_STYLE_HYBRID) {
-        // Hybrid: keep wider burst concurrency (up to 16->8w on prefill, 4->2w on decode)
-        // while modulating duty %, gliding smoothly between 15.75t cool and 8@50% hot.
+        // Hybrid: keep wider burst concurrency (16->8w on prefill, 4->2w on decode, 1w when eff < 0.50)
+        // while modulating fractional eff_cpus on the .01..99 scale.
         uint32_t thr;
         if (in->phase == SG_CPU_PHASE_DECODE) {
-            uint32_t d_hi = max_t < 4u ? max_t : 4u;
-            uint32_t d_lo = max_t < 2u ? max_t : 2u;
-            thr = (uint32_t)lround(lerp((double)d_hi, (double)d_lo, st->pressure));
+            if (eff < 0.50) {
+                thr = 1u;
+            } else {
+                uint32_t d_hi = max_t < 4u ? max_t : 4u;
+                uint32_t d_lo = max_t < 2u ? max_t : 2u;
+                thr = (uint32_t)lround(lerp((double)d_hi, (double)d_lo, st->pressure));
+            }
         } else {
             uint32_t p_lo = max_t >= 8u ? 8u : max_t;
             thr = (uint32_t)lround(lerp((double)max_t, (double)p_lo, st->pressure));
@@ -272,8 +364,8 @@ void sg_cpu_dynamic_compute(const sg_cpu_dyn_in *in, sg_cpu_dyn_state *st, sg_cp
         if (thr > max_t) thr = max_t;
         out->threads = thr;
         out->duty = eff / (double)thr;
-        if (out->duty < 0.05) out->duty = 0.05;
-        if (out->duty > 1.0) out->duty = 1.0;
+        if (out->duty < 0.01) out->duty = 0.01;
+        if (out->duty > 0.9999) out->duty = 0.9999;
         out->eff_cpus = (double)out->threads * out->duty;
     } else {
         uint32_t thr = (uint32_t)ceil(eff - 1e-9);
@@ -281,18 +373,26 @@ void sg_cpu_dynamic_compute(const sg_cpu_dyn_in *in, sg_cpu_dyn_state *st, sg_cp
         if (thr > max_t) thr = max_t;
         out->threads = thr;
         out->duty = eff / (double)thr;
-        if (out->duty < 0.05) out->duty = 0.05;
-        if (out->duty > 1.0) out->duty = 1.0;
+        if (out->duty < 0.01) out->duty = 0.01;
+        if (out->duty > 0.9999) out->duty = 0.9999;
+        out->eff_cpus = (double)out->threads * out->duty;
     }
 }
 
 // ---- Runtime state & bounded pthread pool ----------------------------------
 
 typedef struct {
+    bool   active;
+    double lo;
+    double hi;
+} sg_cpu_range;
+
+typedef struct {
     // Configuration
     bool          inited;
     bool          enabled;
     bool          dynamic;
+    bool          has_range;
     sg_cpu_style  dyn_style;
     uint32_t      max_threads;
     double        min_cpus;
@@ -301,6 +401,7 @@ typedef struct {
     bool          decode_utility_qos;
     bool          trace;
     sg_cpu_target fixed[3];     // LOAD, PREFILL, DECODE
+    sg_cpu_range  range[3];     // optional per-phase dynamic fractional band (e.g. 7.01..7.99)
 
     // Phase & sensors
     pthread_mutex_t  ctrl_mu;
@@ -354,7 +455,7 @@ static void init_once(void) {
 
     int ncpu = read_xcpm("hw.logicalcpu");
     G.max_threads = (ncpu >= 1 && ncpu <= (int)SG_CPU_MAX_POOL) ? (uint32_t)ncpu : SG_CPU_MAX_POOL;
-    G.min_cpus = 1.0;
+    G.min_cpus = 0.50;
     G.period_s = 0.020;   // 20 ms CFS-style window
     G.gpu_temp_c = -1;
     G.xcpm_cpu = -1;
@@ -369,7 +470,7 @@ static void init_once(void) {
     }
     if ((v = getenv("SG_CPU_MIN_THREADS")) != NULL) {
         double m = atof(v);
-        if (isfinite(m) && m >= 0.25 && m <= (double)SG_CPU_MAX_POOL) G.min_cpus = m;
+        if (isfinite(m) && m >= 0.01 && m <= (double)SG_CPU_MAX_POOL) G.min_cpus = m;
     }
     if ((v = getenv("SG_CPU_PERIOD_MS")) != NULL) {
         double ms = atof(v);
@@ -410,24 +511,41 @@ static void init_once(void) {
     for (int i = 0; i < 3; i++) {
         v = getenv(env_names[i]);
         if (v != NULL && *v != '\0') {
-            if (!sg_cpu_parse_spec(v, &G.fixed[i])) {
-                fprintf(stderr, "cpu_budget: ignoring invalid %s=%s (use e.g. 4.5 or 8@50)\n", env_names[i], v);
+            double lo = 0.0, hi = 0.0;
+            if (sg_cpu_parse_range(v, &lo, &hi)) {
+                G.range[i] = (sg_cpu_range){ .active = true, .lo = lo, .hi = hi };
+                G.has_range = true;
+                G.enabled = true;
+            } else if (!sg_cpu_parse_spec(v, &G.fixed[i])) {
+                fprintf(stderr, "cpu_budget: ignoring invalid %s=%s (use e.g. 4.5, 8@50, 7.01-7.99, or 7.x)\n", env_names[i], v);
             } else if (G.fixed[i].active) {
                 G.enabled = true;
             }
         }
     }
-    // Convenience: SG_CPU_THREADS + SG_CPU_DUTY applies to prefill & decode if per-phase unset.
+    // Convenience: SG_CPU_THREADS (+ optional SG_CPU_DUTY) applies to prefill & decode if per-phase unset.
     const char *vt = getenv("SG_CPU_THREADS"), *vd = getenv("SG_CPU_DUTY");
     if (vt != NULL && *vt != '\0') {
-        char buf[64];
-        if (vd != NULL && *vd != '\0') snprintf(buf, sizeof(buf), "%s@%s", vt, vd);
-        else snprintf(buf, sizeof(buf), "%s", vt);
-        sg_cpu_target tmp;
-        if (sg_cpu_parse_spec(buf, &tmp) && tmp.active) {
-            if (!G.fixed[SG_CPU_PHASE_PREFILL].active) G.fixed[SG_CPU_PHASE_PREFILL] = tmp;
-            if (!G.fixed[SG_CPU_PHASE_DECODE].active)  G.fixed[SG_CPU_PHASE_DECODE] = tmp;
+        double lo = 0.0, hi = 0.0;
+        if ((vd == NULL || *vd == '\0') && sg_cpu_parse_range(vt, &lo, &hi)) {
+            if (!G.fixed[SG_CPU_PHASE_PREFILL].active && !G.range[SG_CPU_PHASE_PREFILL].active)
+                G.range[SG_CPU_PHASE_PREFILL] = (sg_cpu_range){ .active = true, .lo = lo, .hi = hi };
+            if (!G.fixed[SG_CPU_PHASE_DECODE].active && !G.range[SG_CPU_PHASE_DECODE].active)
+                G.range[SG_CPU_PHASE_DECODE] = (sg_cpu_range){ .active = true, .lo = lo, .hi = hi };
+            G.has_range = true;
             G.enabled = true;
+        } else {
+            char buf[64];
+            if (vd != NULL && *vd != '\0') snprintf(buf, sizeof(buf), "%s@%s", vt, vd);
+            else snprintf(buf, sizeof(buf), "%s", vt);
+            sg_cpu_target tmp;
+            if (sg_cpu_parse_spec(buf, &tmp) && tmp.active) {
+                if (!G.fixed[SG_CPU_PHASE_PREFILL].active && !G.range[SG_CPU_PHASE_PREFILL].active)
+                    G.fixed[SG_CPU_PHASE_PREFILL] = tmp;
+                if (!G.fixed[SG_CPU_PHASE_DECODE].active && !G.range[SG_CPU_PHASE_DECODE].active)
+                    G.fixed[SG_CPU_PHASE_DECODE] = tmp;
+                G.enabled = true;
+            }
         }
     }
 
@@ -470,7 +588,7 @@ void sg_cpu_set_phase(sg_cpu_phase phase, uint32_t active_ctx, uint32_t tile_tok
     pthread_mutex_lock(&G.ctrl_mu);
     G.cur_phase = phase;
     if (active_ctx > 0) G.active_ctx = active_ctx;
-    if (G.dynamic || G.trace) refresh_sensors_locked(mono_s());
+    if (G.dynamic || G.has_range || G.trace) refresh_sensors_locked(mono_s());
     pthread_mutex_unlock(&G.ctrl_mu);
 }
 
@@ -480,7 +598,7 @@ sg_cpu_target sg_cpu_current_target(sg_cpu_phase phase) {
     if (phase < 0 || phase > SG_CPU_PHASE_DECODE) phase = SG_CPU_PHASE_PREFILL;
     // Explicit per-phase fixed override wins over dynamic when set.
     if (G.fixed[phase].active) return G.fixed[phase];
-    if (!G.dynamic) return (sg_cpu_target){ 0 };
+    if (!G.dynamic && !G.range[phase].active) return (sg_cpu_target){ 0 };
 
     pthread_mutex_lock(&G.ctrl_mu);
     const double now = mono_s();
@@ -495,6 +613,8 @@ sg_cpu_target sg_cpu_current_target(sg_cpu_phase phase) {
         .xcpm_cpu    = G.xcpm_cpu,
         .xcpm_gpu    = G.xcpm_gpu,
         .now_s       = now,
+        .range_lo    = G.range[phase].active ? G.range[phase].lo : 0.0,
+        .range_hi    = G.range[phase].active ? G.range[phase].hi : 0.0,
     };
     sg_cpu_target out = { 0 };
     sg_cpu_dynamic_compute(&in, &G.dyn_st, &out);
@@ -517,7 +637,7 @@ double sg_cpu_thermal_breath(double busy_s) {
 // Enforce process-wide CFS-style quota with a lock-free atomic fast path so
 // 16-worker inner loops never contend on quota_mu or task_info().
 static void throttle_target(sg_cpu_phase phase, const sg_cpu_target *tgt) {
-    if (!tgt->active || tgt->duty >= 0.999) return;
+    if (!tgt->active || tgt->duty >= 0.99999) return;
 
     const uint64_t now_ns = mono_ns();
     const uint64_t pause_ns = atomic_load_explicit(&G.pause_until_ns, memory_order_relaxed);
@@ -579,7 +699,7 @@ static void throttle_target(sg_cpu_phase phase, const sg_cpu_target *tgt) {
 
     if (log_now) {
         static const char *const PN[3] = { "load", "prefill", "decode" };
-        fprintf(stderr, "cpu_budget: phase=%s ctx=%u gpu=%dC xcpm=%d p=%.2f target=%.2ft (%uw @ %.0f%%) actual=%.0f%%\n",
+        fprintf(stderr, "cpu_budget: phase=%s ctx=%u gpu=%dC xcpm=%d p=%.2f target=%.2ft (%uw @ %.1f%%) actual=%.0f%%\n",
                 PN[phase], G.active_ctx, G.gpu_temp_c, G.xcpm_cpu, G.dyn_st.pressure,
                 tgt->eff_cpus, tgt->threads, tgt->duty * 100.0, pct_cpu);
     }
@@ -600,7 +720,7 @@ static void run_worker_loop(sg_cpu_phase phase, const sg_cpu_target *tgt, sg_cpu
         if (i >= count) break;
         fn(ctx, i);
         done_local++;
-        if (tgt->duty < 0.999 && (done_local & 3u) == 0u) {
+        if (tgt->duty < 0.99999 && (done_local & 3u) == 0u) {
             throttle_target(phase, tgt);
         }
     }
@@ -680,7 +800,7 @@ void sg_cpu_for(sg_cpu_phase phase, size_t count, sg_cpu_fn fn, void *ctx) {
     if (use_threads == 1) {
         for (size_t i = 0; i < count; i++) {
             fn(ctx, i);
-            if (tgt.duty < 0.999 && ((i + 1) & 3u) == 0u) throttle_target(phase, &tgt);
+            if (tgt.duty < 0.99999 && ((i + 1) & 3u) == 0u) throttle_target(phase, &tgt);
         }
         throttle_target(phase, &tgt);
         return;
@@ -692,7 +812,7 @@ void sg_cpu_for(sg_cpu_phase phase, size_t count, sg_cpu_fn fn, void *ctx) {
         pthread_mutex_unlock(&G.pool_mu);
         for (size_t i = 0; i < count; i++) {
             fn(ctx, i);
-            if (tgt.duty < 0.999 && ((i + 1) & 3u) == 0u) throttle_target(phase, &tgt);
+            if (tgt.duty < 0.99999 && ((i + 1) & 3u) == 0u) throttle_target(phase, &tgt);
         }
         return;
     }
