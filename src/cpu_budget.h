@@ -86,6 +86,10 @@ void sg_cpu_set_phase(sg_cpu_phase phase, uint32_t active_ctx, uint32_t tile_tok
 // Run fn(ctx, 0..count-1) under the active phase's thread cap and CFS-like CPU quota.
 void sg_cpu_for(sg_cpu_phase phase, size_t count, sg_cpu_fn fn, void *ctx);
 
+// I/O-bound variant (e.g. NVMe pread of SSD-resident experts): keeps >=8 concurrent
+// threads for SSD queue depth while still enforcing the phase's CFS CPU quota.
+void sg_cpu_for_io(sg_cpu_phase phase, size_t count, sg_cpu_fn fn, void *ctx);
+
 #ifdef __BLOCKS__
 static inline void sg_cpu_block_trampoline(void *ctx, size_t idx) {
 #ifdef __OBJC__
@@ -101,6 +105,14 @@ static inline void sg_cpu_apply(sg_cpu_phase phase, size_t count, void (^block)(
     sg_cpu_for(phase, count, sg_cpu_block_trampoline, (void *)&b);
 #else
     sg_cpu_for(phase, count, sg_cpu_block_trampoline, (void *)&block);
+#endif
+}
+static inline void sg_cpu_apply_io(sg_cpu_phase phase, size_t count, void (^block)(size_t)) {
+#ifdef __OBJC__
+    void (^__unsafe_unretained b)(size_t) = block;
+    sg_cpu_for_io(phase, count, sg_cpu_block_trampoline, (void *)&b);
+#else
+    sg_cpu_for_io(phase, count, sg_cpu_block_trampoline, (void *)&block);
 #endif
 }
 #endif

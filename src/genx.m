@@ -242,7 +242,7 @@ static gx_ref place(uint64_t n) {   // one right after the other: see joins()
     return r;
 }
 static void repack(uint8_t *dst, const gx_layout *l, const uint8_t *src, uint64_t src_rb, uint64_t n, uint32_t src_type) {
-    dispatch_apply((size_t)(n + 63) / 64, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t k) {
+    sg_cpu_apply(SG_CPU_PHASE_LOAD, (size_t)(n + 63) / 64, ^(size_t k) {
         for (uint64_t i = k * 64; i < n && i < (k + 1) * 64; i++) {
             const uint8_t *s = src + i * src_rb;
             uint8_t *d = dst + i * l->row_bytes;
@@ -364,7 +364,7 @@ static bool pair_scales(gx_w *w, uint8_t *rows, uint64_t *rb, uint32_t *type) {
     const uint64_t n = *rb * w->n_out / 36;
     const size_t parts = 64;
     __block atomic_bool same = true;
-    dispatch_apply(parts, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t k) {
+    sg_cpu_apply(SG_CPU_PHASE_LOAD, parts, ^(size_t k) {
         for (uint64_t i = n * k / parts; i < n * (k + 1) / parts; i++) if (memcmp(rows + i * 36, rows + i * 36 + 18, 2) != 0) { atomic_store(&same, false); return; }
     });
     if (!atomic_load(&same)) return false;
@@ -482,7 +482,7 @@ static void experts_in(const gx_w *w, uint32_t n_ram) {
         const int c = U.cur ^= 1;
         if (U.cb[c] != nil) [U.cb[c] waitUntilCompleted];
         uint8_t *st = U.st[c].contents;
-        dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) { expert_load(w, ex[s + i], 0, w->n_out, st + i * w->stride); });
+        sg_cpu_apply(SG_CPU_PHASE_LOAD, n, ^(size_t i) { expert_load(w, ex[s + i], 0, w->n_out, st + i * w->stride); });
         id<MTLCommandBuffer> cb = [G_q commandBuffer];
         id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
         [bl copyFromBuffer:U.st[c] sourceOffset:0 toBuffer:w->r.buf destinationOffset:s * w->stride size:n * w->stride];
@@ -490,7 +490,7 @@ static void experts_in(const gx_w *w, uint32_t n_ram) {
         U.cb[c] = cb;
     }
     uint8_t *host = w->host.contents;
-    dispatch_apply(M.n_exp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t e) {
+    sg_cpu_apply(SG_CPU_PHASE_LOAD, M.n_exp, ^(size_t e) {
         const uint32_t c = slot[e] & 0x7fffffffu;
         if (slot[e] >> 31 && c < n_ram) expert_load(w, (uint32_t)e, 0, w->n_out, host + c * w->stride);
     });
@@ -2426,7 +2426,7 @@ static void bounce_fill(const gx_layer *L, uint32_t T) {
     }
     const uint32_t *const ld = load;
     const uint32_t K = L->gate.on ? 3 : 2;
-    if (n) sg_cpu_apply(T > 1 ? SG_CPU_PHASE_PREFILL : SG_CPU_PHASE_DECODE, n * 2 * K, ^(size_t j) {   // halves of an expert's matrices
+    if (n) sg_cpu_apply_io(T > 1 ? SG_CPU_PHASE_PREFILL : SG_CPU_PHASE_DECODE, n * 2 * K, ^(size_t j) {   // halves of an expert's matrices
         const int k = (int)(j % K);
         const gx_w *w = k == 0 ? &L->up : k == 1 ? &L->down : &L->gate;
         const uint32_t c = (uint32_t)(j / K / 2), half = w->n_out / 2, r0 = j / K % 2 ? half : 0, r1 = j / K % 2 ? w->n_out : half;
@@ -2494,7 +2494,7 @@ static void load_run(const gx_layer *L, uint32_t parts, const uint32_t *need, id
         if (n && m == 0) die("experts", "too big for the loader");
         uint8_t *b = G_ld.b[k].contents;
         const gx_piece *q = p + i;
-        if (m) sg_cpu_apply(SG_CPU_PHASE_PREFILL, m, ^(size_t j) {
+        if (m) sg_cpu_apply_io(SG_CPU_PHASE_PREFILL, m, ^(size_t j) {
             const gx_w *w = q[j].w;
             if (q[j].slot < L->n_ram) memcpy(b + q[j].off, (const uint8_t *)w->host.contents + q[j].slot * w->stride, w->stride);
             else expert_load(w, q[j].e, 0, w->n_out, b + q[j].off);
@@ -3244,7 +3244,7 @@ static void swap_run(const gx_swap *w, uint32_t n) {
         uint8_t *to = G_mv.in[k].contents;
         const uint8_t *from = G_mv.out[o].contents;
         const uint64_t *ot = G_mv.off[k], *of = G_mv.off[o];
-        sg_cpu_apply(SG_CPU_PHASE_DECODE, (size_t)(nn + no) * 3, ^(size_t p) {
+        sg_cpu_apply_io(SG_CPU_PHASE_DECODE, (size_t)(nn + no) * 3, ^(size_t p) {
             const bool in = p < (size_t)nn * 3;
             const size_t j = in ? p : p - (size_t)nn * 3;
             const gx_swap *b = in ? new : old;
@@ -3307,7 +3307,7 @@ static void disk_follow(void) {
         }
     }
     G_dk.clock += 1002;
-    if (n) sg_cpu_apply(SG_CPU_PHASE_PREFILL, n, ^(size_t i) {
+    if (n) sg_cpu_apply_io(SG_CPU_PHASE_PREFILL, n, ^(size_t i) {
         const gx_w *ws[3] = { &mv[i].L->up, &mv[i].L->down, &mv[i].L->gate };
         for (int k = 0; k < 3; k++) if (ws[k]->on) expert_load(ws[k], mv[i].e, 0, ws[k]->n_out, (uint8_t *)ws[k]->host.contents + mv[i].slot * ws[k]->stride);
     });

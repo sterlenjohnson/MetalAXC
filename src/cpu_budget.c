@@ -403,10 +403,10 @@ typedef struct {
     sg_cpu_target fixed[3];     // LOAD, PREFILL, DECODE
     sg_cpu_range  range[3];     // optional per-phase dynamic fractional band (e.g. 7.01..7.99)
 
-    // Phase & sensors
+    // Phase & sensors (cur_phase and active_ctx are lock-free atomics for zero-overhead set_phase)
     pthread_mutex_t  ctrl_mu;
-    sg_cpu_phase     cur_phase;
-    uint32_t         active_ctx;
+    atomic_int       cur_phase;
+    atomic_uint_fast32_t active_ctx;
     double           last_sensor_s;
     int              gpu_temp_c;
     int              xcpm_cpu;
@@ -585,11 +585,10 @@ void sg_cpu_set_phase(sg_cpu_phase phase, uint32_t active_ctx, uint32_t tile_tok
     (void)tile_tokens;
     ensure_init();
     if (!G.enabled) return;
-    pthread_mutex_lock(&G.ctrl_mu);
-    G.cur_phase = phase;
-    if (active_ctx > 0) G.active_ctx = active_ctx;
-    if (G.dynamic || G.has_range || G.trace) refresh_sensors_locked(mono_s());
-    pthread_mutex_unlock(&G.ctrl_mu);
+    // Lock-free atomic update only: never run IOKit/sysctl sensor reads on the Metal
+    // command-encoder hot path (sensors refresh lazily inside sg_cpu_current_target).
+    atomic_store_explicit(&G.cur_phase, (int)phase, memory_order_relaxed);
+    if (active_ctx > 0) atomic_store_explicit(&G.active_ctx, active_ctx, memory_order_relaxed);
 }
 
 sg_cpu_target sg_cpu_current_target(sg_cpu_phase phase) {
@@ -606,7 +605,7 @@ sg_cpu_target sg_cpu_current_target(sg_cpu_phase phase) {
     const sg_cpu_dyn_in in = {
         .phase       = phase,
         .style       = G.dyn_style,
-        .active_ctx  = G.active_ctx,
+        .active_ctx  = atomic_load_explicit(&G.active_ctx, memory_order_relaxed),
         .max_threads = G.max_threads,
         .min_cpus    = G.min_cpus,
         .gpu_temp_c  = G.gpu_temp_c,
@@ -700,7 +699,8 @@ static void throttle_target(sg_cpu_phase phase, const sg_cpu_target *tgt) {
     if (log_now) {
         static const char *const PN[3] = { "load", "prefill", "decode" };
         fprintf(stderr, "cpu_budget: phase=%s ctx=%u gpu=%dC xcpm=%d p=%.2f target=%.2ft (%uw @ %.1f%%) actual=%.0f%%\n",
-                PN[phase], G.active_ctx, G.gpu_temp_c, G.xcpm_cpu, G.dyn_st.pressure,
+                PN[phase], (unsigned)atomic_load_explicit(&G.active_ctx, memory_order_relaxed),
+                G.gpu_temp_c, G.xcpm_cpu, G.dyn_st.pressure,
                 tgt->eff_cpus, tgt->threads, tgt->duty * 100.0, pct_cpu);
     }
     if (sleep_for > 0.00015) sleep_s(sleep_for);
@@ -775,11 +775,11 @@ static void ensure_workers_locked(uint32_t need) {
     }
 }
 
-void sg_cpu_for(sg_cpu_phase phase, size_t count, sg_cpu_fn fn, void *ctx) {
+static void cpu_for_impl(sg_cpu_phase phase, size_t count, sg_cpu_fn fn, void *ctx, bool io_bound) {
     if (count == 0 || fn == NULL) return;
     ensure_init();
     if (!G.enabled) {
-        dispatch_apply(count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        dispatch_apply(count, dispatch_get_global_queue(io_bound ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
             fn(ctx, i);
         });
         return;
@@ -787,13 +787,20 @@ void sg_cpu_for(sg_cpu_phase phase, size_t count, sg_cpu_fn fn, void *ctx) {
 
     const sg_cpu_target tgt = sg_cpu_current_target(phase);
     if (!tgt.active) {
-        dispatch_apply(count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        dispatch_apply(count, dispatch_get_global_queue(io_bound ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
             fn(ctx, i);
         });
         return;
     }
 
     uint32_t use_threads = tgt.threads;
+    if (io_bound) {
+        // I/O-bound work (NVMe pread / GPU-blocking bounce fill) mostly blocks in kernel I/O;
+        // keep enough concurrent threads for SSD queue depth while CFS enforces CPU quota.
+        uint32_t io_min = G.max_threads < 8u ? G.max_threads : 8u;
+        if (use_threads < io_min) use_threads = io_min;
+        if (use_threads > G.max_threads) use_threads = G.max_threads;
+    }
     if (use_threads < 1) use_threads = 1;
     if ((size_t)use_threads > count) use_threads = (uint32_t)count;
 
@@ -829,7 +836,7 @@ void sg_cpu_for(sg_cpu_phase phase, size_t count, sg_cpu_fn fn, void *ctx) {
     G.job_done        = 0;
     G.job_phase       = phase;
     G.job_target      = tgt;
-    G.job_utility_qos = (phase == SG_CPU_PHASE_DECODE) && G.decode_utility_qos;
+    G.job_utility_qos = !io_bound && (phase == SG_CPU_PHASE_DECODE) && G.decode_utility_qos;
     G.job_gen++;
     if (actual_wake > 0) pthread_cond_broadcast(&G.pool_cv);
     pthread_mutex_unlock(&G.pool_mu);
@@ -845,4 +852,12 @@ void sg_cpu_for(sg_cpu_phase phase, size_t count, sg_cpu_fn fn, void *ctx) {
     pthread_mutex_unlock(&G.pool_mu);
 
     throttle_target(phase, &tgt);
+}
+
+void sg_cpu_for(sg_cpu_phase phase, size_t count, sg_cpu_fn fn, void *ctx) {
+    cpu_for_impl(phase, count, fn, ctx, false);
+}
+
+void sg_cpu_for_io(sg_cpu_phase phase, size_t count, sg_cpu_fn fn, void *ctx) {
+    cpu_for_impl(phase, count, fn, ctx, true);
 }

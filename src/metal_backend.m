@@ -6158,7 +6158,7 @@ static void ml_ram_stage(ml_ctx *C, ml_store *S, ml_tile *B, int b, uint32_t il,
                 const NSUInteger at = (NSUInteger)slot * ML_RAM_BATCH * st;
                 [g_ram.cb[slot] waitUntilCompleted];
                 uint8_t *const p = (uint8_t *)[g_ram.bounce contents] + at;
-                sg_cpu_apply(SG_CPU_PHASE_PREFILL, k, ^(size_t j) {
+                sg_cpu_apply_io(SG_CPU_PHASE_PREFILL, k, ^(size_t j) {
                     if (!ml_rec_read(C, il, l[(i + j) * 2], p + j * st)) g_ram.failed = true;
                 });
                 last = [q commandBuffer];
@@ -6188,7 +6188,7 @@ static bool ml_t_from_file(ml_ctx *C, ml_store *S, ml_tile *B, int b, uint32_t i
     __block _Atomic bool ok = true;
     for (uint32_t i = 0; i < n && ok; i += most) @autoreleasepool {
         const uint32_t k = n - i < most ? n - i : most;
-        sg_cpu_apply(SG_CPU_PHASE_PREFILL, k, ^(size_t j) {
+        sg_cpu_apply_io(SG_CPU_PHASE_PREFILL, k, ^(size_t j) {
             if (!ml_rec_read(C, il, list[(i + j) * 2], p + j * st)) ok = false;
         });
         id<MTLCommandBuffer> cb = [C->queue commandBuffer];
@@ -8379,7 +8379,7 @@ static bool ml_ram_sort(ml_ctx *C, ml_store *S, const bool *leave) {
         }
     }
     __block _Atomic bool ok = true;
-    sg_cpu_apply(SG_CPU_PHASE_DECODE, n_in, ^(size_t j) {
+    sg_cpu_apply_io(SG_CPU_PHASE_DECODE, n_in, ^(size_t j) {
         uint8_t *to = ml_host_ptr(S, S->loc[in[j]].host_off);
         if (src[j] != NULL) memcpy(to, src[j], S->cls[S->cls_of_layer[in[j] / ne]].slot_bytes);
         else if (!ml_rec_read(C, in[j] / ne, in[j] % ne, to)) ok = false;
@@ -8496,7 +8496,7 @@ static int ml_ram_redo(ml_ctx *C, ml_store *S, uint32_t a, uint32_t b, uint32_t 
     }
     __block _Atomic bool ok = true;
     const uint32_t *m = miss;
-    sg_cpu_apply(SG_CPU_PHASE_DECODE, n, ^(size_t q) {
+    sg_cpu_apply_io(SG_CPU_PHASE_DECODE, n, ^(size_t q) {
         if (!ml_rec_read(C, m[q] / ne, m[q] % ne, ml_host_ptr(S, S->loc[m[q]].host_off))) ok = false;
     });
     g_ram.n_load += n;

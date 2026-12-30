@@ -269,7 +269,7 @@ static void *ple_io(void *arg) {
         __block atomic_bool failed = false;
         __block _Atomic uint64_t bytes = 0;
         const uint64_t file_size = pc->file_size;
-        sg_cpu_apply(SG_CPU_PHASE_DECODE, pc->n_runs, ^(size_t r) {
+        sg_cpu_apply_io(SG_CPU_PHASE_DECODE, pc->n_runs, ^(size_t r) {
             struct iovec iov[PLE_MAX_READS];
             const ple_run *run = &pc->runs[r];
             uint64_t run_bytes = 0;

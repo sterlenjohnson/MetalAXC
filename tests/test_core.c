@@ -983,7 +983,7 @@ static void test_cpu_budget(void) {
     CHECK(b_hot.threads == 8 && fabs(b_hot.eff_cpus - 7.01) < 0.03,
           "7.01..7.99 hot/128k glides down to 7.01t (8w)");
 
-    // sg_cpu_for runs every index exactly once.
+    // sg_cpu_for and sg_cpu_for_io run every index exactly once.
     enum { N_ITEMS = 256 };
     _Atomic uint32_t seen[N_ITEMS];
     for (size_t i = 0; i < N_ITEMS; i++) atomic_init(&seen[i], 0);
@@ -991,6 +991,12 @@ static void test_cpu_budget(void) {
     bool all_once = true;
     for (size_t i = 0; i < N_ITEMS; i++) if (atomic_load(&seen[i]) != 1) all_once = false;
     CHECK(all_once, "sg_cpu_for executes every index once");
+
+    for (size_t i = 0; i < N_ITEMS; i++) atomic_init(&seen[i], 0);
+    sg_cpu_for_io(SG_CPU_PHASE_DECODE, N_ITEMS, cpu_for_inc, seen);
+    all_once = true;
+    for (size_t i = 0; i < N_ITEMS; i++) if (atomic_load(&seen[i]) != 1) all_once = false;
+    CHECK(all_once, "sg_cpu_for_io executes every index once");
 }
 
 int main(void) {

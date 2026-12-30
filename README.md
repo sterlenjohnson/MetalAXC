@@ -34,129 +34,58 @@ The code also calls it sengine, its working name. This page describes 2026-12-29
 
 ## Speed
 
-Qwen4-35B-A3B, file `UD-IQ2_XS`, 2026-12-27. One to four runs each from a cool start, only the
-12,288 and 75,000 rows began on a warmer Mac. Long runs get slower as the machine heats up.
+### Qwen4-35B-A3B (`UD-IQ2_XS`)
 
-| Prompt | Time to read | Tokens/s |
-|---:|---:|---:|
-| 2,048 tokens | 2.6 s | 782 |
-| 4,096 | 5.6 s | 737 |
-| 12,288 | 18.2 s | 676 |
-| 30,000 | 50 s | 602 |
-| 75,000 | 182 s | 413 |
-| 131,000 | 316 s | 414 |
+Cool-start runs (`2026-12-27`, except 12k/75k warmer; 131k updated `2026-12-29` on Dynamic v3.5 with `SG_CPU_MODE=dynamic`). Compared against llama.cpp `ce04536` on Vulkan/MoltenVK (with a local `top_k_mask` barrier patch; flash attention off):
 
-| Writing | Tokens/s |
-|---|---:|
-| after a short question (300 tokens) | 42 |
-| after 2,048 tokens (128 tokens) | 38 |
-| after 12,288 (300 tokens) | 38 |
-| after 30,000 (300 tokens) | 36 |
-| after 131,000 (120 tokens) | 27 |
+| Prompt | Time | Read (tok/s) | Write (tok/s) | llama.cpp read | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 2,048 | 2.6 s | **782** | 38 (42 short) | 166 | 4.7x |
+| 4,096 | 5.6 s | **737** | 38 | 176 | 4.2x |
+| 12,288 | 18.2 s | **676** | 38 | 121 | 5.6x |
+| 30,000 | 50 s | **602** | 36 | GPU error | — |
+| 75,000 | 182 s | **413** | — | — | — |
+| 131,072 (`dynamic`) | 307.5 s | **426** (414 off) | 23.5 (26.4 `7.x/1.x`, 27 cool) | — | — |
 
-### On a hot Mac
+Writing after 2k tokens is ~5x faster than llama.cpp (`38` vs `7–8 tok/s`).
 
-After about 45 seconds of work macOS holds the graphics card at about 32 W in place of 50. So in long
-sessions these numbers count: minutes 6 to 10 of ten minutes without a break, through the server,
-each request a new text of about 7,000 tokens with 300 tokens written.
+**On a hot Mac** (after ~45 s macOS drops the 5600M from 50 W to ~32 W; minutes 6–10 of continuous ~7k-token requests + 300 written, ±9% variance):
 
-| | reads | writes | first token | whole request |
+| Model | Reads | Writes | First token | Whole request |
 |---|---:|---:|---:|---:|
 | Qwen4 | 342 | 30.1 | 20.5 s | 30.5 s |
-| Qwen4 with DFlash 2 | 331 | 39.8 | 21.1 s | 28.7 s |
+| Qwen4 + DFlash 2 | 331 | 39.8 | 21.1 s | 28.7 s |
 | Ornith 1.5 9B | 289 | 24.7 | 24.2 s | 36.3 s |
 
-The same test gives results up to 9 % apart for Qwen4.
+### Other models
 
-### Against llama.cpp
-
-Same file and machine, llama.cpp `ce04536` with Vulkan (MoltenVK) and the best
-settings of those tried, one run each; MetalAXC as above. MetalAXC read real text, llama.cpp the
-tokens of `llama-bench`.
-
-| | MetalAXC | llama.cpp | |
-|---|---:|---:|---:|
-| 2k prompt | 782 tok/s | 166 | 4.7x |
-| 4k prompt | 737 | 176 | 4.2x |
-| 12k prompt | 676 | 121 | 5.6x |
-| 30k prompt | 602 | GPU error (tried once) | |
-| writing | about 38 | 7-8 | about 5x |
-
-llama.cpp needed a small local patch to run this model here (a missing barrier in
-its `top_k_mask` shader under MoltenVK).
-
-### Other models against llama.cpp
-
-A 2,048-token prompt, then 128 tokens written; tokens per second from a cool machine.
-MetalAXC on 2026-12-27, one or two runs each on the same text; llama.cpp on 2026-12-26, two or
-three runs, on the tokens of `llama-bench`. Models with experts in RAM write faster or slower
-depending on the text: Cascade 3 wrote 74 on another one. llama.cpp `ce04536` (Dory 2: PR 32766) on MoltenVK with
-flash attention off (two to three times faster here than on).
+2,048-token prompt + 128 written from a cool start (`2026-12-27`, llama.cpp `ce04536` / `fd36a77cf` on MoltenVK), plus 16k-token prompt + 64 written (`2026-12-26`, pre-speedup). Models with RAM experts vary with text (Cascade 3 wrote 74 on another).
 
 <!-- models -->
-| Model | reads | llama.cpp | writes | llama.cpp |
-|---|---:|---:|---:|---:|
-| Qwen4 35B | 782 | 151 | 38.2 | 7.6 |
-| Gemma 4 26B | 984 | 38 | 29.6 | 9.3 |
-| gpt-oss 20B | 1,082 | 74 | 35.4 | 9.3 |
-| Qwen3.6 35B | 970 | 70 | 40.7 | 9.2 |
-| Cascade 3 30B | 1,050 | 223 | 28.8 | 19.0 |
-| Inkling 2 Mini 26B | 404 | 73 (one run) | 31.2 | 7.4 |
-| Mistral 5 Nano 95B ¶ | 353 | 93 | 9.7 | 6.2 |
-| LFM2.5 24B | 1,423 | 397 | 112.7 | 47.4 |
-| LFM2.5 8B | 2,470 | 767 | 182.9 | 70.4 |
-| OLMoE 7B | 3,043 | 763 | 195.7 | 56.3 |
-| Bonsai 2.5 27B, Q2_0 (7.7 GB) | 163 | 56 (one run) | 27.2 | 7.4 |
-| Bonsai 2.5 27B, PTQ1_0 (6.0 GB) | 162 | cannot run it | 27.3 |  |
-| Gemma 4 12B | 381 | 92 | 36.9 | 3.4 to 9.4, short of memory |
-| Ornith 1.5 9B | 616 | 220 | 52.4 | 24.2 |
-| Bonsai 2 9B | 612 | 250 | 88.6 | 28.8 |
-| Bonsai 8B, ternary | 630 | 200 | 95.1 | 30.5 |
-| Bonsai 8B, 1-bit | 624 | 202 | 115.2 | 31.9 |
-| Qwen3.5 4B | 1,106 | 393 | 85.4 | 37.5 |
-| Qwen3.5 2B | 2,749 | 980 | 179.0 | 58.6 |
-| Qwen3.5 0.8B ‖ | 5,493 | 1,644 | 289 | 137 |
-| Dory 2 4B, 2 loops | 870 | 107 | 65.0 | 10.5 |
-| Dory 2 4B, 3 loops | 659 | 78 | 49.5 | 7.5 |
-| Dory 2 4B, 4 loops | 530 | 63 | 40.3 | 6.0 |
+| Model | 2k read (llama.cpp) | 2k write (llama.cpp) | 16k read / write |
+|---|---:|---:|---:|
+| Qwen4 35B | **782** (151) | **38.2** (7.6) | 568 / 29.2 |
+| Gemma 4 26B | **984** (38) | **29.6** (9.3) | 485 / 14.6 |
+| gpt-oss 20B | **1,082** (74) | **35.4** (9.3) | 521 / 29.0 |
+| Qwen3.6 35B | **970** (70) | **40.7** (9.2) | 583 / 28.2 |
+| Cascade 3 30B | **1,050** (223) | **28.8** (19.0) | 649 / 53.0 |
+| Inkling 2 Mini 26B | **404** (73) | **31.2** (7.4) | 299 / 26.5 |
+| Mistral 5 Nano 95B ¶ | **353** (93) | **9.7** (6.2) | — |
+| LFM2.5 24B | **1,423** (397) | **112.7** (47.4) | 877 / 86.9 |
+| LFM2.5 8B | **2,470** (767) | **182.9** (70.4) | 1,453 / 136.6 |
+| OLMoE 7B | **3,043** (763) | **195.7** (56.3) | 1,265 / 87.7 |
+| Bonsai 2.5 27B (`Q2_0` / `PTQ1_0`) | **163 / 162** (56 / —) | **27.2 / 27.3** (7.4 / —) | 63 / 3.2 \* |
+| Gemma 4 12B | **381** (92) | **36.9** (3.4–9.4) | 112 / 13.8 \* |
+| Ornith 1.5 9B | **616** (220) | **52.4** (24.2) | 354 / 31.7 |
+| Bonsai 2 9B | **612** (250) | **88.6** (28.8) | 210 / 22.6 \* |
+| Bonsai 8B (ternary / 1-bit) | **630 / 624** (200 / 202) | **95.1 / 115.2** (30.5 / 31.9) | 141–223 / 22.0–26.6 \* |
+| Qwen3.5 4B / 2B / 0.8B ‖ | **1,106 / 2,749 / 5,493** (393 / 980 / 1,644) | **85.4 / 179.0 / 289** (37.5 / 58.6 / 137) | 589 / 50.2 (4B), 1,638 / 144.2 (2B) |
+| Dory 2 4B (2 / 3 / 4 loops) | **870 / 659 / 530** (107 / 78 / 63) | **65.0 / 49.5 / 40.3** (10.5 / 7.5 / 6.0) | 500 / 44.0 (2L) |
 
-¶ Its 26.8 GB fit neither on the card nor in RAM, so a part of the experts is read from the SSD for every
-token. Measured on 2026-12-27 on both sides, llama.cpp `fd36a77cf` with `--moe-cache-fit` and a local patch, the same tokens,
-MetalAXC with 4.5 GiB of experts in RAM. It now takes up to 6.5, which writes about as fast.
-Start the server with `--ctx 8192` for it: that is what was tested, and a longer context takes room from the experts.
+¶ 26.8 GB: overflows VRAM + RAM so cold experts stream from SSD (start server with `--ctx 8192`).
+‖ 0.8B measured `2026-12-28` (`fd36a77cf`). \* Long enough to hit macOS thermal clamp during the 16k run.
 
-‖ Measured on 2026-12-28 on both sides, two runs each, llama.cpp `fd36a77cf`.
-
-Long prompts, 16,384 tokens, 64 written, one run each after the same three minutes of rest. These are
-from 2026-12-26, before the latest speedups, and were not measured again.
-
-| Model | reads | writes |
-|---|---:|---:|
-| OLMoE 7B | 1,265 | 87.7 |
-| Qwen3.5 2B | 1,638 | 144.2 |
-| LFM2.5 8B | 1,453 | 136.6 |
-| LFM2.5 24B | 877 | 86.9 |
-| Cascade 3 30B | 649 | 53.0 |
-| Qwen3.5 4B | 589 | 50.2 |
-| Qwen3.6 35B | 583 | 28.2 |
-| Qwen4 35B | 568 | 29.2 |
-| gpt-oss 20B | 521 | 29.0 |
-| Dory 2 4B, 2 loops | 500 | 44.0 |
-| Gemma 4 26B | 485 | 14.6 |
-| Ornith 1.5 9B | 354 | 31.7 |
-| Inkling 2 Mini 26B | 299 | 26.5 |
-| Bonsai 8B, 1-bit * | 223 | 26.6 |
-| Bonsai 2 9B * | 210 | 22.6 |
-| Bonsai 8B, ternary * | 141 | 22.0 |
-| Gemma 4 12B * | 112 | 13.8 |
-| Bonsai 2.5 27B, PTQ1_0 * | 63 | 3.2 |
-
-\* These runs were long enough for macOS to slow the Mac down before they ended, so they show heat as much as the engine.
-
-Both files of Bonsai 2.5 27B write the same text; the PTQ1_0 file leaves more room for a long
-context. Models too big for the card ran in llama.cpp with the experts of some layers on the CPU
-(Inkling 9, Gemma 26B 17, gpt-oss 12). The prompt is plain text, which chat models are not
-made for: Gemma 4 and gpt-oss ramble on it in both programs, and answer properly in their chat format.
+**Dynamic CPU governor sweep (`2026-12-29`, 13 models hot at 2k+128, `SG_CPU_MODE=dynamic` vs unbounded):** zero regressions after adding I/O-aware queue depth (`sg_cpu_for_io`) and lock-free `sg_cpu_set_phase` — matching dense VRAM models within noise (`Ornith 1.5 9B` ABBA TG `21.6 → 21.5`), and improving hot RAM/SSD MoEs (`LFM2.5 24B` `+14.3%` PP / `+7.5%` TG, `Inkling 2 Mini 26B` ABBA `+7.6%` PP / `+2.5%` TG, `Qwen3.6 35B` `+3.9%` TG, `Cascade 3 30B` `+2.7%` TG at `-59%` CPU, `Mistral 5 Nano 95B` ABBA `+64%` PP / `+48%` TG hot).
 
 ### Accuracy
 
@@ -273,9 +202,7 @@ SG_CPU_PREFILL=8@50 SG_CPU_DECODE=4@25 tools/ask.sh $M 'your question' 400
 | `SG_CPU_DECODE_QOS=default\|utility` | Optional utility QoS for decode helper threads (default: `default`). |
 | `SG_CPU_TRACE=1` | Prints target/actual `%CPU`, GPU °C, `xcpm` level, and phase every 2 s to stderr. |
 
-Measured on Qwen4-35B-A3B (`UD-IQ2_XS` Dynamic v3.5, 2026-12-29):
-- **128k (`131,072` + `128` tokens):** `SG_CPU_MODE=dynamic` from a cool start (`60 °C`, `xcpm 58`) read at **426.2 tok/s** (`307.5 s`, 98% GPU busy, 55% avg CPU, `23.5 tok/s` writing); `SG_CPU_PREFILL=7.01-7.99 SG_CPU_DECODE=1.01-1.99` from a warm start (`67 °C`, `xcpm 74`, with 2 GiB OS RAM give-back) wrote at **26.4 tok/s** (`4.84 s`) and read at `301.8 tok/s` (`434.3 s`, 60% avg CPU).
-- **4k back-to-back hot (`81–86 °C`):** `4.x / 0.x` read at **673.7 tok/s** and wrote at **35.0 tok/s**; `dynamic` read at **656.4 tok/s** and wrote at **34.8 tok/s**.
+See [Speed](#speed) for measured Qwen4 128k and 13-model hot governor results (`4.x / 0.x` hit 673.7 PP / 35.0 TG on back-to-back 4k prompts at `81–85 °C`).
 
 **Several agents.** `--slots 2 --ctx 65536` keeps two Qwen4 conversations in VRAM,
 65,536 tokens each, for the space of one with 131,072. Requests still run one
@@ -509,7 +436,7 @@ was the same.
   newer and less tested. gpt-oss, OLMoE, LFM2.5 and Bonsai 8B run from the command line only.
 - **Heat.** Full speed lasts 30 to 40 seconds from a cool start. In long agent
   work expect a bit under half of the reading speeds above and half to four fifths of the writing
-  speeds ([measured](#on-a-hot-mac)), and let it cool before timing anything.
+  speeds ([measured](#speed)), and let it cool before timing anything.
 - `tools/ask.sh` always writes the number of tokens asked for and cuts the text at
   the end of the answer. The server stops where the model does.
 - `build/metalaxc metal-slabs` was built as a test command. Without `SG_FREE_RUN=1`, which
