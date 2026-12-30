@@ -424,9 +424,9 @@ typedef struct {
     double           trace_wall_s;
     double           trace_cpu_s;
 
-    // Persistent worker pool
+    // Persistent worker pool (per-worker condvars avoid thundering herd on 1-2 worker decode)
     pthread_mutex_t pool_mu;
-    pthread_cond_t  pool_cv;
+    pthread_cond_t  worker_cv[SG_CPU_MAX_POOL];
     pthread_cond_t  done_cv;
     pthread_t       workers[SG_CPU_MAX_POOL];
     uint32_t        n_spawned;
@@ -450,7 +450,7 @@ static void init_once(void) {
     pthread_mutex_init(&G.ctrl_mu, NULL);
     pthread_mutex_init(&G.quota_mu, NULL);
     pthread_mutex_init(&G.pool_mu, NULL);
-    pthread_cond_init(&G.pool_cv, NULL);
+    for (uint32_t i = 0; i < SG_CPU_MAX_POOL; i++) pthread_cond_init(&G.worker_cv[i], NULL);
     pthread_cond_init(&G.done_cv, NULL);
 
     int ncpu = read_xcpm("hw.logicalcpu");
@@ -698,9 +698,14 @@ static void throttle_target(sg_cpu_phase phase, const sg_cpu_target *tgt) {
 
     if (log_now) {
         static const char *const PN[3] = { "load", "prefill", "decode" };
+        const int p_idx = (phase >= 0 && phase <= SG_CPU_PHASE_DECODE) ? (int)phase : SG_CPU_PHASE_PREFILL;
+        pthread_mutex_lock(&G.ctrl_mu);
+        const int gpu_c = G.gpu_temp_c, xcpm_c = G.xcpm_cpu;
+        const double press = G.dyn_st.pressure;
+        pthread_mutex_unlock(&G.ctrl_mu);
         fprintf(stderr, "cpu_budget: phase=%s ctx=%u gpu=%dC xcpm=%d p=%.2f target=%.2ft (%uw @ %.1f%%) actual=%.0f%%\n",
-                PN[phase], (unsigned)atomic_load_explicit(&G.active_ctx, memory_order_relaxed),
-                G.gpu_temp_c, G.xcpm_cpu, G.dyn_st.pressure,
+                PN[p_idx], (unsigned)atomic_load_explicit(&G.active_ctx, memory_order_relaxed),
+                gpu_c, xcpm_c, press,
                 tgt->eff_cpus, tgt->threads, tgt->duty * 100.0, pct_cpu);
     }
     if (sleep_for > 0.00015) sleep_s(sleep_for);
@@ -709,6 +714,7 @@ static void throttle_target(sg_cpu_phase phase, const sg_cpu_target *tgt) {
 void sg_cpu_throttle_point(sg_cpu_phase phase) {
     ensure_init();
     if (!G.enabled) return;
+    if (phase < 0 || phase > SG_CPU_PHASE_DECODE) phase = SG_CPU_PHASE_PREFILL;
     const sg_cpu_target tgt = sg_cpu_current_target(phase);
     throttle_target(phase, &tgt);
 }
@@ -733,7 +739,7 @@ static void *pool_worker_main(void *arg) {
     for (;;) {
         pthread_mutex_lock(&G.pool_mu);
         while (G.job_gen == seen_gen || id >= G.job_workers) {
-            pthread_cond_wait(&G.pool_cv, &G.pool_mu);
+            pthread_cond_wait(&G.worker_cv[id], &G.pool_mu);
         }
         seen_gen = G.job_gen;
         const sg_cpu_fn     fn    = G.job_fn;
@@ -838,7 +844,7 @@ static void cpu_for_impl(sg_cpu_phase phase, size_t count, sg_cpu_fn fn, void *c
     G.job_target      = tgt;
     G.job_utility_qos = !io_bound && (phase == SG_CPU_PHASE_DECODE) && G.decode_utility_qos;
     G.job_gen++;
-    if (actual_wake > 0) pthread_cond_broadcast(&G.pool_cv);
+    for (uint32_t w = 0; w < actual_wake; w++) pthread_cond_signal(&G.worker_cv[w]);
     pthread_mutex_unlock(&G.pool_mu);
 
     // Calling thread participates as worker 0.

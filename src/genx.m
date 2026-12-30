@@ -221,7 +221,7 @@ static id<MTLBuffer> zeroed(NSUInteger n) {
     id<MTLCommandBuffer> cb = [G_q commandBuffer];
     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
     [bl fillBuffer:b range:NSMakeRange(0, n) value:0];
-    [bl endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    [bl endEncoding]; [cb commit];   // FIFO on G_q: completes before any subsequent compute CB
     return b;
 }
 
@@ -291,12 +291,14 @@ static const uint8_t *tensor_bytes(const sg_gguf_tensor_info *t, const char *nam
 // Old repositories store 128-weight groups under the id of today's 64-weight
 // Q2_0: consecutive tensors are then closer than a Q2_0 tensor is long.
 static bool legacy_q2(void) {
-    for (uint64_t i = 0; i < sg_gguf_n_tensors(M.g); i++) {
+    const uint64_t nt = sg_gguf_n_tensors(M.g);
+    for (uint64_t i = 0; i < nt; i++) {
         const sg_gguf_tensor_info *a = sg_gguf_tensor_at(M.g, i);
         if (a->type != SG_GGML_TYPE_Q2_0) continue;
-        for (uint64_t j = 0; j < sg_gguf_n_tensors(M.g); j++) {
+        const uint64_t anb = sg_gguf_tensor_nbytes(a);
+        for (uint64_t j = 0; j < nt; j++) {
             const sg_gguf_tensor_info *b = sg_gguf_tensor_at(M.g, j);
-            if (b->shard == a->shard && b->offset > a->offset && b->offset - a->offset < sg_gguf_tensor_nbytes(a)) return true;
+            if (b->shard == a->shard && b->offset > a->offset && b->offset - a->offset < anb) return true;
         }
     }
     return false;
@@ -458,7 +460,7 @@ static void expert_load(const gx_w *w, uint32_t e, uint32_t r0, uint32_t r1, uin
     len = (lead + n + 4095) & ~4095ull;
     if (at - lead + len > nb) len = nb - (at - lead);
     int k = 0;
-    while (atomic_flag_test_and_set(&busy[k])) k = (k + 1) % N;
+    while (atomic_flag_test_and_set(&busy[k])) { k = (k + 1) % N; __builtin_ia32_pause(); }
     if (cap[k] < len) { free(buf[k]); cap[k] = 0; if (posix_memalign((void **)&buf[k], 16384, (len + 16383) & ~16383ull) != 0) die("experts", "out of memory"); cap[k] = len; }
     if (!sg_stream_read(G_dk.f, w->t, at - lead, buf[k], len)) die("experts", "read failed");
     for (uint32_t r = r0; r < r1; r++) {
@@ -636,14 +638,17 @@ static gx_ref vecf(const float *v, uint32_t n) {
     id<MTLCommandBuffer> cb = [G_q commandBuffer];
     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
     [bl copyFromBuffer:s sourceOffset:0 toBuffer:r.buf destinationOffset:r.off size:n * 4];
-    [bl endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    [bl endEncoding]; [cb commit];   // FIFO on G_q: completes before any subsequent compute CB
     return r;
 }
 static bool vec(const char *name, gx_ref *r, bool must) {
     const sg_gguf_tensor_info *t = tensor(name, must);
     if (t == NULL) return false;
-    const uint32_t n = (uint32_t)sg_gguf_tensor_nelements(t);
+    const uint64_t n64 = sg_gguf_tensor_nelements(t);
+    if (n64 == 0 || n64 > UINT32_MAX || n64 > SIZE_MAX / 4) die(name, "invalid vector length");
+    const uint32_t n = (uint32_t)n64;
     float *f = malloc((size_t)n * 4);
+    if (f == NULL) die(name, "out of memory");
     if (!sg_dequant_row(t->type, tensor_bytes(t, name, 0), f, n)) die(name, "unsupported vector type");
     *r = vecf(f, n);
     free(f);
@@ -651,9 +656,15 @@ static bool vec(const char *name, gx_ref *r, bool must) {
 }
 
 static gx_ref vecs(uint32_t k, const char (*name)[128]) {   // k tensors one after the other
-    uint32_t n = 0;
-    for (uint32_t i = 0; i < k; i++) n += (uint32_t)sg_gguf_tensor_nelements(tensor(name[i], true));
+    uint64_t n64 = 0;
+    for (uint32_t i = 0; i < k; i++) {
+        const uint64_t m = sg_gguf_tensor_nelements(tensor(name[i], true));
+        if (m == 0 || m == UINT64_MAX || n64 > UINT32_MAX - m) die(name[i], "vector length overflow");
+        n64 += m;
+    }
+    const uint32_t n = (uint32_t)n64;
     float *f = malloc((size_t)n * 4), *p = f;
+    if (f == NULL) die(name[0], "out of memory");
     for (uint32_t i = 0; i < k; i++) {
         const sg_gguf_tensor_info *t = tensor(name[i], true);
         const uint32_t m = (uint32_t)sg_gguf_tensor_nelements(t);
@@ -1120,7 +1131,10 @@ static void gx_open(const char *path, uint32_t ctx, uint32_t tile, uint32_t long
         free(rf_f);
         inv_table(1, (uint32_t)kvn("rope.dimension_count_swa", kvn("attention.key_length_swa", hd)), kvn("rope.freq_base_swa", base), NULL);
     } else inv_table(0, rot, base, NULL);
-    if (qwen35) { M.s_head = (uint32_t)kvn("ssm.state_size", 0); M.s_nv = (uint32_t)kvn("ssm.time_step_rank", 0); M.s_nk = (uint32_t)kvn("ssm.group_count", 0); }
+    if (qwen35) {
+        M.s_head = (uint32_t)kvn("ssm.state_size", 0); M.s_nv = (uint32_t)kvn("ssm.time_step_rank", 0); M.s_nk = (uint32_t)kvn("ssm.group_count", 0);
+        if (M.s_nv > 512) die("ssm.time_step_rank", "exceeds scratch buffer capacity (512)");
+    }
 
     had_open(path, qwen35);
     M.embd = table("token_embd.weight");
@@ -1243,7 +1257,12 @@ static void gx_open(const char *path, uint32_t ctx, uint32_t tile, uint32_t long
     }
 #undef N
 }
-static void loaded(void) { for (int i = 0; i < 2; i++) { [U.cb[i] waitUntilCompleted]; U.cb[i] = nil; U.st[i] = nil; }
+static void loaded(void) {
+    for (int i = 0; i < 2; i++) { [U.cb[i] waitUntilCompleted]; U.cb[i] = nil; U.st[i] = nil; }
+    // Drain any async vecf()/zeroed() blits queued on G_q so load timing reflects GPU completion.
+    id<MTLCommandBuffer> drain = [G_q commandBuffer];
+    [drain commit];
+    [drain waitUntilCompleted];
     sg_stream_close(U.files); U.files = NULL; free(U.rows); U.rows = NULL; U.rows_cap = 0; }
 
 // ---- encoding -------------------------------------------------------------------
@@ -2413,9 +2432,16 @@ static void bounce_fill(const gx_layer *L, uint32_t T) {
     uint32_t *to = G_bo.at.contents, n = 0, load[GX_SPEC * 16];
     uint8_t seen[GX_MAXE] = { 0 };
     const bool map = G_bo.map[L - M.L];
-    if (M.disk) { G_dk.clock++; for (uint32_t i = 0; i < T * M.n_used; i++) G_dk.stamp[base + ids[i]] = G_dk.clock; }
+    if (M.disk) {
+        G_dk.clock++;
+        for (uint32_t i = 0; i < T * M.n_used; i++) {
+            const uint32_t e = ids[i];
+            if (e < M.n_exp) G_dk.stamp[base + e] = G_dk.clock;
+        }
+    }
     for (uint32_t i = 0; i < T * M.n_used; i++) {
         const uint32_t e = ids[i];
+        if (e >= M.n_exp || e >= GX_MAXE) continue;
         if (seen[e]++) continue;
         G_dk.used++;
         if (!(at[e] >> 31)) { to[e] = at[e]; continue; }
@@ -3874,8 +3900,11 @@ int gx_serve(const char *path) { @autoreleasepool {
     for (char *line; (line = sg_sv_line(&I)) != NULL; free(line)) @autoreleasepool {
         if (line[0] == 'X' || line[0] == 0) continue;
         if (line[0] == 'E') {
-            const uint64_t len = strtoull(line + 1, NULL, 10);
-            if (len > (64ull << 20)) { fprintf(out, "F encode request too large\n"); fflush(out); return 1; }
+            uint64_t len = 0;
+            char eerr[128];
+            if (!sg_sv_parse_e(line, 64ull << 20, &len, eerr, sizeof(eerr))) {
+                fprintf(out, "F %s\n", eerr); fflush(out); return 1;
+            }
             while (I.n < len && sg_sv_fill(&I, true)) {}
             if (I.n < len) { free(line); break; }
             size_t nt = 0;

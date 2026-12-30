@@ -73,7 +73,7 @@ bool sg_stream_tensor(sg_stream *s, const sg_gguf_tensor_info *t,
     uint8_t *const bufs = s->buf;
     __block _Atomic uint64_t next = 0;
     __block _Atomic bool ok = true;
-    sg_cpu_apply(SG_CPU_PHASE_LOAD, READERS, ^(size_t w) {
+    sg_cpu_apply_io(SG_CPU_PHASE_LOAD, READERS, ^(size_t w) {
         uint8_t *const buf = bufs + w * CHUNK;
         for (uint64_t c; atomic_load(&ok) && (c = atomic_fetch_add(&next, 1)) < n_chunks;) {
             const uint64_t at = start + c * CHUNK, end = at + CHUNK < b ? at + CHUNK : b;
@@ -89,10 +89,11 @@ bool sg_stream_tensor(sg_stream *s, const sg_gguf_tensor_info *t,
 }
 
 bool sg_stream_read(const sg_stream *s, const sg_gguf_tensor_info *t, uint64_t off, uint8_t *dst, size_t n) {
-    if (t == NULL || t->shard >= s->n_fd || sg_gguf_tensor_data(s->g, t) == NULL) return false;
+    if (t == NULL || t->shard >= s->n_fd) return false;
+    const uint64_t foff = sg_gguf_tensor_file_offset(s->g, t);
     const uint64_t nb = sg_gguf_tensor_nbytes(t);
-    if (off > nb || n > nb - off) return false;
-    return read_at(s->fd[t->shard], dst, n, n, sg_gguf_tensor_file_offset(s->g, t) + off);
+    if (foff == UINT64_MAX || nb == UINT64_MAX || off > nb || n > nb - off) return false;
+    return read_at(s->fd[t->shard], dst, n, n, foff + off);
 }
 
 bool sg_stream_warm(sg_stream *s, const sg_gguf_tensor_info *t) {

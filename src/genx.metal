@@ -81,7 +81,7 @@ static inline gx_raw gx_load(device const uchar *row, uint c, constant gx_mat &w
         const float d = float(((device const half *)D)[c / 8]) * 0.25f;
         r.s0 = d * (0.5f + float(sc.y & 15)); r.s1 = d * (0.5f + float(sc.y >> 4));
     } else if (GXT == 0) {
-        r.a = ((device const uint4 *)row)[0];   // F32 is read by gx_q16f
+        // F32 rows are read directly in gx_mvc_rows; avoid a dead global load here.
     }
     return r;
 }
@@ -238,7 +238,9 @@ static inline void gx_mvc_rows(device const uchar *wt, device const float *x, de
     const uint4 ro = min(uint4(r0) + uint4(0, 1, 2, 3), uint4(w.n_out - 1));
     for (uint c = lane; c < nc; c += 32) {
         gx_raw rw[R];
-        GX_UNROLL for (uint r = 0; r < R; r++) rw[r] = gx_load(wt + (ulong)ro[r] * w.row_bytes, c, w);
+        if (GXT != 0) {
+            GX_UNROLL for (uint r = 0; r < R; r++) rw[r] = gx_load(wt + (ulong)ro[r] * w.row_bytes, c, w);
+        }
         GX_UNROLL for (uint hf = 0; hf < 2; hf++) {
             float4 xv[C][4];
             float sx[C];
@@ -1374,13 +1376,15 @@ kernel void gx_route(device const float *logit [[buffer(0)]], device const float
         float b = -INFINITY; uint bi = 0;
         for (uint i = 0; i < n; i++) if (s[i] > b) { b = s[i]; bi = i; }
         const float gb = simd_max(b);
-        const uint win = simd_min(b == gb ? bi * 32 + lane : 0xffffffffu);
-        w[j] = simd_sum(win % 32 == lane ? p[win / 32] : 0.0f);
+        const uint raw_win = simd_min(b == gb ? bi * 32 + lane : 0xffffffffu);
+        const uint win = raw_win < a.n_exp ? raw_win : 0u;
+        w[j] = raw_win < a.n_exp ? simd_sum(win % 32 == lane ? p[win / 32] : 0.0f) : 0.0f;
         if (win % 32 == lane) s[win / 32] = -INFINITY;
         ws += w[j];
         if (lane == 0) { ids[t * a.k + j] = win; atomic_fetch_add_explicit(&use[win], 1u, memory_order_relaxed); }
     }
-    if (lane == 0) for (uint j = 0; j < a.k; j++) wts[t * a.k + j] = (a.norm ? w[j] / ws : w[j]) * a.scale;
+    const float inv_ws = ws > 0.0f ? 1.0f / ws : 0.0f;
+    if (lane == 0) for (uint j = 0; j < a.k; j++) wts[t * a.k + j] = (a.norm ? w[j] * inv_ws : w[j]) * a.scale;
 }
 // token lists per expert: rank within the expert, then offsets and tiles
 kernel void gx_moe_count(device const uint *ids [[buffer(0)]], device atomic_uint *cnt [[buffer(1)]],
@@ -2206,9 +2210,13 @@ kernel void gx_ix_score(device const float *q [[buffer(0)]], device const half *
 // belongs to them is found digit by digit. Of keys that tie there the latest are taken.
 static inline uint gx_ix_order(float s) { const uint b = as_type<uint>(s + 0.0f); return b >> 31 ? ~b : b | 0x80000000u; }
 kernel void gx_ix_select(device const float *s [[buffer(0)]], device uint *out [[buffer(1)]], constant gx_ix_args &a [[buffer(4)]],
-                         uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+                         uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]], uint warp [[simdgroup_index_in_threadgroup]]) {
     threadgroup atomic_uint hist[2048];
     threadgroup uint2 cnt[2048];
+    threadgroup uint2 wsum[8];
+    threadgroup uint bsum[256];
+    threadgroup uint bwsum[8];
     threadgroup uint at[3];   // the digits so far, how many are still wanted, how many tie
     const uint n = a.pos0 + t + 1;
     device uint *o = out + (ulong)t * a.top;
@@ -2225,8 +2233,26 @@ kernel void gx_ix_select(device const float *s [[buffer(0)]], device uint *out [
             if (pass == 0 || k >> (sh + bits) == high) atomic_fetch_add_explicit(&hist[(k >> sh) & (bins - 1)], 1u, memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Parallel descending reduction over 2048 bins (8 bins per thread, 8 warps) instead of serial 2048-bin scan.
+        const uint per = bins / 256;
+        uint s8 = 0;
+        for (uint j = 0; j < per; j++) s8 += atomic_load_explicit(&hist[bins - 1 - (tid * per + j)], memory_order_relaxed);
+        const uint wtot = simd_sum(s8);
+        if (lane == 0) bwsum[warp] = wtot;
+        bsum[tid] = simd_prefix_exclusive_sum(s8);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0) {
-            uint want = at[1], b = bins - 1, c = atomic_load_explicit(&hist[b], memory_order_relaxed);
+            uint want = at[1], wi = 0;
+            while (wi < 7 && bwsum[wi] < want) { want -= bwsum[wi]; wi++; }
+            uint ti = wi * 32;
+            uint prev = 0;
+            for (uint l = 0; l < 32; l++) {
+                const uint next = (l + 1 < 32) ? bsum[wi * 32 + l + 1] : bwsum[wi];
+                if (next >= want || l == 31) { ti = wi * 32 + l; prev = bsum[ti]; break; }
+            }
+            want -= prev;
+            uint b = bins - 1 - ti * per;
+            uint c = atomic_load_explicit(&hist[b], memory_order_relaxed);
             while (c < want && b > 0) { want -= c; b--; c = atomic_load_explicit(&hist[b], memory_order_relaxed); }
             at[0] = (high << bits) | b; at[1] = want; at[2] = c;
         }
@@ -2239,7 +2265,21 @@ kernel void gx_ix_select(device const float *s [[buffer(0)]], device uint *out [
         cnt[c] = m;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) { uint2 m = 0; for (uint c = 0; c < 2048; c++) { const uint2 v = cnt[c]; cnt[c] = m; m += v; } }
+    // Parallel 2-level exclusive prefix sum over cnt[0..2047] (8 entries per thread across 8 warps).
+    uint2 local_sum = 0;
+    const uint base8 = tid * 8;
+    for (uint j = 0; j < 8; j++) local_sum += cnt[base8 + j];
+    const uint2 warp_ex = uint2(simd_prefix_exclusive_sum(local_sum.x), simd_prefix_exclusive_sum(local_sum.y));
+    const uint2 warp_tot = uint2(simd_sum(local_sum.x), simd_sum(local_sum.y));
+    if (lane == 0) wsum[warp] = warp_tot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint2 block_off = warp_ex;
+    for (uint wi = 0; wi < warp; wi++) block_off += wsum[wi];
+    for (uint j = 0; j < 8; j++) {
+        const uint2 v = cnt[base8 + j];
+        cnt[base8 + j] = block_off;
+        block_off += v;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint c = tid; c < 2048; c += 256) {
         uint2 m = cnt[c];

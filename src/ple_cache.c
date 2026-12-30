@@ -176,7 +176,12 @@ static void ple_drop(sg_ple_cache *pc, uint32_t s) {
 static bool ple_rows_in_file(sg_ple_cache *pc, const uint64_t *rows, uint32_t n) {
     uint64_t end = 0;
     for (uint32_t i = 0; i < n; i++) {
-        const uint64_t e = pc->base_off + (rows[i] + 1) * pc->row_bytes;
+        uint64_t r1 = 0, bytes = 0, e = 0;
+        if (__builtin_add_overflow(rows[i], (uint64_t)1, &r1) ||
+            __builtin_mul_overflow(r1, pc->row_bytes, &bytes) ||
+            __builtin_add_overflow(pc->base_off, bytes, &e)) {
+            return false;
+        }
         if (e > end) end = e;
     }
     struct stat st;
@@ -601,8 +606,18 @@ typedef struct {
 
 // Row i, through buf: two pages, page aligned, as a row can end in the next one.
 static void ple_gather_row(ple_gather *g, size_t i, uint8_t *buf) {
-    const uint64_t off = g->base_off + g->rows[i] * g->row_bytes, page = off - off % PLE_PAGE;
+    uint64_t roff = 0, off = 0;
+    if (__builtin_mul_overflow(g->rows[i], g->row_bytes, &roff) ||
+        __builtin_add_overflow(g->base_off, roff, &off)) {
+        atomic_store(&g->failed, true);
+        return;
+    }
+    const uint64_t page = off - off % PLE_PAGE;
     const size_t need = (size_t)(off - page + g->row_bytes), len = need > PLE_PAGE ? 2 * PLE_PAGE : PLE_PAGE;
+    if (need > 2 * PLE_PAGE) {
+        atomic_store(&g->failed, true);
+        return;
+    }
     size_t got = 0;
     while (got < need) {   // the file can end after the row
         const ssize_t r = pread(g->fd, buf + got, len - got, (off_t)(page + got));
@@ -629,7 +644,10 @@ static void *ple_gather_work(void *arg) {
 
 bool sg_ple_gather_fd(int fd, uint64_t base_off, uint64_t row_bytes, uint32_t type,
                       const uint64_t *rows, size_t n, float *dst, uint32_t dim) {
-    if (row_bytes == 0 || row_bytes > PLE_MAX_ROW_BYTES) return false;
+    uint32_t bs = 0, bb = 0;
+    if (row_bytes == 0 || row_bytes > PLE_MAX_ROW_BYTES || dim == 0 ||
+        !sg_ggml_type_traits(type, &bs, &bb) || bs == 0 || (dim % bs) != 0 ||
+        (uint64_t)(dim / bs) * bb > row_bytes) return false;
     ple_gather g = { .fd = fd, .base_off = base_off, .row_bytes = row_bytes, .type = type, .dim = dim,
                      .rows = rows, .n = n, .dst = dst };
     if (n <= PLE_GATHER_FEW) {

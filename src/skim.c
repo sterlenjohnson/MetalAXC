@@ -23,13 +23,17 @@ void sg_skim_attend(const float *q, const uint16_t *keys, uint32_t stride, uint3
     }
     double z = 0;
     for (uint32_t i = 0; i < n; i++) z += tmp[i] = tmp[i] - most < -30.0f ? 0.0f : expf(tmp[i] - most);
-    for (uint32_t i = 0; i < n_sum && i < n; i++) sum[i] += (float)(tmp[i] / z);
+    if (z > 0.0) {
+        for (uint32_t i = 0; i < n_sum && i < n; i++) sum[i] += (float)(tmp[i] / z);
+    }
 }
 
 typedef struct { double score; uint32_t at; } piece;
 static int by_score(const void *a, const void *b) {
     const piece *x = a, *y = b;
-    return x->score != y->score ? (x->score < y->score ? 1 : -1) : (x->at > y->at) - (x->at < y->at);
+    const double xs = isnan(x->score) ? -INFINITY : x->score;
+    const double ys = isnan(y->score) ? -INFINITY : y->score;
+    return xs != ys ? (xs < ys ? 1 : -1) : (x->at > y->at) - (x->at < y->at);
 }
 
 uint32_t sg_skim_choose(const float *score, uint32_t n, uint32_t percent, uint32_t *out) {

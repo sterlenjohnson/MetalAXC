@@ -1661,7 +1661,9 @@ kernel void matvec_group_x(device const ulong   *xtab [[buffer(0)]],   // this l
                            uint tg   [[threadgroup_position_in_grid]],
                            uint lane [[thread_position_in_threadgroup]]) {
     const uint g = tg / a.n_out, row = tg % a.n_out;
-    device const uchar *p = (device const uchar *)(xtab[topk[g]] + a.proj_off) + (ulong)row * a.row_bytes;
+    const uint e = topk[g];
+    if (e >= 256u) return;
+    device const uchar *p = (device const uchar *)(xtab[e] + a.proj_off) + (ulong)row * a.row_bytes;
     device const float *xg = x + (ulong)g * a.x_stride;
     float acc = mv_acc(a.type, p, xg, a.n_in, lane, 0, 1);
     acc = simd_sum(acc);
@@ -1789,8 +1791,10 @@ kernel void matvec_group_xr(device const ulong   *xtab [[buffer(0)]],
                             uint lane [[thread_position_in_threadgroup]]) {
     const uint rows_g = a.n_out / MVR;
     const uint g = tg / rows_g, r0 = (tg % rows_g) * MVR;
+    const uint e = topk[g];
+    if (e >= 256u) return;
     const ulong off = a.proj_off + (ulong)r0 * a.row_bytes;
-    device const uchar *base = (device const uchar *)(xtab[topk[g]] + off);
+    device const uchar *base = (device const uchar *)(xtab[e] + off);
     const ulong ca = cap[g];
     // SG_SKIP_COLD=1 (timing experiment only, wrong output): cold experts
     // (captured ones) are not computed at all
@@ -1949,8 +1953,10 @@ kernel void matvec_group_xf(device const ulong   *xtab [[buffer(0)]],
     unit -= pj * uproj;
     device float *yo = pj ? y2 : y;
     const uint g = unit / rows_g, r0 = (unit % rows_g) * MVR;
+    const uint e = topk[g];
+    if (e >= 256u) return;
     const ulong off = (pj ? (ulong)fz.x : a.proj_off) + (ulong)r0 * a.row_bytes;
-    device const uchar *base = (device const uchar *)(xtab[topk[g]] + off);
+    device const uchar *base = (device const uchar *)(xtab[e] + off);
     const ulong ca = cap[g];
     if (ca == 1) return;
     if (ca != 0 && skip_cold) return;
@@ -2088,6 +2094,7 @@ kernel void matvec_group_xr2(device const ulong   *xtab  [[buffer(0)]],
     const bool second = gg >= k;
     const uint g = second ? gg - k : gg;
     const uint e = second ? topk2[g] : topk[g];
+    if (e >= 256u) return;
     int j2 = -1;   // the second token's slot of this expert, if it has one
     for (uint j = 0; j < k; j++) {
         if (second) { if (topk[j] == e) return; }      // done by the first token's group
@@ -2509,9 +2516,11 @@ kernel void cap_alloc(device const ulong *xtab [[buffer(0)]],
     bool cold = false, cand = false;
     if (g < c.k) {
         const uint e = topk[g];
-        const ulong a = xtab[e];
-        cold = (a < c.arena_lo || a >= c.arena_hi) && (a < c.tlo || a >= c.thi);
-        cand = cold && c.cpu_max > 0 && pref[e] != 0;
+        if (e < 256u) {
+            const ulong a = xtab[e];
+            cold = (a < c.arena_lo || a >= c.arena_hi) && (a < c.tlo || a >= c.thi);
+            cand = cold && c.cpu_max > 0 && pref[e] != 0;
+        }
     }
     const bool cpu = cand && simd_prefix_exclusive_sum(cand ? 1u : 0u) < c.cpu_max;
     const bool gpu = cold && !cpu;
@@ -4409,11 +4418,11 @@ static inline void flash_attn(device const float *q, device const float *k, devi
             sc[c] = c < valid ? d : -INFINITY;   // rows past valid are stale
             mn = max(mn, sc[c]);
         }
-        const float alpha = exp(m - mn);
+        const float alpha = m > -INFINITY ? exp(m - mn) : 0.0f;
         l *= alpha; acc0 *= alpha; acc1 *= alpha;
         m = mn;
         for (uint c = 0; c < valid; c++) {
-            const float p = exp(sc[c] - mn);
+            const float p = mn > -INFINITY ? exp(sc[c] - mn) : 0.0f;
             l += p;
             acc0 += p * vs[c][lane * 2];
             acc1 += p * vs[c][lane * 2 + 1];
@@ -4488,9 +4497,9 @@ static inline void pair_attn(device const float *q, device const float *k, devic
         }
         const float sc = lane < valid ? d * scale : -INFINITY;   // rows past valid are stale
         const float mn = max(m, simd_max(sc));
-        const float p = lane < valid ? exp(sc - mn) : 0.0f;
+        const float p = (lane < valid && mn > -INFINITY) ? exp(sc - mn) : 0.0f;
         pw[warp][lane] = half(p);
-        const float alpha = exp(m - mn);
+        const float alpha = m > -INFINITY ? exp(m - mn) : 0.0f;
         l = l * alpha + simd_sum(p);
         acc0 *= alpha; acc1 *= alpha;
         m = mn;
@@ -4568,11 +4577,11 @@ static inline void attn_segment(device const float *q, device const float *k, de
             sc[c] = c < valid ? d : -INFINITY;
             mn = max(mn, sc[c]);
         }
-        const float alpha = exp(m - mn);
+        const float alpha = m > -INFINITY ? exp(m - mn) : 0.0f;
         l *= alpha; acc0 *= alpha; acc1 *= alpha;
         m = mn;
         for (uint c = 0; c < valid; c++) {
-            const float p = exp(sc[c] - mn);
+            const float p = mn > -INFINITY ? exp(sc[c] - mn) : 0.0f;
             l += p;
             acc0 += p * vs[c][lane * 2];
             acc1 += p * vs[c][lane * 2 + 1];
@@ -4851,8 +4860,8 @@ kernel void few_plan(device const ulong *xtab [[buffer(0)]], device const uint *
     }
     const uint at = simd_prefix_exclusive_sum(lead ? 1u : 0u), ng = simd_sum(lead ? 1u : 0u);
     ulong a = 0;
-    if (lead) a = xtab[e];
-    const bool cold = lead && (a < c.arena_lo || a >= c.arena_hi) && (a < c.tlo || a >= c.thi);
+    if (lead && e < 256u) a = xtab[e];
+    const bool cold = lead && e < 256u && (a < c.arena_lo || a >= c.arena_hi) && (a < c.tlo || a >= c.thi);
     const uint o = base + simd_prefix_exclusive_sum(cold ? 1u : 0u) * c.rec, nc = simd_sum(cold ? 1u : 0u);
     if (lead) {
         ent[at].e = e; ent[at].n = n;
@@ -4938,6 +4947,7 @@ kernel void few_x(device const ulong *xtab [[buffer(0)]], device const float *x 
                   uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     const uint rg = a.n_out / 4, g = tg / rg, r0 = (tg % rg) * 4;
     const uint e = ent[g].e, n = ent[g].n;
+    if (e >= 256u) return;
     const uint slot[4] = { ent[g].slot[0], ent[g].slot[1], ent[g].slot[2], ent[g].slot[3] };
     const ulong cap = ent[g].cap, off = a.proj_off + (ulong)r0 * a.rb;
     device const uchar *base = (device const uchar *)(xtab[e] + off);
@@ -5017,9 +5027,11 @@ kernel void mv_xdot(device const ulong *xtab [[buffer(0)]], device const uint4 *
                     constant mv_xargs &a [[buffer(3)]], device const uint *topk [[buffer(4)]], device const ulong *cap [[buffer(5)]],
                     device uchar *tmp [[buffer(6)]], uint tg [[threadgroup_position_in_grid]], uint lane [[thread_position_in_threadgroup]]) {
     const uint rows_g = a.n_out / MVR, g = tg / rows_g, r0 = (tg % rows_g) * MVR;
+    const uint e = topk[g];
+    if (e >= 256u) return;
     const ulong off = a.proj_off + (ulong)r0 * a.row_bytes, ca = cap[g];
     if (ca == 1) return;   // computed on the CPU
-    device const uchar *base = (device const uchar *)(xtab[topk[g]] + off);
+    device const uchar *base = (device const uchar *)(xtab[e] + off);
     device const uint4 *xg = x + (ulong)g * (a.x_stride / 8);
     float acc[MVR];
     MM_UN for (uint r = 0; r < MVR; r++) acc[r] = 0.0f;
@@ -5070,6 +5082,7 @@ kernel void few_xdot(device const ulong *xtab [[buffer(0)]], device const uint4 
                      uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     const uint rg = a.n_out / 4, g = tg / rg, r0 = (tg % rg) * 4;
     const uint e = ent[g].e, n = ent[g].n;
+    if (e >= 256u) return;
     const uint slot[4] = { ent[g].slot[0], ent[g].slot[1], ent[g].slot[2], ent[g].slot[3] };
     const ulong cap = ent[g].cap, off = a.proj_off + (ulong)r0 * a.rb;
     device const uchar *base = (device const uchar *)(xtab[e] + off);

@@ -1,6 +1,7 @@
 #include "pace.h"
 #include "cpu_budget.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,7 +23,7 @@ void sg_pace(double busy_s) {
         automatic = v != NULL && strcmp(v, "auto") == 0;
         share = v == NULL ? 1 : automatic ? 0.75 : atof(v);
         if (share == 0) share = 1;
-        if (share < 0.3 || share > 1) { fprintf(stderr, "SG_PACE=%s: use auto, 0 or 0.3 to 1\n", v); exit(1); }
+        if (!isfinite(share) || share < 0.3 || share > 1) { fprintf(stderr, "SG_PACE=%s: use auto, 0 or 0.3 to 1\n", v); exit(1); }
         if (a != NULL) after = atof(a);
     }
     run += busy_s;

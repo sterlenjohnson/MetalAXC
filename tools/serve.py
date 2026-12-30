@@ -73,7 +73,35 @@ class Pictures:
     def __init__(self, most, video):
         self.video = video   # most tokens of a video
         self.most, self.dir, self.files, self.lock = most, tempfile.TemporaryDirectory(prefix='metalaxc-'), collections.OrderedDict(), threading.Lock()
+        self.pinned = collections.Counter()
         self.cut = re.compile(f'{self.MARK}([0-9a-f]{{64}}){self.MARK}')
+
+    def pin(self, keys):
+        with self.lock:
+            for k in keys:
+                self.pinned[k] += 1
+
+    def unpin(self, keys):
+        with self.lock:
+            for k in keys:
+                if self.pinned[k] <= 1:
+                    self.pinned.pop(k, None)
+                else:
+                    self.pinned[k] -= 1
+            self._evict_locked()
+
+    def _evict_locked(self):
+        if len(self.files) <= self.KEPT:
+            return
+        for k in list(self.files):
+            if len(self.files) <= self.KEPT:
+                break
+            if not self.pinned.get(k):
+                path = self.files.pop(k)
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
 
     def add(self, data):
         end = ''
@@ -98,8 +126,7 @@ class Pictures:
                 with open(self.files[key], 'wb') as f:
                     f.write(data)
             self.files.move_to_end(key)
-            while len(self.files) > self.KEPT:
-                os.unlink(self.files.popitem(last=False)[1])
+            self._evict_locked()
         return self.MARK + key + self.MARK
 
 
@@ -132,46 +159,101 @@ def read_vocab(path):
     arch = items = None
     template = b''
     size = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
-    with open(path, 'rb') as f:
+    max_str = 64 * 1024 * 1024
+    max_arr = 16_000_000
+    unpack_u32 = struct.Struct('<I').unpack
+    unpack_u64 = struct.Struct('<Q').unpack
+    unpack_arr = struct.Struct('<IQ').unpack
+
+    with open(path, 'rb', buffering=1024 * 1024) as f:
+        f_read = f.read
+        f_seek = f.seek
+        file_size = os.fstat(f.fileno()).st_size
+
+        def read_exact(n):
+            b = f_read(n)
+            if len(b) != n:
+                raise SystemExit('truncated GGUF header in ' + path)
+            return b
+
         def string():
-            return f.read(struct.unpack('<Q', f.read(8))[0])
+            n = unpack_u64(read_exact(8))[0]
+            if n > max_str or n > file_size:
+                raise SystemExit('oversized GGUF string in ' + path)
+            return read_exact(n)
 
-        def skip_val(k):
-            if k == 8:
-                string()
-            elif k == 9:
-                it, cnt = struct.unpack('<IQ', f.read(12))
-                if it in (8, 9):
-                    for _ in range(cnt):
-                        skip_val(it)
-                else:
-                    f.seek(size[it] * cnt, 1)
+        def skip_string():
+            n = unpack_u64(read_exact(8))[0]
+            if n > max_str or n > file_size:
+                raise SystemExit('oversized GGUF string in ' + path)
+            if n <= 65536:
+                if len(f_read(n)) != n:
+                    raise SystemExit('truncated GGUF header in ' + path)
             else:
-                f.seek(size[k], 1)
+                f_seek(n, 1)
 
-        f.read(8)
-        _, n_keys = struct.unpack('<QQ', f.read(16))
+        def skip_val(k, depth=0):
+            if depth > 16:
+                raise SystemExit('deeply nested GGUF array in ' + path)
+            if k == 8:
+                skip_string()
+            elif k == 9:
+                it, cnt = unpack_arr(read_exact(12))
+                if cnt > max_arr:
+                    raise SystemExit('oversized GGUF array in ' + path)
+                if it == 8:
+                    for _ in range(cnt):
+                        skip_string()
+                elif it == 9:
+                    for _ in range(cnt):
+                        skip_val(9, depth + 1)
+                elif it in size:
+                    f_seek(size[it] * cnt, 1)
+                else:
+                    raise SystemExit(f'unknown GGUF array type {it} in {path}')
+            elif k in size:
+                f_seek(size[k], 1)
+            else:
+                raise SystemExit(f'unknown GGUF value type {k} in {path}')
+
+        hdr = read_exact(24)
+        if hdr[:4] != b'GGUF':
+            raise SystemExit('not a GGUF file: ' + path)
+        ver = unpack_u32(hdr[4:8])[0]
+        if ver not in (2, 3):
+            raise SystemExit(f'unsupported GGUF version {ver} in {path}')
+        _, n_keys = struct.unpack('<QQ', hdr[8:24])
+        if n_keys > 1_000_000:
+            raise SystemExit('too many GGUF keys in ' + path)
         for _ in range(n_keys):
-            key, kind = string(), struct.unpack('<I', f.read(4))[0]
+            key, kind = string(), unpack_u32(read_exact(4))[0]
             if kind == 8:
-                v = string()
                 if key == b'general.architecture':
-                    arch = v.decode('utf8', 'replace')
+                    arch = string().decode('utf8', 'replace')
                 elif key == b'tokenizer.chat_template':
-                    template = v
+                    template = string()
+                else:
+                    skip_string()
             elif kind == 9:
-                item, n = struct.unpack('<IQ', f.read(12))
-                if item == 8:
-                    texts = [string() for _ in range(n)]
-                    if key == b'tokenizer.ggml.tokens':
-                        items = [t.decode('utf8', 'replace') for t in texts]
+                item, n = unpack_arr(read_exact(12))
+                if n > max_arr:
+                    raise SystemExit('oversized GGUF array in ' + path)
+                if item == 8 and key == b'tokenizer.ggml.tokens':
+                    items = [string().decode('utf8', 'replace') for _ in range(n)]
+                elif item == 8:
+                    for _ in range(n):
+                        skip_string()
                 elif item == 9:
                     for _ in range(n):
-                        skip_val(9)
+                        skip_val(9, 1)
+                elif item in size:
+                    f_seek(size[item] * n, 1)
                 else:
-                    f.seek(size[item] * n, 1)
+                    raise SystemExit(f'unknown GGUF array type {item} in {path}')
+            elif kind in size:
+                f_seek(size[kind], 1)
             else:
-                f.seek(size[kind], 1)
+                raise SystemExit(f'unknown GGUF value type {kind} in {path}')
     if items is None:
         raise SystemExit('no tokens in ' + path)
     ARCH = arch or ''
@@ -183,9 +265,22 @@ def read_vocab(path):
         raise SystemExit(f'no chat format for {arch} here, only for ' + ', '.join(FORMATS))
     gemma = arch == 'gemma4'
     if gemma:
-        out = [bytes([int(t[3:5], 16)]) if re.fullmatch('<0x[0-9A-F]{2}>', t) else t.replace('\u2581', ' ').encode() for t in items]
+        hex_tok = re.compile(r'<0x[0-9A-F]{2}>')
+        out = [bytes([int(t[3:5], 16)]) if len(t) == 6 and hex_tok.fullmatch(t) else t.replace('\u2581', ' ').encode() for t in items]
     else:
-        out = [bytes(byte[c] for c in t) if all(c in byte for c in t) else t.encode() for t in items]
+        # C-speed GPT-2 byte-level decode via str.translate + latin1 encoding; non-alphabet codepoints map >0xFF and fall back to utf8.
+        trans_map = {ord(c): b for c, b in byte.items()}
+        for bad_c in range(256):
+            if chr(bad_c) not in byte:
+                trans_map[bad_c] = 0x100
+        trans = str.maketrans(trans_map)
+        out = []
+        append = out.append
+        for t in items:
+            try:
+                append(t.translate(trans).encode('latin1'))
+            except UnicodeEncodeError:
+                append(t.encode())
     ink = arch.startswith('inkling2')
     mistral = arch == 'nemochonk'
     marks = GEMMA if gemma else INKLING if ink else MISTRAL if mistral else MARKS
@@ -259,6 +354,7 @@ class Engine:
         self.p, self.starts, self.started_once = None, [], False
         self.down = None   # why the engine stays off
         self.ids = collections.OrderedDict()   # text -> token ids
+        self.ids_bytes = 0
         self.resets = gpu_resets()
         threading.Thread(target=self.watch, daemon=True).start()
 
@@ -382,9 +478,13 @@ class Engine:
         if got is None:
             data = text.encode('utf8', 'replace')
             self.send(b'E %d\n' % len(data) + data)
-            got = self.ids[text] = [int(x) for x in self.read('I')[2:]]
-            while len(self.ids) > 4096:
-                self.ids.popitem(last=False)
+            got = [int(x) for x in self.read('I')[2:]]
+            if len(data) <= 4 * 1024 * 1024:   # do not bloat cache with multi-megabyte unique dumps
+                self.ids[text] = got
+                self.ids_bytes += len(text) + len(got) * 8
+                while len(self.ids) > 4096 or self.ids_bytes > 64 * 1024 * 1024:
+                    k, v = self.ids.popitem(last=False)
+                    self.ids_bytes -= len(k) + len(v) * 8
         else:
             self.ids.move_to_end(text)
         return got
@@ -454,8 +554,11 @@ TOOLS_TAIL = '</tools>\n\nIf you choose to call a function, use exactly this for
 TOOLS_FORM = ('\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n')
 
 
+_JSON_ENCODE = json.JSONEncoder(ensure_ascii=False).encode
+
+
 def dumps(x):
-    return json.dumps(x, ensure_ascii=False)
+    return _JSON_ENCODE(x)
 
 
 def call_text(name, args):
@@ -945,16 +1048,19 @@ def render_mistral5(engine, req, said):
 
 def gemma_args(text):
     """The arguments of a call in Gemma 4's notation: {key:<|"|>text<|"|>,n:3,list:[..]}"""
-    at, Q = 0, '<|"|>'
+    at, Q, max_depth = 0, '<|"|>', 32
 
     def skip_ws():
         nonlocal at
         while at < len(text) and text[at] in ' \t\n\r':
             at += 1
 
-    def value(ends):
+    def value(ends, depth=0):
         nonlocal at
         skip_ws()
+        if depth >= max_depth:
+            at = len(text)
+            return None
         if text.startswith(Q, at):
             end = text.find(Q, at + len(Q))
             end = len(text) if end < 0 else end
@@ -962,12 +1068,12 @@ def gemma_args(text):
             return v
         if text[at:at + 1] == '{':
             at += 1
-            return table()
+            return table(depth + 1)
         if text[at:at + 1] == '[':
             at += 1
             v = []
             while at < len(text) and text[at] != ']':
-                v.append(value(',]'))
+                v.append(value(',]', depth + 1))
                 skip_ws()
                 at += text[at:at + 1] == ','
             at += 1
@@ -981,27 +1087,30 @@ def gemma_args(text):
         except ValueError:
             return v
 
-    def table():
+    def table(depth=0):
         nonlocal at
         v = {}
+        if depth >= max_depth:
+            at = len(text)
+            return v
         while at < len(text) and text[at] != '}':
             skip_ws()
             if at >= len(text) or text[at] == '}':
                 break
             if text.startswith(Q, at):
-                k = value(':')
+                k = value(':', depth + 1)
             else:
                 end = text.find(':', at)
                 if end < 0:
                     break
                 k, at = text[at:end].strip(), end
             at += 1
-            v[k] = value(',}')
+            v[k] = value(',}', depth + 1)
             while at < len(text) and text[at] in ', \t\n\r':
                 at += 1
         at += 1
         return v
-    return table()
+    return table(0)
 
 
 # architecture -> its format, model name (None: the file's), name for Ollama, temperature, top_p, top_k
@@ -1085,6 +1194,9 @@ class Server:
         # one request at a time: clients give up when a queued one stays silent
         # (OpenCode after 300 s without response headers)
         me = [self.engine.turns.ask()]
+        pic_keys = [k for m in req['messages'] for k in (PICTURES.cut.findall(m.get('content') or '') if PICTURES is not None else ())]
+        if PICTURES is not None and pic_keys:
+            PICTURES.pin(pic_keys)
         try:
             while not self.engine.turns.wait(me[0], 10):
                 yield 'wait', 0, 0
@@ -1210,6 +1322,8 @@ class Server:
             yield 'end', info
         finally:
             self.engine.turns.leave(me[0])
+            if PICTURES is not None and pic_keys:
+                PICTURES.unpin(pic_keys)
 
 
 # ---- the APIs: request -> our form ----------------------------------------------
@@ -1754,6 +1868,7 @@ def origin_allowed(origin):
 
 class Handler(BaseHTTPRequestHandler):
     server_version = 'MetalAXC'
+    timeout = 60
     sv = None
     listen_host = DEFAULT_LISTEN
     allowed_host = None
@@ -1798,8 +1913,10 @@ class Handler(BaseHTTPRequestHandler):
     def gone(self):
         """The client has closed the connection."""
         try:
-            return bool(select.select([self.connection], [], [], 0)[0]) and not self.connection.recv(1, socket.MSG_PEEK)
-        except OSError:
+            p = select.poll()
+            p.register(self.connection, select.POLLIN)
+            return bool(p.poll(0)) and not self.connection.recv(1, socket.MSG_PEEK)
+        except (OSError, ValueError):
             return True
 
     def do_GET(self):
@@ -1838,6 +1955,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             te = (self.headers.get('Transfer-Encoding') or '').lower()
             cl_hdr = self.headers.get('Content-Length')
+            if te and cl_hdr is not None:
+                return self.refuse(400, 'Transfer-Encoding and Content-Length cannot both be sent')
             if 'chunked' in te and cl_hdr is None:
                 return self.refuse(411, 'Content-Length is required')
             try:
