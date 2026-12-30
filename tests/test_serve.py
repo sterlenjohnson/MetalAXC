@@ -262,6 +262,30 @@ c.close()
 
 c = http.client.HTTPConnection('127.0.0.1', port)
 c.putrequest('POST', '/v1/chat/completions')
+c.putheader('Transfer-Encoding', 'chunked')
+c.putheader('Content-Length', '2')
+c.endheaders()
+check('Transfer-Encoding with Content-Length returns 400', c.getresponse().status == 400)
+c.close()
+
+# Deeply nested gemma_args must not hit RecursionError
+check('deeply nested gemma_args bounded', isinstance(serve.gemma_args('a:' + '{b:' * 500 + '1' + '}' * 500 + '}'), dict))
+
+# Pinned picture must not be evicted by newer pictures
+pin_pics = serve.Pictures(256, 256)
+pin_pics.KEPT = 2
+k0 = pin_pics.add(b'\x89PNG\r\n\x1a\n' + b'0' * 16).strip(serve.Pictures.MARK)
+pin_pics.pin([k0])
+for j in range(1, 5):
+    pin_pics.add(b'\x89PNG\r\n\x1a\n' + bytes([j]) * 16)
+check('pinned picture survives eviction', k0 in pin_pics.files and os.path.exists(pin_pics.files[k0]))
+pin_pics.unpin([k0])
+pin_pics.add(b'\x89PNG\r\n\x1a\n' + b'9' * 16)
+check('unpinned picture is evicted', k0 not in pin_pics.files)
+pin_pics.dir.cleanup()
+
+c = http.client.HTTPConnection('127.0.0.1', port)
+c.putrequest('POST', '/v1/chat/completions')
 c.putheader('Content-Length', str(70 * 1024 * 1024))
 c.endheaders()
 check('oversized Content-Length returns 413', c.getresponse().status == 413)

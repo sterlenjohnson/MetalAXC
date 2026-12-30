@@ -13,6 +13,8 @@ typedef struct {
 } sg_sv_request;
 bool     sg_sv_parse_g(const char *line, uint32_t *ids, uint32_t ids_cap,
                        sg_sv_request *out, char *err, size_t errlen);
+bool     sg_sv_parse_e(const char *line, uint64_t max_len, uint64_t *len_out,
+                       char *err, size_t errlen);
 bool     sg_sv_fill(sg_sv_in *I, bool wait);     // reads more; false: nothing there, or the end
 void     sg_sv_drop(sg_sv_in *I, size_t n);
 char    *sg_sv_line(sg_sv_in *I);                // malloc'd, without its newline; NULL at the end

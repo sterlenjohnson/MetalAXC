@@ -119,6 +119,7 @@ static bool alloc_f32(float **p, size_t n) {
     return *p != NULL;
 }
 
+static bool trace_on(void);
 static void trace_vec(const char *name, const float *x, uint32_t n);
 
 sg_forward *sg_forward_init(sg_model *m, char *err, size_t errlen) {
@@ -179,8 +180,8 @@ sg_forward *sg_forward_init(sg_model *m, char *err, size_t errlen) {
         alloc_f32(&f->ple_norm_k, h->n_embd_out) &&
         alloc_f32(&f->ple_norm_q, h->n_embd_out) &&
         alloc_f32(&f->ple_norm_c, h->n_embd_out) &&
-        alloc_f32(&f->ple_conv_w, (size_t)4 * h->n_embd_out) &&
-        alloc_f32(&f->ple_hist, (size_t)9 * h->n_embd_out) &&
+        alloc_f32(&f->ple_conv_w, (size_t)(h->ple_conv_kernel ? h->ple_conv_kernel : 4) * h->n_embd_out) &&
+        alloc_f32(&f->ple_hist, (size_t)(h->ple_conv_kernel > 1 && h->ple_ngram ? (h->ple_conv_kernel - 1) * h->ple_ngram : 1) * h->n_embd_out) &&
         alloc_f32(&f->ple_conv, h->n_embd_out) &&
         alloc_f32(&f->ple_s, h->n_hc) &&
         alloc_f32(&f->final, h->n_embd) &&
@@ -340,11 +341,13 @@ static bool hc_mix_tensors(sg_forward *f, const sg_gguf_tensor_info *tn,
     }
     if (inject != NULL) {
         trace_vec("hc_inject", inject, hc);
-        // fused-split check: evaluate the other candidate slice too
-        sg_matrix alt;
-        const uint32_t alt_row0 = HC_INJECT_ROW0(h) == 0 ? h->n_hc_lr : 0;
-        if (sg_model_matrix_at(f->m, td, alt_row0, hc, &alt) && sg_mv(&alt, f->xn, f->tmp)) {
-            trace_vec("hc_inject_alt", f->tmp, hc);
+        // fused-split check: only run extra diagnostic matvec when SG_TRACE is active
+        if (trace_on() && hc <= h->ssm_d_value) {
+            sg_matrix alt;
+            const uint32_t alt_row0 = HC_INJECT_ROW0(h) == 0 ? h->n_hc_lr : 0;
+            if (sg_model_matrix_at(f->m, td, alt_row0, hc, &alt) && sg_mv(&alt, f->xn, f->tmp)) {
+                trace_vec("hc_inject_alt", f->tmp, hc);
+            }
         }
     }
     return true;
@@ -366,8 +369,14 @@ void sg_hc_combine(const sg_forward *f, float *res_hc, const float *block_out,
 
 // SG_TRACE=1 prints component RMS to stderr in the same spirit as the
 // upstream oracle dump.
+static bool trace_on(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("SG_TRACE") != NULL ? 1 : 0;
+    return on != 0;
+}
+
 static void trace_vec(const char *name, const float *x, uint32_t n) {
-    if (getenv("SG_TRACE") == NULL) return;
+    if (!trace_on()) return;
     double s = 0.0;
     for (uint32_t i = 0; i < n; i++) s += (double)x[i] * x[i];
     fprintf(stderr, "TRACE %-24s n=%-5u rms=%.6g v0=%.4g v1=%.4g v2=%.4g v3=%.4g\n",
@@ -909,8 +918,8 @@ bool sg_ple_layer(sg_forward *f, uint32_t il, uint32_t token) {
             const uint32_t back = (h->ple_conv_kernel - 1 - kk) * h->ple_ngram;
             acc += wc[kk] * (back == 0 ? f->ple_key[c] : hst[hist - back]);
         }
-        memmove(hst, hst + 1, (hist - 1) * sizeof(float));
-        hst[hist - 1] = f->ple_key[c];
+        if (hist > 1) memmove(hst, hst + 1, (hist - 1) * sizeof(float));
+        if (hist > 0) hst[hist - 1] = f->ple_key[c];
         f->ple_conv[c] = acc;
     }
     sg_silu(f->ple_conv, hcd);

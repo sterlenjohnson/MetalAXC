@@ -1,6 +1,7 @@
 #include "dattn.h"
 #include "dotmake.h"
 #include "dattn_source.h"
+#include <os/lock.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -124,19 +125,31 @@ static bool open_lib(id<MTLDevice> dev, char *why, size_t n) {   // the source, 
     }
     return g_keys[0] != nil && g_keys[1] != nil && g_queries != nil;
 }
+static os_unfair_lock g_dattn_lock = OS_UNFAIR_LOCK_INIT;
+
 bool sg_dattn_open(id<MTLDevice> dev, id<MTLCommandQueue> q, uint32_t hd, uint32_t kind) {
     static bool known[4][16];
     const int h = size_of(hd);
     if (h < 0 || kind > 15) return false;
-    if (known[h][kind]) return g_ps[h][kind] != nil;
-    known[h][kind] = true;
-    if (getenv("SG_DATTN") != NULL && atoi(getenv("SG_DATTN")) == 0) return false;
+    os_unfair_lock_lock(&g_dattn_lock);
+    if (known[h][kind]) {
+        const bool ok = g_ps[h][kind] != nil;
+        os_unfair_lock_unlock(&g_dattn_lock);
+        return ok;
+    }
+    if (getenv("SG_DATTN") != NULL && atoi(getenv("SG_DATTN")) == 0) {
+        known[h][kind] = true;
+        os_unfair_lock_unlock(&g_dattn_lock);
+        return false;
+    }
     char why[300] = "no kernel for the rows";
     id<MTLComputePipelineState> ps = nil;
     if (open_lib(dev, why, sizeof(why))) ps = sg_dot_load(dev, fn_of([NSString stringWithFormat:@"da_attn_%u", hd], kind), 32 * cw(hd), 0, why, sizeof(why));
     if (ps != nil && (ps.maxTotalThreadsPerThreadgroup < THREADS || !right(dev, q, ps, hd, kind))) { ps = nil; snprintf(why, sizeof(why), "wrong results"); }
     if (ps == nil) fprintf(stderr, "no 8-bit attention for heads of %u (%s): the fp16 kernel instead\n", hd, why);
     g_ps[h][kind] = ps;
+    known[h][kind] = true;
+    os_unfair_lock_unlock(&g_dattn_lock);
     return ps != nil;
 }
 
@@ -188,12 +201,23 @@ static bool fits(id<MTLDevice> dev, id<MTLCommandQueue> queue) {   // the check:
 }
 bool sg_dfit_open(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     static bool known;
-    if (known) return g_fit != nil;
-    known = true;
-    if (getenv("SG_DATTN") != NULL && atoi(getenv("SG_DATTN")) == 0) return false;
+    os_unfair_lock_lock(&g_dattn_lock);
+    if (known) {
+        const bool ok = g_fit != nil;
+        os_unfair_lock_unlock(&g_dattn_lock);
+        return ok;
+    }
+    if (getenv("SG_DATTN") != NULL && atoi(getenv("SG_DATTN")) == 0) {
+        known = true;
+        os_unfair_lock_unlock(&g_dattn_lock);
+        return false;
+    }
     char why[300] = "no kernel for the rows";
     if (open_lib(dev, why, sizeof(why))) g_fit = sg_dot_load(dev, fn_of(@"da_fit", 0), 32 * cw(128), 0, why, sizeof(why));
     if (g_fit != nil && (g_fit.maxTotalThreadsPerThreadgroup < THREADS || !fits(dev, q))) { g_fit = nil; snprintf(why, sizeof(why), "wrong results"); }
     if (g_fit == nil) fprintf(stderr, "no 8-bit block scores (%s): the fp32 kernel instead\n", why);
-    return g_fit != nil;
+    known = true;
+    const bool ok = g_fit != nil;
+    os_unfair_lock_unlock(&g_dattn_lock);
+    return ok;
 }

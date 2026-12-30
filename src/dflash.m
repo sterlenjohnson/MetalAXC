@@ -182,9 +182,11 @@ static NSUInteger df_base(df_load *l, const char *name, uint64_t n) {
     const sg_gguf_tensor_info *t = df_info(l, name, n, 4);
     if (t == NULL) return 0;
     if (t->type != SG_GGML_TYPE_F32) { l->ok = df_fail(name, "not f32"); return 0; }
+    const void *src = sg_gguf_tensor_data(l->d->g, t);
+    if (src == NULL) { l->ok = df_fail(name, "tensor data out of bounds"); return 0; }
     uint8_t *p;
     const NSUInteger at = df_put(l, n * 16, &p);
-    if (p != NULL) memcpy(p, sg_gguf_tensor_data(l->d->g, t), n * 16);
+    if (p != NULL) memcpy(p, src, n * 16);
     return at;
 }
 // A row of fp16 or bf16 as Q8_0; other files have these matrices in 4 bits.
@@ -225,13 +227,22 @@ static df_w df_matrix_ex(df_load *l, const char *name, uint32_t n_in, uint32_t n
     if (p != NULL) {
         const uint8_t *src = sg_gguf_tensor_data(l->d->g, t);
         const uint64_t rows = allow_trim ? t->dims[1] : n_out;
+        if (src == NULL || rows == 0 || (f16 && (n_in % 32 != 0))) {
+            l->ok = df_fail(name, "invalid tensor data or row width");
+            return w;
+        }
         const uint64_t rb = sg_gguf_tensor_nbytes(t) / rows;
+        const size_t q_bytes = (size_t)(n_in / 32) * 34;
+        __block _Atomic bool oom = false;
         dispatch_apply(n_out, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t r) {
             if (!f16) { gx_repack_row(&lay, src + r * rb, p + r * lay.row_bytes); return; }
-            uint8_t q[n_in / 32 * 34];
+            uint8_t *q = malloc(q_bytes);
+            if (q == NULL) { atomic_store_explicit(&oom, true, memory_order_relaxed); return; }
             df_q8_row(src_type, src + r * rb, q, n_in);
             gx_repack_row(&lay, q, p + r * lay.row_bytes);
+            free(q);
         });
+        if (atomic_load(&oom)) { l->ok = df_fail(name, "out of memory"); return w; }
         if (l->d->mv[w.type] == nil && !df_mv_ps(l->d, w.type)) l->ok = false;
         if (l->d->mm[w.type] == nil) l->d->mm[w.type] = df_ps(l->d, "gx_mm_l", w.type);
         if (l->d->mm[w.type] == nil) l->ok = false;
@@ -351,15 +362,27 @@ static bool df_params(df_model *d, uint32_t n_embd, uint32_t n_vocab) {
     const sg_gguf_value *v = sg_gguf_find(g, "dflash.target_layers"), *c = sg_gguf_find(g, "dflash.attention.causal"),
                         *e = sg_gguf_find(g, "dflash.attention.layer_norm_rms_epsilon"), *r = sg_gguf_find(g, "dflash.rope.freq_base"),
                         *f = sg_gguf_find(g, "dflash.target_feature"), *f2 = sg_gguf_find(g, "dflash.target_feature_tap");
-    if (v == NULL || v->type != SG_GGUF_TYPE_ARRAY || v->v.arr.n == 0 || v->v.arr.n > DF_MAX_TAPS) return df_fail("dflash.target_layers", "missing");
-    if (e == NULL || e->type != SG_GGUF_TYPE_FLOAT32 || r == NULL || r->type != SG_GGUF_TYPE_FLOAT32) return df_fail("norm epsilon or rope base", "missing");
+    if (v == NULL || v->type != SG_GGUF_TYPE_ARRAY || v->v.arr.n == 0 || v->v.arr.n > DF_MAX_TAPS ||
+        (v->v.arr.type != SG_GGUF_TYPE_UINT32 && v->v.arr.type != SG_GGUF_TYPE_INT32))
+        return df_fail("dflash.target_layers", "missing or wrong element type");
+    if (e == NULL || e->type != SG_GGUF_TYPE_FLOAT32 || r == NULL || r->type != SG_GGUF_TYPE_FLOAT32)
+        return df_fail("norm epsilon or rope base", "missing");
     d->n_tap = (uint32_t)v->v.arr.n;
-    for (uint32_t i = 0; i < d->n_tap; i++) d->tap[i] = v->v.arr.items[i].v.u32;
+    for (uint32_t i = 0; i < d->n_tap; i++) {
+        if (v->v.arr.type == SG_GGUF_TYPE_INT32) {
+            if (v->v.arr.items[i].v.i32 < 0) return df_fail("dflash.target_layers", "negative layer index");
+            d->tap[i] = (uint32_t)v->v.arr.items[i].v.i32;
+        } else {
+            d->tap[i] = v->v.arr.items[i].v.u32;
+        }
+    }
     d->eps = e->v.f32;
     const sg_gguf_value *sc = sg_gguf_find(g, "dflash.final_logit_softcapping"), *sa = sg_gguf_find(g, "dflash.selector_softcap_after_correction");
     if (sc != NULL && sc->type == SG_GGUF_TYPE_FLOAT32) d->cap = sc->v.f32;
     if (!d->dspark && !d->v1 && sa != NULL && sa->type == SG_GGUF_TYPE_BOOL && sa->v.b) return df_fail("softcap after the selector", "not supported");
     d->freq = r->v.f32;
+    if (!isfinite(d->eps) || !(d->eps > 0.0f) || !isfinite(d->freq) || !(d->freq > 1.0f))
+        return df_fail("norm epsilon or rope base", "invalid value");
 #define IS(x, s) ((x) != NULL && (x)->type == SG_GGUF_TYPE_STRING && (x)->v.str.len == strlen(s) && memcmp((x)->v.str.data, s, strlen(s)) == 0)
     d->residual = f == NULL && f2 == NULL;
     if (!d->residual && !IS(f, "hc_mixed") && !IS(f2, "attn_input")) return df_fail("target feature", "only a layer's input or its attention input (hc_mixed) is supported");
@@ -370,7 +393,7 @@ static bool df_params(df_model *d, uint32_t n_embd, uint32_t n_vocab) {
         const sg_gguf_value *sf = sg_gguf_find(g, "dflash.rope.scaling.factor");
         uint32_t orig = 0;
         if (!IS(ys, "yarn") || sf == NULL || sf->type != SG_GGUF_TYPE_FLOAT32 || !(sf->v.f32 >= 1.0f)) return df_fail("dflash.rope.scaling", "only YaRN is supported");
-        if (!df_u32(g, "dflash.rope.scaling.original_context_length", &orig)) return false;
+        if (!df_u32(g, "dflash.rope.scaling.original_context_length", &orig) || orig == 0) return df_fail("dflash.rope.scaling.original_context_length", "invalid");
         const char *other[] = { "attn_factor", "yarn_log_multiplier", "yarn_ext_factor", "yarn_attn_factor", "yarn_beta_fast", "yarn_beta_slow" };
         for (size_t i = 0; i < sizeof(other) / sizeof(other[0]); i++) {
             char key[80];
@@ -388,11 +411,14 @@ static bool df_params(df_model *d, uint32_t n_embd, uint32_t n_vocab) {
     }
 #undef IS
     if (c != NULL && c->type == SG_GGUF_TYPE_BOOL && c->v.b) d->causal = ~0u;
-    if (c != NULL && c->type == SG_GGUF_TYPE_ARRAY)   // one a layer
+    if (c != NULL && c->type == SG_GGUF_TYPE_ARRAY) {   // one a layer
+        if (c->v.arr.type != SG_GGUF_TYPE_BOOL) return df_fail("dflash.attention.causal", "expected bool array");
         for (uint64_t i = 0; i < c->v.arr.n && i < DF_LAYERS; i++) if (c->v.arr.items[i].v.b) d->causal |= 1u << i;
+    }
     d->swa_mask = ~0u;
     const sg_gguf_value *swp = sg_gguf_find(g, "dflash.attention.sliding_window_pattern");
     if (swp != NULL && swp->type == SG_GGUF_TYPE_ARRAY) {
+        if (swp->v.arr.type != SG_GGUF_TYPE_BOOL) return df_fail("dflash.attention.sliding_window_pattern", "expected bool array");
         d->swa_mask = 0;
         for (uint64_t i = 0; i < swp->v.arr.n && i < d->n_layer && i < 32; i++)
             if (swp->v.arr.items[i].v.b) d->swa_mask |= 1u << i;
@@ -401,9 +427,12 @@ static bool df_params(df_model *d, uint32_t n_embd, uint32_t n_vocab) {
     d->block_uniform = d->has_mask_embd && d->swa_mask != 0;
     const sg_gguf_value *rp = sg_gguf_find(g, "dflash.attention.rope_pattern");
     if (rp != NULL && rp->type == SG_GGUF_TYPE_ARRAY) {
+        if (rp->v.arr.type != SG_GGUF_TYPE_BOOL) return df_fail("dflash.attention.rope_pattern", "expected bool array");
         for (uint64_t i = 0; i < rp->v.arr.n && i < d->n_layer && i < 32; i++)
             if (!rp->v.arr.items[i].v.b) d->no_rope |= 1u << i;
     }
+    if (d->nh == 0 || d->nh > 1024 || d->n_layer == 0 || d->n_ff == 0 || (!d->has_mask_embd && d->mask >= n_vocab))
+        return df_fail("shape", "invalid dimensions or mask token");
     d->qd = d->nh * d->hd;
     // embeddings and an output matrix of its own (output.weight, d2t) are copies of the trunk's: not used
     // a layer without a sliding window is run with W_full (default >= 8192)
@@ -416,23 +445,23 @@ static bool df_params(df_model *d, uint32_t n_embd, uint32_t n_vocab) {
     d->succ = sg_gguf_find_tensor(g, "selector_successor.weight");
     if (d->prev == NULL || d->succ == NULL || d->prev->dims[0] != d->rank || d->succ->dims[0] != d->rank ||
         d->prev->dims[1] != n_vocab || d->succ->dims[1] != n_vocab) return df_fail("selector tables", "missing or for another vocabulary");
-    // Read both tables in once, beside the load: a choice looks up some 50 rows
-    // all over them, each otherwise a page fault. SG_DFLASH_TOUCH=0: not.
-    if (getenv("SG_DFLASH_TOUCH") == NULL || atoi(getenv("SG_DFLASH_TOUCH")) != 0) {
-        const sg_gguf_tensor_info *tab[2] = { d->prev, d->succ };
-        for (int i = 0; i < 2; i++) {
-            const uint8_t *p = sg_gguf_tensor_data(g, tab[i]);
-            const uint64_t n = sg_gguf_tensor_nbytes(tab[i]);
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                volatile uint8_t x = 0;
-                for (uint64_t b = 0; p != NULL && b < n; b += 4096) x = (uint8_t)(x ^ p[b]);
-            });
-        }
-    }
     return true;
 }
 
+static void df_cleanup_partial(df_model *d) {
+    if (d == NULL) return;
+    if (d->g != NULL) sg_gguf_close(d->g);
+    d->dev = nil; d->lib = nil;
+    for (int i = 0; i < K_N; i++) d->ps[i] = nil;
+    for (int i = 0; i < 64; i++) { d->mv[i] = nil; d->mm[i] = nil; }
+    d->wt = d->kr = d->vr = d->tapb = d->embd = d->h = d->a = d->p = d->x = d->y = d->z = d->q = nil;
+    d->dyn = d->hid = d->logits = d->cand = d->gsel = d->ctx = d->part = d->z8 = nil;
+    d->frnn = d->m_bias = d->m_state = d->m_vec = d->m_part = d->m_prev = d->m_out = nil;
+    free(d);
+}
+
 static id<MTLBuffer> df_buf(df_model *d, uint64_t floats, bool host) {
+    if (floats == 0 || floats > (UINT64_MAX / 4)) return nil;
     if (!host) d->vram += floats * 4;
     return [d->dev newBufferWithLength:floats * 4 options:host ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate];
 }
@@ -445,8 +474,8 @@ df_model *df_open(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *path, ui
     d->n_vocab = d->lim = n_vocab;
     d->tap_rows = tap_rows;
     d->g = sg_gguf_open(path, err, sizeof(err));
-    if (d->g == NULL) { df_fail(path, err); return NULL; }
-    if (!df_params(d, n_embd, n_vocab)) return NULL;
+    if (d->g == NULL) { df_fail(path, err); df_cleanup_partial(d); return NULL; }
+    if (!df_params(d, n_embd, n_vocab)) { df_cleanup_partial(d); return NULL; }
     MTLCompileOptions *o = [MTLCompileOptions new];
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -454,29 +483,29 @@ df_model *df_open(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *path, ui
 #pragma clang diagnostic pop
     NSError *e = nil;
     d->lib = [dev newLibraryWithSource:@(DF_MSL_SOURCE) options:o error:&e];
-    if (d->lib == nil) { df_fail("kernels", e.localizedDescription.UTF8String); return NULL; }
-    for (int i = 0; i < K_N; i++) if ((d->ps[i] = df_ps(d, K_NAME[i], 0)) == nil) return NULL;
+    if (d->lib == nil) { df_fail("kernels", e.localizedDescription.UTF8String); df_cleanup_partial(d); return NULL; }
+    for (int i = 0; i < K_N; i++) if ((d->ps[i] = df_ps(d, K_NAME[i], 0)) == nil) { df_cleanup_partial(d); return NULL; }
     df_load l = { d, NULL, 0, 0, true };
     df_weights(&l);   // sizes
-    if (!l.ok) return NULL;
+    if (!l.ok) { df_cleanup_partial(d); return NULL; }
     id<MTLBuffer> st = [dev newBufferWithLength:l.used options:MTLResourceStorageModeShared];
     d->wt = [dev newBufferWithLength:l.used options:MTLResourceStorageModePrivate];
-    if (st == nil || d->wt == nil) { df_fail("weights", "out of memory"); return NULL; }
+    if (st == nil || d->wt == nil) { df_fail("weights", "out of memory"); df_cleanup_partial(d); return NULL; }
     d->vram = l.cap = l.used;
     l.base = (uint8_t *)st.contents;
     df_weights(&l);
-    if (!l.ok) return NULL;
+    if (!l.ok) { df_cleanup_partial(d); return NULL; }
     const uint32_t n = d->n, B = d->block > DF_FEW ? d->block : DF_FEW, C = 256;   // C: context rows a pass
     const uint32_t kvd = d->nkv * d->hd;
-    const uint32_t n_joint = d->is_rnn ? ((d->has_f_rnn ? 2 * n : n) + 2 * d->rank) : 0;
-    uint32_t p_wide = n * d->n_tap > d->n_ff ? n * d->n_tap : d->n_ff;
+    const uint64_t n_joint = d->is_rnn ? ((uint64_t)(d->has_f_rnn ? 2 : 1) * n + 2ull * d->rank) : 0;
+    uint64_t p_wide = (uint64_t)n * d->n_tap > d->n_ff ? (uint64_t)n * d->n_tap : (uint64_t)d->n_ff;
     if (d->qd > p_wide) p_wide = d->qd;
     if (kvd > p_wide) p_wide = kvd;
     if (n_joint > p_wide) p_wide = n_joint;
-    uint32_t y_wide = d->n_ff > d->qd ? d->n_ff : d->qd;
+    uint64_t y_wide = d->n_ff > d->qd ? d->n_ff : d->qd;
     if (kvd > y_wide) y_wide = kvd;
-    if (3 * d->rank > y_wide) y_wide = 3 * d->rank;
-    const uint32_t ctx_wide = kvd > n ? kvd : n;
+    if (3ull * d->rank > y_wide) y_wide = 3ull * d->rank;
+    const uint64_t ctx_wide = kvd > n ? kvd : n;
     uint64_t ring = 0;   // fp16, in floats
     for (uint32_t i = 0; i < d->n_layer; i++) {
         const uint32_t wl = (d->swa_mask >> i & 1) ? d->W : d->W_full;
@@ -484,16 +513,16 @@ df_model *df_open(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *path, ui
         ring += (uint64_t)(wl + B) * d->nkv * (d->hd / 2);
     }
     d->kr = df_buf(d, ring, false); d->vr = df_buf(d, ring, false);
-    d->tapb = df_buf(d, (uint64_t)tap_rows * d->n_tap * n, true);
-    d->embd = df_buf(d, B * n, true); d->h = df_buf(d, B * n, false); d->hid = df_buf(d, B * n, false);
-    d->a = df_buf(d, B * n, false); d->p = df_buf(d, (uint64_t)B * p_wide, false);
-    d->y = df_buf(d, (uint64_t)B * y_wide, false); d->z = df_buf(d, B * d->n_ff, false); d->q = df_buf(d, B * d->qd, false);
-    d->dyn = df_buf(d, B * n, false); d->ctx = df_buf(d, 3ull * C * ctx_wide, false);
+    d->tapb = df_buf(d, (uint64_t)tap_rows * d->n_tap * n, false);
+    d->embd = df_buf(d, (uint64_t)B * n, true); d->h = df_buf(d, (uint64_t)B * n, false); d->hid = df_buf(d, (uint64_t)B * n, false);
+    d->a = df_buf(d, (uint64_t)B * n, false); d->p = df_buf(d, (uint64_t)B * p_wide, false);
+    d->y = df_buf(d, (uint64_t)B * y_wide, false); d->z = df_buf(d, (uint64_t)B * d->n_ff, false); d->q = df_buf(d, (uint64_t)B * d->qd, false);
+    d->dyn = df_buf(d, (uint64_t)B * n, false); d->ctx = df_buf(d, 3ull * C * ctx_wide, false);
     d->part = df_buf(d, (uint64_t)d->nh * DF_SEGS * ((B + 7) / 8) * (8 * 32 + 4) * 4, false);
     const uint32_t l_rows = (d->dspark && d->sample_from_anchor) ? B : B - 1;
     d->logits = df_buf(d, (uint64_t)l_rows * n_vocab, false);
     d->cand = df_buf(d, d->dspark ? 1 : (uint64_t)(B - 1) * ((n_vocab + 2047) / 2048) * 32, true);
-    d->gsel = df_buf(d, B * (d->rank ? d->rank : 1), true);
+    d->gsel = df_buf(d, (uint64_t)B * (d->rank ? d->rank : 1), true);
     if (d->dspark) {
         if (d->has_f_rnn) d->frnn = df_buf(d, (uint64_t)DF_FRNN_ROWS * n, false);
         d->m_bias = df_buf(d, n_vocab, false);
@@ -505,6 +534,7 @@ df_model *df_open(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *path, ui
         if (d->m_bias == nil || d->m_state == nil || d->m_vec == nil || d->m_part == nil ||
             d->m_prev == nil || d->m_out == nil || (d->has_f_rnn && d->frnn == nil)) {
             df_fail("dspark buffers", "out of memory");
+            df_cleanup_partial(d);
             return NULL;
         }
     }
@@ -512,6 +542,7 @@ df_model *df_open(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *path, ui
         d->a == nil || d->p == nil || d->y == nil || d->z == nil || d->q == nil || d->dyn == nil ||
         d->ctx == nil || d->part == nil || d->logits == nil || d->cand == nil || d->gsel == nil) {
         df_fail("buffers", "out of memory");
+        df_cleanup_partial(d);
         return NULL;
     }
     id<MTLCommandBuffer> cb = [q commandBuffer];
@@ -519,7 +550,23 @@ df_model *df_open(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *path, ui
     [b copyFromBuffer:st sourceOffset:0 toBuffer:d->wt destinationOffset:0 size:l.used];
     if (d->frnn != nil) [b fillBuffer:d->frnn range:NSMakeRange(0, d->frnn.length) value:0];
     [b endEncoding]; [cb commit]; [cb waitUntilCompleted];
-    if (cb.status == MTLCommandBufferStatusError) { df_fail("upload", cb.error.localizedDescription.UTF8String); return NULL; }
+    if (cb.status == MTLCommandBufferStatusError) {
+        df_fail("upload", cb.error.localizedDescription.UTF8String);
+        df_cleanup_partial(d);
+        return NULL;
+    }
+    // Warm selector tables only after open succeeds so d->g cannot be unmapped under the async touch.
+    if (!d->v1 && !d->dspark && (getenv("SG_DFLASH_TOUCH") == NULL || atoi(getenv("SG_DFLASH_TOUCH")) != 0)) {
+        const sg_gguf_tensor_info *tab[2] = { d->prev, d->succ };
+        for (int i = 0; i < 2; i++) {
+            const uint8_t *p = sg_gguf_tensor_data(d->g, tab[i]);
+            const uint64_t nb = sg_gguf_tensor_nbytes(tab[i]);
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                volatile uint8_t x = 0;
+                for (uint64_t off = 0; p != NULL && off < nb; off += 4096) x = (uint8_t)(x ^ p[off]);
+            });
+        }
+    }
     return d;
 }
 

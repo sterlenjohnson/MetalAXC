@@ -17,18 +17,22 @@ static inline void df_mv_t(device const uchar *wt, device const half4 *x, device
     DF_UNROLL for (uint r = 0; r < R; r++) DF_UNROLL for (uint j = 0; j < C; j++) acc[r][j] = 0.0f;
     device const half4 *xg = x + (ulong)tg.y * w.n_in;
     for (uint h = lane; h < w.n_in / 16; h += 32) {
-        half4 v[R][4];
+        // Load & widen C activation columns once (4*C float4s) instead of truncating all R rows to half4 and widening back per FMA.
+        float4 xv[4][C];
+        DF_UNROLL for (uint i = 0; i < 4; i++) {
+            device const half4 *xp = xg + (h * 4 + i) * 4;
+            DF_UNROLL for (uint j = 0; j < C; j++) xv[i][j] = float4(xp[j]);
+        }
         DF_UNROLL for (uint r = 0; r < R; r++) {
             float4 f[4];
             gx_w16(wt + (ulong)min(r0 + r, w.n_out - 1) * w.row_bytes, h, w, f);
-            DF_UNROLL for (uint i = 0; i < 4; i++) v[r][i] = half4(f[i]);
-        }
-        DF_UNROLL for (uint i = 0; i < 4; i++) {
-            device const half4 *xp = xg + (h * 4 + i) * 4;
-            DF_UNROLL for (uint j = 0; j < C; j++) {
-                const half4 xv = xp[j];
-                DF_UNROLL for (uint r = 0; r < R; r++) DF_UNROLL for (uint k = 0; k < 4; k++)
-                    acc[r][j] = fma(float(v[r][i][k]), float(xv[k]), acc[r][j]);
+            DF_UNROLL for (uint i = 0; i < 4; i++) {
+                DF_UNROLL for (uint j = 0; j < C; j++) {
+                    acc[r][j] = fma(f[i].x, xv[i][j].x, acc[r][j]);
+                    acc[r][j] = fma(f[i].y, xv[i][j].y, acc[r][j]);
+                    acc[r][j] = fma(f[i].z, xv[i][j].z, acc[r][j]);
+                    acc[r][j] = fma(f[i].w, xv[i][j].w, acc[r][j]);
+                }
             }
         }
     }
@@ -250,7 +254,8 @@ kernel void df_best(device const float *l [[buffer(0)]], device df_two *o [[buff
         if (x > v) { v2 = v; v = x; at = id; } else v2 = max(v2, x);
     }
     const float m = simd_max(v);
-    const uint id = simd_min(v == m ? at : 0xffffffffu);
+    const uint raw_id = simd_min(v == m ? at : 0xffffffffu);
+    const uint id = raw_id < a.n_vocab ? raw_id : 0u;
     const float m2 = simd_max(at == id ? v2 : v);
     if (lane == 0) { device df_two &c = o[(ulong)tg.y * nb + tg.x]; c.v = m; c.v2 = m2; c.id = id; c.pad = 0; }
 }

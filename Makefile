@@ -65,8 +65,9 @@ $(BUILD_DIR)/vision_source.h: src/vision.metal tools/embed.py | $(BUILD_DIR)
 
 $(BUILD_DIR)/vision.o: $(BUILD_DIR)/vision_source.h
 
-# AVX2 + FMA + F16C only in the CPU expert kernels and the prompt scores (Haswell and later)
-$(BUILD_DIR)/cpu_expert.o $(BUILD_DIR)/skim.o: CFLAGS += -mavx2 -mfma -mf16c -O3
+# AVX2 + FMA + F16C in the CPU expert kernels, dequant, dot, prompt scores, and fast sampler (Haswell and later)
+$(BUILD_DIR)/cpu.o $(BUILD_DIR)/cpu_expert.o $(BUILD_DIR)/skim.o $(BUILD_DIR)/serve_io.o: CFLAGS += -mavx2 -mfma -mf16c -O3
+$(BUILD_DIR)/dequant.o: CFLAGS += -mavx2 -mfma -mf16c
 
 .PHONY: metallib
 

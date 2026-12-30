@@ -13,6 +13,9 @@
 // layout match the reference structs exactly (checked with _Static_assert).
 
 #include "dequant.h"
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
 #include <math.h>
 #include "quant_tables.h"
 
@@ -100,6 +103,7 @@ _Static_assert(sizeof(block_iq4_nl) == sizeof(uint16_t) + QK4_NL/2, "wrong iq4_n
 // fp16 / bf16 -> fp32 (ggml-impl.h)
 // ---------------------------------------------------------------------------
 
+#ifndef __F16C__
 static inline uint32_t sg_fp32_to_bits(float f) {
     union {
         float    as_value;
@@ -117,8 +121,12 @@ static inline float sg_fp32_from_bits(uint32_t w) {
     fp32.as_bits = w;
     return fp32.as_value;
 }
+#endif
 
 static inline float sg_fp16_to_fp32(uint16_t h) {
+#ifdef __F16C__
+    return _cvtsh_ss(h);
+#else
     const uint32_t w = (uint32_t) h << 16;
     const uint32_t sign = w & UINT32_C(0x80000000);
     const uint32_t two_w = w + w;
@@ -135,6 +143,7 @@ static inline float sg_fp16_to_fp32(uint16_t h) {
     const uint32_t result = sign |
         (two_w < denormalized_cutoff ? sg_fp32_to_bits(denormalized_value) : sg_fp32_to_bits(normalized_value));
     return sg_fp32_from_bits(result);
+#endif
 }
 
 static inline float sg_bf16_to_fp32(uint16_t h) {
@@ -490,16 +499,37 @@ bool sg_dequant_row(uint32_t type, const void *src, float *dst, uint64_t n) {
             memcpy(dst, src, (size_t) n * sizeof(float));
         }
         return true;
-    case SG_GGML_TYPE_F16:
-        for (uint64_t i = 0; i < n; i++) {
-            dst[i] = sg_fp16_to_fp32(((const uint16_t *) src)[i]);
+    case SG_GGML_TYPE_F16: {
+        const uint8_t *p = (const uint8_t *)src;
+        uint64_t i = 0;
+#if defined(__AVX2__) && defined(__F16C__)
+        for (; i + 8 <= n; i += 8) {
+            _mm256_storeu_ps(dst + i, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(p + i * 2))));
+        }
+#endif
+        for (; i < n; i++) {
+            uint16_t h;
+            memcpy(&h, p + i * 2, 2);
+            dst[i] = sg_fp16_to_fp32(h);
         }
         return true;
-    case SG_GGML_TYPE_BF16:
-        for (uint64_t i = 0; i < n; i++) {
-            dst[i] = sg_bf16_to_fp32(((const uint16_t *) src)[i]);
+    }
+    case SG_GGML_TYPE_BF16: {
+        const uint8_t *p = (const uint8_t *)src;
+        uint64_t i = 0;
+#ifdef __AVX2__
+        for (; i + 8 <= n; i += 8) {
+            const __m256i u = _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(p + i * 2))), 16);
+            _mm256_storeu_ps(dst + i, _mm256_castsi256_ps(u));
+        }
+#endif
+        for (; i < n; i++) {
+            uint16_t h;
+            memcpy(&h, p + i * 2, 2);
+            dst[i] = sg_bf16_to_fp32(h);
         }
         return true;
+    }
     case SG_GGML_TYPE_Q8_0:
         if (n % QK8_0) return false;
         dequant_row_q8_0(src, dst, n / QK8_0);

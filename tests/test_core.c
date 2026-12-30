@@ -649,6 +649,33 @@ static void test_serve_protocol(void) {
     CHECK(!sg_sv_parse_g("G 10 1 1 5 42 2 1 2", ids, 1, &req, err, sizeof(err)) && req.n_prompt == 2,
           "prompt capacity overflow rejected with prompt count preserved");
 
+    // E (encode) protocol parser: strict unsigned bounds and no trailing garbage.
+    uint64_t elen = 0;
+    CHECK(sg_sv_parse_e("E 0", 1024, &elen, err, sizeof(err)) && elen == 0, "E 0 accepted");
+    CHECK(sg_sv_parse_e("E 1024", 1024, &elen, err, sizeof(err)) && elen == 1024, "E max accepted");
+    const char *bad_e[] = { "E", "E ", "E -1", "E abc", "E 1025", "E 10 extra", "E10", "X 10", "E 1.5" };
+    for (size_t i = 0; i < sizeof(bad_e) / sizeof(bad_e[0]); i++)
+        CHECK(!sg_sv_parse_e(bad_e[i], 1024, &elen, err, sizeof(err)), "invalid E accepted: %s", bad_e[i]);
+
+    // Large-vocab top_p / top_k sampling accuracy (histogram + radix fast paths).
+    {
+        const uint32_t V = 4096;
+        float *big = malloc((size_t)V * sizeof(float));
+        for (uint32_t i = 0; i < V; i++) big[i] = -10.0f;
+        big[7] = 10.0f;
+        big[999] = 9.8f;
+        big[3500] = 9.6f;
+        uint64_t r = 12345;
+        bool ok_top = true;
+        for (int i = 0; i < 100; i++) {
+            const uint32_t tok = sg_sv_sample(big, V, 1.0, 0.90, 0, &r);
+            if (tok != 7 && tok != 999 && tok != 3500) { ok_top = false; break; }
+        }
+        CHECK(ok_top, "large-vocab top_k=0 top_p=0.90 concentrates on top 3 tokens");
+        CHECK(sg_sv_sample(big, V, 0.0, 0.95, 20, &r) == 7, "AVX2 greedy argmax finds peak");
+        free(big);
+    }
+
     float sample_lg[4] = { 1, 2, 3, 4 };
     uint64_t sample_rng = 1;
     CHECK(sg_sv_sample(sample_lg, 4, NAN, 1, 0, &sample_rng) == 3, "NaN temperature uses safe argmax");

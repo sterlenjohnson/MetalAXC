@@ -61,13 +61,19 @@ static float *floats(const sg_vision *v, const char *name, uint64_t want) {
     if (p == NULL || f == NULL || !sg_dequant_row(t->type, p, f, n)) die(name, "cannot read the tensor");
     return f;
 }
+static id<MTLBuffer> try_vram(const sg_vision *v, uint64_t n) {
+    return [v->dev newBufferWithLength:n options:MTLResourceStorageModePrivate];
+}
+static id<MTLBuffer> try_shared(const sg_vision *v, uint64_t n) {
+    return [v->dev newBufferWithLength:n options:MTLResourceStorageModeShared];
+}
 static id<MTLBuffer> vram(const sg_vision *v, uint64_t n) {
-    id<MTLBuffer> b = [v->dev newBufferWithLength:n options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> b = try_vram(v, n);
     if (b == nil) die("memory", "the graphics card is full");
     return b;
 }
 static id<MTLBuffer> shared(const sg_vision *v, uint64_t n) {
-    id<MTLBuffer> b = [v->dev newBufferWithLength:n options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b = try_shared(v, n);
     if (b == nil) die("memory", "no room");
     return b;
 }
@@ -129,7 +135,8 @@ static void fetch(const sg_vision *v, vi_layer *L, id<MTLBuffer> st, id<MTLBuffe
         const uint32_t n_in = w->n_in, ws = w->ws, n_out = w->n_out, type = w->t->type;
         const float *times = w->times;
         dispatch_apply(16, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t k) {
-            float f[MAX_ROW];
+            float *f = (type == SG_GGML_TYPE_F16 && times == NULL) ? NULL : malloc((size_t)n_in * sizeof(float));
+            if (f == NULL && !(type == SG_GGML_TYPE_F16 && times == NULL)) return;
             for (uint64_t y = n_out * k / 16; y < n_out * (k + 1) / 16; y++) {
                 if (type == SG_GGML_TYPE_F16 && times == NULL) memcpy(d + y * ws * 2, src + y * rb, (size_t)n_in * 2);
                 else if (sg_dequant_row(type, src + y * rb, f, n_in)) {
@@ -137,6 +144,7 @@ static void fetch(const sg_vision *v, vi_layer *L, id<MTLBuffer> st, id<MTLBuffe
                     to_half(f, d + y * ws * 2, n_in);
                 }
             }
+            free(f);
         });
         w->w = dst; w->at = at;
         at += (uint64_t)ws * 2 * n_out;
@@ -283,7 +291,8 @@ void sg_vision_close(sg_vision *v) {
 static uint8_t *pixels(CGImageRef im, uint32_t *w, uint32_t *h) {   // RGB, 3 bytes per pixel; takes the image
     if (im == NULL) return NULL;
     const size_t W = CGImageGetWidth(im), H = CGImageGetHeight(im);
-    if (W == 0 || H == 0 || W > 32768 || H > 32768 || W * H > 200000000) { CGImageRelease(im); return NULL; }
+    // Cap at 64 MP (e.g. 8000x8000) to prevent PNG/JPEG decompression-bomb OOM on a 16 GB host.
+    if (W == 0 || H == 0 || W > 16384 || H > 16384 || W * H > 64000000) { CGImageRelease(im); return NULL; }
     CGColorSpaceRef own = CGImageGetColorSpace(im);   // the file's own numbers, as in the models' training
     CGColorSpaceRef cs = own != NULL && CGColorSpaceGetModel(own) == kCGColorSpaceModelRGB && CGColorSpaceSupportsOutput(own) ? CGColorSpaceRetain(own) : CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     uint8_t *px = malloc(W * H * 4);
@@ -293,6 +302,17 @@ static uint8_t *pixels(CGImageRef im, uint32_t *w, uint32_t *h) {   // RGB, 3 by
     CGContextSetRGBFillColor(c, 1, 1, 1, 1); CGContextFillRect(c, CGRectMake(0, 0, W, H));
     CGContextDrawImage(c, CGRectMake(0, 0, W, H), im);
     CGContextRelease(c); CGImageRelease(im);
+    // In-place SIMD RGBA8888 -> RGB888 packing (row stride 4*W -> 3*W)
+    uint8_t *rgb = malloc(W * H * 3);
+    if (rgb != NULL) {
+        vImage_Buffer src = { px, H, W, W * 4 }, dst = { rgb, H, W, W * 3 };
+        if (vImageConvert_RGBA8888toRGB888(&src, &dst, kvImageNoFlags) == kvImageNoError) {
+            free(px);
+            *w = (uint32_t)W; *h = (uint32_t)H;
+            return rgb;
+        }
+        free(rgb);
+    }
     for (size_t i = 0; i < W * H; i++) { px[3 * i] = px[4 * i]; px[3 * i + 1] = px[4 * i + 1]; px[3 * i + 2] = px[4 * i + 2]; }
     *w = (uint32_t)W; *h = (uint32_t)H;
     return px;
@@ -319,7 +339,11 @@ static uint8_t *resize1(const uint8_t *s, uint32_t w, uint32_t h, uint32_t to, b
     const double sc = (double)from / to, fs = sc < 1 ? 1 : sc, sup = 2 * fs;
     uint8_t *d = malloc((size_t)W * H * 3);
     const uint32_t cap = (uint32_t)ceil(sup) * 2 + 2;
-    float *k = calloc((size_t)to * cap, 4); uint32_t *lo = malloc(to * 4), *cnt = malloc(to * 4);
+    float *k = calloc((size_t)to * cap, 4); uint32_t *lo = malloc((size_t)to * 4), *cnt = malloc((size_t)to * 4);
+    if (d == NULL || k == NULL || lo == NULL || cnt == NULL) {
+        free(d); free(k); free(lo); free(cnt);
+        return NULL;
+    }
     for (uint32_t i = 0; i < to; i++) {
         const double mid = (i + 0.5) * sc;
         const int a = MAX(0, (int)(mid - sup + 0.5)), b = MIN((int)from, (int)(mid + sup + 0.5));
@@ -383,21 +407,26 @@ static bool encode(sg_vision *v, const uint8_t *const px[2], uint32_t W, uint32_
     const uint32_t p = v->patch, gw = W / p, gh = H / p, real = gw * gh, rows = real + (v->kind == INKLING), T = (rows + 3) & ~3u, n = v->n, pp = p * p * 3, xs = stride(n), hq = v->hd / 4, kind = v->kind;
     const int films = kind == QWEN ? 2 : 1;
     if (kind == GEMMA && (gw > v->side || gh > v->side)) return false;
-    id<MTLBuffer> in = shared(v, (uint64_t)T * stride(2 * pp) * 2), place = shared(v, (uint64_t)T * xs * 4), turn = shared(v, (uint64_t)T * v->hd * 4);
+    id<MTLBuffer> in = try_shared(v, (uint64_t)T * stride(2 * pp) * 2), place = try_shared(v, (uint64_t)T * xs * 4), turn = try_shared(v, (uint64_t)T * v->hd * 4);
+    if (in == nil || place == nil || turn == nil) return false;
     const uint32_t is = stride((uint32_t)films * pp);
     float (*const lut)[256] = malloc(sizeof(float[3][256]));
+    if (lut == NULL) return false;
     for (int c = 0; c < 3; c++) for (int i = 0; i < 256; i++) lut[c][i] = ((float)i / 255.0f - v->mean[c]) / v->std[c];
     uint8_t *const ib = in.contents; float *const pb = place.contents, *const tb = turn.contents;
+    __block bool prep_oom = false;
     dispatch_apply(real, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t t) {
         uint32_t x = (uint32_t)t % gw, y = (uint32_t)t / gw;
         if (kind != GEMMA) {   // 2 x 2 patches lie together
             const uint32_t b = (uint32_t)t / 4, bx = b % (gw / 2), by = b / (gw / 2);
             x = bx * 2 + ((uint32_t)t & 1); y = by * 2 + (((uint32_t)t >> 1) & 1);
         }
-        float f[2 * 64 * 64 * 3];
+        float *f = malloc((size_t)films * pp * sizeof(float));
+        if (f == NULL) { prep_oom = true; return; }
         for (int k = 0; k < films; k++) for (uint32_t c = 0; c < 3; c++) for (uint32_t j = 0; j < p; j++) for (uint32_t i = 0; i < p; i++)
             f[(uint32_t)k * pp + (c * p + j) * p + i] = x * p + i < RW && y * p + j < RH ? lut[c][px[k][(((size_t)y * p + j) * W + x * p + i) * 3 + c]] : (-1 / 255.0f - v->mean[c]) / v->std[c];
         to_half(f, ib + t * is * 2, (uint32_t)films * pp);
+        free(f);
         if (kind == GEMMA) vDSP_vadd(v->place + (size_t)x * n, 1, v->place + ((size_t)v->side + y) * n, 1, pb + t * xs, 1, n);
         else {   // learned places on a side x side grid, stretched over the picture: from corner to corner, for Inkling from edge to edge
             const double most = v->side - 1;
@@ -420,15 +449,22 @@ static bool encode(sg_vision *v, const uint8_t *const px[2], uint32_t W, uint32_
         for (uint32_t i = 0; i < 2 * hq; i++) tb[((size_t)real * 2 * hq + i) * 2] = 1;
     }
     free(lut);
+    if (prep_oom) return false;
 
     const uint32_t ff = v->L[0].w[UP].n_out, qs = v->hd + 4, qz = qs * T, ss = stride(T), vz = ss * v->hd, tok = real / (v->merge * v->merge), hs = stride(ff);
     const uint32_t R = MIN(T, MAX(64u, (uint32_t)(SCORES / ((uint64_t)ss * 2 * v->nh)) & ~63u)), sz = ss * R;   // patches that look at once
-    id<MTLBuffer> x = vram(v, (uint64_t)T * xs * 4), h = vram(v, (uint64_t)T * MAX(stride(3 * n), hs) * 2), nx = vram(v, (uint64_t)T * xs * 2);
-    id<MTLBuffer> q = vram(v, (uint64_t)qz * v->nh * 2), k = vram(v, (uint64_t)qz * v->nh * 2), val = vram(v, (uint64_t)vz * v->nh * 2), s = vram(v, (uint64_t)sz * v->nh * 2);
+    id<MTLBuffer> x = try_vram(v, (uint64_t)T * xs * 4), h = try_vram(v, (uint64_t)T * MAX(stride(3 * n), hs) * 2), nx = try_vram(v, (uint64_t)T * xs * 2);
+    id<MTLBuffer> q = try_vram(v, (uint64_t)qz * v->nh * 2), k = try_vram(v, (uint64_t)qz * v->nh * 2), val = try_vram(v, (uint64_t)vz * v->nh * 2), s = try_vram(v, (uint64_t)sz * v->nh * 2);
     const uint32_t up4 = (tok + 3) & ~3u, ms = stride(4 * n), ds = (v->dim + 3) & ~3u;
-    id<MTLBuffer> const none = nil, z = kind == GEMMA ? vram(v, (uint64_t)T * xs * 4) : none, m = kind == GEMMA ? none : vram(v, (uint64_t)up4 * MAX(ms, 4 * n) * 2),
-                        flat = kind == GEMMA ? none : vram(v, (uint64_t)up4 * 4 * n * 2), y = shared(v, kind == GEMMA ? (uint64_t)T * xs * 4 : (uint64_t)up4 * ds * 4);
-    id<MTLBuffer> const st0 = shared(v, v->slot), st1 = shared(v, v->slot), dst0 = vram(v, v->slot), dst1 = vram(v, v->slot);
+    id<MTLBuffer> const none = nil, z = kind == GEMMA ? try_vram(v, (uint64_t)T * xs * 4) : none, m = kind == GEMMA ? none : try_vram(v, (uint64_t)up4 * MAX(ms, 4 * n) * 2),
+                        flat = kind == GEMMA ? none : try_vram(v, (uint64_t)up4 * 4 * n * 2), y = try_shared(v, kind == GEMMA ? (uint64_t)T * xs * 4 : (uint64_t)up4 * ds * 4);
+    id<MTLBuffer> const st0 = try_shared(v, v->slot), st1 = try_shared(v, v->slot), dst0 = try_vram(v, v->slot), dst1 = try_vram(v, v->slot);
+    if (x == nil || h == nil || nx == nil || q == nil || k == nil || val == nil || s == nil || y == nil ||
+        st0 == nil || st1 == nil || dst0 == nil || dst1 == nil ||
+        (kind == GEMMA ? z == nil : (m == nil || flat == nil))) {
+        fprintf(stderr, "vision: out of memory encoding image (%u x %u)\n", W, H);
+        return false;
+    }
     // Command buffer i has layer i; layer i + 2 goes where it was, so that one waits for it.
     __block struct { __strong id<MTLCommandBuffer> c[2]; } R2 = { { nil, nil } };
     __block bool bad = false;
@@ -526,8 +562,8 @@ static bool encode(sg_vision *v, const uint8_t *const px[2], uint32_t W, uint32_
     return true;
 } }
 static uint8_t *resize(uint8_t *px, uint32_t w, uint32_t h, uint32_t W, uint32_t H) {   // takes px
-    if (W != w) { uint8_t *z = resize1(px, w, h, W, true); free(px); px = z; }
-    if (H != h) { uint8_t *z = resize1(px, W, h, H, false); free(px); px = z; }
+    if (px != NULL && W != w) { uint8_t *z = resize1(px, w, h, W, true); free(px); px = z; }
+    if (px != NULL && H != h) { uint8_t *z = resize1(px, W, h, H, false); free(px); px = z; }
     return px;
 }
 uint8_t *sg_vision_pixels(const char *path, uint32_t side, uint32_t least, uint32_t most, uint32_t *W, uint32_t *H) { @autoreleasepool {

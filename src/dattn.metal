@@ -26,6 +26,7 @@ static inline void da_q8_body(P x, device uint *z, device float *zs, constant da
     const uint to = (at >> 2 & 1) * (a.b / 2) + (at >> 3) * 4 + (at & 3);
     const ulong o = ((ulong)row * a.nh + g.y) * nw;
     DA_UNROLL for (uint i = 0; i < 4; i++) {
+        if (i * 32 >= nw) break;
         const uint w = i * 32 + lane;
         const float4 v = w >= nw ? float4(0.0f) : KEYS ? float4(da_kv4((device const half *)x, row, a.nh * a.hd, g.y * nw + w)) : float4(x[o + w]), u = fabs(v);
         float m = max(max(u.x, u.y), max(u.z, u.w));

@@ -2,6 +2,9 @@
 
 #include <ctype.h>
 #include <errno.h>
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
@@ -10,14 +13,20 @@
 #include <string.h>
 #include <unistd.h>
 
+#define SG_SV_MAX_LINE (64ull << 20)   // 64 MiB cap prevents unbounded buffer growth on missing '\n'
+
 bool sg_sv_fill(sg_sv_in *I, bool wait) {
     struct pollfd p = { .fd = 0, .events = POLLIN };
     if (I->eof || (!wait && poll(&p, 1, 0) <= 0)) return false;
+    if (I->n >= SG_SV_MAX_LINE) { I->eof = true; return false; }
     if (I->cap - I->n < 65536) {
-        char *b = realloc(I->buf, I->cap * 2 + 131072);
+        size_t ncap = I->cap * 2 + 131072;
+        if (ncap > SG_SV_MAX_LINE + 65536) ncap = SG_SV_MAX_LINE + 65536;
+        if (ncap <= I->n) { I->eof = true; return false; }
+        char *b = realloc(I->buf, ncap);
         if (b == NULL) { I->eof = true; return false; }
         I->buf = b;
-        I->cap = I->cap * 2 + 131072;
+        I->cap = ncap;
     }
     ssize_t r;
     do r = read(0, I->buf + I->n, I->cap - I->n); while (r < 0 && errno == EINTR);
@@ -134,6 +143,20 @@ bool sg_sv_parse_g(const char *line, uint32_t *ids, uint32_t ids_cap,
     return true;
 }
 
+bool sg_sv_parse_e(const char *line, uint64_t max_len, uint64_t *len_out,
+                   char *err, size_t errlen) {
+    if (len_out != NULL) *len_out = 0;
+    if (line == NULL || len_out == NULL) return sv_error(err, errlen, "missing encode request");
+    const char *q = line;
+    if (*q++ != 'E' || !sv_separator(&q)) return sv_error(err, errlen, "expected E length");
+    uint64_t v = 0;
+    if (!sv_u64(&q, max_len, &v)) return sv_error(err, errlen, "encode length");
+    sv_space(&q);
+    if (*q != '\0') return sv_error(err, errlen, "trailing encode fields");
+    *len_out = v;
+    return true;
+}
+
 typedef struct {
     float    val;
     uint32_t id;
@@ -147,6 +170,31 @@ static int sv_cand_desc(const void *a, const void *b) {
     return 0;
 }
 
+static uint32_t sv_float_key_desc(float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    // IEEE-754 order-preserving map inverted for descending sort
+    const uint32_t mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+    return ~(u ^ mask);
+}
+
+// LSD radix sort (4x 8-bit passes) for large candidate sets; O(w) vs qsort O(w log w).
+static bool sv_radix_sort_desc(sv_cand *cands, uint32_t w) {
+    sv_cand *tmp = malloc((size_t)w * sizeof(sv_cand));
+    if (tmp == NULL) return false;
+    sv_cand *src = cands, *dst = tmp;
+    for (int shift = 0; shift < 32; shift += 8) {
+        uint32_t cnt[256] = { 0 };
+        for (uint32_t i = 0; i < w; i++) cnt[(sv_float_key_desc(src[i].val) >> shift) & 0xFFu]++;
+        uint32_t sum = 0;
+        for (int b = 0; b < 256; b++) { const uint32_t c = cnt[b]; cnt[b] = sum; sum += c; }
+        for (uint32_t i = 0; i < w; i++) dst[cnt[(sv_float_key_desc(src[i].val) >> shift) & 0xFFu]++] = src[i];
+        sv_cand *sw = src; src = dst; dst = sw;
+    }
+    free(tmp);
+    return true;
+}
+
 static double sv_rand01(uint64_t *rng) {
     if (*rng == 0) *rng = 1;
     *rng ^= *rng << 13;
@@ -156,9 +204,9 @@ static double sv_rand01(uint64_t *rng) {
 }
 
 // Draws from m weights p, largest first: the shortest head that holds top_p of them.
-static uint32_t sv_draw(const double *p, uint32_t m, double top_p, uint64_t *rng) {
+static uint32_t sv_draw_with_tail(const double *p, uint32_t m, double tail_sum, double top_p, uint64_t *rng) {
     if (m == 0) return 0;
-    double sum = 0, cum = 0;
+    double sum = tail_sum, cum = 0;
     for (uint32_t i = 0; i < m; i++) sum += p[i];
     uint32_t keep = 0;
     while (keep < m && (keep == 0 || cum < top_p * sum)) cum += p[keep++];
@@ -168,14 +216,70 @@ static uint32_t sv_draw(const double *p, uint32_t m, double top_p, uint64_t *rng
 }
 
 static uint32_t sv_argmax_safe(const float *lg, uint32_t n) {
-    if (lg == NULL) return 0;
+    if (lg == NULL || n == 0) return 0;
     uint32_t best = 0;
+    float best_v = -INFINITY;
     bool have = false;
     for (uint32_t v = 0; v < n; v++) {
-        if (!isfinite(lg[v])) continue;
-        if (!have || lg[v] > lg[best]) { best = v; have = true; }
+        const float x = lg[v];
+        if (!isfinite(x)) continue;
+        if (!have || x > best_v) { best = v; best_v = x; have = true; }
     }
     return have ? best : 0;
+}
+
+// Fast single-pass scan: checks all-finite and computes max_l + argmax.
+static bool sv_scan_max(const float *lg, uint32_t n, float *max_out, uint32_t *arg_out) {
+    uint32_t v = 0;
+    float best_v = lg[0];
+    uint32_t best_i = 0;
+#ifdef __AVX2__
+    if (n >= 16) {
+        const __m256 zero = _mm256_setzero_ps();
+        __m256 vmax = _mm256_set1_ps(-INFINITY);
+        __m256 bad = zero;
+        for (; v + 8 <= n; v += 8) {
+            const __m256 x = _mm256_loadu_ps(lg + v);
+            // x - x is 0 iff x is finite (NaN or +/-Inf yields NaN).
+            const __m256 d = _mm256_sub_ps(x, x);
+            bad = _mm256_or_ps(bad, _mm256_cmp_ps(d, zero, _CMP_NEQ_UQ));
+            vmax = _mm256_max_ps(vmax, x);
+        }
+        if (_mm256_movemask_ps(bad) != 0) return false;
+        float lanes[8];
+        _mm256_storeu_ps(lanes, vmax);
+        best_v = lanes[0];
+        for (int i = 1; i < 8; i++) if (lanes[i] > best_v) best_v = lanes[i];
+        for (; v < n; v++) {
+            const float x = lg[v];
+            if (!isfinite(x)) return false;
+            if (x > best_v) best_v = x;
+        }
+        if (arg_out != NULL) {
+            const __m256 vtarget = _mm256_set1_ps(best_v);
+            uint32_t i = 0;
+            for (; i + 8 <= n; i += 8) {
+                const int m = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(lg + i), vtarget, _CMP_EQ_OQ));
+                if (m != 0) { best_i = i + (uint32_t)__builtin_ctz((unsigned)m); break; }
+            }
+            if (i + 8 > n) {
+                for (; i < n; i++) if (lg[i] == best_v) { best_i = i; break; }
+            }
+        }
+        *max_out = best_v;
+        if (arg_out != NULL) *arg_out = best_i;
+        return true;
+    }
+#endif
+    if (!isfinite(best_v)) return false;
+    for (v = 1; v < n; v++) {
+        const float x = lg[v];
+        if (!isfinite(x)) return false;
+        if (x > best_v) { best_v = x; best_i = v; }
+    }
+    *max_out = best_v;
+    if (arg_out != NULL) *arg_out = best_i;
+    return true;
 }
 
 // Temperature, top-k, top-p; temp <= 0: the most likely token.
@@ -183,49 +287,167 @@ uint32_t sg_sv_sample(const float *lg, uint32_t n, double temp, double top_p, ui
     if (n == 0) return 0;
     if (lg == NULL || rng == NULL || !isfinite(temp) || temp < 0 ||
         !isfinite(top_p) || top_p <= 0 || top_p > 1) return sv_argmax_safe(lg, n);
-    if (temp <= 0) return sv_argmax_safe(lg, n);
-    for (uint32_t v = 0; v < n; v++) if (!isfinite(lg[v])) return sv_argmax_safe(lg, n);
+
+    float max_l = 0.0f;
+    uint32_t best_id = 0;
+    if (!sv_scan_max(lg, n, &max_l, temp <= 0 ? &best_id : NULL)) return sv_argmax_safe(lg, n);
+    if (temp <= 0) return best_id;
+
     enum { KMAX = 64 };
     if (top_k > 0 && top_k <= KMAX) {
         const uint32_t k = top_k;
         uint32_t id[KMAX], m = 0;
-        for (uint32_t v = 0; v < n; v++) {   // id[] stays sorted, best first
-            if (m == k && lg[v] <= lg[id[m - 1]]) continue;
+        float val[KMAX];
+        float thresh = -INFINITY;
+        uint32_t v = 0;
+#ifdef __AVX2__
+        for (; v + 8 <= n; v += 8) {
+            int mask;
+            if (m < k) {
+                mask = 0xFF;
+            } else {
+                const __m256 x = _mm256_loadu_ps(lg + v);
+                mask = _mm256_movemask_ps(_mm256_cmp_ps(x, _mm256_set1_ps(thresh), _CMP_GT_OQ));
+                if (mask == 0) continue;
+            }
+            while (mask) {
+                const uint32_t bit = (uint32_t)__builtin_ctz((unsigned)mask);
+                mask &= mask - 1;
+                const uint32_t idx = v + bit;
+                const float x = lg[idx];
+                if (m == k && x <= thresh) continue;
+                uint32_t j = m < k ? m++ : m - 1;
+                for (; j > 0 && val[j - 1] < x; j--) { id[j] = id[j - 1]; val[j] = val[j - 1]; }
+                id[j] = idx;
+                val[j] = x;
+                if (m == k) thresh = val[k - 1];
+            }
+        }
+#endif
+        for (; v < n; v++) {
+            const float x = lg[v];
+            if (m == k && x <= thresh) continue;
             uint32_t j = m < k ? m++ : m - 1;
-            for (; j > 0 && lg[id[j - 1]] < lg[v]; j--) id[j] = id[j - 1];
+            for (; j > 0 && val[j - 1] < x; j--) { id[j] = id[j - 1]; val[j] = val[j - 1]; }
             id[j] = v;
+            val[j] = x;
+            if (m == k) thresh = val[k - 1];
         }
         double p[KMAX];
-        for (uint32_t i = 0; i < m; i++) p[i] = exp((lg[id[i]] - lg[id[0]]) / temp);
-        return id[sv_draw(p, m, top_p, rng)];
+        for (uint32_t i = 0; i < m; i++) p[i] = exp(((double)val[i] - (double)val[0]) / temp);
+        return id[sv_draw_with_tail(p, m, 0.0, top_p, rng)];
     }
 
-    // Arbitrary top_k (> KMAX) or full-vocab sampling (top_k == 0).
-    // Anything more than 30 * temp below the max contributes < 1e-13 to softmax.
-    float max_l = lg[0];
-    for (uint32_t v = 1; v < n; v++) if (lg[v] > max_l) max_l = lg[v];
-    const double cutoff = (double)max_l - 30.0 * temp;
-    uint32_t cand_n = 0;
-    for (uint32_t v = 0; v < n; v++) {
-        if ((double)lg[v] >= cutoff) cand_n++;
+    // Full-vocab pure temperature sampling (top_k == 0, top_p == 1.0): no sorting needed.
+    const double inv_t = 1.0 / temp;
+    const float cutoff30 = (float)((double)max_l - 30.0 * temp);
+    if (top_k == 0 && top_p >= 1.0 - 1e-12) {
+        double sum = 0.0;
+        for (uint32_t v = 0; v < n; v++) {
+            if (lg[v] >= cutoff30) sum += exp(((double)lg[v] - (double)max_l) * inv_t);
+        }
+        double r = sv_rand01(rng) * sum;
+        uint32_t last = 0;
+        for (uint32_t v = 0; v < n; v++) {
+            if (lg[v] >= cutoff30) {
+                last = v;
+                r -= exp(((double)lg[v] - (double)max_l) * inv_t);
+                if (r < 0.0) return v;
+            }
+        }
+        return last;
     }
-    if (cand_n == 0) cand_n = 1;
-    // Growable scratch avoided across threads: stack for small sets, heap otherwise.
+
+    // Arbitrary top_k (> KMAX) or top_p < 1.0:
+    // Use a 120-bin histogram over d = (max_l - lg[v]) / temp in [0, 30) (bin width 0.25)
+    // to find the narrow head cutoff that is guaranteed to contain the entire top_p/top_k set,
+    // avoiding sorting hundreds of thousands of negligible tail tokens.
+    enum { NBINS = 120 };
+    uint32_t hist[NBINS] = { 0 };
+    const double inv_bin = 4.0 * inv_t;
+    for (uint32_t v = 0; v < n; v++) {
+        if (lg[v] >= cutoff30) {
+            const double d = ((double)max_l - (double)lg[v]) * inv_bin;
+            uint32_t b = d <= 0.0 ? 0u : (uint32_t)d;
+            if (b >= NBINS) b = NBINS - 1;
+            hist[b]++;
+        }
+    }
+
+    double bin_hi[NBINS], bin_lo[NBINS];
+    double z_hi = 0.0;
+    for (uint32_t b = 0; b < NBINS; b++) {
+        bin_hi[b] = exp(-0.25 * (double)b);
+        bin_lo[b] = exp(-0.25 * (double)(b + 1));
+        z_hi += (double)hist[b] * bin_hi[b];
+    }
+
+    // Find smallest cutoff bin head_bin such that tokens in 0..head_bin cover >= top_p of total mass
+    // (exact algebra: cum >= top_p * (cum + rem)  <=>  (1 - top_p) * cum >= top_p * rem, so
+    // (1 - top_p) * cum_lo >= top_p * rem_hi guarantees coverage without a cum_hi/cum_lo gap).
+    uint32_t head_bin = NBINS - 1, cand_n = 0;
+    double cum_lo = 0.0, rem_hi = z_hi;
+    for (uint32_t b = 0; b < NBINS; b++) {
+        cand_n += hist[b];
+        cum_lo += (double)hist[b] * bin_lo[b];
+        rem_hi -= (double)hist[b] * bin_hi[b];
+        if (rem_hi < 0.0) rem_hi = 0.0;
+        const bool ok_k = (top_k == 0) || (cand_n >= top_k);
+        const bool ok_p = (top_k > 0) ? true : ((1.0 - top_p) * cum_lo >= top_p * rem_hi);
+        if (cand_n > 0 && ok_k && ok_p) {
+            head_bin = b;
+            break;
+        }
+    }
+    if (cand_n == 0) return sv_argmax_safe(lg, n);
+
+    // For top_k == 0, evaluate exact exp() only for near-tail bins (within 3*temp of head_cut,
+    // capped to avoid calling exp() on hundreds of thousands of deep-background logits) and
+    // integrate deeper bins directly from the 0.25-width histogram at bin midpoint (~0.2% error).
+    uint32_t tail_bin = head_bin;
+    double approx_tail = 0.0;
+    if (top_k == 0) {
+        const uint32_t exact_max = head_bin + 12 < NBINS ? head_bin + 12 : NBINS - 1;
+        uint32_t exact_cnt = 0;
+        for (uint32_t b = head_bin + 1; b < NBINS; b++) {
+            if (b <= exact_max && exact_cnt + hist[b] <= 4096u) {
+                tail_bin = b;
+                exact_cnt += hist[b];
+            } else {
+                approx_tail += (double)hist[b] * exp(-0.25 * ((double)b + 0.5));
+            }
+        }
+    }
+
+    const float head_cut = head_bin == NBINS - 1 ? cutoff30
+                                                 : (float)((double)max_l - 0.25 * (double)(head_bin + 1) * temp);
+    const float tail_cut = tail_bin == NBINS - 1 ? cutoff30
+                                                 : (float)((double)max_l - 0.25 * (double)(tail_bin + 1) * temp);
+
     sv_cand stack_c[256];
     double  stack_p[256];
-    sv_cand *cands = cand_n <= 256 ? stack_c : malloc((size_t)cand_n * sizeof(sv_cand));
-    double  *probs = cand_n <= 256 ? stack_p : malloc((size_t)cand_n * sizeof(double));
+    // Add small slack in case float rounding admits a boundary element into head_cut.
+    uint32_t alloc_n = cand_n + (head_bin + 1 < NBINS ? hist[head_bin + 1] : 0u);
+    if (alloc_n < cand_n) alloc_n = cand_n;
+    if (alloc_n > n) alloc_n = n;
+    sv_cand *cands = alloc_n <= 256 ? stack_c : malloc((size_t)alloc_n * sizeof(sv_cand));
+    double  *probs = alloc_n <= 256 ? stack_p : malloc((size_t)alloc_n * sizeof(double));
     if (cands == NULL || probs == NULL) {
         if (cands != stack_c) free(cands);
         if (probs != stack_p) free(probs);
         return sv_argmax_safe(lg, n);
     }
+
     uint32_t w = 0;
-    for (uint32_t v = 0; v < n && w < cand_n; v++) {
-        if ((double)lg[v] >= cutoff) {
-            cands[w].val = lg[v];
+    double tail_sum = approx_tail;
+    for (uint32_t v = 0; v < n; v++) {
+        const float x = lg[v];
+        if (x >= head_cut && w < alloc_n) {
+            cands[w].val = x;
             cands[w].id  = v;
             w++;
+        } else if (top_k == 0 && tail_bin > head_bin && x >= tail_cut) {
+            tail_sum += exp(((double)x - (double)max_l) * inv_t);
         }
     }
     if (w == 0) {
@@ -234,10 +456,14 @@ uint32_t sg_sv_sample(const float *lg, uint32_t n, double temp, double top_p, ui
         cands[0].id  = best;
         w = 1;
     }
-    qsort(cands, w, sizeof(sv_cand), sv_cand_desc);
+    if (w > 2048) {
+        if (!sv_radix_sort_desc(cands, w)) qsort(cands, w, sizeof(sv_cand), sv_cand_desc);
+    } else if (w > 1) {
+        qsort(cands, w, sizeof(sv_cand), sv_cand_desc);
+    }
     const uint32_t m = (top_k > 0 && top_k < w) ? top_k : w;
-    for (uint32_t i = 0; i < m; i++) probs[i] = exp(((double)cands[i].val - (double)max_l) / temp);
-    const uint32_t chosen = cands[sv_draw(probs, m, top_p, rng)].id;
+    for (uint32_t i = 0; i < m; i++) probs[i] = exp(((double)cands[i].val - (double)max_l) * inv_t);
+    const uint32_t chosen = cands[sv_draw_with_tail(probs, m, top_k == 0 ? tail_sum : 0.0, top_p, rng)].id;
     if (cands != stack_c) free(cands);
     if (probs != stack_p) free(probs);
     return chosen;

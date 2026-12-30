@@ -87,12 +87,29 @@ static bool range_has(const sg_uni_range *r, uint32_t count, uint32_t cp) {
     return false;
 }
 
-static bool cp_is_letter(uint32_t cp) { return range_has(SG_UNI_L, SG_UNI_L_COUNT, cp); }
-static bool cp_is_mark(uint32_t cp)   { return range_has(SG_UNI_M, SG_UNI_M_COUNT, cp); }
-static bool cp_is_number(uint32_t cp) { return range_has(SG_UNI_N, SG_UNI_N_COUNT, cp); }
-static bool cp_is_lower(uint32_t cp)  { return range_has(SG_UNI_LL, SG_UNI_LL_COUNT, cp); }
-static bool cp_is_upper(uint32_t cp)  { return range_has(SG_UNI_LUT, SG_UNI_LUT_COUNT, cp); }   // and title case
-static bool cp_is_space(uint32_t cp)  { return range_has(SG_UNI_SPACE, SG_UNI_SPACE_COUNT, cp); }
+// O(1) ASCII fast path for cp < 128; avoids repeated Unicode binary searches on ASCII text.
+enum {
+    ASC_L  = 1u << 0,
+    ASC_N  = 1u << 1,
+    ASC_LL = 1u << 2,
+    ASC_LU = 1u << 3,
+    ASC_SP = 1u << 4,
+};
+
+static inline uint8_t ascii_cls(uint32_t cp) {
+    if (cp >= 'a' && cp <= 'z') return ASC_L | ASC_LL;
+    if (cp >= 'A' && cp <= 'Z') return ASC_L | ASC_LU;
+    if (cp >= '0' && cp <= '9') return ASC_N;
+    if (cp == ' ' || (cp >= 0x09 && cp <= 0x0D)) return ASC_SP;
+    return 0;
+}
+
+static inline bool cp_is_letter(uint32_t cp) { return cp < 128 ? (ascii_cls(cp) & ASC_L) != 0 : range_has(SG_UNI_L, SG_UNI_L_COUNT, cp); }
+static inline bool cp_is_mark(uint32_t cp)   { return cp < 128 ? false : range_has(SG_UNI_M, SG_UNI_M_COUNT, cp); }
+static inline bool cp_is_number(uint32_t cp) { return cp < 128 ? (ascii_cls(cp) & ASC_N) != 0 : range_has(SG_UNI_N, SG_UNI_N_COUNT, cp); }
+static inline bool cp_is_lower(uint32_t cp)  { return cp < 128 ? (ascii_cls(cp) & ASC_LL) != 0 : range_has(SG_UNI_LL, SG_UNI_LL_COUNT, cp); }
+static inline bool cp_is_upper(uint32_t cp)  { return cp < 128 ? (ascii_cls(cp) & ASC_LU) != 0 : range_has(SG_UNI_LUT, SG_UNI_LUT_COUNT, cp); }   // and title case
+static inline bool cp_is_space(uint32_t cp)  { return cp < 128 ? (ascii_cls(cp) & ASC_SP) != 0 : range_has(SG_UNI_SPACE, SG_UNI_SPACE_COUNT, cp); }
 
 static size_t utf8_put(uint32_t cp, char *dst) {
     if (cp < 0x80) {
@@ -430,8 +447,9 @@ static void encode_piece(const sg_tokenizer *t, const char *s, size_t n,
     if (n == 0) {
         return;
     }
+    char enc_stk[256];
     const size_t enc_cap = n * 3 + 1;
-    char *enc = xmalloc(enc_cap);
+    char *enc = enc_cap <= sizeof(enc_stk) ? enc_stk : xmalloc(enc_cap);
     size_t m = 0;
     for (size_t i = 0; i < n; i++) {
         if (t->plain && s[i] != ' ') enc[m++] = s[i];
@@ -441,10 +459,11 @@ static void encode_piece(const sg_tokenizer *t, const char *s, size_t n,
     const uint32_t whole = t->whole || (t->plain && s[0] == '\n') ? vocab_find(t, enc, m) : UINT32_MAX;
     if (whole != UINT32_MAX) {
         out_push(out, n_out, cap, whole);
-        free(enc);
+        if (enc != enc_stk) free(enc);
         return;
     }
-    uint32_t *sym = xmalloc((m + 1) * sizeof(uint32_t));
+    uint32_t sym_stk[256];
+    uint32_t *sym = (m + 1) <= 256 ? sym_stk : xmalloc((m + 1) * sizeof(uint32_t));
     size_t ns = 0;
     size_t i = 0;
     while (i < m) {
@@ -466,8 +485,8 @@ static void encode_piece(const sg_tokenizer *t, const char *s, size_t n,
     for (size_t k = 0; k < ns; k++) {
         out_push(out, n_out, cap, sym[k]);
     }
-    free(sym);
-    free(enc);
+    if (sym != sym_stk) free(sym);
+    if (enc != enc_stk) free(enc);
 }
 
 static void encode_raw(const sg_tokenizer *t, const char *s, size_t n,
@@ -713,18 +732,24 @@ uint32_t *sg_tokenizer_encode(const sg_tokenizer *t, const char *text, size_t le
     return out;
 }
 
-static void char_push(char **a, size_t *n, size_t *cap, char c) {
-    if (*n == *cap) {
-        *cap = *cap ? *cap * 2 : 64;
-        *a = xrealloc(*a, *cap);
-    }
+static inline void char_reserve(char **a, size_t *cap, size_t need) {
+    if (need <= *cap) return;
+    size_t nc = *cap ? *cap * 2 : 64;
+    while (nc < need) nc *= 2;
+    *a = xrealloc(*a, nc);
+    *cap = nc;
+}
+
+static inline void char_push(char **a, size_t *n, size_t *cap, char c) {
+    if (*n == *cap) char_reserve(a, cap, *n + 1);
     (*a)[(*n)++] = c;
 }
 
 char *sg_tokenizer_decode(const sg_tokenizer *t, const uint32_t *ids, size_t n,
                           bool keep_special, size_t *len_out) {
-    char *out = NULL;
-    size_t len = 0, cap = 0;
+    size_t cap = n * 4 + 64;
+    char *out = xmalloc(cap);
+    size_t len = 0;
 
     for (size_t i = 0; i < n; i++) {
         const uint32_t id = ids[i];
@@ -732,28 +757,44 @@ char *sg_tokenizer_decode(const sg_tokenizer *t, const uint32_t *ids, size_t n,
         const int32_t ty = t->token_types ? t->token_types[id] : 1;
         if (ty == 3 && !keep_special) continue;   // CONTROL
         const sg_str *tok = &t->tokens[id];
+        char_reserve(&out, &cap, len + tok->len + 1);
         size_t j = 0;
         if (t->plain) {
-            if (ty == 6 && tok->len == 6) { char_push(&out, &len, &cap, (char)strtol(tok->data + 1, NULL, 16)); continue; }   // <0xXX>
+            if (ty == 6 && tok->len == 6) { out[len++] = (char)strtol(tok->data + 1, NULL, 16); continue; }   // <0xXX>
             while (j < tok->len) {
                 const bool sp = tok->len - j >= 3 && memcmp(tok->data + j, "\xE2\x96\x81", 3) == 0;
-                char_push(&out, &len, &cap, sp ? ' ' : tok->data[j]);
+                out[len++] = sp ? ' ' : tok->data[j];
                 j += sp ? 3 : 1;
             }
             continue;
         }
         while (j < tok->len) {
+            const unsigned char c0 = (unsigned char)tok->data[j];
+            // Fast path: printable ASCII byte maps directly via u2b[c0].
+            if (c0 < 0x80) {
+                out[len++] = t->u2b[c0] >= 0 ? (char)t->u2b[c0] : (char)c0;
+                j++;
+                continue;
+            }
+            // Fast path: 2-byte UTF-8 covering U+0080..U+01FF (all GPT-2 remapped bytes live in 0x100..0x143).
+            if (c0 >= 0xC2 && c0 <= 0xC7 && j + 1 < tok->len && ((unsigned char)tok->data[j + 1] & 0xC0) == 0x80) {
+                const uint32_t cp = ((uint32_t)(c0 & 0x1F) << 6) | ((unsigned char)tok->data[j + 1] & 0x3F);
+                if (cp < 0x200 && t->u2b[cp] >= 0) {
+                    out[len++] = (char)t->u2b[cp];
+                    j += 2;
+                    continue;
+                }
+            }
             const char *p = tok->data + j;
             const size_t want = utf8_seq_len(p), left = tok->len - j;
             const size_t l = want < left ? want : left;
             uint32_t cps[4], off[5];   // broken UTF-8 decodes to one entry per byte
             const uint32_t cp = utf8_decode(p, l, cps, off) == 1 ? cps[0] : 0xFFFD;
             if (cp < 0x200 && t->u2b[cp] >= 0) {
-                char_push(&out, &len, &cap, (char)t->u2b[cp]);
+                out[len++] = (char)t->u2b[cp];
             } else {
-                for (size_t k = 0; k < l; k++) {
-                    char_push(&out, &len, &cap, p[k]);
-                }
+                memcpy(out + len, p, l);
+                len += l;
             }
             j += l;
         }

@@ -1617,7 +1617,7 @@ static id<MTLComputePipelineState> ml_xd_pipe(const ml_mat *w, uint64_t proj_off
     if (g_xdpack == nil || g_xd_job == nil) return nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ dispatch_group_wait(g_xd_job, DISPATCH_TIME_FOREVER); });
-    if (w->n_in % 256 != 0 || w->n_out % 4 != 0 || proj_off % 16 != 0 || w->row_bytes % 4 != 0 || w->row_bytes > 880) return nil;   // 4 rows: XR_STAGE
+    if (w->n_in % 256 != 0 || w->n_out % 4 != 0 || proj_off % 16 != 0 || w->row_bytes % 4 != 0 || w->row_bytes > 1088) return nil;   // 4 rows: XR_STAGE = 4352
     for (int i = 0; i < N_XD; i++) if (w->type == XD_TYPE[i]) return few ? g_fxd[i] : g_xd[i];
     return nil;
 }
@@ -2749,16 +2749,20 @@ static bool ml_act_init(ml_ctx *C, ml_act *A) {
     const uint32_t kv_dim = nkv * hd, idx_dim = h->indexer_head_size;
     A->qfull      = ml_alloc_act(C, nh * 2 * hd);
     A->qn         = ml_alloc_act(C, nh * hd);
-    A->kn         = ml_alloc(dev, kv_dim);
-    A->vnew       = ml_alloc(dev, kv_dim);
+    A->kn         = g_kv_dev ? ml_alloc_act(C, kv_dim) : ml_alloc(dev, kv_dim);
+    A->vnew       = g_kv_dev ? ml_alloc_act(C, kv_dim) : ml_alloc(dev, kv_dim);
     A->gatev      = ml_alloc_act(C, nh * hd);
-    A->idx_q      = ml_alloc(dev, h->indexer_n_head * idx_dim);
-    A->idx_raw    = ml_alloc(dev, idx_dim);
+    A->idx_q      = g_kv_dev ? ml_alloc_act(C, h->indexer_n_head * idx_dim) : ml_alloc(dev, h->indexer_n_head * idx_dim);
+    A->idx_raw    = g_kv_dev ? ml_alloc_act(C, idx_dim) : ml_alloc(dev, idx_dim);
     A->aout       = ml_alloc_act(C, nh * hd);
     A->kv         = ml_alloc(dev, (size_t)(g_kv_dev ? 1 : g_ctx) * kv_dim);   // the layers' own KV replaces it
     A->vv         = ml_alloc(dev, (size_t)(g_kv_dev ? 1 : g_ctx) * kv_dim);
     A->idx_pool   = ml_alloc(dev, ((size_t)ml_max_pools(h) + 8) * idx_dim);
     A->sel_idx    = ml_alloc_bytes(dev, g_ctx * sizeof(uint32_t));
+    if (A->sel_idx != nil) {
+        uint32_t *si = (uint32_t *)[A->sel_idx contents];
+        for (uint32_t j = 0; j < g_ctx; j++) si[j] = j;
+    }
     A->sel        = calloc(g_ctx, 1);
     A->idx_raw_h  = calloc((size_t)ML_RAW_ROWS * idx_dim, sizeof(float));
     A->idx_pool_h = calloc(((size_t)ml_max_pools(h) + 8) * idx_dim, sizeof(float));
@@ -2852,19 +2856,17 @@ static bool ml_ple_host(ml_ctx *C, ml_layer *L, ml_act *A, uint32_t token, int64
     for (uint32_t s = 7; s > 0; s--) prev_tok[s] = prev_tok[s - 1];
     prev_tok[0] = token;
 
-    float *rows_host = malloc((size_t)h->ple_n_heads * hd * sizeof(float));
+    float *rows_host = (float *)[A->ple_emb contents];
     if (rows_host == NULL) {
         return false;
     }
     if (L->ple_cache != NULL) {
         const uint8_t *rows[SG_MAX_PLE_HEADS];
         if (!sg_ple_wait(L->ple_cache, rows)) {
-            free(rows_host);
             return false;
         }
         for (uint32_t i = 0; i < h->ple_n_heads; i++) {
             if (!sg_dequant_row(L->ple_type, rows[i], rows_host + (size_t)i * hd, hd)) {
-                free(rows_host);
                 return false;
             }
         }
@@ -2877,14 +2879,11 @@ static bool ml_ple_host(ml_ctx *C, ml_layer *L, ml_act *A, uint32_t token, int64
                 const uint64_t row = mixv % h->ple_head_vocab[hi] + h->ple_head_offsets[hi];
                 if (!sg_dequant_row(L->ple_type, L->ple_tab + (size_t)row * L->ple_row_bytes,
                                     rows_host + (size_t)hi * hd, hd)) {
-                    free(rows_host);
                     return false;
                 }
             }
         }
     }
-    memcpy([A->ple_emb contents], rows_host, (size_t)h->ple_n_heads * hd * sizeof(float));
-    free(rows_host);
     return true;
 }
 
@@ -5094,6 +5093,10 @@ static bool ml_state_init(ml_ctx *C, ml_layer_state *st, uint32_t il) {
         }
         st->idx_pool = ml_alloc0(C->dev, ((size_t)ml_max_pools(h) + 8) * idx_dim);
         st->sel_idx = ml_alloc_bytes(C->dev, g_ctx * sizeof(uint32_t));
+        if (st->sel_idx != nil) {
+            uint32_t *si = (uint32_t *)[st->sel_idx contents];
+            for (uint32_t j = 0; j < g_ctx; j++) si[j] = j;
+        }
         st->sel = calloc(g_ctx, 1);
         st->idx_raw_h = calloc((size_t)ML_RAW_ROWS * idx_dim, sizeof(float));
         st->idx_pool_h = calloc(((size_t)ml_max_pools(h) + 8) * idx_dim, sizeof(float));
@@ -5657,7 +5660,7 @@ static bool ml_tile_init(ml_ctx *C, ml_tile *B, uint32_t cap) {
                             B->tok_idx, B->inv, B->grp };
     for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) if (all[i] == nil) return false;
     if (cap >= 1024 && (getenv("SG_MM_UNP") == NULL || atoi(getenv("SG_MM_UNP")) != 0)) g_mm_unp = ml_alloc_act(C, ML_MM_UNP_BYTES / 4);
-    if (g_mm_unp != nil) ml_dot_wait();
+    ml_dot_wait();
     if (g_dot != nil && cap > ML_FEW) g_dot_x = ml_alloc_act(C, ML_DOT_X_BYTES / 4);   // a step of a few tokens never uses it
     B->act_bytes = g_act_bytes - act0;
     return h->ssm_d_state % 4 == 0 && h->ssm_d_state % 32 == 0 && h->ssm_d_state <= 256 &&
@@ -7708,7 +7711,9 @@ static void ml_attn_encode_gpu(id<MTLComputeCommandEncoder> enc, ml_ctx *C, ml_l
         return;
     }
     uint32_t *sel_idx = (uint32_t *)[A->sel_idx contents];
-    for (uint32_t j = 0; j <= pos; j++) sel_idx[j] = j;
+    if (sel_idx[pos] != pos) {
+        for (uint32_t j = 0; j <= pos; j++) sel_idx[j] = j;
+    }
     ml_attn_enc_b(enc, C, L, A, pos + 1, true);
 }
 
@@ -7847,9 +7852,10 @@ static bool ml_cpu_layer(ml_ctx *C, ml_store *S, const ml_layer *L, const float 
 }
 
 static bool ml_ev_wait(id<MTLSharedEvent> ev, uint64_t v, double deadline) {
-    while (ev.signaledValue < v) {
-        if (now_s() > deadline) return false;
-        __builtin_ia32_pause();
+    for (uint32_t spin = 0; ev.signaledValue < v; spin++) {
+        if ((spin & 31u) == 0u && now_s() > deadline) return false;
+        if (spin < 64u) __builtin_ia32_pause();
+        else usleep(50);
     }
     return true;
 }
@@ -9161,7 +9167,10 @@ static bool ml_few_encode(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *
     if (T == 0 || T > ML_FEW || T > B->cap || pos0 + T > g_ctx) return false;
     static int skip = -1;   // SG_FEW_SKIP=1: timing only, wrong output
     if (skip < 0) skip = getenv("SG_FEW_SKIP") != NULL ? atoi(getenv("SG_FEW_SKIP")) : 0;
-    const ml_tile keep = *B;
+    id<MTLBuffer> k_topk_i = B->topk_i, k_topk_p = B->topk_p;
+    id<MTLBuffer> k_qkvz = B->qkvz, k_conv = B->conv, k_decay = B->decay, k_beta = B->beta;
+    id<MTLBuffer> k_pkey = B->pkey, k_idxraw = B->idxraw;
+    const NSUInteger k_topk_off = B->topk_off;
     B->topk_i = F->route_i; B->topk_p = F->route_p;
     id<MTLComputeCommandEncoder> enc = nil;
     for (uint32_t il = K->next; il < end; il++) {
@@ -9169,7 +9178,12 @@ static bool ml_few_encode(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *
         // then pieces, so the GPU starts while the rest is encoded
         if (enc == nil || il % 8 == 0 || (h->has_ple && il == h->ple_layer) || C->sub_new[il]) {
             if (enc != nil) { [enc endEncoding]; if (go) [K->cb[K->n - 1] commit]; }
-            if (K->n == ML_FEW_CBS) { *B = keep; return false; }
+            if (K->n == ML_FEW_CBS) {
+                B->topk_i = k_topk_i; B->topk_p = k_topk_p; B->topk_off = k_topk_off;
+                B->qkvz = k_qkvz; B->conv = k_conv; B->decay = k_decay; B->beta = k_beta;
+                B->pkey = k_pkey; B->idxraw = k_idxraw;
+                return false;
+            }
             id<MTLCommandBuffer> cb = [C->queue commandBuffer];
             if (il == 0) {
                 const uint64_t wv = ml_promo_wait_value(C);
@@ -9223,7 +9237,9 @@ static bool ml_few_encode(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *
         ml_vcopy(enc, C->vcopy, F->ind, 0, F->h_ind, 0, h->n_layer * 8);
         ml_tp(enc, "best + routes to host", 0);
     }
-    *B = keep;
+    B->topk_i = k_topk_i; B->topk_p = k_topk_p; B->topk_off = k_topk_off;
+    B->qkvz = k_qkvz; B->conv = k_conv; B->decay = k_decay; B->beta = k_beta;
+    B->pkey = k_pkey; B->idxraw = k_idxraw;
     [enc endEncoding];
     if (go && K->n > 0) [K->cb[K->n - 1] commit];
     K->next = end;
@@ -9728,10 +9744,10 @@ static bool ml_sess_save(ml_ctx *C, ml_sess *Z, ml_layer_state *ST, uint32_t pos
     const sg_hparams *h = C->h;
     const double t0 = now_s();
     char tmpn[1100];
-    snprintf(tmpn, sizeof(tmpn), "%s.tmp", Z->path);
-    const int fd = open(tmpn, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    const int tn = snprintf(tmpn, sizeof(tmpn), "%s.tmp.XXXXXX", Z->path);
+    const int fd = (tn > 0 && (size_t)tn < sizeof(tmpn)) ? mkstemp(tmpn) : -1;
     FILE *f = fd >= 0 ? fdopen(fd, "wb") : NULL;
-    if (f == NULL) { if (fd >= 0) close(fd); fprintf(stderr, "session: %s: %s\n", tmpn, strerror(errno)); return false; }
+    if (f == NULL) { if (fd >= 0) { close(fd); unlink(tmpn); } fprintf(stderr, "session: %s: %s\n", tmpn, strerror(errno)); return false; }
     Z->hd.n_toks = pos;
     id<MTLBuffer> tmp = ml_sess_tmp(C, &Z->hd, pos);
     bool ok = tmp != nil && fwrite(&Z->hd, sizeof(Z->hd), 1, f) == 1 && fwrite(Z->toks, 4, pos, f) == pos;
@@ -10311,8 +10327,9 @@ static int ml_serve(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST0, m
         if (line[0] == 'X' || line[0] == 0) continue;   // a stop that came after the end
         if (line[0] == 'V' || line[0] == 'M' || line[0] == 'A') { sg_see_request(line, out); continue; }
         if (line[0] == 'E') {
-            const uint64_t len = strtoull(line + 1, NULL, 10);
-            if (len > (64ull << 20)) SV_FAIL("encode request too large");
+            uint64_t len = 0;
+            char eerr[128];
+            if (!sg_sv_parse_e(line, 64ull << 20, &len, eerr, sizeof(eerr))) SV_FAIL(eerr);
             while (I.n < len && sg_sv_fill(&I, true)) {}
             if (I.n < len) { free(line); break; }
             size_t nt = 0;
@@ -10373,12 +10390,17 @@ static int ml_serve(ml_ctx *C, ml_store *S, ml_layer *LS, ml_layer_state *ST0, m
             if (!ml_sess_rec(C, Z, ST, best, false)) SV_FAIL("restoring a checkpoint failed");
         } else {
             for (int i = 0; i < 8; i++) prev_tok[i] = -1;
+            id<MTLCommandBuffer> zcb = [C->queue commandBuffer];
+            id<MTLBlitCommandEncoder> zbe = [zcb blitCommandEncoder];
             for (uint32_t il = 0; il < n_layer; il++) {
                 id<MTLBuffer> b[3];
                 const uint32_t nb = ml_rec_parts(&ST[il], b);
-                for (uint32_t i = 0; i < nb; i++) ml_zero_buf(C, b[i]);
+                for (uint32_t i = 0; i < nb; i++) if (b[i] != nil) [zbe fillBuffer:b[i] range:NSMakeRange(0, b[i].length) value:0];
                 if (!h->is_recr[il]) memset(ST[il].idx_raw_h, 0, (size_t)ML_RAW_ROWS * h->indexer_head_size * 4);
             }
+            [zbe endEncoding];
+            [zcb commit];
+            [zcb waitUntilCompleted];
         }
         memcpy(Z->toks, prompt, (size_t)n_prompt * sizeof(uint32_t));
         sl->live = start;
@@ -11759,12 +11781,16 @@ static int ml_gen(ml_ctx *C, ml_store *S, const uint32_t *prompt, uint32_t n_pro
         uint64_t sum = 0;
         for (size_t i = 0; i < want_n; i++) sum += S->usage[i];
         for (size_t i = 0; sum > 64000000 && i < want_n; i++) S->usage[i] /= 2;
-        char tmp[1024];
-        snprintf(tmp, sizeof(tmp), "%s.tmp", getenv("SG_USAGE"));
-        FILE *f = fopen(tmp, "wb");
+        char tmp[1040];
+        const int un = snprintf(tmp, sizeof(tmp), "%s.tmp.XXXXXX", getenv("SG_USAGE"));
+        const int ufd = (un > 0 && (size_t)un < sizeof(tmp)) ? mkstemp(tmp) : -1;
+        FILE *f = ufd >= 0 ? fdopen(ufd, "wb") : NULL;
+        if (f == NULL && ufd >= 0) { close(ufd); unlink(tmp); }
         const bool ok = f != NULL && fwrite(S->usage, 4, want_n, f) == want_n;
-        if ((f != NULL && fclose(f) != 0) || !ok || rename(tmp, getenv("SG_USAGE")) != 0)
+        if ((f != NULL && fclose(f) != 0) || !ok || rename(tmp, getenv("SG_USAGE")) != 0) {
+            if (ufd >= 0) unlink(tmp);
             fprintf(stderr, "usage: could not write %s\n", getenv("SG_USAGE"));
+        }
     }
     if (C->onecb) printf("onecb: %u of %u decode positions ran as one command buffer\n",
                          onecb_tokens, pos - pos_dec0);

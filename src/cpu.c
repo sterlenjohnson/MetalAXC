@@ -3,13 +3,17 @@
 #include "cpu.h"
 
 #include <dispatch/dispatch.h>
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
 #include <math.h>
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdlib.h>
 
 static bool mv_rows(const sg_matrix *m, const float *x, float *y, uint32_t from, uint32_t to) {
-    float *row = malloc((size_t)m->n_in * sizeof(float));
+    float stk[8192];
+    float *row = m->n_in <= 8192 ? stk : malloc((size_t)m->n_in * sizeof(float));
     if (row == NULL) {
         return false;
     }
@@ -19,7 +23,7 @@ static bool mv_rows(const sg_matrix *m, const float *x, float *y, uint32_t from,
         ok = sg_dequant_row(m->type, w + (size_t)o * m->row_bytes, row, m->n_in);
         if (ok) y[o] = sg_dot(row, x, m->n_in);
     }
-    free(row);
+    if (row != stk) free(row);
     return ok;
 }
 
@@ -78,6 +82,7 @@ void sg_l2norm(float *out, const float *x, uint32_t n, float eps) {
 }
 
 void sg_softmax(float *x, uint32_t n) {
+    if (n == 0) return;
     float mx = x[0];
     for (uint32_t i = 1; i < n; i++) {
         if (x[i] > mx) mx = x[i];
@@ -113,8 +118,27 @@ void sg_softplus(float *x, uint32_t n) {
 }
 
 float sg_dot(const float *a, const float *b, uint32_t n) {
+    uint32_t i = 0;
     float s = 0.0f;
-    for (uint32_t i = 0; i < n; i++) {
+#if defined(__AVX2__) && defined(__FMA__)
+    __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
+    __m256 s2 = _mm256_setzero_ps(), s3 = _mm256_setzero_ps();
+    for (; i + 32 <= n; i += 32) {
+        s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i),      _mm256_loadu_ps(b + i),      s0);
+        s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8),  _mm256_loadu_ps(b + i + 8),  s1);
+        s2 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 16), _mm256_loadu_ps(b + i + 16), s2);
+        s3 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 24), _mm256_loadu_ps(b + i + 24), s3);
+    }
+    for (; i + 8 <= n; i += 8) {
+        s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), s0);
+    }
+    const __m256 sum8 = _mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3));
+    __m128 sum4 = _mm_add_ps(_mm256_castps256_ps128(sum8), _mm256_extractf128_ps(sum8, 1));
+    sum4 = _mm_add_ps(sum4, _mm_movehl_ps(sum4, sum4));
+    sum4 = _mm_add_ss(sum4, _mm_movehdup_ps(sum4));
+    s = _mm_cvtss_f32(sum4);
+#endif
+    for (; i < n; i++) {
         s += a[i] * b[i];
     }
     return s;
