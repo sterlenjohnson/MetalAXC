@@ -820,17 +820,27 @@ static void test_cpu_budget(void) {
     sg_cpu_target t = { 0 };
     CHECK(sg_cpu_parse_spec("4.5", &t) && t.active && t.threads == 5 &&
           fabs(t.duty - 0.9) < 1e-6 && fabs(t.eff_cpus - 4.5) < 1e-6, "parse 4.5 -> 5w @ 90%%");
-    CHECK(sg_cpu_parse_spec("15.75", &t) && t.active && t.threads == 16 &&
-          fabs(t.eff_cpus - 15.75) < 1e-6 && fabs(t.duty - 15.75 / 16.0) < 1e-6, "parse 15.75 -> 16w @ 98.4%%");
+    CHECK(sg_cpu_parse_spec("15.99", &t) && t.active && t.threads == 16 &&
+          fabs(t.eff_cpus - 15.99) < 1e-6 && fabs(t.duty - 15.99 / 16.0) < 1e-6, "parse 15.99 -> 16w @ 99.94%%");
+    CHECK(sg_cpu_parse_spec("0.01", &t) && t.active && t.threads == 1 &&
+          fabs(t.eff_cpus - 0.01) < 1e-6 && fabs(t.duty - 0.01) < 1e-6, "parse 0.01 -> 1w @ 1%%");
+    CHECK(sg_cpu_parse_spec("0.99", &t) && t.active && t.threads == 1 &&
+          fabs(t.eff_cpus - 0.99) < 1e-6 && fabs(t.duty - 0.99) < 1e-6, "parse 0.99 -> 1w @ 99%%");
     CHECK(sg_cpu_parse_spec("8@50", &t) && t.active && t.threads == 8 &&
           fabs(t.duty - 0.5) < 1e-6 && fabs(t.eff_cpus - 4.0) < 1e-6, "parse 8@50 -> 8w @ 50%%");
     CHECK(sg_cpu_parse_spec("8@50%", &t) && t.active && t.threads == 8 &&
           fabs(t.duty - 0.5) < 1e-6, "parse 8@50%%");
+    CHECK(sg_cpu_parse_spec("8@1%", &t) && t.active && t.threads == 8 &&
+          fabs(t.duty - 0.01) < 1e-6 && fabs(t.eff_cpus - 0.08) < 1e-6, "parse 8@1%% -> 8w @ 1%%");
+    CHECK(sg_cpu_parse_spec("8@0.01", &t) && t.active && t.threads == 8 &&
+          fabs(t.duty - 0.01) < 1e-6, "parse 8@0.01");
+    CHECK(sg_cpu_parse_spec("16@99%", &t) && t.active && t.threads == 16 &&
+          fabs(t.duty - 0.99) < 1e-6 && fabs(t.eff_cpus - 15.84) < 1e-6, "parse 16@99%%");
     CHECK(sg_cpu_parse_spec("8@0.5", &t) && t.active && t.threads == 8 &&
           fabs(t.duty - 0.5) < 1e-6, "parse 8@0.5");
     CHECK(sg_cpu_parse_spec("0", &t) && !t.active, "parse 0 -> off");
     CHECK(sg_cpu_parse_spec("off", &t) && !t.active, "parse off -> off");
-    const char *bad_specs[] = { "", "0@50", "17", "17@50", "8@101", "8@0.01", "-1", "nan", "8@bad", "4.5x" };
+    const char *bad_specs[] = { "", "0@50", "17", "17@50", "8@101", "8@0.005", "0.005", "-1", "nan", "8@bad", "4.5x" };
     for (size_t i = 0; i < sizeof(bad_specs) / sizeof(bad_specs[0]); i++) {
         CHECK(!sg_cpu_parse_spec(bad_specs[i], &t), "reject invalid cpu spec %s", bad_specs[i]);
     }
@@ -844,7 +854,7 @@ static void test_cpu_budget(void) {
     };
     sg_cpu_target p_short = { 0 }, p_med = { 0 }, p_long = { 0 }, d_short = { 0 }, d_long = { 0 };
     sg_cpu_dynamic_compute(&in, &st, &p_short);
-    CHECK(fabs(p_short.eff_cpus - 15.75) < 1e-6 && p_short.threads == 16, "cool 16t short prefill uses 15.75t");
+    CHECK(fabs(p_short.eff_cpus - 15.99) < 1e-6 && p_short.threads == 16, "cool 16t short prefill uses 15.99t");
     in.active_ctx = 16384; sg_cpu_dynamic_compute(&in, &st, &p_med);
     in.active_ctx = 65536; sg_cpu_dynamic_compute(&in, &st, &p_long);
     in.phase = SG_CPU_PHASE_DECODE; in.active_ctx = 2048; sg_cpu_dynamic_compute(&in, &st, &d_short);
@@ -886,24 +896,92 @@ static void test_cpu_budget(void) {
     in.active_ctx = 2048; in.gpu_temp_c = 60; in.xcpm_cpu = 80; in.now_s = 80.0;
     sg_cpu_target hyb_cool = { 0 }, hyb_hot = { 0 }, hyb_dec = { 0 };
     sg_cpu_dynamic_compute(&in, &st, &hyb_cool);
-    CHECK(hyb_cool.threads == 16 && fabs(hyb_cool.eff_cpus - 15.75) < 1e-6, "hybrid cool prefill starts at 15.75t");
+    CHECK(hyb_cool.threads == 16 && fabs(hyb_cool.eff_cpus - 15.99) < 1e-6, "hybrid cool prefill starts at 15.99t");
     in.active_ctx = 16384; in.gpu_temp_c = 84; in.xcpm_cpu = 150; in.now_s = 90.0;
     sg_cpu_dynamic_compute(&in, &st, &hyb_hot);
     CHECK(hyb_hot.threads <= 10 && hyb_hot.threads >= 8 && hyb_hot.duty <= 0.65,
-          "hybrid hot prefill glides to ~8w @ ~45-55%%");
+          "hybrid hot prefill glides to ~8w @ ~37-55%%");
     in.phase = SG_CPU_PHASE_DECODE;
     sg_cpu_dynamic_compute(&in, &st, &hyb_dec);
-    CHECK(hyb_dec.threads >= 2 && hyb_dec.threads <= 4 && hyb_dec.eff_cpus < hyb_hot.eff_cpus,
-          "hybrid hot decode stays 2-4w");
+    CHECK(hyb_dec.threads >= 1 && hyb_dec.threads <= 4 && hyb_dec.eff_cpus < hyb_hot.eff_cpus,
+          "hybrid hot decode stays 1-4w");
 
-    // 128k hot prefill keeps >= 3.0t staging floor and default thermal breath is opt-in (0.0).
+    // 128k hot prefill keeps >= 2.99t staging floor and default thermal breath is opt-in (0.0).
     in.phase = SG_CPU_PHASE_PREFILL; in.active_ctx = 131072;
     in.gpu_temp_c = 84; in.xcpm_cpu = 150; in.now_s = 100.0;
     sg_cpu_target hyb_128k = { 0 };
     sg_cpu_dynamic_compute(&in, &st, &hyb_128k);
-    CHECK(hyb_128k.eff_cpus >= 3.0 && hyb_128k.threads >= 8,
-          "128k hot prefill retains >=3.0t staging floor");
+    CHECK(hyb_128k.eff_cpus >= 2.99 && hyb_128k.threads >= 8,
+          "128k hot prefill retains >=2.99t staging floor");
     CHECK(sg_cpu_thermal_breath(5.0) == 0.0, "thermal breath off unless SG_CPU_BREATH set");
+
+    // Every dynamic target stays strictly on the .01..99 fractional scale across temps/contexts/phases.
+    bool all_frac = true;
+    for (int temp = 55; temp <= 90; temp += 5) {
+        for (uint32_t ctx = 1024; ctx <= 131072; ctx *= 4) {
+            sg_cpu_dyn_state sw = { 0 };
+            sg_cpu_dyn_in sin = {
+                .phase = SG_CPU_PHASE_PREFILL, .style = SG_CPU_STYLE_HYBRID,
+                .active_ctx = ctx, .max_threads = 16, .min_cpus = 0.01,
+                .gpu_temp_c = temp, .xcpm_cpu = temp + 40, .xcpm_gpu = temp + 40, .now_s = 10.0,
+            };
+            for (int ph = 0; ph < 3; ph++) {
+                sin.phase = (sg_cpu_phase)ph;
+                sg_cpu_target out_t = { 0 };
+                sg_cpu_dynamic_compute(&sin, &sw, &out_t);
+                const int cents = (int)llround(out_t.eff_cpus * 100.0);
+                const int rem = cents % 100;
+                if (cents < 1 || cents > 1599 || rem < 1 || rem > 99 || out_t.duty < 0.01 - 1e-6 || out_t.duty >= 1.0) {
+                    all_frac = false;
+                }
+            }
+        }
+    }
+    CHECK(all_frac, "all dynamic targets stay strictly on .01..99 fractional scale");
+
+    // Sub-core .01 floor is reachable when min_cpus=0.01 on 1t cap.
+    sg_cpu_dyn_state st1 = { 0 };
+    sg_cpu_dyn_in in1 = {
+        .phase = SG_CPU_PHASE_DECODE, .style = SG_CPU_STYLE_THREADS,
+        .active_ctx = 131072, .max_threads = 1, .min_cpus = 0.01,
+        .gpu_temp_c = 90, .xcpm_cpu = 160, .xcpm_gpu = 160, .now_s = 10.0,
+    };
+    sg_cpu_target sub1 = { 0 };
+    sg_cpu_dynamic_compute(&in1, &st1, &sub1);
+    CHECK(sub1.threads == 1 && sub1.eff_cpus >= 0.01 && sub1.eff_cpus <= 0.99,
+          "1t hot decode stays in .01..99 sub-core range");
+
+    // Range parser & dynamic band glide (e.g. 7.01-7.99 / 7.01..7.99 / 7.x).
+    double rlo = 0.0, rhi = 0.0;
+    CHECK(sg_cpu_parse_range("7.01-7.99", &rlo, &rhi) && fabs(rlo - 7.01) < 1e-6 && fabs(rhi - 7.99) < 1e-6,
+          "parse range 7.01-7.99");
+    CHECK(sg_cpu_parse_range("7.01..7.99", &rlo, &rhi) && fabs(rlo - 7.01) < 1e-6 && fabs(rhi - 7.99) < 1e-6,
+          "parse range 7.01..7.99");
+    CHECK(sg_cpu_parse_range("7.x", &rlo, &rhi) && fabs(rlo - 7.01) < 1e-6 && fabs(rhi - 7.99) < 1e-6,
+          "parse band shorthand 7.x -> 7.01..7.99");
+    CHECK(sg_cpu_parse_range("0.x", &rlo, &rhi) && fabs(rlo - 0.01) < 1e-6 && fabs(rhi - 0.99) < 1e-6,
+          "parse band shorthand 0.x -> 0.01..0.99");
+    CHECK(!sg_cpu_parse_range("7.99-7.01", &rlo, &rhi) && !sg_cpu_parse_range("16.x", &rlo, &rhi) &&
+          !sg_cpu_parse_range("7.5", &rlo, &rhi), "reject invalid ranges");
+
+    sg_cpu_dyn_state stb = { 0 };
+    sg_cpu_dyn_in inb = {
+        .phase = SG_CPU_PHASE_PREFILL, .style = SG_CPU_STYLE_HYBRID,
+        .active_ctx = 2048, .max_threads = 16, .min_cpus = 0.50,
+        .gpu_temp_c = 58, .xcpm_cpu = 70, .xcpm_gpu = 70, .now_s = 10.0,
+        .range_lo = 7.01, .range_hi = 7.99,
+    };
+    sg_cpu_target b_cool = { 0 }, b_mid = { 0 }, b_hot = { 0 };
+    sg_cpu_dynamic_compute(&inb, &stb, &b_cool);
+    CHECK(b_cool.threads == 8 && fabs(b_cool.eff_cpus - 7.99) < 1e-6, "7.01..7.99 cool/2k -> 7.99t (8w)");
+    inb.active_ctx = 16384; inb.gpu_temp_c = 75; inb.xcpm_cpu = 120; inb.now_s = 30.0;
+    sg_cpu_dynamic_compute(&inb, &stb, &b_mid);
+    CHECK(b_mid.threads == 8 && b_mid.eff_cpus > 7.10 && b_mid.eff_cpus < 7.90,
+          "7.01..7.99 warm/16k glides smoothly inside band");
+    inb.active_ctx = 131072; inb.gpu_temp_c = 86; inb.xcpm_cpu = 155; inb.now_s = 60.0;
+    sg_cpu_dynamic_compute(&inb, &stb, &b_hot);
+    CHECK(b_hot.threads == 8 && fabs(b_hot.eff_cpus - 7.01) < 0.03,
+          "7.01..7.99 hot/128k glides down to 7.01t (8w)");
 
     // sg_cpu_for runs every index exactly once.
     enum { N_ITEMS = 256 };

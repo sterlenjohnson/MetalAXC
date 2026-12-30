@@ -8,13 +8,13 @@
 // deep C-states on the 2019 16" MacBook Pro's shared CPU+GPU heat pipe).
 //
 // Environment variables:
-//   SG_CPU_PREFILL=<spec>       e.g. "4.5" (5w @ 90% = 450%) or "8@50" (8w @ 50% = 400%)
-//   SG_CPU_DECODE=<spec>        e.g. "1.5" (2w @ 75% = 150%) or "4@25" (4w @ 25% = 100%)
-//   SG_CPU_LOAD=<spec>          optional quota during model load (default: unbounded)
+//   SG_CPU_PREFILL=<spec>       fixed: "4.5", "15.99", "8@50"; or dynamic range: "7.01-7.99", "7.01..7.99", "7.x"
+//   SG_CPU_DECODE=<spec>        fixed: "1.5", "0.99", "4@25"; or dynamic range: "1.01-1.99", "0.x"
+//   SG_CPU_LOAD=<spec>          optional fixed or range quota during model load (default: unbounded)
 //   SG_CPU_MODE=off|fixed|dynamic
-//   SG_CPU_DYNAMIC_STYLE=hybrid|threads|duty (default: hybrid: glides 15.75t -> 8@50% on prefill, 2-4w on decode)
+//   SG_CPU_DYNAMIC_STYLE=hybrid|threads|duty (default: hybrid: dynamic .01..99 fractional t across 0.01..max-0.01)
 //   SG_CPU_MAX_THREADS=N        upper worker cap (default: hw.logicalcpu up to 16)
-//   SG_CPU_MIN_THREADS=N        lower effective-CPU floor in dynamic mode (default: 1.0)
+//   SG_CPU_MIN_THREADS=N        lower effective-CPU floor in dynamic mode (default: 0.50, range 0.01..16)
 //   SG_CPU_PERIOD_MS=M          CFS-style quota window in ms (default: 20, range 5..200)
 //   SG_CPU_BREATH=0|1|<frac>    opt-in GPU tile thermal breath in dynamic mode (default: 0/off; 1 -> up to 15%)
 //   SG_CPU_DECODE_QOS=default|utility   optional utility QoS on decode (default: default for full TG)
@@ -53,6 +53,8 @@ typedef struct {
     int          xcpm_cpu;      // machdep.xcpm.cpu_thermal_level (<0 if unavailable)
     int          xcpm_gpu;      // machdep.xcpm.gpu_thermal_level (<0 if unavailable)
     double       now_s;         // monotonic timestamp for hysteresis
+    double       range_lo;      // optional dynamic band lower bound (e.g. 7.01), 0 if unset
+    double       range_hi;      // optional dynamic band upper bound (e.g. 7.99), 0 if unset
 } sg_cpu_dyn_in;
 
 typedef struct {
@@ -67,6 +69,10 @@ typedef void (*sg_cpu_fn)(void *ctx, size_t idx);
 // Parse "4.5" -> (5 threads, 0.90 duty, 4.5 eff) or "8@50" -> (8 threads, 0.50 duty, 4.0 eff).
 // "0" or "off" returns active=false. Returns false on invalid input.
 bool sg_cpu_parse_spec(const char *spec, sg_cpu_target *out);
+
+// Parse a dynamic fractional range: "7.01-7.99", "7.01..7.99", or "7.x" (7.01..7.99).
+// Returns true iff spec is a valid dynamic range with 0.01 <= lo < hi <= 16.0.
+bool sg_cpu_parse_range(const char *spec, double *lo_out, double *hi_out);
 
 // Pure deterministic dynamic policy step (for both runtime and unit tests).
 void sg_cpu_dynamic_compute(const sg_cpu_dyn_in *in, sg_cpu_dyn_state *st, sg_cpu_target *out);
