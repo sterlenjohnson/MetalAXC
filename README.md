@@ -239,14 +239,6 @@ again after it. Turn it off in `opencode.json`:
 "compaction": { "background": false }
 ```
 
-Container clients on macOS
---------------------------
-
-Docker Desktop and Podman 5 examples that connect Open WebUI to this Mac's
-MetalAXC server are in [`compose/`](compose/). They document the required
-`--listen` and `--allow-host` opt-ins; the normal server invocation remains
-localhost-only.
-
 ### CPU budget and heat management
 
 Because the i9-9880H and Radeon Pro 5600M share one heat pipe, unbounded CPU helper threads
