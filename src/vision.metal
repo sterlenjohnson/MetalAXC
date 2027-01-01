@@ -61,14 +61,20 @@ kernel void vi_mul(device const half4 *x [[buffer(0)]], device const half4 *w [[
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    for (uint k = n * 8; k < a.n_in / 4; k++) {   // the last few of a row that is no multiple of 32
-        ws[tid] = wp[k]; xs[tid] = xp[k];
+    const uint rem = a.n_in / 4 - n * 8;
+    if (rem > 0) {   // stage all tail elements (1..7) behind a single barrier
+        for (uint i = 0; i < rem; i++) {
+            ws[tid * 9 + i] = wp[n * 8 + i];
+            xs[tid * 9 + i] = xp[n * 8 + i];
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        half4 wv[8], xv[8];
-        VI_UN for (uint i = 0; i < 8; i++) wv[i] = ws[tr + i];
-        VI_UN for (uint j = 0; j < 8; j++) xv[j] = xs[tt + j];
-        VI_UN for (uint j = 0; j < 8; j++) VI_UN for (uint i = 0; i < 2; i++) acc[j][i] += float4(xv[j] * half4x4(wv[4 * i], wv[4 * i + 1], wv[4 * i + 2], wv[4 * i + 3]));
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 0; k < rem; k++) {
+            half4 wv[8], xv[8];
+            VI_UN for (uint i = 0; i < 8; i++) wv[i] = wq[i * 9 + k];
+            VI_UN for (uint j = 0; j < 8; j++) xv[j] = xq[j * 9 + k];
+            VI_UN for (uint j = 0; j < 8; j++) VI_UN for (uint i = 0; i < 2; i++)
+                acc[j][i] += float4(xv[j] * half4x4(wv[4 * i], wv[4 * i + 1], wv[4 * i + 2], wv[4 * i + 3]));
+        }
     }
     const uint o = g.z * (a.yz / 4) + (t0 + tt) * (a.ys / 4) + (r0 + tr) / 4;
     VI_UN for (uint i = 0; i < 2; i++) if (r0 + tr + 4 * i < a.n_out) {
@@ -88,24 +94,52 @@ kernel void vi_layernorm(device const float4 *x [[buffer(0)]], device const floa
                          device half4 *y [[buffer(3)]], constant vi_norm &a [[buffer(4)]], device float4 *yf [[buffer(5)]], uint row [[threadgroup_position_in_grid]],
                          uint t [[thread_index_in_threadgroup]], threadgroup float2 *part [[threadgroup(0)]]) {
     device const float4 *X = x + row * (a.xs / 4);
-    const uint n = a.n / 4;
-    float m = 0;
-    if (!RMS) {
-        for (uint i = t; i < n; i += 64) m += dot(X[i], float4(1));
-        part[t].x = m;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        m = 0;
-        for (uint i = 0; i < 64; i++) m += part[i].x;
-        m /= a.n;
-    }
-    float v = 0;
-    for (uint i = t; i < n; i += 64) { const float4 d = X[i] - m; v += dot(d, d); }
-    part[t].y = v;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    v = 0;
-    for (uint i = 0; i < 64; i++) v += part[i].y;
-    const float s = 1 / sqrt(v / a.n + a.eps);
+    const uint n = a.n / 4, sg = t >> 5, lane = t & 31;
     const uint o = row * (a.ys / 4);
+    if (n <= 512) {
+        // Single HBM read: cache up to 8 float4s per thread in registers.
+        float4 xv[8];
+        uint cnt = 0;
+        float m = 0.0f;
+        for (uint i = t; i < n; i += 64, cnt++) {
+            xv[cnt] = X[i];
+            if (!RMS) m += dot(xv[cnt], float4(1.0f));
+        }
+        if (!RMS) {
+            m = simd_sum(m);
+            if (lane == 0) part[sg].x = m;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            m = (part[0].x + part[1].x) / (float)a.n;
+        }
+        float v = 0.0f;
+        for (uint k = 0; k < cnt; k++) {
+            const float4 d = RMS ? xv[k] : (xv[k] - m);
+            v += dot(d, d);
+        }
+        v = simd_sum(v);
+        if (lane == 0) part[sg].y = v;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float s = rsqrt((part[0].y + part[1].y) / (float)a.n + a.eps);
+        for (uint k = 0, i = t; k < cnt; k++, i += 64) {
+            const float4 r = RMS ? xv[k] * s * w[i] : (xv[k] - m) * s * w[i] + b[i];
+            if (OUT == 0) y[o + i] = half4(r); else if (OUT == 1) yf[o + i] += r; else yf[o + i] = r;
+        }
+        return;
+    }
+    float m = 0.0f;
+    if (!RMS) {
+        for (uint i = t; i < n; i += 64) m += dot(X[i], float4(1.0f));
+        m = simd_sum(m);
+        if (lane == 0) part[sg].x = m;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        m = (part[0].x + part[1].x) / (float)a.n;
+    }
+    float v = 0.0f;
+    for (uint i = t; i < n; i += 64) { const float4 d = X[i] - m; v += dot(d, d); }
+    v = simd_sum(v);
+    if (lane == 0) part[sg].y = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float s = rsqrt((part[0].y + part[1].y) / (float)a.n + a.eps);
     for (uint i = t; i < n; i += 64) {
         const float4 r = RMS ? X[i] * s * w[i] : (X[i] - m) * s * w[i] + b[i];
         if (OUT == 0) y[o + i] = half4(r); else if (OUT == 1) yf[o + i] += r; else yf[o + i] = r;
@@ -115,63 +149,104 @@ kernel void vi_flat(device const float4 *x [[buffer(0)]], device half4 *y [[buff
     y[g.y * (a.ys / 4) + g.x] = half4(x[g.y * (a.xs / 4) + g.x]);
 }
 
-// rows of q, k, v -> heads: q and k turned by the patch's place, v with one row per dimension
+// rows of q, k, v -> heads: 1 wave (32 lanes) per (head, token) for coalesced loads/stores.
 kernel void vi_heads(device const half *x [[buffer(0)]], device const float2 *cs [[buffer(1)]], device half *q [[buffer(2)]],
                      device half *k [[buffer(3)]], device half *v [[buffer(4)]], constant vi_split &a [[buffer(5)]],
-                     device const float *qn [[buffer(6)]], device const float *kn [[buffer(7)]], uint2 g [[thread_position_in_grid]]) {
+                     device const float *qn [[buffer(6)]], device const float *kn [[buffer(7)]],
+                     uint2 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
     const uint n = a.hd * a.nh, h2 = a.hd / 2;
     device const half *X = x + g.y * a.xs + g.x * a.hd;
     device half *Q = q + g.x * a.qz + g.y * a.qs, *K = k + g.x * a.qz + g.y * a.qs, *V = v + g.x * a.vz + g.y;
     device const float2 *C = cs + g.y * h2;
-    float sq = a.scale, sk = 1, sv = 1;
+    float sq = a.scale, sk = 1.0f, sv = 1.0f;
     if (RMS) {
-        float3 r = 0;
-        for (uint i = 0; i < a.hd; i++) { const float3 e = float3(X[i], X[n + i], X[2 * n + i]); r += e * e; }
-        r = 1 / sqrt(r / a.hd + 1e-6f);
+        float3 r = 0.0f;
+        for (uint i = lane; i < a.hd; i += 32) { const float3 e = float3(X[i], X[n + i], X[2 * n + i]); r += e * e; }
+        r = float3(simd_sum(r.x), simd_sum(r.y), simd_sum(r.z));
+        r = rsqrt(r / (float)a.hd + 1e-6f);
         sq *= r.x; sk = r.y; sv = r.z;
     }
-    for (uint i = 0; i < h2; i++) {
-        const uint h4 = h2 / 2, f = PAIRS == 0 ? i : PAIRS == 1 ? i + (i < h4 ? 0 : h4) : 2 * i, l = f + (PAIRS == 0 ? h2 : PAIRS == 1 ? h4 : 1);
+    const uint h4 = h2 / 2;
+    for (uint i = lane; i < h2; i += 32) {
+        const uint f = PAIRS == 0 ? i : PAIRS == 1 ? i + (i < h4 ? 0 : h4) : 2 * i, l = f + (PAIRS == 0 ? h2 : PAIRS == 1 ? h4 : 1);
         float2 c = C[i], u = float2(X[f], X[l]) * sq, p = float2(X[n + f], X[n + l]) * sk;
         if (RMS) { u *= float2(qn[f], qn[l]); p *= float2(kn[f], kn[l]); }
         Q[i] = half(u.x * c.x - u.y * c.y); Q[i + h2] = half(u.y * c.x + u.x * c.y);
         K[i] = half(p.x * c.x - p.y * c.y); K[i + h2] = half(p.y * c.x + p.x * c.y);
     }
-    for (uint i = 0; i < a.hd; i++) V[i * a.vs] = half(X[2 * n + i] * sv);
+    for (uint i = lane; i < a.hd; i += 32) V[i * a.vs] = half(X[2 * n + i] * sv);
 }
 
 kernel void vi_softmax(device half4 *x [[buffer(0)]], constant vi_soft &a [[buffer(1)]], uint2 g [[threadgroup_position_in_grid]],
                        uint t [[thread_index_in_threadgroup]], threadgroup float *part [[threadgroup(0)]]) {
     device half4 *X = x + g.y * (a.z / 4) + g.x * (a.s / 4);
-    const uint n = a.n / 4;
+    const uint n = a.n / 4, sg = t >> 5, lane = t & 31;
+    const bool4 pad_mask = uint4(0, 1, 2, 3) + a.pad >= 4;
+    if (n <= 512) {
+        // Single HBM read + single exp() pass: cache row in registers.
+        half4 hv[8];
+        uint cnt = 0;
+        half4 m4 = -HALF_MAX;
+        for (uint c = t; c < n; c += 64, cnt++) {
+            half4 v = X[c];
+            if (a.pad > 0 && c == n - 1) v = select(v, half4(-HALF_MAX), pad_mask);
+            hv[cnt] = v;
+            m4 = max(m4, v);
+        }
+        float m = simd_max(max(max((float)m4.x, (float)m4.y), max((float)m4.z, (float)m4.w)));
+        if (lane == 0) part[sg] = m;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        m = max(part[0], part[1]);
+        float4 ev[8];
+        float s = 0.0f;
+        for (uint k = 0; k < cnt; k++) {
+            ev[k] = exp(float4(hv[k]) - m);
+            s += dot(ev[k], float4(1.0f));
+        }
+        s = simd_sum(s);
+        if (lane == 0) part[sg] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv = 1.0f / (part[0] + part[1]);
+        for (uint k = 0, c = t; k < cnt; k++, c += 64) {
+            X[c] = half4(ev[k] * inv);
+        }
+        return;
+    }
     half4 m4 = -HALF_MAX;
-    if (a.pad > 0 && t == (n - 1) % 64) X[n - 1] = select(X[n - 1], half4(-HALF_MAX), uint4(0, 1, 2, 3) + a.pad >= 4);
-    threadgroup_barrier(mem_flags::mem_device);
-    // eight reads at once: one at a time a thread mostly waits
     for (uint c = t; c < n; c += 512) {
         half4 v[8];
-        VI_UN for (uint i = 0; i < 8; i++) v[i] = X[min(c + i * 64, n - 1)];
+        VI_UN for (uint i = 0; i < 8; i++) {
+            const uint idx = min(c + i * 64, n - 1);
+            v[i] = X[idx];
+            if (a.pad > 0 && idx == n - 1) v[i] = select(v[i], half4(-HALF_MAX), pad_mask);
+        }
         VI_UN for (uint i = 0; i < 8; i++) m4 = max(m4, v[i]);
     }
-    part[t] = max(max(m4.x, m4.y), max(m4.z, m4.w));
+    float m = simd_max(max(max((float)m4.x, (float)m4.y), max((float)m4.z, (float)m4.w)));
+    if (lane == 0) part[sg] = m;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float m = part[0];
-    for (uint i = 1; i < 64; i++) m = max(m, part[i]);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float s = 0;
+    m = max(part[0], part[1]);
+    float s = 0.0f;
     for (uint c = t; c < n; c += 512) {
         half4 v[8];
-        VI_UN for (uint i = 0; i < 8; i++) v[i] = X[min(c + i * 64, n - 1)];
-        VI_UN for (uint i = 0; i < 8; i++) if (c + i * 64 < n) s += dot(exp(float4(v[i]) - m), float4(1));
+        VI_UN for (uint i = 0; i < 8; i++) {
+            const uint idx = min(c + i * 64, n - 1);
+            v[i] = X[idx];
+            if (a.pad > 0 && idx == n - 1) v[i] = select(v[i], half4(-HALF_MAX), pad_mask);
+        }
+        VI_UN for (uint i = 0; i < 8; i++) if (c + i * 64 < n) s += dot(exp(float4(v[i]) - m), float4(1.0f));
     }
-    part[t] = s;
+    s = simd_sum(s);
+    if (lane == 0) part[sg] = s;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    s = 0;
-    for (uint i = 0; i < 64; i++) s += part[i];
-    s = 1 / s;
+    const float inv = 1.0f / (part[0] + part[1]);
     for (uint c = t; c < n; c += 512) {
         half4 v[8];
-        VI_UN for (uint i = 0; i < 8; i++) v[i] = X[min(c + i * 64, n - 1)];
-        VI_UN for (uint i = 0; i < 8; i++) if (c + i * 64 < n) X[c + i * 64] = half4(exp(float4(v[i]) - m) * s);
+        VI_UN for (uint i = 0; i < 8; i++) {
+            const uint idx = min(c + i * 64, n - 1);
+            v[i] = X[idx];
+            if (a.pad > 0 && idx == n - 1) v[i] = select(v[i], half4(-HALF_MAX), pad_mask);
+        }
+        VI_UN for (uint i = 0; i < 8; i++) if (c + i * 64 < n) X[c + i * 64] = half4(exp(float4(v[i]) - m) * inv);
     }
 }

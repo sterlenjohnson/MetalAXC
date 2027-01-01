@@ -120,13 +120,27 @@ class Pictures:
         elif not data.startswith((b'\x89PNG', b'\xff\xd8\xff', b'GIF8', b'BM', b'II*\0', b'MM\0*')) and not (data[:4] == b'RIFF' and data[8:12] == b'WEBP') and data[4:8] != b'ftyp':
             raise Bad('not a file this server can read (pictures: PNG, JPEG, WebP, GIF, HEIC, TIFF or BMP; videos: MP4 or MOV; sound: WAV, MP3, M4A, FLAC or AIFF)')
         key = hashlib.sha256(data).hexdigest()
+        dest = os.path.join(self.dir.name, key + end)
         with self.lock:
-            if key not in self.files:
-                self.files[key] = os.path.join(self.dir.name, key + end)
-                with open(self.files[key], 'wb') as f:
+            present = key in self.files
+            if present:
+                self.files.move_to_end(key)
+        if not present:
+            tmp = f'{dest}.{threading.get_ident()}.tmp'
+            try:
+                with open(tmp, 'wb') as f:
                     f.write(data)
-            self.files.move_to_end(key)
-            self._evict_locked()
+                os.replace(tmp, dest)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            with self.lock:
+                self.files[key] = dest
+                self.files.move_to_end(key)
+                self._evict_locked()
         return self.MARK + key + self.MARK
 
 
@@ -144,7 +158,11 @@ def picture(src):
     elif re.match('[a-z]+://', src[:16]):
         raise Bad('send the picture itself (a data: address), this server does not fetch from the web')
     try:
-        return PICTURES.add(base64.b64decode(''.join(src.split()), validate=True))
+        try:
+            raw = base64.b64decode(src, validate=True)
+        except binascii.Error:
+            raw = base64.b64decode(''.join(src.split()), validate=True)
+        return PICTURES.add(raw)
     except binascii.Error:
         raise Bad('the picture is not valid base64') from None
 
@@ -285,11 +303,17 @@ def read_vocab(path):
     mistral = arch == 'nemochonk'
     marks = GEMMA if gemma else INKLING if ink else MISTRAL if mistral else MARKS
     more = ('<bos>', '<|think|>', '<|tool>', '<tool|>', '<|"|>', '<|tool_response>', '<tool_response|>') if gemma else ()
-    where = {t: i for i, t in enumerate(items) if t in marks or t in more or t == '<|endoftext|>'}
+    see = ('<|image>', '<image|>') if gemma else ('<|content_image|>', '<|end_message|>') if ink else ('<|vision_start|>', '<|vision_end|>')
+    hear = ('<|audio>', '<audio|>') if gemma else ()
+    want = frozenset((*marks, *more, '<|endoftext|>', *see, *hear))
+    where = {}
+    for i, t in enumerate(items):
+        if t in want:
+            where[t] = i
     lacks = [t for t in marks + more if t not in where and t != '<|endoftext|>']
     if lacks:
         raise SystemExit(f'the vocabulary has no {lacks[0]}')
-    ID.update(where)
+    ID.update({t: where[t] for t in marks + more + ('<|endoftext|>',) if t in where})
     if ink:
         CALL, END_CALL = where['<|content_invoke_tool_json|>'], where['<|end_message|>']
         ends = ('<|content_model_end_sampling|>', '<|endoftext|>')
@@ -305,15 +329,24 @@ def read_vocab(path):
     ENDS = tuple(where[t] for t in ends if t in where)
     if gemma:
         EFFORT = 'off'   # as in its template: it thinks when asked to
-    see = ('<|image>', '<image|>') if gemma else ('<|content_image|>', '<|end_message|>') if ink else ('<|vision_start|>', '<|vision_end|>')
-    SEE[:] = [i for t in see for i, x in enumerate(items) if x == t]
-    HEAR[:] = [i for t in ('<|audio>', '<audio|>') for i, x in enumerate(items) if gemma and x == t]
+    SEE[:] = [where[t] for t in see if t in where]
+    HEAR[:] = [where[t] for t in hear if t in where]
     return arch, out
 
 
+_GPU_RESETS_CACHE = (None, frozenset())
+
+
 def gpu_resets():
+    global _GPU_RESETS_CACHE
+    d = '/Library/Logs/DiagnosticReports'
     try:
-        return {f for f in os.listdir('/Library/Logs/DiagnosticReports') if f.endswith('.gpuRestart')}
+        mtime = os.stat(d).st_mtime_ns
+        if mtime == _GPU_RESETS_CACHE[0]:
+            return set(_GPU_RESETS_CACHE[1])
+        got = frozenset(f for f in os.listdir(d) if f.endswith('.gpuRestart'))
+        _GPU_RESETS_CACHE = (mtime, got)
+        return set(got)
     except OSError:
         return set()
 
@@ -496,17 +529,18 @@ class Engine:
         stops, lets them run and goes on where it was: there must be a slot for each."""
         out, first, spent = [], True, [0, 0]
         while True:
-            it, cut, t = self.generate(ids + out, max_new and max_new - len(out), *how, seed + len(out)), False, time.time()
+            it, cut, t = self.generate(ids if not out else ids + out, max_new and max_new - len(out), *how, seed + len(out)), False, time.time()
             try:
                 for ev in it:
-                    if ev[0] == 'end':
+                    kind = ev[0]
+                    if kind == 'end':
                         break
-                    if ev[0] == 'token':
+                    if kind == 'token':
                         out.append(ev[1])
-                    if first or ev[0] != 'start':
+                    if first or kind != 'start':
                         yield ev
                     first = False
-                    if ev[0] in self.SLICE and not cut and time.time() - t > self.SLICE[ev[0]] and 0 < self.turns.waiting() < self.slots:
+                    if not cut and 0 < self.turns.waiting() < self.slots and kind in self.SLICE and time.time() - t > self.SLICE[kind]:
                         cut = True
                         self.send(b'X\n')
             finally:
@@ -527,9 +561,16 @@ class Engine:
         self.send(('G %d %g %g %d %d %d %s\n' % (max_new, temp, top_p, top_k, seed, len(ids),
                                                   ' '.join(map(str, ids)))).encode())
         ended = False
+        readline = self.p.stdout.readline
         try:
             while True:
-                r = self.read('R', 'P', 'T', 'D')
+                raw = readline()
+                if len(raw) >= 3 and raw[0] == 84 and raw[1] == 32:   # b'T <id>\n' hot path
+                    yield 'token', int(raw[2:])
+                    continue
+                r = raw.decode().split()
+                if not r or r[0] == 'F' or r[0] not in ('R', 'P', 'T', 'D'):
+                    self.fail(' '.join(r[1:] if r and r[0] == 'F' else r) or f'see {self.err_path}')
                 if r[0] == 'T':
                     yield 'token', int(r[1])
                 elif r[0] == 'D':
@@ -566,8 +607,20 @@ def call_text(name, args):
         f'<parameter={k}>\n{v if isinstance(v, str) else dumps(v)}\n</parameter>\n' for k, v in args.items()) + '</function>\n'
 
 
+def turn_body_key(content, calls):
+    return dumps([content.strip(), [[c['name'], c['args']] for c in calls]])
+
+
 def turn_key(reasoning, content, calls):
-    return dumps([reasoning, content.strip(), [[c['name'], c['args']] for c in calls]])
+    return (reasoning, turn_body_key(content, calls))
+
+
+def lookup_said(said, reasoning, content, calls):
+    body = turn_body_key(content, calls)
+    raw = said.get((reasoning, body))
+    if raw is None and not reasoning and (content.strip() or calls):
+        raw = said.get((None, body))
+    return raw
 
 
 def order_tools(messages):
@@ -603,9 +656,7 @@ def render_qwen4(engine, req, said):
             ids += enc('assistant\n')
             reasoning = (m.get('reasoning') or '').strip()
             # the very tokens the model wrote, when this is an answer of ours
-            raw = said.get(turn_key(reasoning, m['content'], m['calls']))
-            if raw is None and not reasoning and (m['content'].strip() or m['calls']):
-                raw = said.get(turn_key(None, m['content'], m['calls']))
+            raw = lookup_said(said, reasoning, m['content'], m['calls'])
             if raw is not None:
                 ids += raw
             else:
@@ -711,9 +762,7 @@ def render_dory2(engine, req, said):
             continue
         ids += [IM_START] + enc('assistant\n')
         reasoning = (m.get('reasoning') or '').strip() if i >= last else ''
-        raw = said.get(turn_key(reasoning, m['content'], m['calls'])) if i >= last else None
-        if raw is None and i >= last and not reasoning and (m['content'].strip() or m['calls']):
-            raw = said.get(turn_key(None, m['content'], m['calls']))
+        raw = lookup_said(said, reasoning, m['content'], m['calls']) if i >= last else None
         if raw is not None:
             ids += raw
         else:
@@ -755,9 +804,7 @@ def render_nemotron(engine, req, said):
             continue
         ids += [IM_START] + enc('assistant\n')
         reasoning = (m.get('reasoning') or '').strip()
-        raw = said.get(turn_key(reasoning, m['content'], m['calls']))
-        if raw is None and not reasoning and (m['content'].strip() or m['calls']):
-            raw = said.get(turn_key(None, m['content'], m['calls']))
+        raw = lookup_said(said, reasoning, m['content'], m['calls'])
         if raw is not None:
             ids += raw
         else:
@@ -796,9 +843,7 @@ def render_qwen35(engine, req, said):
         ids += [IM_START] + enc('assistant\n')
         reasoning, text, raw, whole = (m.get('reasoning') or '').strip(), m['content'].strip(), None, KEEP_THINKING or i > last
         if whole:   # with its reasoning, and the very tokens the model wrote if it is an answer of ours
-            raw = said.get(turn_key(reasoning, m['content'], m['calls']))
-            if raw is None and not reasoning and (text or m['calls']):
-                raw = said.get(turn_key(None, m['content'], m['calls']))
+            raw = lookup_said(said, reasoning, m['content'], m['calls'])
         if raw is not None:
             ids += raw
         else:
@@ -909,9 +954,7 @@ def render_gemma4(engine, req, said):
             out += [IM_START, 'model\n']
         reasoning, text, raw = (m.get('reasoning') or '').strip(), m['content'].strip(), None
         if i > last:   # its own tokens, if it is an answer of ours
-            raw = said.get(turn_key(reasoning, m['content'], m['calls']))
-            if raw is None and not reasoning and (text or m['calls']):
-                raw = said.get(turn_key(None, m['content'], m['calls']))
+            raw = lookup_said(said, reasoning, m['content'], m['calls'])
         if raw is not None:
             out += raw
             text = ''
@@ -941,15 +984,18 @@ def render_gemma4(engine, req, said):
         head = []
 
     def ids(parts):
-        done, text = [], ''
-        for p in [*parts, None]:
+        done, buf = [], []
+        for p in parts:
             if isinstance(p, str):
-                text += p
+                if p:
+                    buf.append(p)
                 continue
-            done += engine.encode(text)
-            text = ''
-            if p is not None:
-                done.append(p)
+            if buf:
+                done.extend(engine.encode(''.join(buf)))
+                buf.clear()
+            done.append(p)
+        if buf:
+            done.extend(engine.encode(''.join(buf)))
         return done
     head = ids(head)
     return ids(out) + head, head
@@ -983,10 +1029,8 @@ def render_inkling2(engine, req, said):
                 elif part or len(parts) == 1:
                     ids += head + [text] + enc(part) + [end]
             continue
-        reasoning, raw = (m.get('reasoning') or '').strip(), None
-        raw = said.get(turn_key(reasoning, m['content'], m['calls']))
-        if raw is None and not reasoning and (m['content'].strip() or m['calls']):
-            raw = said.get(turn_key(None, m['content'], m['calls']))
+        reasoning = (m.get('reasoning') or '').strip()
+        raw = lookup_said(said, reasoning, m['content'], m['calls'])
         if raw is None:
             raw, me = [], [ID['<|message_model|>']]
             if reasoning:
@@ -1032,9 +1076,7 @@ def render_mistral5(engine, req, said):
             ids += part('INST', '\n\n'.join(t for t in run if t))
         else:
             reasoning = (m.get('reasoning') or '').strip()
-            raw = said.get(turn_key(reasoning, m['content'], m['calls']))
-            if raw is None and not reasoning and (m['content'].strip() or m['calls']):
-                raw = said.get(turn_key(None, m['content'], m['calls']))
+            raw = lookup_said(said, reasoning, m['content'], m['calls'])
             if raw is None:
                 raw = part('THINK', reasoning) if reasoning else []
                 raw += enc(m['content'] if reasoning else m['content'].rstrip(' '))
@@ -1131,8 +1173,11 @@ FORMATS = {
 
 def looping(ids, n=256, period=8):
     """True when the last n tokens are one piece of at most `period` tokens over and over."""
+    if len(ids) < n:
+        return False
     t = ids[-n:]
-    return len(t) == n and any(t[k:] == t[:-k] for k in range(1, period + 1))
+    last = t[-1]
+    return any(last == t[-1 - k] and t[k:] == t[:-k] for k in range(1, period + 1))
 
 
 def parse_call(text, tools):
@@ -1183,8 +1228,9 @@ class Server:
         self.resp_lock = threading.Lock()
 
     def remember(self, raw, reasoning, content, calls):
+        body = turn_body_key(content, calls)
         for r in (reasoning.strip(), None):   # None: for clients that do not send the thinking back
-            self.said[turn_key(r, content, calls)] = raw
+            self.said[(r, body)] = raw
         while len(self.said) > 2048:
             self.said.popitem(last=False)
 
@@ -1194,6 +1240,7 @@ class Server:
         # one request at a time: clients give up when a queued one stays silent
         # (OpenCode after 300 s without response headers)
         me = [self.engine.turns.ask()]
+        left = False
         pic_keys = [k for m in req['messages'] for k in (PICTURES.cut.findall(m.get('content') or '') if PICTURES is not None else ())]
         if PICTURES is not None and pic_keys:
             PICTURES.pin(pic_keys)
@@ -1208,10 +1255,12 @@ class Server:
             utf8 = codecs.getincrementaldecoder('utf8')('replace')
             mode = next((SWITCH[t] for t in reversed(head) if t in SWITCH), 'none' if 'none' in SWITCH.values() else 'text')
             title = ''   # Gemma 4 opens its thinking with this word
-            said = {'reasoning': '', 'text': ''}
-            raw, calls, call, held, start, n_think, stopped, matched_stop, clean = list(head), [], b'', '', 0, 0, False, None, False
+            said_parts = {'reasoning': [], 'text': []}
+            head_len = len(head)
+            raw, calls, call, held, start, n_think, stopped, matched_stop, clean = list(head), [], bytearray(), '', 0, 0, False, None, False
             stops = req['stop']
             keep = max(map(len, stops), default=1) - 1
+            vocab = self.vocab
             it = self.engine.share(me, ids, req['max'], *(d if v is None else v for v, d in ((req['temp'], self.temp), (req['top_p'], self.top_p), (req['top_k'], self.top_k))), seed=req['seed'])
             end = None
 
@@ -1228,7 +1277,7 @@ class Server:
                     if hits:
                         at, matched_stop = min(hits, key=lambda x: x[0])
                         held, stopped, last = held[:at], True, True
-                if not said[mode] and not stopped:
+                if not said_parts[mode] and not stopped:
                     if stops and any(s.startswith(held) for s in stops if s) and not last:
                         return ''
                     held = held.lstrip()
@@ -1236,22 +1285,18 @@ class Server:
                 if not last and mode == 'text':
                     n = min(n, len(held) - keep)
                 out, held = held[:max(n, 0)], '' if last else held[max(n, 0):]
-                said[mode] += out
+                if out:
+                    said_parts[mode].append(out)
                 return out
             try:
                 for ev in it:
-                    if ev[0] == 'start':
-                        start = ev[1]
-                    if ev[0] in ('start', 'progress'):
-                        yield 'wait', ev[1], len(ids)
-                    elif ev[0] == 'end':
-                        end = ev
-                    else:
+                    ev0 = ev[0]
+                    if ev0 == 'token':
                         t = ev[1]
                         if t in ENDS:
                             continue
                         raw.append(t)
-                        if len(raw) % 32 == 0 and looping(raw[len(head):]):
+                        if len(raw) % 32 == 0 and len(raw) - head_len >= 256 and looping(raw[-256:]):
                             print('serve: the model repeats itself, answer ended', file=sys.stderr, flush=True)
                             if mode not in ('call', 'none'):
                                 s = say(utf8.decode(b'', True), True)
@@ -1267,39 +1312,48 @@ class Server:
                                 calls.append(c)
                                 yield 'call', c
                             else:   # not a call after all: show it
-                                s = say((self.vocab[CALL] + call + (b'' if END_CALL is None else self.vocab[END_CALL])).decode('utf8', 'replace'), True)
+                                s = say((vocab[CALL] + bytes(call) + (b'' if END_CALL is None else vocab[END_CALL])).decode('utf8', 'replace'), True)
                                 if s:
                                     yield mode, s
                                 if stopped:
                                     break
                             mode = SWITCH[t]
-                            call = b''
+                            call.clear()
                         elif t in SWITCH and mode != 'call':
                             s = say(utf8.decode(b'', True), True) if mode != 'none' else ''
                             if s:
                                 yield mode, s
-                            mode, call = SWITCH[t], b''
+                            mode = SWITCH[t]
+                            call.clear()
                             title = 'thought\n' if t == THINK and ID.get('<|channel>') == t else ''
                         elif mode == 'none':
                             pass
                         elif mode == 'call':
-                            call += self.vocab[t]
+                            call.extend(vocab[t])
                         else:
-                            s = say(utf8.decode(self.vocab[t]))
+                            tb = vocab[t]
+                            piece = tb.decode('ascii') if not utf8.buffer and tb.isascii() else utf8.decode(tb)
+                            s = say(piece)
                             if s:
                                 yield mode, s
                             if stopped:
                                 break
+                    elif ev0 == 'end':
+                        end = ev
+                    else:
+                        if ev0 == 'start':
+                            start = ev[1]
+                        yield 'wait', ev[1], len(ids)
                 c = parse_call(call.decode('utf8', 'replace'), req['tools']) if mode == 'call' and END_CALL is None and end is not None and end[1] == 'stop' and not stopped else None
                 if c is not None:
                     calls.append(c)
                     yield 'call', c
                 elif mode == 'call' and call and not stopped:
                     mode = 'text'
-                    s = say((self.vocab[CALL] + call).decode('utf8', 'replace'), True)
+                    s = say((vocab[CALL] + bytes(call)).decode('utf8', 'replace'), True)
                     if s:
                         yield mode, s
-                    call = b''
+                    call.clear()
                 elif mode not in ('call', 'none') and not stopped:
                     s = say(utf8.decode(b'', True), True)
                     if s:
@@ -1307,9 +1361,11 @@ class Server:
                 clean = end is not None
             finally:
                 it.close()
-                if clean and (said['reasoning'] or said['text'] or calls):
-                    self.remember(raw, said['reasoning'], said['text'], calls)
-                e = end or ('end', 'stopped', 0, len(raw) - len(head), 0, 0)
+                if clean and (said_parts['reasoning'] or said_parts['text'] or calls):
+                    self.remember(raw, ''.join(said_parts['reasoning']), ''.join(said_parts['text']), calls)
+                self.engine.turns.leave(me[0])
+                left = True
+                e = end or ('end', 'stopped', 0, len(raw) - head_len, 0, 0)
                 info = {'reason': 'calls' if calls and e[1] == 'stop' else 'stop' if stopped else e[1], 'prompt': len(ids),
                         'cached': start, 'out': e[3], 'thinking': n_think, 'prompt_s': e[4], 'decode_s': e[5], 'calls': len(calls),
                         'stop_sequence': matched_stop}
@@ -1321,7 +1377,8 @@ class Server:
                         f.write(json.dumps(row) + '\n')
             yield 'end', info
         finally:
-            self.engine.turns.leave(me[0])
+            if not left:
+                self.engine.turns.leave(me[0])
             if PICTURES is not None and pic_keys:
                 PICTURES.unpin(pic_keys)
 
@@ -1498,9 +1555,10 @@ def from_responses(b, server):
     ms = []
     if b.get('previous_response_id'):
         with server.resp_lock:
-            if b['previous_response_id'] not in server.responses:
-                raise Bad('previous_response_id is not known here (only the latest are kept)')
-            ms = copy.deepcopy(server.responses[b['previous_response_id']])
+            prev = server.responses.get(b['previous_response_id'])
+        if prev is None:
+            raise Bad('previous_response_id is not known here (only the latest are kept)')
+        ms = copy.deepcopy(prev)
     items = b.get('input') or []
     if isinstance(items, str):
         items = [{'role': 'user', 'content': items}]
@@ -1569,24 +1627,32 @@ def rates(i):
             'predicted_per_second': round(i['out'] / i['decode_s'], 1) if i['decode_s'] else 0}
 
 
-def out_openai(events, body, name):
+def out_openai(events, body, name, stream=True):
     rid, made = 'chatcmpl-' + uuid.uuid4().hex, int(time.time())
-    base = {'id': rid, 'created': made, 'model': body.get('model') or name}
+    model_name = body.get('model') or name
+    base = {'id': rid, 'created': made, 'model': model_name}
     chunk = lambda delta, fin=None: dict(base, object='chat.completion.chunk', choices=[{'index': 0, 'delta': delta, 'finish_reason': fin}])
-    text, think, calls, n = '', '', [], 0
+    if stream:
+        hdr = dumps(base)[:-1]
+        pfx_text = f'data: {hdr}, "object": "chat.completion.chunk", "choices": [{{"index": 0, "delta": {{"content": '.encode()
+        pfx_reas = f'data: {hdr}, "object": "chat.completion.chunk", "choices": [{{"index": 0, "delta": {{"reasoning_content": '.encode()
+        sfx = b'}, "finish_reason": null}]}\n\n'
+    text_parts, think_parts, calls, n = [], [], [], 0
     for e in events:
-        if e[0] == 'ready':
-            yield None, chunk({'role': 'assistant', 'content': ''})
+        if e[0] == 'text':
+            text_parts.append(e[1])
+            yield ('raw', pfx_text + _JSON_ENCODE(e[1]).encode() + sfx) if stream else ('tick', None)
         elif e[0] == 'reasoning':
-            think += e[1]
-            yield None, chunk({'reasoning_content': e[1]})
-        elif e[0] == 'text':
-            text += e[1]
-            yield None, chunk({'content': e[1]})
+            think_parts.append(e[1])
+            yield ('raw', pfx_reas + _JSON_ENCODE(e[1]).encode() + sfx) if stream else ('tick', None)
+        elif e[0] == 'ready':
+            if stream:
+                yield None, chunk({'role': 'assistant', 'content': ''})
         elif e[0] == 'call':
             c = {'id': e[1]['id'], 'type': 'function', 'function': {'name': e[1]['name'], 'arguments': dumps(e[1]['args'])}}
             calls.append(c)
-            yield None, chunk({'tool_calls': [dict(c, index=n)]})
+            if stream:
+                yield None, chunk({'tool_calls': [dict(c, index=n)]})
             n += 1
         elif e[0] == 'wait':
             yield 'wait', e
@@ -1595,31 +1661,41 @@ def out_openai(events, body, name):
             fin = {'calls': 'tool_calls', 'length': 'length'}.get(i['reason'], 'stop')
             usage = {'prompt_tokens': i['prompt'], 'completion_tokens': i['out'], 'total_tokens': i['prompt'] + i['out'],
                      'prompt_tokens_details': {'cached_tokens': i['cached']}, 'completion_tokens_details': {'reasoning_tokens': i['thinking']}}
-            yield None, chunk({}, fin)
-            yield None, dict(base, object='chat.completion.chunk', choices=[], usage=usage, timings=rates(i))
-            m = {'role': 'assistant', 'content': text or None}
-            if think:
-                m['reasoning_content'] = think
-            if calls:
-                m['tool_calls'] = calls
-            yield 'full', dict(base, object='chat.completion', choices=[{'index': 0, 'message': m, 'finish_reason': fin}],
-                               usage=usage, timings=rates(i))
+            if stream:
+                yield None, chunk({}, fin)
+                yield None, dict(base, object='chat.completion.chunk', choices=[], usage=usage, timings=rates(i))
+            else:
+                text, think = ''.join(text_parts), ''.join(think_parts)
+                m = {'role': 'assistant', 'content': text or None}
+                if think:
+                    m['reasoning_content'] = think
+                if calls:
+                    m['tool_calls'] = calls
+                yield 'full', dict(base, object='chat.completion', choices=[{'index': 0, 'message': m, 'finish_reason': fin}],
+                                   usage=usage, timings=rates(i))
 
 
-def out_anthropic(events, body, name):
+def out_anthropic(events, body, name, stream=True):
     base = {'id': 'msg_' + uuid.uuid4().hex, 'type': 'message', 'role': 'assistant', 'model': body.get('model') or name,
             'stop_reason': None, 'stop_sequence': None}
-    blocks, kind = [], None
+    blocks, block_parts, kind = [], [], None
+    delta_pfx = b''
 
     def close():
+        if kind in ('thinking', 'text'):
+            blocks[-1][kind] = ''.join(block_parts)
+            block_parts.clear()
+        if not stream:
+            return
         if kind == 'thinking':
             yield 'content_block_delta', {'index': len(blocks) - 1, 'delta': {'type': 'signature_delta', 'signature': 'local'}}
         if kind is not None:
             yield 'content_block_stop', {'index': len(blocks) - 1}
     for e in events:
         if e[0] == 'ready':
-            in_tok = e[1] if len(e) > 1 else 0
-            yield 'message_start', {'message': dict(base, content=[], usage={'input_tokens': in_tok, 'output_tokens': 0})}
+            if stream:
+                in_tok = e[1] if len(e) > 1 else 0
+                yield 'message_start', {'message': dict(base, content=[], usage={'input_tokens': in_tok, 'output_tokens': 0})}
         elif e[0] == 'wait':
             yield 'ping', {}
         elif e[0] in ('reasoning', 'text'):
@@ -1628,15 +1704,19 @@ def out_anthropic(events, body, name):
                 yield from close()
                 kind = want
                 blocks.append({'type': want, want: '', **({'signature': 'local'} if want == 'thinking' else {})})
-                yield 'content_block_start', {'index': len(blocks) - 1, 'content_block': dict(blocks[-1], **({'signature': ''} if want == 'thinking' else {}))}
-            blocks[-1][want] += e[1]
-            yield 'content_block_delta', {'index': len(blocks) - 1, 'delta': {'type': want + '_delta', want: e[1]}}
+                if stream:
+                    idx = len(blocks) - 1
+                    yield 'content_block_start', {'index': idx, 'content_block': dict(blocks[-1], **({'signature': ''} if want == 'thinking' else {}))}
+                    delta_pfx = f'event: content_block_delta\ndata: {{"index": {idx}, "delta": {{"type": "{want}_delta", "{want}": '.encode()
+            block_parts.append(e[1])
+            yield ('raw', delta_pfx + _JSON_ENCODE(e[1]).encode() + b'}, "type": "content_block_delta"}\n\n') if stream else ('tick', None)
         elif e[0] == 'call':
             yield from close()
             kind = 'tool_use'
             blocks.append({'type': 'tool_use', 'id': 'toolu_' + e[1]['id'][5:], 'name': e[1]['name'], 'input': e[1]['args']})
-            yield 'content_block_start', {'index': len(blocks) - 1, 'content_block': dict(blocks[-1], input={})}
-            yield 'content_block_delta', {'index': len(blocks) - 1, 'delta': {'type': 'input_json_delta', 'partial_json': dumps(e[1]['args'])}}
+            if stream:
+                yield 'content_block_start', {'index': len(blocks) - 1, 'content_block': dict(blocks[-1], input={})}
+                yield 'content_block_delta', {'index': len(blocks) - 1, 'delta': {'type': 'input_json_delta', 'partial_json': dumps(e[1]['args'])}}
         else:
             i = e[1]
             yield from close()
@@ -1644,19 +1724,23 @@ def out_anthropic(events, body, name):
             why = 'stop_sequence' if stop_seq is not None else {'calls': 'tool_use', 'length': 'max_tokens'}.get(i['reason'], 'end_turn')
             usage = {'input_tokens': i['prompt'] - i['cached'], 'cache_read_input_tokens': i['cached'], 'cache_creation_input_tokens': 0,
                      'output_tokens': i['out']}
-            yield 'message_delta', {'delta': {'stop_reason': why, 'stop_sequence': stop_seq}, 'usage': usage}
-            yield 'message_stop', {}
-            yield 'full', dict(base, content=blocks, stop_reason=why, stop_sequence=stop_seq, usage=usage)
+            if stream:
+                yield 'message_delta', {'delta': {'stop_reason': why, 'stop_sequence': stop_seq}, 'usage': usage}
+                yield 'message_stop', {}
+            else:
+                yield 'full', dict(base, content=blocks, stop_reason=why, stop_sequence=stop_seq, usage=usage)
 
 
-def out_responses(events, body, name, server, history):
+def out_responses(events, body, name, server, history, stream=True):
     rid = 'resp_' + uuid.uuid4().hex
     base = {'id': rid, 'object': 'response', 'created_at': int(time.time()), 'model': body.get('model') or name, 'error': None,
             'incomplete_details': None, 'instructions': body.get('instructions'), 'metadata': body.get('metadata') or {},
             'parallel_tool_calls': True, 'tools': body.get('tools') or [], 'tool_choice': body.get('tool_choice') or 'auto'}
-    items, kind, seq = [], None, 0
-    text = {'reasoning': '', 'text': ''}
+    items, item_parts, kind, seq = [], [], None, 0
+    text_parts = {'reasoning': [], 'text': []}
     calls = []
+    delta_pfx = b''
+    delta_sfx = b''
 
     def ev(t, **kw):
         nonlocal seq
@@ -1670,15 +1754,20 @@ def out_responses(events, body, name, server, history):
         it = items[at]
         if kind in ('reasoning', 'text'):
             part = it['content'][0]
-            name_ = 'reasoning_text' if kind == 'reasoning' else 'output_text'
-            yield ev(f'response.{name_}.done', item_id=it['id'], output_index=at, content_index=0, text=part['text'])
-            yield ev('response.content_part.done', item_id=it['id'], output_index=at, content_index=0, part=part)
+            part['text'] = ''.join(item_parts)
+            item_parts.clear()
+            if stream:
+                name_ = 'reasoning_text' if kind == 'reasoning' else 'output_text'
+                yield ev(f'response.{name_}.done', item_id=it['id'], output_index=at, content_index=0, text=part['text'])
+                yield ev('response.content_part.done', item_id=it['id'], output_index=at, content_index=0, part=part)
         it['status'] = 'completed'
-        yield ev('response.output_item.done', output_index=at, item=it)
+        if stream:
+            yield ev('response.output_item.done', output_index=at, item=it)
     for e in events:
         if e[0] == 'ready':
-            yield ev('response.created', response=dict(base, status='in_progress', output=[], usage=None))
-            yield ev('response.in_progress', response=dict(base, status='in_progress', output=[], usage=None))
+            if stream:
+                yield ev('response.created', response=dict(base, status='in_progress', output=[], usage=None))
+                yield ev('response.in_progress', response=dict(base, status='in_progress', output=[], usage=None))
         elif e[0] == 'wait':
             yield 'wait', e
         elif e[0] in ('reasoning', 'text'):
@@ -1688,14 +1777,23 @@ def out_responses(events, body, name, server, history):
                 it = {'id': 'rs_' + uuid.uuid4().hex, 'type': 'reasoning', 'summary': []} if kind == 'reasoning' else \
                      {'id': 'msg_' + uuid.uuid4().hex, 'type': 'message', 'role': 'assistant'}
                 items.append(dict(it, status='in_progress', content=[]))
-                yield ev('response.output_item.added', output_index=len(items) - 1, item=dict(items[-1]))
+                idx = len(items) - 1
                 part = {'type': 'reasoning_text', 'text': ''} if kind == 'reasoning' else {'type': 'output_text', 'text': '', 'annotations': []}
-                yield ev('response.content_part.added', item_id=it['id'], output_index=len(items) - 1, content_index=0, part=dict(part))
+                if stream:
+                    yield ev('response.output_item.added', output_index=idx, item=dict(items[-1]))
+                    yield ev('response.content_part.added', item_id=it['id'], output_index=idx, content_index=0, part=dict(part))
+                    ev_name = 'response.reasoning_text.delta' if kind == 'reasoning' else 'response.output_text.delta'
+                    delta_pfx = f'event: {ev_name}\ndata: {{"item_id": "{it["id"]}", "output_index": {idx}, "content_index": 0, "delta": '.encode()
+                    delta_sfx = f', "type": "{ev_name}"}}\n\n'.encode()
                 items[-1]['content'] = [part]
-            items[-1]['content'][0]['text'] += e[1]
-            text[kind] += e[1]
-            yield ev('response.reasoning_text.delta' if kind == 'reasoning' else 'response.output_text.delta',
-                     item_id=items[-1]['id'], output_index=len(items) - 1, content_index=0, delta=e[1])
+            item_parts.append(e[1])
+            text_parts[kind].append(e[1])
+            if stream:
+                s_num = seq
+                seq += 1
+                yield 'raw', delta_pfx + _JSON_ENCODE(e[1]).encode() + f', "sequence_number": {s_num}'.encode() + delta_sfx
+            else:
+                yield 'tick', None
         elif e[0] == 'call':
             yield from close()
             kind = 'call'
@@ -1703,10 +1801,12 @@ def out_responses(events, body, name, server, history):
             it = {'id': 'fc_' + uuid.uuid4().hex, 'type': 'function_call', 'call_id': e[1]['id'], 'name': e[1]['name'],
                   'arguments': '', 'status': 'in_progress'}
             items.append(it)
-            yield ev('response.output_item.added', output_index=len(items) - 1, item=dict(it))
+            if stream:
+                yield ev('response.output_item.added', output_index=len(items) - 1, item=dict(it))
             it['arguments'] = dumps(e[1]['args'])
-            yield ev('response.function_call_arguments.delta', item_id=it['id'], output_index=len(items) - 1, delta=it['arguments'])
-            yield ev('response.function_call_arguments.done', item_id=it['id'], output_index=len(items) - 1, arguments=it['arguments'])
+            if stream:
+                yield ev('response.function_call_arguments.delta', item_id=it['id'], output_index=len(items) - 1, delta=it['arguments'])
+                yield ev('response.function_call_arguments.done', item_id=it['id'], output_index=len(items) - 1, arguments=it['arguments'])
         else:
             i = e[1]
             yield from close()
@@ -1718,16 +1818,29 @@ def out_responses(events, body, name, server, history):
                 done['incomplete_details'] = {'reason': 'max_output_tokens'}
             if body.get('store') is not False:
                 with server.resp_lock:
-                    server.responses[rid] = history + [msg('assistant', text['text'], reasoning=text['reasoning'], calls=calls)]
+                    server.responses[rid] = history + [msg('assistant', ''.join(text_parts['text']), reasoning=''.join(text_parts['reasoning']), calls=calls)]
                     while len(server.responses) > 64:
                         server.responses.popitem(last=False)
-            yield ev('response.incomplete' if cut else 'response.completed', response=done)
-            yield 'full', done
+            if stream:
+                yield ev('response.incomplete' if cut else 'response.completed', response=done)
+            else:
+                yield 'full', done
 
 
-def out_ollama(events, body, name, chat):
+def out_ollama(events, body, name, chat, stream=True):
+    model_name = body.get('model') or name
+    ts_sec, ts_str = -1, ''
+
+    def now_iso():
+        nonlocal ts_sec, ts_str
+        s = int(time.time())
+        if s != ts_sec:
+            ts_sec = s
+            ts_str = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(s))
+        return ts_str
+
     def row(piece=None, **kw):
-        r = {'model': body.get('model') or name, 'created_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
+        r = {'model': model_name, 'created_at': now_iso()}
         if chat:
             r['message'] = dict({'role': 'assistant', 'content': ''}, **(piece or {}))
         else:
@@ -1735,33 +1848,37 @@ def out_ollama(events, body, name, chat):
             if (piece or {}).get('thinking'):
                 r['thinking'] = piece['thinking']
         return dict(r, **dict({'done': False}, **kw))
-    text, think, calls = '', '', []
+    text_parts, think_parts, calls = [], [], []
     for e in events:
         if e[0] == 'reasoning':
-            think += e[1]
-            yield None, row({'thinking': e[1]})
+            think_parts.append(e[1])
+            yield (None, row({'thinking': e[1]})) if stream else ('tick', None)
         elif e[0] == 'text':
-            text += e[1]
-            yield None, row({'content': e[1]})
+            text_parts.append(e[1])
+            yield (None, row({'content': e[1]})) if stream else ('tick', None)
         elif e[0] == 'call':
             c = {'function': {'name': e[1]['name'], 'arguments': e[1]['args']}}
             calls.append(c)
-            yield None, row({'tool_calls': [c]})
+            if stream:
+                yield None, row({'tool_calls': [c]})
         elif e[0] == 'wait':   # these lines have no comments: an empty piece tells the client we are alive
-            yield None, row()
+            yield (None, row()) if stream else ('wait', e)
         elif e[0] == 'end':
             i = e[1]
             ns = lambda s: int(s * 1e9)
             end = {'done': True, 'done_reason': 'length' if i['reason'] == 'length' else 'stop',
                    'total_duration': ns(i['prompt_s'] + i['decode_s']), 'load_duration': 0, 'prompt_eval_count': i['prompt'],
                    'prompt_eval_duration': ns(i['prompt_s']), 'eval_count': i['out'], 'eval_duration': ns(i['decode_s'])}
-            yield None, row(**end)
-            whole = {'content': text}
-            if think:
-                whole['thinking'] = think
-            if calls:
-                whole['tool_calls'] = calls
-            yield 'full', row(whole, **end)
+            if stream:
+                yield None, row(**end)
+            else:
+                whole = {'content': ''.join(text_parts)}
+                think = ''.join(think_parts)
+                if think:
+                    whole['thinking'] = think
+                if calls:
+                    whole['tool_calls'] = calls
+                yield 'full', row(whole, **end)
 
 
 # ---- HTTP -------------------------------------------------------------------------
@@ -1869,6 +1986,7 @@ def origin_allowed(origin):
 class Handler(BaseHTTPRequestHandler):
     server_version = 'MetalAXC'
     timeout = 60
+    disable_nagle_algorithm = True
     sv = None
     listen_host = DEFAULT_LISTEN
     allowed_host = None
@@ -1910,12 +2028,13 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
-    def gone(self):
+    def gone(self, poller=None):
         """The client has closed the connection."""
         try:
-            p = select.poll()
-            p.register(self.connection, select.POLLIN)
-            return bool(p.poll(0)) and not self.connection.recv(1, socket.MSG_PEEK)
+            if poller is None:
+                poller = select.poll()
+                poller.register(self.connection, select.POLLIN)
+            return bool(poller.poll(0)) and not self.connection.recv(1, socket.MSG_PEEK)
         except (OSError, ValueError):
             return True
 
@@ -1975,18 +2094,19 @@ class Handler(BaseHTTPRequestHandler):
                 raise Bad('the body is not a JSON object') from None
             stream, form = bool(b.get('stream')), 'sse'
             if path in ('/v1/chat/completions', '/chat/completions'):
-                out = out_openai(sv.run(from_openai(b), 'openai'), b, sv.name)
+                out = out_openai(sv.run(from_openai(b), 'openai'), b, sv.name, stream)
             elif path in ('/v1/responses', '/responses'):
                 req, history = from_responses(b, sv)
-                out = out_responses(sv.run(req, 'responses'), b, sv.name, sv, history)
+                out = out_responses(sv.run(req, 'responses'), b, sv.name, sv, history, stream)
             elif path == '/v1/messages':
-                out = out_anthropic(sv.run(from_anthropic(b), 'anthropic'), b, sv.name)
+                out = out_anthropic(sv.run(from_anthropic(b), 'anthropic'), b, sv.name, stream)
             elif path == '/v1/messages/count_tokens':
+                req_ct = from_anthropic(b)
                 me = sv.engine.turns.ask()
                 try:
                     sv.engine.turns.wait(me)
                     sv.engine.start()
-                    return self.reply(200, {'input_tokens': len(sv.format(sv.engine, from_anthropic(b), sv.said)[0])})
+                    return self.reply(200, {'input_tokens': len(sv.format(sv.engine, req_ct, sv.said)[0])})
                 finally:
                     sv.engine.turns.leave(me)
             elif path in ('/api/chat', '/api/generate'):
@@ -1994,13 +2114,22 @@ class Handler(BaseHTTPRequestHandler):
                 if not (b.get('messages') if chat else b.get('prompt')):   # Ollama: only load the model
                     return self.reply(200, {'model': sv.name, 'created_at': '2026-12-23T00:00:00Z', 'done': True, 'done_reason': 'load',
                                             **({'message': {'role': 'assistant', 'content': ''}} if chat else {'response': ''})})
-                out = out_ollama(sv.run(from_ollama(b, chat), 'ollama'), b, sv.name, chat)
+                out = out_ollama(sv.run(from_ollama(b, chat), 'ollama'), b, sv.name, chat, stream)
             elif path == '/api/show':
                 return self.reply(200, {'details': {'format': 'gguf', 'family': sv.arch, 'parameter_size': sv.size, 'quantization_level': ''},
                                         'model_info': {'general.architecture': sv.arch, sv.arch + '.context_length': sv.engine.ctx},
                                         'capabilities': ['completion', 'tools', 'thinking'] + (['vision'] if PICTURES else []), 'template': '', 'parameters': ''})
             else:
                 return self.refuse(404, 'not found')
+            poller = None
+            last_poll = 0.0
+            tick_n = 0
+            if not stream:
+                try:
+                    poller = select.poll()
+                    poller.register(self.connection, select.POLLIN)
+                except (OSError, ValueError):
+                    poller = None
             try:
                 for kind, data in out:
                     if kind == 'full':
@@ -2008,8 +2137,13 @@ class Handler(BaseHTTPRequestHandler):
                             self.reply(200, data)
                         continue
                     if not stream:
-                        if self.gone():
-                            raise BrokenPipeError
+                        tick_n += 1
+                        if kind in ('wait', 'ping') or (tick_n & 15) == 0:
+                            now_m = time.monotonic()
+                            if kind in ('wait', 'ping') or now_m - last_poll >= 0.05:
+                                last_poll = now_m
+                                if self.gone(poller):
+                                    raise BrokenPipeError
                         continue
                     if not started:   # only now: errors before this get their own status
                         started = True
@@ -2018,6 +2152,10 @@ class Handler(BaseHTTPRequestHandler):
                         self.send_header('Cache-Control', 'no-cache')
                         self.send_header('Connection', 'close')
                         self.end_headers()
+                    if kind == 'raw':
+                        self.wfile.write(data)
+                        self.wfile.flush()
+                        continue
                     if kind == 'wait':
                         line = f': reading the prompt, {data[1]} of {data[2]} tokens\n\n' if data[2] else ': waiting for another request\n\n'
                     elif form == 'lines':

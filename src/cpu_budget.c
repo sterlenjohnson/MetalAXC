@@ -404,14 +404,19 @@ typedef struct {
     sg_cpu_range  range[3];     // optional per-phase dynamic fractional band (e.g. 7.01..7.99)
 
     // Phase & sensors (cur_phase and active_ctx are lock-free atomics for zero-overhead set_phase)
-    pthread_mutex_t  ctrl_mu;
-    atomic_int       cur_phase;
+    pthread_mutex_t      ctrl_mu;
+    atomic_int           cur_phase;
     atomic_uint_fast32_t active_ctx;
-    double           last_sensor_s;
-    int              gpu_temp_c;
-    int              xcpm_cpu;
-    int              xcpm_gpu;
-    sg_cpu_dyn_state dyn_st;
+    double               last_sensor_s;
+    int                  gpu_temp_c;
+    int                  xcpm_cpu;
+    int                  xcpm_gpu;
+    sg_cpu_dyn_state     dyn_st;
+    atomic_bool          sensor_busy;
+    atomic_uint_fast64_t next_sensor_ns;
+    atomic_uint_fast64_t next_dyn_ns[3];
+    atomic_uint_fast32_t cached_ctx[3];
+    atomic_uint_fast64_t cached_tgt[3];   // bit-packed sg_cpu_target for lock-free reads
 
     // CFS-like process-wide CPU quota window with 1-period burst credit (lock-free fast path via atomics)
     pthread_mutex_t  quota_mu;
@@ -419,13 +424,13 @@ typedef struct {
     double           win_cpu_s;
     double           credit_cpu_s;
     double           pause_until_s;
-    atomic_uint_fast64_t pause_until_ns;
-    atomic_uint_fast64_t next_quota_ns;
     double           trace_wall_s;
     double           trace_cpu_s;
+    _Alignas(64) atomic_uint_fast64_t pause_until_ns;
+    atomic_uint_fast64_t next_quota_ns;
 
     // Persistent worker pool (per-worker condvars avoid thundering herd on 1-2 worker decode)
-    pthread_mutex_t pool_mu;
+    _Alignas(64) pthread_mutex_t pool_mu;
     pthread_cond_t  worker_cv[SG_CPU_MAX_POOL];
     pthread_cond_t  done_cv;
     pthread_t       workers[SG_CPU_MAX_POOL];
@@ -434,13 +439,13 @@ typedef struct {
     sg_cpu_fn       job_fn;
     void           *job_ctx;
     size_t          job_count;
-    atomic_size_t   job_next;
     uint32_t        job_workers;     // number of pool workers woken for current job
-    uint32_t        job_done;
     sg_cpu_phase    job_phase;
     sg_cpu_target   job_target;
     bool            job_utility_qos;
     bool            pool_busy;       // re-entrancy guard (falls back to caller/GCD if nested)
+    _Alignas(64) atomic_size_t        job_next;
+    _Alignas(64) atomic_uint_fast32_t job_done;
 } cpu_budget_mgr;
 
 static cpu_budget_mgr G;
@@ -573,12 +578,41 @@ bool sg_cpu_enabled(void) {
     return G.enabled;
 }
 
-static void refresh_sensors_locked(double now) {
-    if (now - G.last_sensor_s < 0.5 && G.last_sensor_s > 0.0) return;
-    G.last_sensor_s = now;
-    G.xcpm_cpu = read_xcpm("machdep.xcpm.cpu_thermal_level");
-    G.xcpm_gpu = read_xcpm("machdep.xcpm.gpu_thermal_level");
-    G.gpu_temp_c = read_gpu_temp_c();
+static inline uint64_t pack_target(const sg_cpu_target *t) {
+    const uint64_t act = t->active ? 1ull : 0ull;
+    const uint64_t thr = (uint64_t)(t->threads & 0x3Fu);
+    const uint64_t d   = (uint64_t)llround(clamp01(t->duty) * 1e6);
+    const uint64_t e   = (uint64_t)llround((t->eff_cpus < 0.0 ? 0.0 : t->eff_cpus > 32.0 ? 32.0 : t->eff_cpus) * 1e6);
+    return act | (thr << 1) | ((d & 0x1FFFFFull) << 7) | ((e & 0x3FFFFFFull) << 28);
+}
+
+static inline sg_cpu_target unpack_target(uint64_t p) {
+    sg_cpu_target t;
+    t.active   = (p & 1ull) != 0;
+    t.threads  = (uint32_t)((p >> 1) & 0x3Fu);
+    t.duty     = (double)((p >> 7) & 0x1FFFFFull) * 1e-6;
+    t.eff_cpus = (double)((p >> 28) & 0x3FFFFFFull) * 1e-6;
+    return t;
+}
+
+// Polls IOKit/sysctl outside ctrl_mu so concurrent callers never stall on kernel/IOKit locks.
+static void maybe_refresh_sensors(uint64_t now_ns) {
+    if (now_ns < atomic_load_explicit(&G.next_sensor_ns, memory_order_relaxed)) return;
+    if (atomic_exchange_explicit(&G.sensor_busy, true, memory_order_acq_rel)) return;
+    if (now_ns >= atomic_load_explicit(&G.next_sensor_ns, memory_order_relaxed)) {
+        const int xc = read_xcpm("machdep.xcpm.cpu_thermal_level");
+        const int xg = read_xcpm("machdep.xcpm.gpu_thermal_level");
+        const int gt = read_gpu_temp_c();
+        const uint64_t done_ns = mono_ns();
+        pthread_mutex_lock(&G.ctrl_mu);
+        G.xcpm_cpu = xc;
+        G.xcpm_gpu = xg;
+        G.gpu_temp_c = gt;
+        G.last_sensor_s = (double)done_ns * 1e-9;
+        pthread_mutex_unlock(&G.ctrl_mu);
+        atomic_store_explicit(&G.next_sensor_ns, done_ns + 500000000ull, memory_order_release);
+    }
+    atomic_store_explicit(&G.sensor_busy, false, memory_order_release);
 }
 
 void sg_cpu_set_phase(sg_cpu_phase phase, uint32_t active_ctx, uint32_t tile_tokens) {
@@ -599,13 +633,20 @@ sg_cpu_target sg_cpu_current_target(sg_cpu_phase phase) {
     if (G.fixed[phase].active) return G.fixed[phase];
     if (!G.dynamic && !G.range[phase].active) return (sg_cpu_target){ 0 };
 
+    const uint64_t now_ns = mono_ns();
+    const uint32_t ctx = atomic_load_explicit(&G.active_ctx, memory_order_relaxed);
+    if (now_ns < atomic_load_explicit(&G.next_dyn_ns[phase], memory_order_acquire) &&
+        ctx == atomic_load_explicit(&G.cached_ctx[phase], memory_order_relaxed)) {
+        return unpack_target(atomic_load_explicit(&G.cached_tgt[phase], memory_order_acquire));
+    }
+
+    maybe_refresh_sensors(now_ns);
     pthread_mutex_lock(&G.ctrl_mu);
-    const double now = mono_s();
-    refresh_sensors_locked(now);
+    const double now = (double)now_ns * 1e-9;
     const sg_cpu_dyn_in in = {
         .phase       = phase,
         .style       = G.dyn_style,
-        .active_ctx  = atomic_load_explicit(&G.active_ctx, memory_order_relaxed),
+        .active_ctx  = ctx,
         .max_threads = G.max_threads,
         .min_cpus    = G.min_cpus,
         .gpu_temp_c  = G.gpu_temp_c,
@@ -618,14 +659,17 @@ sg_cpu_target sg_cpu_current_target(sg_cpu_phase phase) {
     sg_cpu_target out = { 0 };
     sg_cpu_dynamic_compute(&in, &G.dyn_st, &out);
     pthread_mutex_unlock(&G.ctrl_mu);
+    atomic_store_explicit(&G.cached_tgt[phase], pack_target(&out), memory_order_release);
+    atomic_store_explicit(&G.cached_ctx[phase], ctx, memory_order_relaxed);
+    atomic_store_explicit(&G.next_dyn_ns[phase], now_ns + 50000000ull, memory_order_release);   // 50 ms cache
     return out;
 }
 
 double sg_cpu_thermal_breath(double busy_s) {
     ensure_init();
     if (!G.enabled || !G.dynamic || !(G.breath_max > 0.0) || !(busy_s > 0.0)) return 0.0;
+    maybe_refresh_sensors(mono_ns());
     pthread_mutex_lock(&G.ctrl_mu);
-    refresh_sensors_locked(mono_s());
     const double p = G.dyn_st.initialized ? G.dyn_st.pressure : raw_thermal_pressure(G.gpu_temp_c, G.xcpm_cpu, G.xcpm_gpu);
     pthread_mutex_unlock(&G.ctrl_mu);
     // Opt-in smooth GPU tile breath above p=0.45 (~73 C): ramps 0% -> breath_max before SMC cliff.
@@ -742,12 +786,13 @@ static void *pool_worker_main(void *arg) {
             pthread_cond_wait(&G.worker_cv[id], &G.pool_mu);
         }
         seen_gen = G.job_gen;
-        const sg_cpu_fn     fn    = G.job_fn;
-        void *const         ctx   = G.job_ctx;
-        const size_t        count = G.job_count;
-        const sg_cpu_phase  phase = G.job_phase;
-        const sg_cpu_target tgt   = G.job_target;
-        const bool          util  = G.job_utility_qos;
+        const sg_cpu_fn     fn      = G.job_fn;
+        void *const         ctx     = G.job_ctx;
+        const size_t        count   = G.job_count;
+        const uint32_t      workers = G.job_workers;
+        const sg_cpu_phase  phase   = G.job_phase;
+        const sg_cpu_target tgt     = G.job_target;
+        const bool          util    = G.job_utility_qos;
         pthread_mutex_unlock(&G.pool_mu);
 
         if (util != cur_utility) {
@@ -756,11 +801,11 @@ static void *pool_worker_main(void *arg) {
         }
         run_worker_loop(phase, &tgt, fn, ctx, count);
 
-        pthread_mutex_lock(&G.pool_mu);
-        if (++G.job_done == G.job_workers) {
+        if (atomic_fetch_add_explicit(&G.job_done, 1, memory_order_acq_rel) + 1 == workers) {
+            pthread_mutex_lock(&G.pool_mu);
             pthread_cond_signal(&G.done_cv);
+            pthread_mutex_unlock(&G.pool_mu);
         }
-        pthread_mutex_unlock(&G.pool_mu);
     }
     return NULL;
 }
@@ -835,23 +880,23 @@ static void cpu_for_impl(sg_cpu_phase phase, size_t count, sg_cpu_fn fn, void *c
     const uint32_t actual_wake = wake <= G.n_spawned ? wake : G.n_spawned;
 
     atomic_store_explicit(&G.job_next, 0, memory_order_relaxed);
+    atomic_store_explicit(&G.job_done, 0, memory_order_relaxed);
     G.job_fn          = fn;
     G.job_ctx         = ctx;
     G.job_count       = count;
     G.job_workers     = actual_wake;
-    G.job_done        = 0;
     G.job_phase       = phase;
     G.job_target      = tgt;
     G.job_utility_qos = !io_bound && (phase == SG_CPU_PHASE_DECODE) && G.decode_utility_qos;
     G.job_gen++;
-    for (uint32_t w = 0; w < actual_wake; w++) pthread_cond_signal(&G.worker_cv[w]);
     pthread_mutex_unlock(&G.pool_mu);
+    for (uint32_t w = 0; w < actual_wake; w++) pthread_cond_signal(&G.worker_cv[w]);
 
     // Calling thread participates as worker 0.
     run_worker_loop(phase, &tgt, fn, ctx, count);
 
     pthread_mutex_lock(&G.pool_mu);
-    while (G.job_done < actual_wake) {
+    while (atomic_load_explicit(&G.job_done, memory_order_acquire) < actual_wake) {
         pthread_cond_wait(&G.done_cv, &G.pool_mu);
     }
     G.pool_busy = false;

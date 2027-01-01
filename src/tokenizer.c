@@ -1,6 +1,7 @@
 // GPT-2-style byte-level BPE tokenizer. See tokenizer.h.
 
 #include "tokenizer.h"
+#include "cpu_budget.h"
 #include "unicode_tables.h"
 
 #include <stdio.h>
@@ -37,9 +38,15 @@ struct sg_tokenizer {
     } *specials;
     uint32_t       n_specials;
     uint8_t        special_first[256];   // by first byte: 1 = user-defined, 2 = any special
+    uint32_t       special_off[257];     // per-first-byte bucket offsets into specials_by_b
+    struct special *specials_by_b;
 
     uint32_t       b2u[256];
     int32_t        u2b[0x200];
+    uint32_t       byte_tok[256];        // GPT-2 mode: vocab id of single encoded byte (UINT32_MAX if absent)
+    uint32_t       ascii_tok[128];       // plain mode: vocab id of single ASCII char (space -> U+2581)
+    uint32_t       byte_fallback[256];   // plain mode: vocab id of <0xXX>
+    uint32_t       space_tok;            // plain mode: vocab id of U+2581
 };
 
 static void *xmalloc(size_t n) {
@@ -96,13 +103,27 @@ enum {
     ASC_SP = 1u << 4,
 };
 
-static inline uint8_t ascii_cls(uint32_t cp) {
-    if (cp >= 'a' && cp <= 'z') return ASC_L | ASC_LL;
-    if (cp >= 'A' && cp <= 'Z') return ASC_L | ASC_LU;
-    if (cp >= '0' && cp <= '9') return ASC_N;
-    if (cp == ' ' || (cp >= 0x09 && cp <= 0x0D)) return ASC_SP;
-    return 0;
-}
+static const uint8_t ASCII_CLS[128] = {
+    ['\t'] = ASC_SP, ['\n'] = ASC_SP, ['\v'] = ASC_SP, ['\f'] = ASC_SP, ['\r'] = ASC_SP, [' '] = ASC_SP,
+    ['0'] = ASC_N, ['1'] = ASC_N, ['2'] = ASC_N, ['3'] = ASC_N, ['4'] = ASC_N,
+    ['5'] = ASC_N, ['6'] = ASC_N, ['7'] = ASC_N, ['8'] = ASC_N, ['9'] = ASC_N,
+    ['A'] = ASC_L | ASC_LU, ['B'] = ASC_L | ASC_LU, ['C'] = ASC_L | ASC_LU, ['D'] = ASC_L | ASC_LU,
+    ['E'] = ASC_L | ASC_LU, ['F'] = ASC_L | ASC_LU, ['G'] = ASC_L | ASC_LU, ['H'] = ASC_L | ASC_LU,
+    ['I'] = ASC_L | ASC_LU, ['J'] = ASC_L | ASC_LU, ['K'] = ASC_L | ASC_LU, ['L'] = ASC_L | ASC_LU,
+    ['M'] = ASC_L | ASC_LU, ['N'] = ASC_L | ASC_LU, ['O'] = ASC_L | ASC_LU, ['P'] = ASC_L | ASC_LU,
+    ['Q'] = ASC_L | ASC_LU, ['R'] = ASC_L | ASC_LU, ['S'] = ASC_L | ASC_LU, ['T'] = ASC_L | ASC_LU,
+    ['U'] = ASC_L | ASC_LU, ['V'] = ASC_L | ASC_LU, ['W'] = ASC_L | ASC_LU, ['X'] = ASC_L | ASC_LU,
+    ['Y'] = ASC_L | ASC_LU, ['Z'] = ASC_L | ASC_LU,
+    ['a'] = ASC_L | ASC_LL, ['b'] = ASC_L | ASC_LL, ['c'] = ASC_L | ASC_LL, ['d'] = ASC_L | ASC_LL,
+    ['e'] = ASC_L | ASC_LL, ['f'] = ASC_L | ASC_LL, ['g'] = ASC_L | ASC_LL, ['h'] = ASC_L | ASC_LL,
+    ['i'] = ASC_L | ASC_LL, ['j'] = ASC_L | ASC_LL, ['k'] = ASC_L | ASC_LL, ['l'] = ASC_L | ASC_LL,
+    ['m'] = ASC_L | ASC_LL, ['n'] = ASC_L | ASC_LL, ['o'] = ASC_L | ASC_LL, ['p'] = ASC_L | ASC_LL,
+    ['q'] = ASC_L | ASC_LL, ['r'] = ASC_L | ASC_LL, ['s'] = ASC_L | ASC_LL, ['t'] = ASC_L | ASC_LL,
+    ['u'] = ASC_L | ASC_LL, ['v'] = ASC_L | ASC_LL, ['w'] = ASC_L | ASC_LL, ['x'] = ASC_L | ASC_LL,
+    ['y'] = ASC_L | ASC_LL, ['z'] = ASC_L | ASC_LL,
+};
+
+static inline uint8_t ascii_cls(uint32_t cp) { return ASCII_CLS[cp]; }
 
 static inline bool cp_is_letter(uint32_t cp) { return cp < 128 ? (ascii_cls(cp) & ASC_L) != 0 : range_has(SG_UNI_L, SG_UNI_L_COUNT, cp); }
 static inline bool cp_is_mark(uint32_t cp)   { return cp < 128 ? false : range_has(SG_UNI_M, SG_UNI_M_COUNT, cp); }
@@ -368,21 +389,26 @@ static void pair_insert(sg_tokenizer *t, uint32_t l, uint32_t r, uint32_t rank, 
 // ---- BPE -----------------------------------------------------------------
 
 // Long pieces: the same merges from a heap (lowest rank first, then the leftmost).
-typedef struct { uint32_t rank, i, l, r; } bpe_cand;
+typedef struct { uint32_t rank, i, l, r, res; } bpe_cand;
 static bool cand_less(const bpe_cand *a, const bpe_cand *b) { return a->rank != b->rank ? a->rank < b->rank : a->i < b->i; }
 static void cand_push(const sg_tokenizer *t, bpe_cand *h, size_t *nh, const uint32_t *sym, const uint32_t *next, uint32_t i, uint32_t end) {
     if (i == end || next[i] == end) return;
-    const uint32_t rank = pair_find(t, sym[i], sym[next[i]], NULL);
+    uint32_t res = 0;
+    const uint32_t rank = pair_find(t, sym[i], sym[next[i]], &res);
     if (rank == UINT32_MAX) return;
-    const bpe_cand c = { rank, i, sym[i], sym[next[i]] };
+    const bpe_cand c = { rank, i, sym[i], sym[next[i]], res };
     size_t k = (*nh)++;
     while (k > 0 && cand_less(&c, &h[(k - 1) / 2])) { h[k] = h[(k - 1) / 2]; k = (k - 1) / 2; }
     h[k] = c;
 }
 static void bpe_merge_heap(const sg_tokenizer *t, uint32_t *sym, size_t *n) {
     const uint32_t end = (uint32_t)*n, dead = UINT32_MAX;
-    uint32_t *next = xmalloc((size_t)end * 4), *prev = xmalloc((size_t)end * 4);
-    bpe_cand *h = xmalloc((size_t)end * 3 * sizeof(*h));   // a pair at the start, two for each merge
+    uint32_t next_stk[512], prev_stk[512];
+    bpe_cand h_stk[512 * 3];
+    const bool use_stk = end <= 512;
+    uint32_t *next = use_stk ? next_stk : xmalloc((size_t)end * 4);
+    uint32_t *prev = use_stk ? prev_stk : xmalloc((size_t)end * 4);
+    bpe_cand *h    = use_stk ? h_stk    : xmalloc((size_t)end * 3 * sizeof(*h));   // a pair at the start, two for each merge
     size_t nh = 0;
     for (uint32_t i = 0; i < end; i++) { next[i] = i + 1; prev[i] = i ? i - 1 : end; }
     for (uint32_t i = 0; i < end; i++) cand_push(t, h, &nh, sym, next, i, end);
@@ -397,7 +423,7 @@ static void bpe_merge_heap(const sg_tokenizer *t, uint32_t *sym, size_t *n) {
         if (nh > 0) h[k] = last;
         const uint32_t r = next[c.i];
         if (sym[c.i] != c.l || sym[c.i] == dead || r == end || sym[r] != c.r) continue;   // one of the two is gone
-        pair_find(t, c.l, c.r, &sym[c.i]);
+        sym[c.i] = c.res;
         sym[r] = dead;
         next[c.i] = next[r];
         if (next[r] != end) prev[next[r]] = c.i;
@@ -407,29 +433,44 @@ static void bpe_merge_heap(const sg_tokenizer *t, uint32_t *sym, size_t *n) {
     size_t m = 0;
     for (uint32_t i = 0; i < end; i++) if (sym[i] != dead) sym[m++] = sym[i];
     *n = m;
-    free(h); free(prev); free(next);
+    if (!use_stk) { free(h); free(prev); free(next); }
 }
 static void bpe_merge(const sg_tokenizer *t, uint32_t *sym, size_t *n) {
+    if (*n <= 1) return;
     if (*n > 48) { bpe_merge_heap(t, sym, n); return; }
+    // Cache adjacent pair ranks/results so each merge updates at most 2 pairs instead of rescanning.
+    uint32_t ranks[48], res_a[48];
+    const size_t n0 = *n;
+    for (size_t i = 0; i + 1 < n0; i++) {
+        ranks[i] = pair_find(t, sym[i], sym[i + 1], &res_a[i]);
+    }
     while (*n > 1) {
+        const size_t pairs = *n - 1;
         uint32_t best_rank = UINT32_MAX;
-        uint32_t best_res  = 0;
         size_t   best_i    = 0;
-        for (size_t i = 0; i + 1 < *n; i++) {
-            uint32_t res = 0;
-            const uint32_t rank = pair_find(t, sym[i], sym[i + 1], &res);
-            if (rank != UINT32_MAX && rank < best_rank) {
-                best_rank = rank;
-                best_res  = res;
+        for (size_t i = 0; i < pairs; i++) {
+            if (ranks[i] < best_rank) {
+                best_rank = ranks[i];
                 best_i    = i;
             }
         }
         if (best_rank == UINT32_MAX) {
             break;
         }
-        sym[best_i] = best_res;
-        memmove(&sym[best_i + 1], &sym[best_i + 2], (*n - best_i - 2) * sizeof(uint32_t));
+        sym[best_i] = res_a[best_i];
+        const size_t tail = *n - best_i - 2;
+        if (tail > 0) {
+            memmove(&sym[best_i + 1], &sym[best_i + 2], tail * sizeof(uint32_t));
+            memmove(&ranks[best_i + 1], &ranks[best_i + 2], (tail - 1) * sizeof(uint32_t));
+            memmove(&res_a[best_i + 1], &res_a[best_i + 2], (tail - 1) * sizeof(uint32_t));
+        }
         (*n)--;
+        if (best_i > 0) {
+            ranks[best_i - 1] = pair_find(t, sym[best_i - 1], sym[best_i], &res_a[best_i - 1]);
+        }
+        if (best_i + 1 < *n) {
+            ranks[best_i] = pair_find(t, sym[best_i], sym[best_i + 1], &res_a[best_i]);
+        }
     }
 }
 
@@ -445,6 +486,20 @@ static void out_push(uint32_t **a, size_t *n, size_t *cap, uint32_t v) {
 static void encode_piece(const sg_tokenizer *t, const char *s, size_t n,
                          uint32_t **out, size_t *n_out, size_t *cap) {
     if (n == 0) {
+        return;
+    }
+    if (!t->plain && !t->whole) {
+        // Direct O(1) byte->token LUT path: skips UTF-8 encoding and per-byte hash lookups.
+        uint32_t sym_stk[256];
+        uint32_t *sym = n <= 256 ? sym_stk : xmalloc(n * sizeof(uint32_t));
+        size_t ns = 0;
+        for (size_t i = 0; i < n; i++) {
+            const uint32_t id = t->byte_tok[(unsigned char)s[i]];
+            if (id != UINT32_MAX) sym[ns++] = id;
+        }
+        bpe_merge(t, sym, &ns);
+        for (size_t k = 0; k < ns; k++) out_push(out, n_out, cap, sym[k]);
+        if (sym != sym_stk) free(sym);
         return;
     }
     char enc_stk[256];
@@ -465,21 +520,36 @@ static void encode_piece(const sg_tokenizer *t, const char *s, size_t n,
     uint32_t sym_stk[256];
     uint32_t *sym = (m + 1) <= 256 ? sym_stk : xmalloc((m + 1) * sizeof(uint32_t));
     size_t ns = 0;
-    size_t i = 0;
-    while (i < m) {
-        size_t l = utf8_seq_len(enc + i);
-        if (l > m - i) l = m - i;
-        const uint32_t id = vocab_find(t, enc + i, l);
-        if (id != UINT32_MAX) {
-            sym[ns++] = id;
-        } else if (t->plain) {   // no merge has a byte token
-            for (size_t k = 0; k < l; k++) {
-                char b[8];
-                const uint32_t bi = vocab_find(t, b, (size_t)snprintf(b, sizeof(b), "<0x%02X>", (unsigned char)enc[i + k]));
-                if (bi != UINT32_MAX) sym[ns++] = bi;
-            }
+    if (!t->plain) {
+        for (size_t i = 0; i < n; i++) {
+            const uint32_t id = t->byte_tok[(unsigned char)s[i]];
+            if (id != UINT32_MAX) sym[ns++] = id;
         }
-        i += l;
+    } else {
+        size_t i = 0;
+        while (i < m) {
+            const unsigned char c0 = (unsigned char)enc[i];
+            if (c0 < 0x80) {
+                const uint32_t id = t->ascii_tok[c0];
+                if (id != UINT32_MAX) sym[ns++] = id;
+                else if (t->byte_fallback[c0] != UINT32_MAX) sym[ns++] = t->byte_fallback[c0];
+                i++;
+                continue;
+            }
+            size_t l = utf8_seq_len(enc + i);
+            if (l > m - i) l = m - i;
+            const uint32_t id = (l == 3 && c0 == 0xE2 && (unsigned char)enc[i + 1] == 0x96 && (unsigned char)enc[i + 2] == 0x81)
+                                ? t->space_tok : vocab_find(t, enc + i, l);
+            if (id != UINT32_MAX) {
+                sym[ns++] = id;
+            } else {   // no merge has a byte token
+                for (size_t k = 0; k < l; k++) {
+                    const uint32_t bi = t->byte_fallback[(unsigned char)enc[i + k]];
+                    if (bi != UINT32_MAX) sym[ns++] = bi;
+                }
+            }
+            i += l;
+        }
     }
     bpe_merge(t, sym, &ns);
     for (size_t k = 0; k < ns; k++) {
@@ -513,6 +583,49 @@ static void encode_raw(const sg_tokenizer *t, const char *s, size_t n,
 }
 
 // ---- init ----------------------------------------------------------------
+
+typedef struct {
+    uint32_t li, ri, res;
+} merge_resolved;
+
+typedef struct {
+    const sg_tokenizer *t;
+    const sg_gguf_value *items;
+    uint64_t n_merges;
+    size_t cat_max;
+    uint64_t chunk;
+    merge_resolved *out;
+} merge_resolve_ctx;
+
+static void merge_resolve_chunk(void *vctx, size_t c) {
+    const merge_resolve_ctx *mc = vctx;
+    const uint64_t i0 = (uint64_t)c * mc->chunk;
+    const uint64_t i1 = i0 + mc->chunk < mc->n_merges ? i0 + mc->chunk : mc->n_merges;
+    char stk[256];
+    const size_t need = mc->cat_max * 2 + 1;
+    char *cat = need <= sizeof(stk) ? stk : xmalloc(need);
+    for (uint64_t i = i0; i < i1; i++) {
+        mc->out[i].res = UINT32_MAX;
+        const sg_str *mg = &mc->items[i].v.str;
+        const char *sp_p = mg->len > 1 ? memchr(mg->data + 1, ' ', mg->len - 1) : NULL;
+        if (sp_p == NULL) continue;
+        const size_t ln = (size_t)(sp_p - mg->data);
+        const char *r = sp_p + 1;
+        const size_t rn = mg->len - ln - 1;
+        const uint32_t li = vocab_find(mc->t, mg->data, ln);
+        if (li == UINT32_MAX) continue;
+        const uint32_t ri = vocab_find(mc->t, r, rn);
+        if (ri == UINT32_MAX) continue;
+        memcpy(cat, mg->data, ln);
+        memcpy(cat + ln, r, rn);
+        const uint32_t res = vocab_find(mc->t, cat, ln + rn);
+        if (res == UINT32_MAX) continue;
+        mc->out[i].li = li;
+        mc->out[i].ri = ri;
+        mc->out[i].res = res;
+    }
+    if (cat != stk) free(cat);
+}
 
 sg_tokenizer *sg_tokenizer_init(const sg_gguf *g, char *err, size_t errlen) {
 #define FAIL(...) do { snprintf(err, errlen, __VA_ARGS__); goto fail; } while (0)
@@ -591,30 +704,37 @@ sg_tokenizer *sg_tokenizer_init(const sg_gguf *g, char *err, size_t errlen) {
     for (uint32_t i = 0; i < t->n_vocab; i++) {
         if (t->tokens[i].len > cat_max) cat_max = t->tokens[i].len;
     }
-    char *cat = xmalloc(cat_max * 2 + 1);
 
-    for (uint64_t i = 0; i < n_merges; i++) {
-        const sg_str *mg = &mg_v->v.arr.items[i].v.str;
-        // split at the first space after position 0
-        size_t sp = 0;   // Gemma's tokens hold no space, but line ends
-        for (size_t k = 1; k < mg->len; k++) {
-            if (mg->data[k] == ' ') { sp = k; break; }
+    if (n_merges >= 4096) {
+        merge_resolved *mr = xmalloc((size_t)n_merges * sizeof(*mr));
+        const uint64_t chunk = 4096;
+        const size_t n_chunks = (size_t)((n_merges + chunk - 1) / chunk);
+        merge_resolve_ctx mc = { t, mg_v->v.arr.items, n_merges, cat_max, chunk, mr };
+        sg_cpu_for(SG_CPU_PHASE_LOAD, n_chunks, merge_resolve_chunk, &mc);
+        for (uint64_t i = 0; i < n_merges; i++) {
+            if (mr[i].res != UINT32_MAX) pair_insert(t, mr[i].li, mr[i].ri, (uint32_t)i, mr[i].res);
         }
-        if (sp == 0) continue;
-        const char *l = mg->data;
-        const size_t ln = sp;
-        const char *r = mg->data + sp + 1;
-        const size_t rn = mg->len - sp - 1;
-        const uint32_t li = vocab_find(t, l, ln);
-        const uint32_t ri = vocab_find(t, r, rn);
-        if (li == UINT32_MAX || ri == UINT32_MAX) continue;
-        memcpy(cat, l, ln);
-        memcpy(cat + ln, r, rn);
-        const uint32_t res = vocab_find(t, cat, ln + rn);
-        if (res == UINT32_MAX) continue;
-        pair_insert(t, li, ri, (uint32_t)i, res);
+        free(mr);
+    } else {
+        char *cat = xmalloc(cat_max * 2 + 1);
+        for (uint64_t i = 0; i < n_merges; i++) {
+            const sg_str *mg = &mg_v->v.arr.items[i].v.str;
+            const char *sp_p = mg->len > 1 ? memchr(mg->data + 1, ' ', mg->len - 1) : NULL;
+            if (sp_p == NULL) continue;
+            const size_t ln = (size_t)(sp_p - mg->data);
+            const char *r = sp_p + 1;
+            const size_t rn = mg->len - ln - 1;
+            const uint32_t li = vocab_find(t, mg->data, ln);
+            const uint32_t ri = vocab_find(t, r, rn);
+            if (li == UINT32_MAX || ri == UINT32_MAX) continue;
+            memcpy(cat, mg->data, ln);
+            memcpy(cat + ln, r, rn);
+            const uint32_t res = vocab_find(t, cat, ln + rn);
+            if (res == UINT32_MAX) continue;
+            pair_insert(t, li, ri, (uint32_t)i, res);
+        }
+        free(cat);
     }
-    free(cat);
 
     // special tokens: CONTROL (3), USER_DEFINED (4), UNKNOWN (2)
     if (t->token_types != NULL) {
@@ -644,6 +764,27 @@ sg_tokenizer *sg_tokenizer_init(const sg_gguf *g, char *err, size_t errlen) {
             }
             t->specials[j] = tmp;
         }
+        // Bucket specials by first byte while preserving longest-first order inside each bucket.
+        uint32_t cnt[256] = { 0 };
+        for (uint32_t i = 0; i < t->n_specials; i++) {
+            const sg_str *tok = &t->tokens[t->specials[i].id];
+            if (tok->len > 0) cnt[(uint8_t)tok->data[0]]++;
+        }
+        uint32_t sum = 0;
+        for (int b = 0; b < 256; b++) { t->special_off[b] = sum; sum += cnt[b]; }
+        t->special_off[256] = sum;
+        if (sum > 0) {
+            t->specials_by_b = xmalloc(sum * sizeof(*t->specials_by_b));
+            uint32_t cur[256];
+            memcpy(cur, t->special_off, 256 * sizeof(uint32_t));
+            for (uint32_t i = 0; i < t->n_specials; i++) {
+                const sg_str *tok = &t->tokens[t->specials[i].id];
+                if (tok->len > 0) {
+                    const uint8_t fb = (uint8_t)tok->data[0];
+                    t->specials_by_b[cur[fb]++] = t->specials[i];
+                }
+            }
+        }
     }
 
     // GPT-2 byte <-> unicode alphabet
@@ -657,6 +798,19 @@ sg_tokenizer *sg_tokenizer_init(const sg_gguf *g, char *err, size_t errlen) {
     }
     for (int b = 0; b < 256; b++) {
         t->u2b[t->b2u[b]] = b;
+    }
+    // Precompute single-byte / ASCII / byte-fallback vocab IDs for O(1) lookup during encode.
+    for (int b = 0; b < 256; b++) {
+        char buf[8];
+        const size_t bl = utf8_put(t->b2u[b], buf);
+        t->byte_tok[b] = vocab_find(t, buf, bl);
+        const size_t fl = (size_t)snprintf(buf, sizeof(buf), "<0x%02X>", b);
+        t->byte_fallback[b] = vocab_find(t, buf, fl);
+    }
+    t->space_tok = vocab_find(t, "\xE2\x96\x81", 3);
+    for (int c = 0; c < 128; c++) {
+        const char ch = (char)c;
+        t->ascii_tok[c] = vocab_find(t, &ch, 1);
     }
 
     return t;
@@ -674,6 +828,7 @@ void sg_tokenizer_free(sg_tokenizer *t) {
     free(t->vocab_slots);
     free(t->pairs);
     free(t->specials);
+    free(t->specials_by_b);
     free(t);
 }
 
@@ -693,14 +848,16 @@ const char *sg_tokenizer_token_text(const sg_tokenizer *t, uint32_t id, size_t *
 static int special_at(const sg_tokenizer *t, const char *text, size_t len,
                       size_t pos, bool parse_special) {
     // called at every byte of the text: most bytes start no special token
-    if ((t->special_first[(uint8_t)text[pos]] & (parse_special ? 2u : 1u)) == 0) return -1;
-    for (uint32_t i = 0; i < t->n_specials; i++) {
-        const uint32_t id = t->specials[i].id;
-        const uint32_t ty = t->specials[i].type;
+    const uint8_t fb = (uint8_t)text[pos];
+    if ((t->special_first[fb] & (parse_special ? 2u : 1u)) == 0) return -1;
+    const uint32_t b0 = t->special_off[fb], b1 = t->special_off[fb + 1];
+    for (uint32_t i = b0; i < b1; i++) {
+        const uint32_t id = t->specials_by_b[i].id;
+        const uint32_t ty = t->specials_by_b[i].type;
         const bool matchable = parse_special ? (ty == 2 || ty == 3 || ty == 4) : (ty == 4);
         if (!matchable) continue;
         const sg_str *tok = &t->tokens[id];
-        if (tok->len > 0 && tok->len <= len - pos && memcmp(text + pos, tok->data, tok->len) == 0) {
+        if (tok->len <= len - pos && memcmp(text + pos, tok->data, tok->len) == 0) {
             return (int)id;
         }
     }

@@ -19,22 +19,37 @@ bool sg_sv_fill(sg_sv_in *I, bool wait) {
     struct pollfd p = { .fd = 0, .events = POLLIN };
     if (I->eof || (!wait && poll(&p, 1, 0) <= 0)) return false;
     if (I->n >= SG_SV_MAX_LINE) { I->eof = true; return false; }
-    if (I->cap - I->n < 65536) {
+    if (I->off > 0 && I->cap - (I->off + I->n) < 65536) {
+        if (I->n > 0) memmove(I->raw, I->raw + I->off, I->n);
+        I->off = 0;
+        I->buf = I->raw;
+    }
+    if (I->cap - (I->off + I->n) < 65536) {
         size_t ncap = I->cap * 2 + 131072;
         if (ncap > SG_SV_MAX_LINE + 65536) ncap = SG_SV_MAX_LINE + 65536;
-        if (ncap <= I->n) { I->eof = true; return false; }
-        char *b = realloc(I->buf, ncap);
+        if (ncap <= I->off + I->n) { I->eof = true; return false; }
+        char *b = realloc(I->raw, ncap);
         if (b == NULL) { I->eof = true; return false; }
-        I->buf = b;
+        I->raw = b;
+        I->buf = b + I->off;
         I->cap = ncap;
     }
     ssize_t r;
-    do r = read(0, I->buf + I->n, I->cap - I->n); while (r < 0 && errno == EINTR);
+    do r = read(0, I->raw + I->off + I->n, I->cap - (I->off + I->n)); while (r < 0 && errno == EINTR);
     if (r <= 0) { I->eof = true; return false; }
     I->n += (size_t)r;
     return true;
 }
-void sg_sv_drop(sg_sv_in *I, size_t n) { memmove(I->buf, I->buf + n, I->n - n); I->n -= n; }
+void sg_sv_drop(sg_sv_in *I, size_t n) {
+    if (n >= I->n) {
+        I->off = 0;
+        I->n = 0;
+    } else {
+        I->off += n;
+        I->n -= n;
+    }
+    I->buf = I->raw ? I->raw + I->off : NULL;
+}
 // A malloc'd line without its newline, or NULL at the end of the input.
 char *sg_sv_line(sg_sv_in *I) {
     for (size_t at = 0;;) {
@@ -76,14 +91,21 @@ static bool sv_separator(const char **p) {
 }
 
 static bool sv_u64(const char **p, uint64_t max, uint64_t *out) {
-    const char *start = *p;
-    if (!isdigit((unsigned char)*start)) return false;
-    errno = 0;
-    char *end = NULL;
-    const unsigned long long v = strtoull(start, &end, 10);
-    if (errno == ERANGE || end == start || (uint64_t)v > max) return false;
-    *out = (uint64_t)v;
-    *p = end;
+    const char *s = *p;
+    unsigned d = (unsigned)(unsigned char)*s - (unsigned)'0';
+    if (d > 9u) return false;
+    uint64_t v = d;
+    s++;
+    for (;;) {
+        d = (unsigned)(unsigned char)*s - (unsigned)'0';
+        if (d > 9u) break;
+        if (v > (max - (uint64_t)d) / 10ull) return false;
+        v = v * 10ull + (uint64_t)d;
+        s++;
+    }
+    if (v > max) return false;
+    *out = v;
+    *p = s;
     return true;
 }
 
@@ -228,43 +250,76 @@ static uint32_t sv_argmax_safe(const float *lg, uint32_t n) {
     return have ? best : 0;
 }
 
-// Fast single-pass scan: checks all-finite and computes max_l + argmax.
+// Fast single-pass scan: checks all-finite and computes max_l + argmax in one pass.
 static bool sv_scan_max(const float *lg, uint32_t n, float *max_out, uint32_t *arg_out) {
     uint32_t v = 0;
     float best_v = lg[0];
     uint32_t best_i = 0;
 #ifdef __AVX2__
-    if (n >= 16) {
+    if (n >= 32) {
         const __m256 zero = _mm256_setzero_ps();
-        __m256 vmax = _mm256_set1_ps(-INFINITY);
         __m256 bad = zero;
-        for (; v + 8 <= n; v += 8) {
-            const __m256 x = _mm256_loadu_ps(lg + v);
-            // x - x is 0 iff x is finite (NaN or +/-Inf yields NaN).
-            const __m256 d = _mm256_sub_ps(x, x);
-            bad = _mm256_or_ps(bad, _mm256_cmp_ps(d, zero, _CMP_NEQ_UQ));
-            vmax = _mm256_max_ps(vmax, x);
+        if (arg_out == NULL) {
+            __m256 m0 = _mm256_set1_ps(-INFINITY), m1 = m0, m2 = m0, m3 = m0;
+            for (; v + 32 <= n; v += 32) {
+                const __m256 x0 = _mm256_loadu_ps(lg + v);
+                const __m256 x1 = _mm256_loadu_ps(lg + v + 8);
+                const __m256 x2 = _mm256_loadu_ps(lg + v + 16);
+                const __m256 x3 = _mm256_loadu_ps(lg + v + 24);
+                const __m256 d = _mm256_or_ps(_mm256_or_ps(_mm256_sub_ps(x0, x0), _mm256_sub_ps(x1, x1)),
+                                              _mm256_or_ps(_mm256_sub_ps(x2, x2), _mm256_sub_ps(x3, x3)));
+                bad = _mm256_or_ps(bad, _mm256_cmp_ps(d, zero, _CMP_NEQ_UQ));
+                m0 = _mm256_max_ps(m0, x0);
+                m1 = _mm256_max_ps(m1, x1);
+                m2 = _mm256_max_ps(m2, x2);
+                m3 = _mm256_max_ps(m3, x3);
+            }
+            __m256 vmax = _mm256_max_ps(_mm256_max_ps(m0, m1), _mm256_max_ps(m2, m3));
+            for (; v + 8 <= n; v += 8) {
+                const __m256 x = _mm256_loadu_ps(lg + v);
+                bad = _mm256_or_ps(bad, _mm256_cmp_ps(_mm256_sub_ps(x, x), zero, _CMP_NEQ_UQ));
+                vmax = _mm256_max_ps(vmax, x);
+            }
+            if (_mm256_movemask_ps(bad) != 0) return false;
+            float lanes[8];
+            _mm256_storeu_ps(lanes, vmax);
+            best_v = lanes[0];
+            for (int i = 1; i < 8; i++) if (lanes[i] > best_v) best_v = lanes[i];
+        } else {
+            best_v = -INFINITY;
+            __m256 vbest = _mm256_set1_ps(-INFINITY);
+            for (; v + 32 <= n; v += 32) {
+                const __m256 x0 = _mm256_loadu_ps(lg + v);
+                const __m256 x1 = _mm256_loadu_ps(lg + v + 8);
+                const __m256 x2 = _mm256_loadu_ps(lg + v + 16);
+                const __m256 x3 = _mm256_loadu_ps(lg + v + 24);
+                const __m256 d = _mm256_or_ps(_mm256_or_ps(_mm256_sub_ps(x0, x0), _mm256_sub_ps(x1, x1)),
+                                              _mm256_or_ps(_mm256_sub_ps(x2, x2), _mm256_sub_ps(x3, x3)));
+                bad = _mm256_or_ps(bad, _mm256_cmp_ps(d, zero, _CMP_NEQ_UQ));
+                const __m256 m = _mm256_max_ps(_mm256_max_ps(x0, x1), _mm256_max_ps(x2, x3));
+                if (__builtin_expect(_mm256_movemask_ps(_mm256_cmp_ps(m, vbest, _CMP_GT_OQ)) != 0, 0)) {
+                    for (uint32_t k = 0; k < 32; k++) {
+                        if (lg[v + k] > best_v) { best_v = lg[v + k]; best_i = v + k; }
+                    }
+                    vbest = _mm256_set1_ps(best_v);
+                }
+            }
+            for (; v + 8 <= n; v += 8) {
+                const __m256 x = _mm256_loadu_ps(lg + v);
+                bad = _mm256_or_ps(bad, _mm256_cmp_ps(_mm256_sub_ps(x, x), zero, _CMP_NEQ_UQ));
+                if (__builtin_expect(_mm256_movemask_ps(_mm256_cmp_ps(x, vbest, _CMP_GT_OQ)) != 0, 0)) {
+                    for (uint32_t k = 0; k < 8; k++) {
+                        if (lg[v + k] > best_v) { best_v = lg[v + k]; best_i = v + k; }
+                    }
+                    vbest = _mm256_set1_ps(best_v);
+                }
+            }
+            if (_mm256_movemask_ps(bad) != 0) return false;
         }
-        if (_mm256_movemask_ps(bad) != 0) return false;
-        float lanes[8];
-        _mm256_storeu_ps(lanes, vmax);
-        best_v = lanes[0];
-        for (int i = 1; i < 8; i++) if (lanes[i] > best_v) best_v = lanes[i];
         for (; v < n; v++) {
             const float x = lg[v];
             if (!isfinite(x)) return false;
-            if (x > best_v) best_v = x;
-        }
-        if (arg_out != NULL) {
-            const __m256 vtarget = _mm256_set1_ps(best_v);
-            uint32_t i = 0;
-            for (; i + 8 <= n; i += 8) {
-                const int m = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(lg + i), vtarget, _CMP_EQ_OQ));
-                if (m != 0) { best_i = i + (uint32_t)__builtin_ctz((unsigned)m); break; }
-            }
-            if (i + 8 > n) {
-                for (; i < n; i++) if (lg[i] == best_v) { best_i = i; break; }
-            }
+            if (x > best_v) { best_v = x; best_i = v; }
         }
         *max_out = best_v;
         if (arg_out != NULL) *arg_out = best_i;
@@ -363,9 +418,34 @@ uint32_t sg_sv_sample(const float *lg, uint32_t n, double temp, double top_p, ui
     // to find the narrow head cutoff that is guaranteed to contain the entire top_p/top_k set,
     // avoiding sorting hundreds of thousands of negligible tail tokens.
     enum { NBINS = 120 };
+    static bool bin_ready = false;
+    static double bin_hi[NBINS], bin_lo[NBINS], bin_mid[NBINS];
+    if (__builtin_expect(!bin_ready, 0)) {
+        for (uint32_t b = 0; b < NBINS; b++) {
+            bin_hi[b]  = exp(-0.25 * (double)b);
+            bin_lo[b]  = exp(-0.25 * (double)(b + 1));
+            bin_mid[b] = exp(-0.25 * ((double)b + 0.5));
+        }
+        bin_ready = true;
+    }
     uint32_t hist[NBINS] = { 0 };
     const double inv_bin = 4.0 * inv_t;
-    for (uint32_t v = 0; v < n; v++) {
+    uint32_t v = 0;
+#ifdef __AVX2__
+    const __m256 vcut30 = _mm256_set1_ps(cutoff30);
+    for (; v + 8 <= n; v += 8) {
+        int mask = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(lg + v), vcut30, _CMP_GE_OQ));
+        while (mask) {
+            const uint32_t bit = (uint32_t)__builtin_ctz((unsigned)mask);
+            mask &= mask - 1;
+            const double d = ((double)max_l - (double)lg[v + bit]) * inv_bin;
+            uint32_t b = d <= 0.0 ? 0u : (uint32_t)d;
+            if (b >= NBINS) b = NBINS - 1;
+            hist[b]++;
+        }
+    }
+#endif
+    for (; v < n; v++) {
         if (lg[v] >= cutoff30) {
             const double d = ((double)max_l - (double)lg[v]) * inv_bin;
             uint32_t b = d <= 0.0 ? 0u : (uint32_t)d;
@@ -374,11 +454,8 @@ uint32_t sg_sv_sample(const float *lg, uint32_t n, double temp, double top_p, ui
         }
     }
 
-    double bin_hi[NBINS], bin_lo[NBINS];
     double z_hi = 0.0;
     for (uint32_t b = 0; b < NBINS; b++) {
-        bin_hi[b] = exp(-0.25 * (double)b);
-        bin_lo[b] = exp(-0.25 * (double)(b + 1));
         z_hi += (double)hist[b] * bin_hi[b];
     }
 
@@ -414,7 +491,7 @@ uint32_t sg_sv_sample(const float *lg, uint32_t n, double temp, double top_p, ui
                 tail_bin = b;
                 exact_cnt += hist[b];
             } else {
-                approx_tail += (double)hist[b] * exp(-0.25 * ((double)b + 0.5));
+                approx_tail += (double)hist[b] * bin_mid[b];
             }
         }
     }
@@ -440,13 +517,35 @@ uint32_t sg_sv_sample(const float *lg, uint32_t n, double temp, double top_p, ui
 
     uint32_t w = 0;
     double tail_sum = approx_tail;
-    for (uint32_t v = 0; v < n; v++) {
+    const bool want_tail = (top_k == 0 && tail_bin > head_bin);
+    const float pass2_cut = want_tail ? tail_cut : head_cut;
+    v = 0;
+#ifdef __AVX2__
+    const __m256 vpass2 = _mm256_set1_ps(pass2_cut);
+    for (; v + 8 <= n; v += 8) {
+        int mask = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(lg + v), vpass2, _CMP_GE_OQ));
+        while (mask) {
+            const uint32_t bit = (uint32_t)__builtin_ctz((unsigned)mask);
+            mask &= mask - 1;
+            const uint32_t idx = v + bit;
+            const float x = lg[idx];
+            if (x >= head_cut && w < alloc_n) {
+                cands[w].val = x;
+                cands[w].id  = idx;
+                w++;
+            } else if (want_tail) {
+                tail_sum += exp(((double)x - (double)max_l) * inv_t);
+            }
+        }
+    }
+#endif
+    for (; v < n; v++) {
         const float x = lg[v];
         if (x >= head_cut && w < alloc_n) {
             cands[w].val = x;
             cands[w].id  = v;
             w++;
-        } else if (top_k == 0 && tail_bin > head_bin && x >= tail_cut) {
+        } else if (want_tail && x >= tail_cut) {
             tail_sum += exp(((double)x - (double)max_l) * inv_t);
         }
     }

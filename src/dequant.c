@@ -159,13 +159,35 @@ static inline float sg_bf16_to_fp32(uint16_t h) {
 // Dequantization routines (ggml-quants.c)
 // ---------------------------------------------------------------------------
 
-static void dequant_row_q8_0(const block_q8_0 *x, float *y, uint64_t nb) {
+#ifdef __AVX2__
+static inline __m256 dq_sign_mask8(uint32_t s) {
+    const __m256i sh = _mm256_setr_epi32(31, 30, 29, 28, 27, 26, 25, 24);
+    const __m256i v = _mm256_sllv_epi32(_mm256_set1_epi32((int)s), sh);
+    return _mm256_castsi256_ps(_mm256_and_si256(v, _mm256_set1_epi32((int)0x80000000u)));
+}
+
+static inline void dq_store_i8x16_scaled(float *restrict y, __m128i v16, __m256 vd) {
+    const __m256 f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v16));
+    const __m256 f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(v16, 8)));
+    _mm256_storeu_ps(y,     _mm256_mul_ps(vd, f0));
+    _mm256_storeu_ps(y + 8, _mm256_mul_ps(vd, f1));
+}
+#endif
+
+static void dequant_row_q8_0(const block_q8_0 *restrict x, float *restrict y, uint64_t nb) {
     for (uint64_t i = 0; i < nb; i++) {
         const float d = sg_fp16_to_fp32(x[i].d);
-
+#ifdef __AVX2__
+        const __m256 vd = _mm256_set1_ps(d);
+        const __m128i q0 = _mm_loadu_si128((const __m128i *)x[i].qs);
+        const __m128i q1 = _mm_loadu_si128((const __m128i *)(x[i].qs + 16));
+        dq_store_i8x16_scaled(y + i * QK8_0,      q0, vd);
+        dq_store_i8x16_scaled(y + i * QK8_0 + 16, q1, vd);
+#else
         for (int j = 0; j < QK8_0; ++j) {
             y[i*QK8_0 + j] = x[i].qs[j]*d;
         }
+#endif
     }
 }
 
@@ -178,7 +200,19 @@ static inline void get_scale_min_k4(int j, const uint8_t *q, uint8_t *d, uint8_t
     }
 }
 
-static void dequant_row_q4_K(const block_q4_K *x, float *y, uint64_t nb) {
+#ifdef __AVX2__
+static inline void dq_store_u8x16_mul_sub(float *restrict y, __m128i v16, __m256 vd, __m256 vm) {
+    const __m256 f0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(v16));
+    const __m256 f1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(v16, 8)));
+    _mm256_storeu_ps(y,     _mm256_sub_ps(_mm256_mul_ps(vd, f0), vm));
+    _mm256_storeu_ps(y + 8, _mm256_sub_ps(_mm256_mul_ps(vd, f1), vm));
+}
+#endif
+
+static void dequant_row_q4_K(const block_q4_K *restrict x, float *restrict y, uint64_t nb) {
+#ifdef __AVX2__
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+#endif
     for (uint64_t i = 0; i < nb; i++) {
         const uint8_t *q = x[i].qs;
 
@@ -192,14 +226,31 @@ static void dequant_row_q4_K(const block_q4_K *x, float *y, uint64_t nb) {
             const float d1 = d * sc; const float m1 = min * m;
             get_scale_min_k4(is + 1, x[i].scales, &sc, &m);
             const float d2 = d * sc; const float m2 = min * m;
+#ifdef __AVX2__
+            const __m256 vd1 = _mm256_set1_ps(d1), vm1 = _mm256_set1_ps(m1);
+            const __m256 vd2 = _mm256_set1_ps(d2), vm2 = _mm256_set1_ps(m2);
+            const __m128i q0 = _mm_loadu_si128((const __m128i *)q);
+            const __m128i q1 = _mm_loadu_si128((const __m128i *)(q + 16));
+            dq_store_u8x16_mul_sub(y +  0, _mm_and_si128(q0, m0f), vd1, vm1);
+            dq_store_u8x16_mul_sub(y + 16, _mm_and_si128(q1, m0f), vd1, vm1);
+            dq_store_u8x16_mul_sub(y + 32, _mm_and_si128(_mm_srli_epi16(q0, 4), m0f), vd2, vm2);
+            dq_store_u8x16_mul_sub(y + 48, _mm_and_si128(_mm_srli_epi16(q1, 4), m0f), vd2, vm2);
+            y += 64;
+#else
             for (int l = 0; l < 32; ++l) *y++ = d1 * (q[l] & 0xF) - m1;
             for (int l = 0; l < 32; ++l) *y++ = d2 * (q[l]  >> 4) - m2;
+#endif
             q += 32; is += 2;
         }
     }
 }
 
-static void dequant_row_q5_K(const block_q5_K *x, float *y, uint64_t nb) {
+static void dequant_row_q5_K(const block_q5_K *restrict x, float *restrict y, uint64_t nb) {
+#ifdef __AVX2__
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    const __m128i c16 = _mm_set1_epi8(16);
+    const __m128i z16 = _mm_setzero_si128();
+#endif
     for (uint64_t i = 0; i < nb; i++) {
         const uint8_t *ql = x[i].qs;
         const uint8_t *qh = x[i].qh;
@@ -210,20 +261,41 @@ static void dequant_row_q5_K(const block_q5_K *x, float *y, uint64_t nb) {
         int is = 0;
         uint8_t sc, m;
         uint8_t u1 = 1, u2 = 2;
+#ifdef __AVX2__
+        const __m128i qh0 = _mm_loadu_si128((const __m128i *)qh);
+        const __m128i qh1 = _mm_loadu_si128((const __m128i *)(qh + 16));
+#endif
         for (int j = 0; j < QK_K; j += 64) {
             get_scale_min_k4(is + 0, x[i].scales, &sc, &m);
             const float d1 = d * sc; const float m1 = min * m;
             get_scale_min_k4(is + 1, x[i].scales, &sc, &m);
             const float d2 = d * sc; const float m2 = min * m;
+#ifdef __AVX2__
+            const __m256 vd1 = _mm256_set1_ps(d1), vm1 = _mm256_set1_ps(m1);
+            const __m256 vd2 = _mm256_set1_ps(d2), vm2 = _mm256_set1_ps(m2);
+            const __m128i vu1 = _mm_set1_epi8((char)u1), vu2 = _mm_set1_epi8((char)u2);
+            const __m128i q0 = _mm_loadu_si128((const __m128i *)ql);
+            const __m128i q1 = _mm_loadu_si128((const __m128i *)(ql + 16));
+            const __m128i hb1_0 = _mm_andnot_si128(_mm_cmpeq_epi8(_mm_and_si128(qh0, vu1), z16), c16);
+            const __m128i hb1_1 = _mm_andnot_si128(_mm_cmpeq_epi8(_mm_and_si128(qh1, vu1), z16), c16);
+            const __m128i hb2_0 = _mm_andnot_si128(_mm_cmpeq_epi8(_mm_and_si128(qh0, vu2), z16), c16);
+            const __m128i hb2_1 = _mm_andnot_si128(_mm_cmpeq_epi8(_mm_and_si128(qh1, vu2), z16), c16);
+            dq_store_u8x16_mul_sub(y +  0, _mm_or_si128(_mm_and_si128(q0, m0f), hb1_0), vd1, vm1);
+            dq_store_u8x16_mul_sub(y + 16, _mm_or_si128(_mm_and_si128(q1, m0f), hb1_1), vd1, vm1);
+            dq_store_u8x16_mul_sub(y + 32, _mm_or_si128(_mm_and_si128(_mm_srli_epi16(q0, 4), m0f), hb2_0), vd2, vm2);
+            dq_store_u8x16_mul_sub(y + 48, _mm_or_si128(_mm_and_si128(_mm_srli_epi16(q1, 4), m0f), hb2_1), vd2, vm2);
+            y += 64;
+#else
             for (int l = 0; l < 32; ++l) *y++ = d1 * ((ql[l] & 0xF) + (qh[l] & u1 ? 16 : 0)) - m1;
             for (int l = 0; l < 32; ++l) *y++ = d2 * ((ql[l]  >> 4) + (qh[l] & u2 ? 16 : 0)) - m2;
+#endif
             ql += 32; is += 2;
             u1 <<= 2; u2 <<= 2;
         }
     }
 }
 
-static void dequant_row_q6_K(const block_q6_K *x, float *y, uint64_t nb) {
+static void dequant_row_q6_K(const block_q6_K *restrict x, float *restrict y, uint64_t nb) {
     for (uint64_t i = 0; i < nb; i++) {
         const float d = sg_fp16_to_fp32(x[i].d);
 
@@ -232,6 +304,32 @@ static void dequant_row_q6_K(const block_q6_K *x, float *y, uint64_t nb) {
         const int8_t  *sc = x[i].scales;
 
         for (int n = 0; n < QK_K; n += 128) {
+#ifdef __AVX2__
+            const __m128i m0f = _mm_set1_epi8(0x0F);
+            const __m128i m03 = _mm_set1_epi8(0x03);
+            const __m128i c32 = _mm_set1_epi8(32);
+            for (int is = 0; is < 2; is++) {
+                const int l0 = is * 16;
+                const __m128i ql0 = _mm_loadu_si128((const __m128i *)(ql + l0));
+                const __m128i ql1 = _mm_loadu_si128((const __m128i *)(ql + l0 + 32));
+                const __m128i qhv = _mm_loadu_si128((const __m128i *)(qh + l0));
+
+                const __m128i h1 = _mm_slli_epi16(_mm_and_si128(qhv, m03), 4);
+                const __m128i h2 = _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(qhv, 2), m03), 4);
+                const __m128i h3 = _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(qhv, 4), m03), 4);
+                const __m128i h4 = _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(qhv, 6), m03), 4);
+
+                const __m128i q1 = _mm_sub_epi8(_mm_or_si128(_mm_and_si128(ql0, m0f), h1), c32);
+                const __m128i q2 = _mm_sub_epi8(_mm_or_si128(_mm_and_si128(ql1, m0f), h2), c32);
+                const __m128i q3 = _mm_sub_epi8(_mm_or_si128(_mm_and_si128(_mm_srli_epi16(ql0, 4), m0f), h3), c32);
+                const __m128i q4 = _mm_sub_epi8(_mm_or_si128(_mm_and_si128(_mm_srli_epi16(ql1, 4), m0f), h4), c32);
+
+                dq_store_i8x16_scaled(y + l0 +  0, q1, _mm256_set1_ps(d * sc[is + 0]));
+                dq_store_i8x16_scaled(y + l0 + 32, q2, _mm256_set1_ps(d * sc[is + 2]));
+                dq_store_i8x16_scaled(y + l0 + 64, q3, _mm256_set1_ps(d * sc[is + 4]));
+                dq_store_i8x16_scaled(y + l0 + 96, q4, _mm256_set1_ps(d * sc[is + 6]));
+            }
+#else
             for (int l = 0; l < 32; ++l) {
                 int is = l/16;
                 const int8_t q1 = (int8_t)((ql[l +  0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
@@ -243,6 +341,7 @@ static void dequant_row_q6_K(const block_q6_K *x, float *y, uint64_t nb) {
                 y[l + 64] = d * sc[is + 4] * q3;
                 y[l + 96] = d * sc[is + 6] * q4;
             }
+#endif
             y  += 128;
             ql += 64;
             qh += 32;
@@ -251,7 +350,7 @@ static void dequant_row_q6_K(const block_q6_K *x, float *y, uint64_t nb) {
     }
 }
 
-static void dequant_row_iq2_xs(const block_iq2_xs *x, float *y, uint64_t nb) {
+static void dequant_row_iq2_xs(const block_iq2_xs *restrict x, float *restrict y, uint64_t nb) {
     float db[2];
 
     for (uint64_t i = 0; i < nb; i++) {
@@ -261,18 +360,25 @@ static void dequant_row_iq2_xs(const block_iq2_xs *x, float *y, uint64_t nb) {
             db[0] = d * (0.5f + (x[i].scales[ib32] & 0xf)) * 0.25f;
             db[1] = d * (0.5f + (x[i].scales[ib32] >>  4)) * 0.25f;
             for (int l = 0; l < 4; ++l) {
-                const uint8_t *grid = (const uint8_t *)(iq2xs_grid + (x[i].qs[4*ib32 + l] & 511));
-                const uint8_t  signs = ksigns_iq2xs[x[i].qs[4*ib32 + l] >> 9];
+                const uint16_t qs = x[i].qs[4*ib32 + l];
+                const uint8_t  signs = ksigns_iq2xs[qs >> 9];
+#ifdef __AVX2__
+                const __m256 gv = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)iq2xs_grid[qs & 511])));
+                const __m256 rv = _mm256_xor_ps(_mm256_mul_ps(_mm256_set1_ps(db[l/2]), gv), dq_sign_mask8(signs));
+                _mm256_storeu_ps(y, rv);
+#else
+                const uint8_t *grid = (const uint8_t *)(iq2xs_grid + (qs & 511));
                 for (int j = 0; j < 8; ++j) {
                     y[j] = db[l/2] * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
                 }
+#endif
                 y += 8;
             }
         }
     }
 }
 
-static void dequant_row_iq2_s(const block_iq2_s *x, float *y, uint64_t nb) {
+static void dequant_row_iq2_s(const block_iq2_s *restrict x, float *restrict y, uint64_t nb) {
     float db[2];
 
     for (uint64_t i = 0; i < nb; i++) {
@@ -286,10 +392,17 @@ static void dequant_row_iq2_s(const block_iq2_s *x, float *y, uint64_t nb) {
             db[1] = d * (0.5f + (x[i].scales[ib32] >>  4)) * 0.25f;
             for (int l = 0; l < 4; ++l) {
                 const float dl = db[l/2];
-                const uint8_t *grid = (const uint8_t *)(iq2s_grid + (qs[l] | (qh[ib32] << (8-2*l) & 0x300)));
+                const uint32_t idx = (uint32_t)(qs[l] | (qh[ib32] << (8-2*l) & 0x300));
+#ifdef __AVX2__
+                const __m256 gv = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)iq2s_grid[idx])));
+                const __m256 rv = _mm256_xor_ps(_mm256_mul_ps(_mm256_set1_ps(dl), gv), dq_sign_mask8(signs[l]));
+                _mm256_storeu_ps(y, rv);
+#else
+                const uint8_t *grid = (const uint8_t *)(iq2s_grid + idx);
                 for (int j = 0; j < 8; ++j) {
                     y[j] = dl * grid[j] * (signs[l] & kmask_iq2xs[j] ? -1.f : 1.f);
                 }
+#endif
                 y += 8;
             }
             qs += 4;
@@ -298,7 +411,7 @@ static void dequant_row_iq2_s(const block_iq2_s *x, float *y, uint64_t nb) {
     }
 }
 
-static void dequant_row_iq3_xxs(const block_iq3_xxs *x, float *y, uint64_t nb) {
+static void dequant_row_iq3_xxs(const block_iq3_xxs *restrict x, float *restrict y, uint64_t nb) {
     uint32_t aux32;
 
     for (uint64_t i = 0; i < nb; i++) {
@@ -309,14 +422,23 @@ static void dequant_row_iq3_xxs(const block_iq3_xxs *x, float *y, uint64_t nb) {
         for (int ib32 = 0; ib32 < QK_K/32; ++ib32) {
             memcpy(&aux32, scales_and_signs + 4*ib32, sizeof(uint32_t));
             const float db = d * (0.5f + (aux32 >> 28)) * 0.5f;
+#ifdef __AVX2__
+            const __m256 vdb = _mm256_set1_ps(db);
+#endif
             for (int l = 0; l < 4; ++l) {
-                const uint8_t  signs = ksigns_iq2xs[(aux32 >> 7*l) & 127];
+                const uint8_t signs = ksigns_iq2xs[(aux32 >> 7*l) & 127];
+#ifdef __AVX2__
+                const uint64_t g64 = (uint64_t)iq3xxs_grid[qs[2*l+0]] | ((uint64_t)iq3xxs_grid[qs[2*l+1]] << 32);
+                const __m256 gv = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)g64)));
+                _mm256_storeu_ps(y, _mm256_xor_ps(_mm256_mul_ps(vdb, gv), dq_sign_mask8(signs)));
+#else
                 const uint8_t *grid1 = (const uint8_t *)(iq3xxs_grid + qs[2*l+0]);
                 const uint8_t *grid2 = (const uint8_t *)(iq3xxs_grid + qs[2*l+1]);
                 for (int j = 0; j < 4; ++j) {
                     y[j+0] = db * grid1[j] * (signs & kmask_iq2xs[j+0] ? -1.f : 1.f);
                     y[j+4] = db * grid2[j] * (signs & kmask_iq2xs[j+4] ? -1.f : 1.f);
                 }
+#endif
                 y += 8;
             }
             qs += 8;
@@ -324,15 +446,28 @@ static void dequant_row_iq3_xxs(const block_iq3_xxs *x, float *y, uint64_t nb) {
     }
 }
 
-static void dequant_row_iq4_nl(const block_iq4_nl *x, float *y, uint64_t nb) {
+static void dequant_row_iq4_nl(const block_iq4_nl *restrict x, float *restrict y, uint64_t nb) {
+#ifdef __AVX2__
+    const __m128i lut = _mm_loadu_si128((const __m128i *)kvalues_iq4nl);
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+#endif
     for (uint64_t i = 0; i < nb; i++) {
         const uint8_t *qs = x[i].qs;
 
         const float d = sg_fp16_to_fp32(x[i].d);
+#ifdef __AVX2__
+        const __m256 vd = _mm256_set1_ps(d);
+        const __m128i qv = _mm_loadu_si128((const __m128i *)qs);
+        const __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(qv, m0f));
+        const __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(qv, 4), m0f));
+        dq_store_i8x16_scaled(y,      lo, vd);
+        dq_store_i8x16_scaled(y + 16, hi, vd);
+#else
         for (int j = 0; j < QK4_NL/2; ++j) {
             y[j+       0] = d * kvalues_iq4nl[qs[j] & 0xf];
             y[j+QK4_NL/2] = d * kvalues_iq4nl[qs[j] >>  4];
         }
+#endif
         y  += QK4_NL;
     }
 }
@@ -375,29 +510,48 @@ static void dequant_row_iq1_m(const uint8_t *p, float *y, uint64_t nb) {
     }
 }
 // IQ3_S: fp16 scale, 64 low index bytes, 8 bytes of high index bits, 32 of signs, 4 of scales.
-static void dequant_row_iq3_s(const uint8_t *p, float *y, uint64_t nb) {
+static void dequant_row_iq3_s(const uint8_t *restrict p, float *restrict y, uint64_t nb) {
     for (uint64_t b = 0; b < nb; b++, p += 110) {
         uint16_t dh;
         memcpy(&dh, p, 2);
         const float d = sg_fp16_to_fp32(dh);
-        for (int i = 0; i < 64; i++) {   // 4 weights each, 8 of them a scale
-            const int sc = (p[106 + i / 16] >> (4 * ((i >> 3) & 1))) & 15, s = p[74 + i / 2] >> (4 * (i & 1));
+        for (int i = 0; i < 64; i += 2) {   // 8 weights (2 x 4) share a scale and sign byte
+            const int sc = (p[106 + i / 16] >> (4 * ((i >> 3) & 1))) & 15;
             const float db = d * (float)(1 + 2 * sc);
-            const uint32_t g = iq3s_grid[p[2 + i] | ((p[66 + i / 8] >> (i & 7)) & 1) << 8];
-            for (int j = 0; j < 4; j++) *y++ = db * (float)((g >> (8 * j)) & 255) * (s & (1 << j) ? -1.0f : 1.0f);
+            const uint8_t sb = p[74 + i / 2];
+            const uint32_t g0 = iq3s_grid[p[2 + i]     | ((p[66 + i / 8] >> (i & 7)) & 1) << 8];
+            const uint32_t g1 = iq3s_grid[p[2 + i + 1] | ((p[66 + (i + 1) / 8] >> ((i + 1) & 7)) & 1) << 8];
+#ifdef __AVX2__
+            const uint64_t g64 = (uint64_t)g0 | ((uint64_t)g1 << 32);
+            const __m256 gv = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)g64)));
+            _mm256_storeu_ps(y, _mm256_xor_ps(_mm256_mul_ps(_mm256_set1_ps(db), gv), dq_sign_mask8(sb)));
+            y += 8;
+#else
+            for (int j = 0; j < 4; j++) *y++ = db * (float)((g0 >> (8 * j)) & 255) * (sb & (1 << j) ? -1.0f : 1.0f);
+            for (int j = 0; j < 4; j++) *y++ = db * (float)((g1 >> (8 * j)) & 255) * (sb & (1 << (j + 4)) ? -1.0f : 1.0f);
+#endif
         }
     }
 }
 // 4-bit floats of the Open Compute formats, as twice their value (kvalues_mxfp4),
 // so the scales are decoded as half of theirs. MXFP4: a power of two for 32
 // weights. NVFP4: 4 scales with 4 exponent and 3 mantissa bits for 4 x 16.
-static float e8m0_half(uint8_t x) { return ldexpf(1.0f, (int)x - 128); }
-static float ue4m3_half(uint8_t x) {
-    if (x == 0 || x == 0x7F) return 0.0f;
-    const int e = (x >> 3) & 15, m = x & 7;
-    return 0.5f * (e == 0 ? ldexpf((float)m, -9) : ldexpf(1.0f + (float)m / 8.0f, e - 7));
+static inline float e8m0_half(uint8_t x) {
+    uint32_t bits = x >= 2 ? ((uint32_t)(x - 1) << 23) : (x == 1 ? 0x00400000u : 0x00200000u);
+    float f;
+    memcpy(&f, &bits, 4);
+    return f;
 }
-static void dequant_row_q5_0(const uint8_t *p, float *y, uint64_t nb) {   // scale, 32 high bits, 32 x 4 low bits
+static inline float ue4m3_half(uint8_t x) {
+    if (x == 0 || x == 0x7F) return 0.0f;
+    const uint32_t e = (x >> 3) & 15u, m = x & 7u;
+    if (e == 0) return (float)m * 0x1.0p-10f;
+    const uint32_t bits = ((e + 119u) << 23) | (m << 20);
+    float f;
+    memcpy(&f, &bits, 4);
+    return f;
+}
+static void dequant_row_q5_0(const uint8_t *restrict p, float *restrict y, uint64_t nb) {   // scale, 32 high bits, 32 x 4 low bits
     for (uint64_t b = 0; b < nb; b++, p += 22, y += 32) {
         uint16_t dh;
         uint32_t h;
@@ -406,18 +560,44 @@ static void dequant_row_q5_0(const uint8_t *p, float *y, uint64_t nb) {   // sca
         for (int j = 0; j < 32; j++) y[j] = d * (float)((int)((p[6 + j % 16] >> (j / 16 * 4)) & 15) + (int)((h >> j) & 1) * 16 - 16);
     }
 }
-static void dequant_row_mxfp4(const uint8_t *p, float *y, uint64_t nb) {
+static void dequant_row_mxfp4(const uint8_t *restrict p, float *restrict y, uint64_t nb) {
+#ifdef __AVX2__
+    const __m128i lut = _mm_loadu_si128((const __m128i *)kvalues_mxfp4);
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+#endif
     for (uint64_t b = 0; b < nb; b++, p += 17, y += 32) {
         const float d = e8m0_half(p[0]);
+#ifdef __AVX2__
+        const __m256 vd = _mm256_set1_ps(d);
+        const __m128i qv = _mm_loadu_si128((const __m128i *)(p + 1));
+        const __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(qv, m0f));
+        const __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(qv, 4), m0f));
+        dq_store_i8x16_scaled(y,      lo, vd);
+        dq_store_i8x16_scaled(y + 16, hi, vd);
+#else
         for (int j = 0; j < 16; j++) { y[j] = d * (float)kvalues_mxfp4[p[1 + j] & 15]; y[j + 16] = d * (float)kvalues_mxfp4[p[1 + j] >> 4]; }
+#endif
     }
 }
-static void dequant_row_nvfp4(const uint8_t *p, float *y, uint64_t nb) {
+static void dequant_row_nvfp4(const uint8_t *restrict p, float *restrict y, uint64_t nb) {
+#ifdef __AVX2__
+    const __m128i lut = _mm_loadu_si128((const __m128i *)kvalues_mxfp4);
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+#endif
     for (uint64_t b = 0; b < nb; b++, p += 36)
         for (int s = 0; s < 4; s++, y += 16) {
             const float d = ue4m3_half(p[s]);
             const uint8_t *q = p + 4 + 8 * s;
+#ifdef __AVX2__
+            const __m256 vd = _mm256_set1_ps(d);
+            const __m128i qv = _mm_loadl_epi64((const __m128i *)q);
+            const __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(qv, m0f));
+            const __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(qv, 4), m0f));
+            _mm256_storeu_ps(y,     _mm256_mul_ps(vd, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo))));
+            _mm256_storeu_ps(y + 8, _mm256_mul_ps(vd, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi))));
+#else
             for (int j = 0; j < 8; j++) { y[j] = d * (float)kvalues_mxfp4[q[j] & 15]; y[j + 8] = d * (float)kvalues_mxfp4[q[j] >> 4]; }
+#endif
         }
 }
 
@@ -434,12 +614,24 @@ static bool dequant_row_small(uint32_t type, const uint8_t *p, float *y, uint64_
         const float d = sg_fp16_to_fp32(dh);
         const uint8_t *q = p + 2;
         switch (type) {
-        case SG_GGML_TYPE_Q4_0:
+        case SG_GGML_TYPE_Q4_0: {
+#ifdef __AVX2__
+            const __m256 vd = _mm256_set1_ps(d);
+            const __m128i m0f = _mm_set1_epi8(0x0F);
+            const __m128i c8 = _mm_set1_epi8(8);
+            const __m128i qv = _mm_loadu_si128((const __m128i *)q);
+            const __m128i lo = _mm_sub_epi8(_mm_and_si128(qv, m0f), c8);
+            const __m128i hi = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(qv, 4), m0f), c8);
+            dq_store_i8x16_scaled(y,      lo, vd);
+            dq_store_i8x16_scaled(y + 16, hi, vd);
+#else
             for (int j = 0; j < 16; j++) {
                 y[j] = d * (float)((q[j] & 15) - 8);
                 y[j + 16] = d * (float)((q[j] >> 4) - 8);
             }
+#endif
             break;
+        }
         case SG_GGML_TYPE_Q1_0:
             for (int j = 0; j < 128; j++) y[j] = (q[j / 8] >> (j % 8)) & 1 ? d : -d;
             break;
@@ -470,18 +662,32 @@ static bool dequant_row_small(uint32_t type, const uint8_t *p, float *y, uint64_
                 }
             }
             break;
-        case SG_GGML_TYPE_IQ4_XS:   // d, scales_h u16, scales_l[4], qs[128]
+        case SG_GGML_TYPE_IQ4_XS: {   // d, scales_h u16, scales_l[4], qs[128]
+            uint16_t sh;
+            memcpy(&sh, p + 2, 2);
+#ifdef __AVX2__
+            const __m128i lut = _mm_loadu_si128((const __m128i *)kvalues_iq4nl);
+            const __m128i m0f = _mm_set1_epi8(0x0F);
+#endif
             for (int i = 0; i < 8; i++) {
-                uint16_t sh;
-                memcpy(&sh, p + 2, 2);
                 const int ls = ((p[4 + i / 2] >> (4 * (i % 2))) & 15) | (((sh >> (2 * i)) & 3) << 4);
                 const float dl = d * (float)(ls - 32);
+#ifdef __AVX2__
+                const __m256 vdl = _mm256_set1_ps(dl);
+                const __m128i qv = _mm_loadu_si128((const __m128i *)(p + 8 + 16 * i));
+                const __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(qv, m0f));
+                const __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(qv, 4), m0f));
+                dq_store_i8x16_scaled(y + 32 * i,      lo, vdl);
+                dq_store_i8x16_scaled(y + 32 * i + 16, hi, vdl);
+#else
                 for (int j = 0; j < 16; j++) {
                     y[32 * i + j] = dl * (float)kvalues_iq4nl[p[8 + 16 * i + j] & 15];
                     y[32 * i + j + 16] = dl * (float)kvalues_iq4nl[p[8 + 16 * i + j] >> 4];
                 }
+#endif
             }
             break;
+        }
         default: return false;
         }
     }

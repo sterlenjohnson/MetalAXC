@@ -1,6 +1,7 @@
 // DFlash and DFlash 2 drafters, see dflash.h. Kernels: dflash.metal on top of genx.metal.
 #import <Foundation/Foundation.h>
 #include "dflash.h"
+#include "cpu.h"
 #include "dequant.h"
 #include "dotmake.h"
 #include "dflash_source.h"
@@ -45,11 +46,14 @@ struct df_model {
     __strong id<MTLComputePipelineState> own[3][64], own_pack;   // df_fast8: 1, 2, 4 rows a group
     float cap;        // logits are squashed into (-cap, cap) before the selector's part (or after Markov bias for f_rnn); 0: not
     float eps, freq, rope[68];   // rope: what each rotary frequency is multiplied by, then the size of the result
+    NSUInteger rope_off;
     NSUInteger ring_off[DF_LAYERS];
     df_layer L[DF_LAYERS];
     df_w fc, gate, mw2, m_joint;
     NSUInteger enc_norm, out_norm, tok_norm, mask_embd, mw1, m_ctx_mix, m_ctx_norm, mw2_b, m_joint_b, m_conf_w, m_conf_b;
     const sg_gguf_tensor_info *prev, *succ;
+    const uint8_t *prev_data, *succ_data;
+    uint64_t prev_rb, succ_rb;
     uint64_t vram;
     __strong id<MTLLibrary> lib;
     __strong id<MTLDevice> dev;
@@ -169,10 +173,15 @@ static NSUInteger df_rows_f16(df_load *l, const char *name, uint32_t n0, uint32_
         const uint64_t rb = sg_gguf_tensor_nbytes(t) / t->dims[1];
         __fp16 *dst = (__fp16 *)p;
         __block atomic_bool bad = false;
-        dispatch_apply(n1, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t r) {
+        const size_t chunks = n1 < 64 ? n1 : 64;
+        const size_t step = (n1 + chunks - 1) / chunks;
+        dispatch_apply(chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t c) {
             float v[1024];
-            if (!sg_dequant_row(t->type, src + r * rb, v, n0)) { atomic_store(&bad, true); return; }
-            for (uint32_t i = 0; i < n0; i++) dst[r * n0 + i] = (__fp16)v[i];
+            const size_t r0 = c * step, r1 = r0 + step < n1 ? r0 + step : n1;
+            for (size_t r = r0; r < r1; r++) {
+                if (!sg_dequant_row(t->type, src + r * rb, v, n0)) { atomic_store_explicit(&bad, true, memory_order_relaxed); return; }
+                for (uint32_t i = 0; i < n0; i++) dst[r * n0 + i] = (__fp16)v[i];
+            }
         });
         if (atomic_load(&bad)) { l->ok = df_fail(name, "cannot dequantize"); return 0; }
     }
@@ -234,12 +243,20 @@ static df_w df_matrix_ex(df_load *l, const char *name, uint32_t n_in, uint32_t n
         const uint64_t rb = sg_gguf_tensor_nbytes(t) / rows;
         const size_t q_bytes = (size_t)(n_in / 32) * 34;
         __block _Atomic bool oom = false;
-        dispatch_apply(n_out, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t r) {
-            if (!f16) { gx_repack_row(&lay, src + r * rb, p + r * lay.row_bytes); return; }
-            uint8_t *q = malloc(q_bytes);
-            if (q == NULL) { atomic_store_explicit(&oom, true, memory_order_relaxed); return; }
-            df_q8_row(src_type, src + r * rb, q, n_in);
-            gx_repack_row(&lay, q, p + r * lay.row_bytes);
+        const size_t chunks = n_out < 64 ? n_out : 64;
+        const size_t step = (n_out + chunks - 1) / chunks;
+        dispatch_apply(chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t c) {
+            const size_t r0 = c * step, r1 = r0 + step < n_out ? r0 + step : n_out;
+            uint8_t *q = f16 ? malloc(q_bytes) : NULL;
+            if (f16 && q == NULL) { atomic_store_explicit(&oom, true, memory_order_relaxed); return; }
+            for (size_t r = r0; r < r1; r++) {
+                if (!f16) {
+                    gx_repack_row(&lay, src + r * rb, p + r * lay.row_bytes);
+                } else {
+                    df_q8_row(src_type, src + r * rb, q, n_in);
+                    gx_repack_row(&lay, q, p + r * lay.row_bytes);
+                }
+            }
             free(q);
         });
         if (atomic_load(&oom)) { l->ok = df_fail(name, "out of memory"); return w; }
@@ -258,6 +275,11 @@ static void df_weights(df_load *l) {
     char s[96];
 #define N(...) (snprintf(s, sizeof(s), __VA_ARGS__), s)
     l->used = 0;
+    {
+        uint8_t *rp = NULL;
+        d->rope_off = df_put(l, sizeof(d->rope), &rp);
+        if (rp != NULL) memcpy(rp, d->rope, sizeof(d->rope));
+    }
     if (!d->ctx_mix) {
         d->fc = df_matrix(l, "fc.weight", n * d->n_tap, n);
         d->enc_norm = df_vec(l, "enc.output_norm.weight", n);
@@ -445,6 +467,10 @@ static bool df_params(df_model *d, uint32_t n_embd, uint32_t n_vocab) {
     d->succ = sg_gguf_find_tensor(g, "selector_successor.weight");
     if (d->prev == NULL || d->succ == NULL || d->prev->dims[0] != d->rank || d->succ->dims[0] != d->rank ||
         d->prev->dims[1] != n_vocab || d->succ->dims[1] != n_vocab) return df_fail("selector tables", "missing or for another vocabulary");
+    d->prev_data = sg_gguf_tensor_data(g, d->prev);
+    d->succ_data = sg_gguf_tensor_data(g, d->succ);
+    d->prev_rb = sg_gguf_tensor_nbytes(d->prev) / n_vocab;
+    d->succ_rb = sg_gguf_tensor_nbytes(d->succ) / n_vocab;
     return true;
 }
 
@@ -453,7 +479,11 @@ static void df_cleanup_partial(df_model *d) {
     if (d->g != NULL) sg_gguf_close(d->g);
     d->dev = nil; d->lib = nil;
     for (int i = 0; i < K_N; i++) d->ps[i] = nil;
-    for (int i = 0; i < 64; i++) { d->mv[i] = nil; d->mm[i] = nil; }
+    for (int i = 0; i < 64; i++) {
+        d->mv[i] = nil; d->mv1[i] = nil; d->mv3[i] = nil; d->mm[i] = nil;
+        for (int k = 0; k < 3; k++) d->own[k][i] = nil;
+    }
+    d->own_pack = nil;
     d->wt = d->kr = d->vr = d->tapb = d->embd = d->h = d->a = d->p = d->x = d->y = d->z = d->q = nil;
     d->dyn = d->hid = d->logits = d->cand = d->gsel = d->ctx = d->part = d->z8 = nil;
     d->frnn = d->m_bias = d->m_state = d->m_vec = d->m_part = d->m_prev = d->m_out = nil;
@@ -484,7 +514,11 @@ df_model *df_open(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *path, ui
     NSError *e = nil;
     d->lib = [dev newLibraryWithSource:@(DF_MSL_SOURCE) options:o error:&e];
     if (d->lib == nil) { df_fail("kernels", e.localizedDescription.UTF8String); df_cleanup_partial(d); return NULL; }
-    for (int i = 0; i < K_N; i++) if ((d->ps[i] = df_ps(d, K_NAME[i], 0)) == nil) { df_cleanup_partial(d); return NULL; }
+    __block _Atomic bool ps_bad = false;
+    dispatch_apply(K_N, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) { @autoreleasepool {
+        if ((d->ps[i] = df_ps(d, K_NAME[i], 0)) == nil) atomic_store_explicit(&ps_bad, true, memory_order_relaxed);
+    } });
+    if (atomic_load(&ps_bad)) { df_cleanup_partial(d); return NULL; }
     df_load l = { d, NULL, 0, 0, true };
     df_weights(&l);   // sizes
     if (!l.ok) { df_cleanup_partial(d); return NULL; }
@@ -596,8 +630,14 @@ void df_fast(df_model *d, df_fast_mv mv, df_fast_pack pack) {
 }
 static const uint32_t DF_C[3] = { 1, 2, 4 };
 static int df_kind(uint32_t T) { return T == 1 ? 0 : T == 2 ? 1 : 2; }
+static uint64_t df_src_hash(void) {
+    static uint64_t h;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ h = sg_dot_fnv64(DF_MSL_SOURCE); });
+    return h;
+}
 // against df_mv, which is not patched
-static bool df_fast8_check(df_model *d, id<MTLComputePipelineState> ps, uint32_t type, int k) {
+static bool df_fast8_check(df_model *d, id<MTLCommandQueue> cq, id<MTLComputePipelineState> ps, uint32_t type, int k) {
     enum { NI = 2048, NR = 12, NT = 4 };
     gx_layout l;
     if (!gx_layout_of(type, NI, &l)) return false;
@@ -616,7 +656,7 @@ static bool df_fast8_check(df_model *d, id<MTLComputePipelineState> ps, uint32_t
         X[i / 4 * 16 + t * 4 + i % 4] = (__fp16)((i % 16 == 0 ? 127.0f : (float)arc4random_uniform(255) - 127.0f) / (float)(1u << (i / 16 + t) % 6));
     const df_mat m = { NI, NR, T, NI, NR, l.row_bytes, l.off_b, l.off_s, l.off_d, 0 };
     const uint32_t a[2] = { NI, NI / 32 };
-    id<MTLCommandBuffer> cb = [[d->dev newCommandQueue] commandBuffer];
+    id<MTLCommandBuffer> cb = [cq commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     [enc setComputePipelineState:d->own_pack];
     [enc setBuffer:x offset:0 atIndex:0]; [enc setBuffer:z offset:0 atIndex:1]; [enc setBytes:a length:8 atIndex:2];
@@ -655,6 +695,7 @@ void df_fast8(df_model *d, uint32_t head_type) {
     d->own_pack = f == nil ? nil : [d->dev newComputePipelineStateWithFunction:f error:&e];
     if (d->own_pack == nil) { df_fail("gx_mvd_xp", e.localizedDescription.UTF8String); return; }
     const uint64_t types = d->types | (head_type < 64 ? 1ull << head_type : 0);
+    const uint64_t shash = df_src_hash();
     dispatch_apply(3 * 64, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t q) { @autoreleasepool {
         const size_t k = q / 64;
         const uint32_t type = q % 64;
@@ -662,11 +703,14 @@ void df_fast8(df_model *d, uint32_t head_type) {
         MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
         [cv setConstantValue:&type type:MTLDataTypeUInt atIndex:0];
         char why[160] = "";
-        d->own[k][type] = sg_dot_load(d->dev, [d->lib newFunctionWithName:@[ @"gx_mvd", @"gx_mvd2", @"gx_mvd4" ][k] constantValues:cv error:NULL], 32 * DF_C[k], 0, why, sizeof(why));
+        id<MTLFunction> fn = [d->lib newFunctionWithName:@[ @"gx_mvd", @"gx_mvd2", @"gx_mvd4" ][k] constantValues:cv error:NULL];
+        if (fn != nil) fn.label = [NSString stringWithFormat:@"%016llx|t=%u", (unsigned long long)shash, type];
+        d->own[k][type] = sg_dot_load(d->dev, fn, 32 * DF_C[k], 0, why, sizeof(why));
         if (d->own[k][type] == nil) fprintf(stderr, "dflash: no 8-bit kernel for %s, %u rows (%s)\n", sg_ggml_type_name(type), DF_C[k], why);
     } });
+    id<MTLCommandQueue> cq = [d->dev newCommandQueue];
     for (int k = 0; k < 3; k++) for (uint32_t t = 0; t < 64; t++) {
-        if (d->own[k][t] == nil || ((d->mv[t] != nil || df_mv_ps(d, t)) && df_fast8_check(d, d->own[k][t], t, k))) continue;
+        if (d->own[k][t] == nil || ((d->mv[t] != nil || df_mv_ps(d, t)) && df_fast8_check(d, cq, d->own[k][t], t, k))) continue;
         fprintf(stderr, "dflash: no 8-bit kernel for %s, %u rows (wrong results)\n", sg_ggml_type_name(t), DF_C[k]);
         d->own[k][t] = nil;
     }
@@ -735,7 +779,7 @@ static void e_rms(df_model *d, id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x
     const df_args a = args(d, T);
     d->packed = false; [enc setComputePipelineState:d->ps[K_RMS]];
     BUF(x, xo, 0); BUF(d->wt, w, 1); BUF(y, yo, 2); BUF(p, po, 3); ARGS(a, 4);
-    [enc dispatchThreadgroups:sz(T, 1, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+    [enc dispatchThreadgroups:sz(T, 1, 1) threadsPerThreadgroup:sz(256, 1, 1)];
 }
 static void e_conv(df_model *d, id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, NSUInteger base, uint32_t side, uint32_t T) {
     df_args a = args(d, T);
@@ -755,7 +799,7 @@ static void e_ctx_mix(df_model *d, id<MTLComputeCommandEncoder> enc, NSUInteger 
     if (pack) d->packed = false;
     [enc setComputePipelineState:d->ps[K_CTX_MIX]];
     BUF(d->tapb, tap_off, 0); BUF(d->wt, mix_off, 1); BUF(d->wt, norm_off, 2); BUF(y, yo, 3); BUF(d->p, 0, 4); ARGS(a, 5);
-    [enc dispatchThreadgroups:sz(T, 1, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+    [enc dispatchThreadgroups:sz(T, 1, 1) threadsPerThreadgroup:sz(256, 1, 1)];
 }
 // heads of rows: optional norm + optional rope, or a copy into a ring; at: ring row of the first one, 0: pos % wl
 static void e_qk(df_model *d, id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, NSUInteger xo, const NSUInteger *w, bool do_rope, id<MTLBuffer> y, int layer, uint32_t at, uint32_t pos, uint32_t T) {
@@ -768,7 +812,7 @@ static void e_qk(df_model *d, id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x,
     a.W = wl; a.ys = at; a.pos0 = pos; a.half_out = ring;
     a.add = w != NULL ? (do_rope ? 0u : 3u) : (do_rope ? 2u : 1u);
     [enc setComputePipelineState:d->ps[K_QK]];
-    BUF(x, xo, 0); BUF(d->wt, w != NULL ? *w : 0, 1); BUF(y, ring ? d->ring_off[layer] : 0, 2); ARGS(a, 3); ARGS(d->rope, 4);
+    BUF(x, xo, 0); BUF(d->wt, w != NULL ? *w : 0, 1); BUF(y, ring ? d->ring_off[layer] : 0, 2); ARGS(a, 3); BUF(d->wt, d->rope_off, 4);
     [enc dispatchThreadgroups:sz(a.nh, T, 1) threadsPerThreadgroup:sz(32, 1, 1)];
 }
 
@@ -986,7 +1030,7 @@ void df_top(df_model *d, id<MTLComputeCommandEncoder> enc, uint32_t T) {
             [enc setComputePipelineState:d->ps[K_MK_BEST]];
             BUF(d->logits, (NSUInteger)s * d->n_vocab * 4, 0); BUF(d->m_bias, 0, 1);
             BUF(d->wt, d->has_w2_b ? d->mw2_b : 0, 2); BUF(d->m_part, 0, 3); ARGS(ma, 4);
-            [enc dispatchThreadgroups:sz(nb, 1, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+            [enc dispatchThreadgroups:sz(nb, 1, 1) threadsPerThreadgroup:sz(256, 1, 1)];
             [enc setComputePipelineState:d->ps[K_MK_PICK]];
             BUF(d->m_part, 0, 0); BUF(d->wt, d->has_conf ? d->m_conf_w : 0, 1);
             BUF(d->wt, d->has_conf_b ? d->m_conf_b : 0, 2); BUF(d->hid, 0, 3);
@@ -998,7 +1042,7 @@ void df_top(df_model *d, id<MTLComputeCommandEncoder> enc, uint32_t T) {
     const uint32_t a[2] = { d->lim, d->n_vocab };
     [enc setComputePipelineState:d->ps[K_TOP]];
     BUF(d->logits, 0, 0); BUF(d->cand, 0, 1); ARGS(a, 2);
-    [enc dispatchThreadgroups:sz((d->lim + 2047) / 2048, T - 1, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+    [enc dispatchThreadgroups:sz((d->lim + 2047) / 2048, T - 1, 1) threadsPerThreadgroup:sz(256, 1, 1)];
 }
 
 typedef struct { float v, v2; uint32_t id, pad; } df_two;
@@ -1007,7 +1051,7 @@ void df_best(df_model *d, id<MTLComputeCommandEncoder> enc, id<MTLBuffer> logits
     const uint32_t a[2] = { d->n_vocab, d->n_vocab };
     [enc setComputePipelineState:d->ps[K_BEST]];
     BUF(logits, 0, 0); BUF(out, 0, 1); ARGS(a, 2);
-    [enc dispatchThreadgroups:sz((d->n_vocab + 2047) / 2048, T, 1) threadsPerThreadgroup:sz(32, 1, 1)];
+    [enc dispatchThreadgroups:sz((d->n_vocab + 2047) / 2048, T, 1) threadsPerThreadgroup:sz(256, 1, 1)];
 }
 uint32_t df_best_of(const df_model *d, id<MTLBuffer> out, uint32_t row, float *gap) {
     const uint32_t nb = (d->n_vocab + 2047) / 2048;
@@ -1023,9 +1067,8 @@ uint32_t df_best_of(const df_model *d, id<MTLBuffer> out, uint32_t row, float *g
 // The selector scores a candidate by its logit plus <successor, predecessor of
 // the token before it * gate>. The walk is greedy, so only the rows on its path
 // are read: the tables stay in the file mapping.
-static bool df_row(const df_model *d, const sg_gguf_tensor_info *t, uint32_t id, float *out) {
-    const uint8_t *p = sg_gguf_tensor_data(d->g, t);
-    return p != NULL && id < d->n_vocab && sg_dequant_row(t->type, p + (uint64_t)id * (sg_gguf_tensor_nbytes(t) / d->n_vocab), out, d->rank);
+static bool df_row_fast(const uint8_t *p, uint32_t type, uint64_t rb, uint32_t n_vocab, uint32_t rank, uint32_t id, float *out) {
+    return p != NULL && id < n_vocab && sg_dequant_row(type, p + (uint64_t)id * rb, out, rank);
 }
 bool df_pick(df_model *d, uint32_t last, uint32_t T, uint32_t *out, float *prob) {
     if (d->dspark) {
@@ -1052,14 +1095,14 @@ bool df_pick(df_model *d, uint32_t last, uint32_t T, uint32_t *out, float *prob)
             for (; j > 0 && top[j - 1].v < c.v; j--) top[j] = top[j - 1];
             top[j] = c;
         }
-        if (!d->v1 && !df_row(d, d->prev, last, pr)) return false;
-        for (uint32_t r = 0; r < R; r++) pr[r] *= gate[(size_t)t * R + r];
+        if (!d->v1 && !df_row_fast(d->prev_data, d->prev->type, d->prev_rb, d->n_vocab, R, last, pr)) return false;
+        const float *gt = gate + (size_t)t * R;
+        for (uint32_t r = 0; r < R; r++) pr[r] *= gt[r];
         float s[16], z = 0.0f;
         uint32_t best = 0;
         for (uint32_t j = 0; j < m; j++) {
-            if (!d->v1 && !df_row(d, d->succ, top[j].id, su)) return false;
-            s[j] = d->cap > 0.0f ? d->cap * tanhf(top[j].v / d->cap) : top[j].v;
-            for (uint32_t r = 0; r < R; r++) s[j] += pr[r] * su[r];
+            if (!d->v1 && !df_row_fast(d->succ_data, d->succ->type, d->succ_rb, d->n_vocab, R, top[j].id, su)) return false;
+            s[j] = (d->cap > 0.0f ? d->cap * tanhf(top[j].v / d->cap) : top[j].v) + (d->v1 ? 0.0f : sg_dot(pr, su, R));
             if (s[j] > s[best]) best = j;
         }
         for (uint32_t j = 0; j < m; j++) z += expf(s[j] - s[best]);

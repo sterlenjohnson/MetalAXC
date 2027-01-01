@@ -73,7 +73,8 @@ bool sg_stream_tensor(sg_stream *s, const sg_gguf_tensor_info *t,
     uint8_t *const bufs = s->buf;
     __block _Atomic uint64_t next = 0;
     __block _Atomic bool ok = true;
-    sg_cpu_apply_io(SG_CPU_PHASE_LOAD, READERS, ^(size_t w) {
+    const size_t nw = n_chunks < READERS ? (size_t)n_chunks : READERS;
+    sg_cpu_apply_io(SG_CPU_PHASE_LOAD, nw, ^(size_t w) {
         uint8_t *const buf = bufs + w * CHUNK;
         for (uint64_t c; atomic_load(&ok) && (c = atomic_fetch_add(&next, 1)) < n_chunks;) {
             const uint64_t at = start + c * CHUNK, end = at + CHUNK < b ? at + CHUNK : b;

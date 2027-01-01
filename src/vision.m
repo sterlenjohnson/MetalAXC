@@ -8,6 +8,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <Metal/Metal.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
@@ -182,9 +183,10 @@ sg_vision *sg_vision_open(const char *path) { @autoreleasepool {
     const sg_gguf_value *ds = sg_gguf_find(v->g, "clip.vision.is_deepstack_layers");
     if (ds != NULL && ds->type == SG_GGUF_TYPE_ARRAY) for (uint64_t i = 0; i < ds->v.arr.n; i++) if (ds->v.arr.items[i].v.b) die(path, "deepstack layers are not supported");
 
-    v->dev = MTLCreateSystemDefaultDevice(); v->q = [v->dev newCommandQueue];
     const bool low = getenv("VI_INTEL") != NULL && atoi(getenv("VI_INTEL")) != 0;   // VI_INTEL=1: on the processor's own graphics
-    for (id<MTLDevice> d in MTLCopyAllDevices()) if (d.isLowPower == low) { v->dev = d; v->q = [d newCommandQueue]; break; }
+    for (id<MTLDevice> d in MTLCopyAllDevices()) if (d.isLowPower == low) { v->dev = d; break; }
+    if (v->dev == nil) v->dev = MTLCreateSystemDefaultDevice();
+    v->q = [v->dev newCommandQueue];
     NSError *e = nil;
     MTLCompileOptions *o = [MTLCompileOptions new];
 #pragma clang diagnostic push
@@ -413,43 +415,54 @@ static bool encode(sg_vision *v, const uint8_t *const px[2], uint32_t W, uint32_
     float (*const lut)[256] = malloc(sizeof(float[3][256]));
     if (lut == NULL) return false;
     for (int c = 0; c < 3; c++) for (int i = 0; i < 256; i++) lut[c][i] = ((float)i / 255.0f - v->mean[c]) / v->std[c];
+    double *const inv_freq = malloc((size_t)hq * sizeof(double));
+    if (inv_freq == NULL) { free(lut); return false; }
+    const double base_f = kind == GEMMA ? 100.0 : 10000.0;
+    for (uint32_t i = 0; i < hq; i++) inv_freq[i] = pow(base_f, -(double)i / (double)hq);
     uint8_t *const ib = in.contents; float *const pb = place.contents, *const tb = turn.contents;
-    __block bool prep_oom = false;
-    dispatch_apply(real, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t t) {
-        uint32_t x = (uint32_t)t % gw, y = (uint32_t)t / gw;
-        if (kind != GEMMA) {   // 2 x 2 patches lie together
-            const uint32_t b = (uint32_t)t / 4, bx = b % (gw / 2), by = b / (gw / 2);
-            x = bx * 2 + ((uint32_t)t & 1); y = by * 2 + (((uint32_t)t >> 1) & 1);
-        }
+    __block _Atomic bool prep_oom = false;
+    const size_t chunks = real < 32 ? real : 32;
+    const size_t step = (real + chunks - 1) / chunks;
+    dispatch_apply(chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t c) {
         float *f = malloc((size_t)films * pp * sizeof(float));
-        if (f == NULL) { prep_oom = true; return; }
-        for (int k = 0; k < films; k++) for (uint32_t c = 0; c < 3; c++) for (uint32_t j = 0; j < p; j++) for (uint32_t i = 0; i < p; i++)
-            f[(uint32_t)k * pp + (c * p + j) * p + i] = x * p + i < RW && y * p + j < RH ? lut[c][px[k][(((size_t)y * p + j) * W + x * p + i) * 3 + c]] : (-1 / 255.0f - v->mean[c]) / v->std[c];
-        to_half(f, ib + t * is * 2, (uint32_t)films * pp);
+        if (f == NULL) { atomic_store_explicit(&prep_oom, true, memory_order_relaxed); return; }
+        const size_t t0 = c * step, t1 = t0 + step < real ? t0 + step : real;
+        for (size_t t = t0; t < t1; t++) {
+            uint32_t x = (uint32_t)t % gw, y = (uint32_t)t / gw;
+            if (kind != GEMMA) {   // 2 x 2 patches lie together
+                const uint32_t b = (uint32_t)t / 4, bx = b % (gw / 2), by = b / (gw / 2);
+                x = bx * 2 + ((uint32_t)t & 1); y = by * 2 + (((uint32_t)t >> 1) & 1);
+            }
+            for (int k = 0; k < films; k++) for (uint32_t ch = 0; ch < 3; ch++) for (uint32_t j = 0; j < p; j++) for (uint32_t i = 0; i < p; i++)
+                f[(uint32_t)k * pp + (ch * p + j) * p + i] = x * p + i < RW && y * p + j < RH ? lut[ch][px[k][(((size_t)y * p + j) * W + x * p + i) * 3 + ch]] : (-1 / 255.0f - v->mean[ch]) / v->std[ch];
+            to_half(f, ib + t * is * 2, (uint32_t)films * pp);
+            if (kind == GEMMA) vDSP_vadd(v->place + (size_t)x * n, 1, v->place + ((size_t)v->side + y) * n, 1, pb + t * xs, 1, n);
+            else {   // learned places on a side x side grid, stretched over the picture: from corner to corner, for Inkling from edge to edge
+                const double most = v->side - 1;
+                const double fx = kind == INKLING ? MIN(MAX((x + 0.5) * v->side / gw - 0.5, 0), most) : gw > 1 ? x * most / (gw - 1) : 0;
+                const double fy = kind == INKLING ? MIN(MAX((y + 0.5) * v->side / gh - 0.5, 0), most) : gh > 1 ? y * most / (gh - 1) : 0;
+                const uint32_t x0 = (uint32_t)fx, y0 = (uint32_t)fy, x1 = MIN(x0 + 1, v->side - 1), y1 = MIN(y0 + 1, v->side - 1);
+                const float u = (float)(fx - x0), w = (float)(fy - y0);
+                const float *A = v->place + (size_t)(y0 * v->side + x0) * n, *B = v->place + (size_t)(y0 * v->side + x1) * n, *C = v->place + (size_t)(y1 * v->side + x0) * n, *D = v->place + (size_t)(y1 * v->side + x1) * n;
+                for (uint32_t i = 0; i < n; i++) pb[t * xs + i] = (1 - w) * ((1 - u) * A[i] + u * B[i]) + w * ((1 - u) * C[i] + u * D[i]);
+            }
+            // one half of the pairs turns with the row, the other with the column; Qwen has the row first
+            const uint32_t first = kind == QWEN ? y : kind == GEMMA ? x : x + 1, then = kind == QWEN ? x : kind == GEMMA ? y : y + 1;
+            for (uint32_t i = 0; i < hq; i++) {
+                const double a0 = first * inv_freq[i], a1 = then * inv_freq[i];
+                tb[(t * 2 * hq + i) * 2] = (float)cos(a0); tb[(t * 2 * hq + i) * 2 + 1] = (float)sin(a0);
+                tb[(t * 2 * hq + hq + i) * 2] = (float)cos(a1); tb[(t * 2 * hq + hq + i) * 2 + 1] = (float)sin(a1);
+            }
+        }
         free(f);
-        if (kind == GEMMA) vDSP_vadd(v->place + (size_t)x * n, 1, v->place + ((size_t)v->side + y) * n, 1, pb + t * xs, 1, n);
-        else {   // learned places on a side x side grid, stretched over the picture: from corner to corner, for Inkling from edge to edge
-            const double most = v->side - 1;
-            const double fx = kind == INKLING ? MIN(MAX((x + 0.5) * v->side / gw - 0.5, 0), most) : gw > 1 ? x * most / (gw - 1) : 0;
-            const double fy = kind == INKLING ? MIN(MAX((y + 0.5) * v->side / gh - 0.5, 0), most) : gh > 1 ? y * most / (gh - 1) : 0;
-            const uint32_t x0 = (uint32_t)fx, y0 = (uint32_t)fy, x1 = MIN(x0 + 1, v->side - 1), y1 = MIN(y0 + 1, v->side - 1);
-            const float u = (float)(fx - x0), w = (float)(fy - y0);
-            const float *A = v->place + (size_t)(y0 * v->side + x0) * n, *B = v->place + (size_t)(y0 * v->side + x1) * n, *C = v->place + (size_t)(y1 * v->side + x0) * n, *D = v->place + (size_t)(y1 * v->side + x1) * n;
-            for (uint32_t i = 0; i < n; i++) pb[t * xs + i] = (1 - w) * ((1 - u) * A[i] + u * B[i]) + w * ((1 - u) * C[i] + u * D[i]);
-        }
-        // one half of the pairs turns with the row, the other with the column; Qwen has the row first
-        const uint32_t first = kind == QWEN ? y : kind == GEMMA ? x : x + 1, then = kind == QWEN ? x : kind == GEMMA ? y : y + 1;
-        for (uint32_t i = 0; i < 2 * hq; i++) {
-            const double a = (i < hq ? first : then) * pow(kind == GEMMA ? 100.0 : 10000.0, -(double)(i % hq) / hq);
-            tb[(t * 2 * hq + i) * 2] = (float)cos(a); tb[(t * 2 * hq + i) * 2 + 1] = (float)sin(a);
-        }
     });
     if (rows > real) {
         memcpy(pb + (size_t)real * xs, v->cls, (size_t)n * 4);
         for (uint32_t i = 0; i < 2 * hq; i++) tb[((size_t)real * 2 * hq + i) * 2] = 1;
     }
+    free(inv_freq);
     free(lut);
-    if (prep_oom) return false;
+    if (atomic_load(&prep_oom)) return false;
 
     const uint32_t ff = v->L[0].w[UP].n_out, qs = v->hd + 4, qz = qs * T, ss = stride(T), vz = ss * v->hd, tok = real / (v->merge * v->merge), hs = stride(ff);
     const uint32_t R = MIN(T, MAX(64u, (uint32_t)(SCORES / ((uint64_t)ss * 2 * v->nh)) & ~63u)), sz = ss * R;   // patches that look at once
@@ -490,7 +503,7 @@ static bool encode(sg_vision *v, const uint8_t *const px[2], uint32_t W, uint32_
         [E setBuffer:h offset:0 atIndex:0]; [E setBuffer:turn offset:0 atIndex:1]; [E setBuffer:q offset:0 atIndex:2]; [E setBuffer:k offset:0 atIndex:3]; [E setBuffer:val offset:0 atIndex:4];
         [E setBytes:&a length:sizeof(a) atIndex:5];
         [E setBuffer:kind == GEMMA ? L->v[QN] : turn offset:0 atIndex:6]; [E setBuffer:kind == GEMMA ? L->v[KN] : turn offset:0 atIndex:7];
-        [E dispatchThreads:MTLSizeMake(v->nh, T, 1) threadsPerThreadgroup:MTLSizeMake(v->nh, MAX(1u, 64 / v->nh), 1)];
+        [E dispatchThreadgroups:MTLSizeMake(v->nh, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         for (uint32_t r = 0; r < T; r += R) {
             const uint32_t t = MIN(R, T - r);
             const vi_mm sa = { v->hd, qs, qs, ss, qz, qz, sz, T, t }, va = { T, ss, ss, xs, sz, vz, v->hd, v->hd, t };

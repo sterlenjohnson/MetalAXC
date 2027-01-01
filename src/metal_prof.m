@@ -15,6 +15,7 @@
 
 #include "metal_prof.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,9 +23,9 @@
 #define PROF_MAX_SAMPLES 32000u
 #define PROF_MAX_KEYS    256u
 
-static bool g_on;
+static _Atomic bool g_on;
 static bool g_swizzled;
-static bool g_window;
+static _Atomic bool g_window;
 static os_unfair_lock g_lock = OS_UNFAIR_LOCK_INIT;
 static id<MTLCounterSampleBuffer> g_buf;
 static uint32_t g_next;                       // next free sample index
@@ -88,8 +89,9 @@ static void hook_dispatch(id self, SEL sel, MTLSize tg, MTLSize tpt) {
 
 bool sg_prof_init(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     if (getenv("SG_PROF_DISPATCH") == NULL) return false;
+    if (atomic_load_explicit(&g_on, memory_order_acquire)) return true;
     os_unfair_lock_lock(&g_lock);
-    if (g_on) {
+    if (atomic_load_explicit(&g_on, memory_order_relaxed)) {
         os_unfair_lock_unlock(&g_lock);
         return true;
     }
@@ -136,34 +138,40 @@ bool sg_prof_init(id<MTLDevice> dev, id<MTLCommandQueue> q) {
         g_orig_dispatch = method_setImplementation(md, (IMP)hook_dispatch);
         g_swizzled = true;
     }
-    g_on = true;
+    atomic_store_explicit(&g_on, true, memory_order_release);
     os_unfair_lock_unlock(&g_lock);
     fprintf(stderr, "prof: dispatch profiler on (%s)\n", class_getName(cls));
     return true;
 }
 
 void sg_prof_name(id<MTLComputePipelineState> ps, const char *name) {
+    if (!atomic_load_explicit(&g_on, memory_order_relaxed) || ps == nil) return;
     os_unfair_lock_lock(&g_lock);
-    if (g_on && ps != nil) [g_names setObject:@(name) forKey:ps];
+    if (atomic_load_explicit(&g_on, memory_order_relaxed)) [g_names setObject:@(name) forKey:ps];
     os_unfair_lock_unlock(&g_lock);
 }
 
-bool sg_prof_on(void) { return g_on && g_window; }
+bool sg_prof_on(void) {
+    return atomic_load_explicit(&g_on, memory_order_relaxed) &&
+           atomic_load_explicit(&g_window, memory_order_relaxed);
+}
 
 void sg_prof_tag(const char *tag) {
+    if (!atomic_load_explicit(&g_on, memory_order_relaxed)) return;
     os_unfair_lock_lock(&g_lock);
-    if (g_on) snprintf(g_tag, sizeof(g_tag), "%s", tag);
+    if (atomic_load_explicit(&g_on, memory_order_relaxed)) snprintf(g_tag, sizeof(g_tag), "%s", tag);
     os_unfair_lock_unlock(&g_lock);
 }
 
 void sg_prof_begin(void) {
+    if (!atomic_load_explicit(&g_on, memory_order_relaxed)) return;
     os_unfair_lock_lock(&g_lock);
-    if (!g_on) { os_unfair_lock_unlock(&g_lock); return; }
+    if (!atomic_load_explicit(&g_on, memory_order_relaxed)) { os_unfair_lock_unlock(&g_lock); return; }
     g_next = 0;
     g_n_keys = 0;
     g_dropped = 0;
     memset(g_keys, 0, sizeof(g_keys));
-    g_window = true;
+    atomic_store_explicit(&g_window, true, memory_order_release);
     os_unfair_lock_unlock(&g_lock);
 }
 
@@ -174,9 +182,10 @@ static int cmp_us(const void *a, const void *b) {
 
 // Call after every command buffer of the window has completed.
 void sg_prof_end(id<MTLDevice> dev, uint32_t n_positions) {
+    if (!atomic_load_explicit(&g_on, memory_order_relaxed) || !atomic_load_explicit(&g_window, memory_order_relaxed)) return;
     os_unfair_lock_lock(&g_lock);
-    if (!g_on || !g_window) { os_unfair_lock_unlock(&g_lock); return; }
-    g_window = false;
+    if (!atomic_load_explicit(&g_on, memory_order_relaxed) || !atomic_load_explicit(&g_window, memory_order_relaxed)) { os_unfair_lock_unlock(&g_lock); return; }
+    atomic_store_explicit(&g_window, false, memory_order_release);
     const uint32_t next = g_next;
     const uint32_t dropped = g_dropped;
     os_unfair_lock_unlock(&g_lock);

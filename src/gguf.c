@@ -35,7 +35,21 @@ struct sg_gguf {
     uint32_t              alignment;
     int                   n_shards;
     sg_shard             *shards;
+    uint32_t             *kv_tab;
+    uint32_t              kv_mask;
+    uint32_t             *ten_tab;
+    uint32_t              ten_mask;
 };
+
+static uint64_t gguf_hash(const char *s, size_t n) {
+    uint64_t h = 14695981039346656037ull;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint8_t)s[i];
+        h *= 1099511628211ull;
+    }
+    h ^= h >> 33;
+    return h;
+}
 
 typedef struct {
     const uint8_t *p;
@@ -63,21 +77,21 @@ static bool rd_bytes(reader *r, void *dst, size_t n) {
     return true;
 }
 
-static bool rd_u32(reader *r, uint32_t *v) {
-    uint8_t b[4];
-    if (!rd_bytes(r, b, 4)) {
+static inline bool rd_u32(reader *r, uint32_t *v) {
+    if ((size_t)(r->end - r->p) < 4) {
         return false;
     }
-    *v = (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
+    memcpy(v, r->p, 4);
+    r->p += 4;
     return true;
 }
 
-static bool rd_u64(reader *r, uint64_t *v) {
-    uint32_t lo, hi;
-    if (!rd_u32(r, &lo) || !rd_u32(r, &hi)) {
+static inline bool rd_u64(reader *r, uint64_t *v) {
+    if ((size_t)(r->end - r->p) < 8) {
         return false;
     }
-    *v = (uint64_t)lo | (uint64_t)hi << 32;
+    memcpy(v, r->p, 8);
+    r->p += 8;
     return true;
 }
 
@@ -97,8 +111,10 @@ static bool rd_str(reader *r, sg_str *s) {
 
 static void free_value(sg_gguf_value *v) {
     if (v->type == SG_GGUF_TYPE_ARRAY) {
-        for (uint64_t i = 0; i < v->v.arr.n; i++) {
-            free_value(&v->v.arr.items[i]);
+        if (v->v.arr.type == SG_GGUF_TYPE_ARRAY) {
+            for (uint64_t i = 0; i < v->v.arr.n; i++) {
+                free_value(&v->v.arr.items[i]);
+            }
         }
         free(v->v.arr.items);
         v->v.arr.items = NULL;
@@ -149,6 +165,42 @@ static bool read_value_body(reader *r, uint32_t type, sg_gguf_value *v, int dept
         }
         v->v.arr.type  = et;
         v->v.arr.n     = n;
+        // Fast non-recursive array parsing for the large common GGUF metadata arrays (tokens, merges, scores, types)
+        if (et == SG_GGUF_TYPE_STRING) {
+            sg_gguf_value *items = malloc((n ? n : 1) * sizeof(sg_gguf_value));
+            if (items == NULL) return false;
+            v->v.arr.items = items;
+            for (uint64_t i = 0; i < n; i++) {
+                items[i].type = SG_GGUF_TYPE_STRING;
+                if (!rd_str(r, &items[i].v.str)) return false;
+            }
+            return true;
+        }
+        if (et == SG_GGUF_TYPE_UINT32 || et == SG_GGUF_TYPE_INT32 || et == SG_GGUF_TYPE_FLOAT32) {
+            if (n > (uint64_t)(r->end - r->p) / 4) return false;
+            sg_gguf_value *items = malloc((n ? n : 1) * sizeof(sg_gguf_value));
+            if (items == NULL) return false;
+            v->v.arr.items = items;
+            const uint8_t *p = r->p;
+            for (uint64_t i = 0; i < n; i++, p += 4) {
+                items[i].type = et;
+                memcpy(&items[i].v.u32, p, 4);
+            }
+            r->p = p;
+            return true;
+        }
+        if (et == SG_GGUF_TYPE_BOOL || et == SG_GGUF_TYPE_UINT8 || et == SG_GGUF_TYPE_INT8) {
+            sg_gguf_value *items = malloc((n ? n : 1) * sizeof(sg_gguf_value));
+            if (items == NULL) return false;
+            v->v.arr.items = items;
+            const uint8_t *p = r->p;
+            for (uint64_t i = 0; i < n; i++) {
+                items[i].type = et;
+                items[i].v.u8 = p[i];
+            }
+            r->p += n;
+            return true;
+        }
         v->v.arr.items = calloc(n ? n : 1, sizeof(sg_gguf_value));
         if (v->v.arr.items == NULL) {
             return false;
@@ -432,6 +484,33 @@ sg_gguf *sg_gguf_open(const char *path, char *err, size_t errlen) {
         }
     }
     g->n_tensors = cursor;
+    // Build O(1) lookup hash tables for KV keys and tensor names
+    if (g->n_kv > 0 && g->n_kv <= (1ull << 24)) {
+        uint32_t cap = 64;
+        while ((uint64_t)cap < g->n_kv * 2) cap <<= 1;
+        g->kv_tab = calloc(cap, sizeof(uint32_t));
+        if (g->kv_tab != NULL) {
+            g->kv_mask = cap - 1;
+            for (uint64_t i = 0; i < g->n_kv; i++) {
+                uint32_t slot = (uint32_t)gguf_hash(g->kv[i].key.data, g->kv[i].key.len) & g->kv_mask;
+                while (g->kv_tab[slot] != 0) slot = (slot + 1) & g->kv_mask;
+                g->kv_tab[slot] = (uint32_t)(i + 1);
+            }
+        }
+    }
+    if (g->n_tensors > 0 && g->n_tensors <= (1ull << 24)) {
+        uint32_t cap = 64;
+        while ((uint64_t)cap < g->n_tensors * 2) cap <<= 1;
+        g->ten_tab = calloc(cap, sizeof(uint32_t));
+        if (g->ten_tab != NULL) {
+            g->ten_mask = cap - 1;
+            for (uint64_t i = 0; i < g->n_tensors; i++) {
+                uint32_t slot = (uint32_t)gguf_hash(g->tensors[i].name.data, g->tensors[i].name.len) & g->ten_mask;
+                while (g->ten_tab[slot] != 0) slot = (slot + 1) & g->ten_mask;
+                g->ten_tab[slot] = (uint32_t)(i + 1);
+            }
+        }
+    }
     return g;
 }
 
@@ -439,6 +518,8 @@ void sg_gguf_close(sg_gguf *g) {
     if (g == NULL) {
         return;
     }
+    free(g->kv_tab);
+    free(g->ten_tab);
     if (g->kv != NULL) {
         for (uint64_t i = 0; i < g->n_kv; i++) {
             free_value(&g->kv[i].value);
@@ -466,6 +547,16 @@ const sg_gguf_kv *sg_gguf_kv_at(const sg_gguf *g, uint64_t i) {
 
 const sg_gguf_value *sg_gguf_find(const sg_gguf *g, const char *key) {
     const size_t len = strlen(key);
+    if (g->kv_tab != NULL) {
+        uint32_t slot = (uint32_t)gguf_hash(key, len) & g->kv_mask;
+        for (;;) {
+            const uint32_t ent = g->kv_tab[slot];
+            if (ent == 0) return NULL;
+            const sg_gguf_kv *kv = &g->kv[ent - 1];
+            if (kv->key.len == len && memcmp(kv->key.data, key, len) == 0) return &kv->value;
+            slot = (slot + 1) & g->kv_mask;
+        }
+    }
     for (uint64_t i = 0; i < g->n_kv; i++) {
         if (g->kv[i].key.len == len && memcmp(g->kv[i].key.data, key, len) == 0) {
             return &g->kv[i].value;
@@ -480,6 +571,16 @@ const sg_gguf_tensor_info *sg_gguf_tensor_at(const sg_gguf *g, uint64_t i) {
 
 const sg_gguf_tensor_info *sg_gguf_find_tensor(const sg_gguf *g, const char *name) {
     const size_t len = strlen(name);
+    if (g->ten_tab != NULL) {
+        uint32_t slot = (uint32_t)gguf_hash(name, len) & g->ten_mask;
+        for (;;) {
+            const uint32_t ent = g->ten_tab[slot];
+            if (ent == 0) return NULL;
+            const sg_gguf_tensor_info *t = &g->tensors[ent - 1];
+            if (t->name.len == len && memcmp(t->name.data, name, len) == 0) return t;
+            slot = (slot + 1) & g->ten_mask;
+        }
+    }
     for (uint64_t i = 0; i < g->n_tensors; i++) {
         if (g->tensors[i].name.len == len && memcmp(g->tensors[i].name.data, name, len) == 0) {
             return &g->tensors[i];

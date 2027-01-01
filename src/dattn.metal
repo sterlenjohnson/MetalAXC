@@ -21,27 +21,45 @@ static inline half4 da_kv4(device const half *c, ulong row, uint kvd, uint i) {
 // src/dotpatch.c counts the multiply-adds: 32 CW plain ones become dot products, all others subtract. So no exp() and no division.
 struct da_q8_args { uint hd, nh, first, rows, n, b, panels, flat, cw; float scale; };   // rows first .. first + n of a ring (0: no ring), panels of b rows, a scale for cw words
 template <bool KEYS, typename P>
-static inline void da_q8_body(P x, device uint *z, device float *zs, constant da_q8_args &a, uint2 g, uint lane) {
-    const uint nw = a.hd / 4, r = a.first + g.x, row = a.rows ? r % a.rows : r, p = (g.y * a.panels + g.x / a.b), at = g.x % a.b;
-    const uint to = (at >> 2 & 1) * (a.b / 2) + (at >> 3) * 4 + (at & 3);
-    const ulong o = ((ulong)row * a.nh + g.y) * nw;
+static inline void da_q8_body(P x, device uint *z, device float *zs, constant da_q8_args &a, uint2 tg, uint tid, uint lane, uint sg, threadgroup uint (*tile)[33]) {
+    // 8 rows per 256-thread group (1 warp per row), transposed via LDS so z writes are coalesced across rows
+    const uint nw = a.hd / 4, idx0 = tg.x * 8, idx = idx0 + sg;
+    const uint p = tg.y * a.panels + idx0 / a.b, at0 = idx0 % a.b, at = at0 + sg;
+    const bool ok = idx < a.n;
+    const uint r = a.first + idx, row = a.rows ? r % a.rows : r;
+    const ulong o = ((ulong)row * a.nh + tg.y) * nw;
+    const uint w_loc = tid >> 3, r_loc = tid & 7;
+    const uint at_w = at0 + r_loc;
+    const uint to_w = (at_w >> 2 & 1) * (a.b / 2) + (at_w >> 3) * 4 + (at_w & 3);
+    const bool ok_w = (idx0 + r_loc) < a.n;
     DA_UNROLL for (uint i = 0; i < 4; i++) {
         if (i * 32 >= nw) break;
         const uint w = i * 32 + lane;
-        const float4 v = w >= nw ? float4(0.0f) : KEYS ? float4(da_kv4((device const half *)x, row, a.nh * a.hd, g.y * nw + w)) : float4(x[o + w]), u = fabs(v);
+        const float4 v = (!ok || w >= nw) ? float4(0.0f) : KEYS ? float4(da_kv4((device const half *)x, row, a.nh * a.hd, tg.y * nw + w)) : float4(x[o + w]), u = fabs(v);
         float m = max(max(u.x, u.y), max(u.z, u.w));
         DA_UNROLL for (uint s = 1; s < 8; s *= 2) m = max(m, simd_shuffle_xor(m, s));
         if (a.cw > 8) m = max(m, simd_shuffle_xor(m, 8));
         const float d = as_type<float>(as_type<uint>(m / 127.0f) & ~3u), iv = m > 0.0f ? 1.0f / d : 0.0f;
-        if (w >= nw) continue;
-        z[((ulong)p * nw + w) * a.b + (a.flat ? at : to)] = as_type<uint>(char4(clamp(rint(v * iv), -127.0f, 127.0f)));
-        if (w % a.cw == 0) zs[((ulong)p * nw + w) / a.cw * a.b + at] = d * a.scale;
+        tile[sg][lane] = (ok && w < nw) ? as_type<uint>(char4(clamp(rint(v * iv), -127.0f, 127.0f))) : 0u;
+        if (ok && w < nw && (w % a.cw) == 0) zs[((ulong)p * nw + w) / a.cw * a.b + at] = d * a.scale;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint ww = i * 32 + w_loc;
+        if (ok_w && ww < nw) {
+            z[((ulong)p * nw + ww) * a.b + (a.flat ? at_w : to_w)] = tile[r_loc][w_loc];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 kernel void da_keys(device const half4 *x [[buffer(0)]], device uint *z [[buffer(1)]], device float *zs [[buffer(2)]], constant da_q8_args &a [[buffer(3)]],
-                   uint2 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) { da_q8_body<true>(x, z, zs, a, g, lane); }
+                   uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint tile[8][33];
+    da_q8_body<true>(x, z, zs, a, tg, tid, lane, sg, tile);
+}
 kernel void da_queries(device const float4 *x [[buffer(0)]], device uint *z [[buffer(1)]], device float *zs [[buffer(2)]], constant da_q8_args &a [[buffer(3)]],
-                   uint2 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) { da_q8_body<false>(x, z, zs, a, g, lane); }
+                   uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint tile[8][33];
+    da_q8_body<false>(x, z, zs, a, tg, tid, lane, sg, tile);
+}
 
 #define DA_STEP(K) { \
     const float4 w0 = lw[K * (BK / 4) + kb], w1 = lw[K * (BK / 4) + KB + kb], x = lx[K * TB + tb]; \

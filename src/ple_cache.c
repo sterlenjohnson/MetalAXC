@@ -35,6 +35,12 @@ typedef struct {
     uint32_t first, count;
 } ple_run;
 
+typedef struct {
+    uint64_t key;    // page + 1, 0 = free
+    uint32_t prev;   // intrusive doubly-linked LRU list (head = MRU, tail = LRU)
+    uint32_t next;
+} ple_slot;
+
 struct sg_ple_cache {
     int      fd;
     uint64_t file_size;
@@ -44,9 +50,7 @@ struct sg_ple_cache {
     uint32_t n_pages;
 
     uint8_t  *pages;     // n_pages * PLE_PAGE, 4 KiB aligned
-    uint64_t *key;       // per slot: page + 1, 0 = free
-    uint32_t *lru_prev;  // intrusive doubly-linked LRU list (head = MRU, tail = LRU)
-    uint32_t *lru_next;
+    ple_slot *slots;     // per slot: key + LRU links packed into 16 B
     uint32_t  lru_head;
     uint32_t  lru_tail;
     uint32_t  n_valid;   // slots currently in the table
@@ -137,35 +141,35 @@ static void ple_tab_remove(sg_ple_cache *pc, uint64_t key) {
 }
 
 static void ple_lru_unlink(sg_ple_cache *pc, uint32_t s) {
-    const uint32_t p = pc->lru_prev[s], n = pc->lru_next[s];
-    if (p != UINT32_MAX) pc->lru_next[p] = n;
+    const uint32_t p = pc->slots[s].prev, n = pc->slots[s].next;
+    if (p != UINT32_MAX) pc->slots[p].next = n;
     else if (pc->lru_head == s) pc->lru_head = n;
-    if (n != UINT32_MAX) pc->lru_prev[n] = p;
+    if (n != UINT32_MAX) pc->slots[n].prev = p;
     else if (pc->lru_tail == s) pc->lru_tail = p;
-    pc->lru_prev[s] = pc->lru_next[s] = UINT32_MAX;
+    pc->slots[s].prev = pc->slots[s].next = UINT32_MAX;
 }
 
 static void ple_lru_push_head(sg_ple_cache *pc, uint32_t s) {
-    pc->lru_prev[s] = UINT32_MAX;
-    pc->lru_next[s] = pc->lru_head;
-    if (pc->lru_head != UINT32_MAX) pc->lru_prev[pc->lru_head] = s;
+    pc->slots[s].prev = UINT32_MAX;
+    pc->slots[s].next = pc->lru_head;
+    if (pc->lru_head != UINT32_MAX) pc->slots[pc->lru_head].prev = s;
     else pc->lru_tail = s;
     pc->lru_head = s;
 }
 
 static void ple_lru_push_tail(sg_ple_cache *pc, uint32_t s) {
-    pc->lru_next[s] = UINT32_MAX;
-    pc->lru_prev[s] = pc->lru_tail;
-    if (pc->lru_tail != UINT32_MAX) pc->lru_next[pc->lru_tail] = s;
+    pc->slots[s].next = UINT32_MAX;
+    pc->slots[s].prev = pc->lru_tail;
+    if (pc->lru_tail != UINT32_MAX) pc->slots[pc->lru_tail].next = s;
     else pc->lru_head = s;
     pc->lru_tail = s;
 }
 
 // Forgets the page in slot s; the slot is the next one to be reused.
 static void ple_drop(sg_ple_cache *pc, uint32_t s) {
-    if (pc->key[s] != 0) {
-        ple_tab_remove(pc, pc->key[s]);
-        pc->key[s] = 0;
+    if (pc->slots[s].key != 0) {
+        ple_tab_remove(pc, pc->slots[s].key);
+        pc->slots[s].key = 0;
     }
     ple_lru_unlink(pc, s);
     ple_lru_push_tail(pc, s);
@@ -209,16 +213,16 @@ static uint32_t ple_page_get(sg_ple_cache *pc, uint64_t page, uint64_t *d_req, u
     if (pc->n_valid == pc->n_pages) {
         const uint32_t v = pc->lru_tail;
         ple_lru_unlink(pc, v);
-        if (pc->key[v] != 0) {   // 0: a slot dropped after a failed read
-            ple_tab_remove(pc, pc->key[v]);
+        if (pc->slots[v].key != 0) {   // 0: a slot dropped after a failed read
+            ple_tab_remove(pc, pc->slots[v].key);
         }
-        pc->key[v] = 0;
+        pc->slots[v].key = 0;
         s = v;
     } else {
         s = pc->n_valid++;
-        pc->lru_prev[s] = pc->lru_next[s] = UINT32_MAX;
+        pc->slots[s].prev = pc->slots[s].next = UINT32_MAX;
     }
-    pc->key[s] = page + 1;
+    pc->slots[s].key = page + 1;
     ple_lru_push_head(pc, s);
     ple_tab_insert(pc, page + 1, s);
     pc->reads[pc->n_reads].page = page;
@@ -323,7 +327,7 @@ static void *ple_io(void *arg) {
             pc->io_error = true;
         }
         pc->seq_done = pc->seq_req;
-        pthread_cond_broadcast(&pc->cv);
+        pthread_cond_signal(&pc->cv);
     }
     pthread_mutex_unlock(&pc->mu);
     return NULL;
@@ -424,7 +428,7 @@ bool sg_ple_cache_fetch_rows(sg_ple_cache *pc, const uint64_t *rows, uint32_t n)
     pc->c_row_miss += d_rmiss;
     if (pc->n_reads > 0) {
         pc->seq_req++;
-        pthread_cond_broadcast(&pc->cv);
+        pthread_cond_signal(&pc->cv);
     }
     pthread_mutex_unlock(&pc->mu);
     return true;
@@ -534,17 +538,13 @@ sg_ple_cache *sg_ple_cache_init(const char *path, uint64_t base_off, uint64_t ro
     pc->tab_mask = (uint32_t)(cap - 1);
     const bool ok =
         posix_memalign((void **)&pc->pages, PLE_PAGE, (size_t)n_pages * PLE_PAGE) == 0 &&
-        (pc->key = calloc(n_pages, sizeof(*pc->key))) != NULL &&
-        (pc->lru_prev = malloc((size_t)n_pages * sizeof(*pc->lru_prev))) != NULL &&
-        (pc->lru_next = malloc((size_t)n_pages * sizeof(*pc->lru_next))) != NULL &&
+        (pc->slots = calloc(n_pages, sizeof(*pc->slots))) != NULL &&
         (pc->tab = calloc((size_t)cap, sizeof(*pc->tab))) != NULL;
     if (!ok) {
         snprintf(err, errlen, "out of memory for %u PLE pages", n_pages);
         close(pc->fd);
         free(pc->pages);
-        free(pc->key);
-        free(pc->lru_prev);
-        free(pc->lru_next);
+        free(pc->slots);
         free(pc->tab);
         free(pc);
         return NULL;
@@ -557,9 +557,7 @@ sg_ple_cache *sg_ple_cache_init(const char *path, uint64_t base_off, uint64_t ro
         pthread_cond_destroy(&pc->cv);
         close(pc->fd);
         free(pc->pages);
-        free(pc->key);
-        free(pc->lru_prev);
-        free(pc->lru_next);
+        free(pc->slots);
         free(pc->tab);
         free(pc);
         return NULL;
@@ -594,15 +592,30 @@ sg_ple_cache *sg_ple_cache_for_model(const sg_model *m, uint32_t n_pages,
 #define PLE_GATHER_FEW 512   // up to here (drafted steps) dispatch_apply
 
 typedef struct {
+    uint64_t page;
+    uint32_t off;
+    uint32_t idx;
+} ple_gitem;
+
+typedef struct {
     int fd;
     uint64_t base_off, row_bytes;
     uint32_t type, dim;
     const uint64_t *rows;
     size_t n;
+    const ple_gitem *items;
+    const uint32_t *grp_off;
+    size_t n_grps;
     float *dst;
     atomic_size_t next;
     atomic_bool failed;
 } ple_gather;
+
+static int ple_gitem_cmp(const void *a, const void *b) {
+    const uint64_t pa = ((const ple_gitem *)a)->page;
+    const uint64_t pb = ((const ple_gitem *)b)->page;
+    return (pa > pb) - (pa < pb);
+}
 
 // Row i, through buf: two pages, page aligned, as a row can end in the next one.
 static void ple_gather_row(ple_gather *g, size_t i, uint8_t *buf) {
@@ -630,14 +643,58 @@ static void ple_gather_row(ple_gather *g, size_t i, uint8_t *buf) {
     }
 }
 
+static void ple_gather_group(ple_gather *g, size_t grp, uint8_t *buf) {
+    const uint32_t i0 = g->grp_off[grp], i1 = g->grp_off[grp + 1];
+    const uint64_t page_off = g->items[i0].page * PLE_PAGE;
+    size_t need = 0;
+    for (uint32_t k = i0; k < i1; k++) {
+        const size_t end = (size_t)g->items[k].off + (size_t)g->row_bytes;
+        if (end > need) need = end;
+    }
+    if (need > 2 * PLE_PAGE) {
+        atomic_store(&g->failed, true);
+        return;
+    }
+    const size_t len = need > PLE_PAGE ? 2 * PLE_PAGE : PLE_PAGE;
+    size_t got = 0;
+    while (got < need) {
+        const ssize_t r = pread(g->fd, buf + got, len - got, (off_t)(page_off + got));
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    if (got < need) {
+        atomic_store(&g->failed, true);
+        return;
+    }
+    for (uint32_t k = i0; k < i1; k++) {
+        const ple_gitem it = g->items[k];
+        if (!sg_dequant_row(g->type, buf + it.off, g->dst + (size_t)it.idx * g->dim, g->dim)) {
+            atomic_store(&g->failed, true);
+            return;
+        }
+    }
+}
+
 static void *ple_gather_work(void *arg) {
     ple_gather *g = arg;
     _Alignas(PLE_PAGE) uint8_t buf[2 * PLE_PAGE];
-    while (!atomic_load_explicit(&g->failed, memory_order_relaxed)) {
-        const size_t from = atomic_fetch_add(&g->next, PLE_GATHER_STEP);
-        if (from >= g->n) break;
-        for (size_t i = from; i < from + PLE_GATHER_STEP && i < g->n; i++) ple_gather_row(g, i, buf);
-        sg_cpu_throttle_point(SG_CPU_PHASE_PREFILL);
+    if (g->items != NULL) {
+        while (!atomic_load_explicit(&g->failed, memory_order_relaxed)) {
+            const size_t from = atomic_fetch_add(&g->next, PLE_GATHER_STEP);
+            if (from >= g->n_grps) break;
+            for (size_t gi = from; gi < from + PLE_GATHER_STEP && gi < g->n_grps; gi++) {
+                ple_gather_group(g, gi, buf);
+            }
+            sg_cpu_throttle_point(SG_CPU_PHASE_PREFILL);
+        }
+    } else {
+        while (!atomic_load_explicit(&g->failed, memory_order_relaxed)) {
+            const size_t from = atomic_fetch_add(&g->next, PLE_GATHER_STEP);
+            if (from >= g->n) break;
+            for (size_t i = from; i < from + PLE_GATHER_STEP && i < g->n; i++) ple_gather_row(g, i, buf);
+            sg_cpu_throttle_point(SG_CPU_PHASE_PREFILL);
+        }
     }
     return NULL;
 }
@@ -652,11 +709,44 @@ bool sg_ple_gather_fd(int fd, uint64_t base_off, uint64_t row_bytes, uint32_t ty
                      .rows = rows, .n = n, .dst = dst };
     if (n <= PLE_GATHER_FEW) {
         ple_gather *const pg = &g;
-        sg_cpu_apply(SG_CPU_PHASE_DECODE, n, ^(size_t i) {
+        sg_cpu_apply_io(SG_CPU_PHASE_DECODE, n, ^(size_t i) {
             _Alignas(PLE_PAGE) uint8_t buf[2 * PLE_PAGE];
             ple_gather_row(pg, i, buf);
         });
         return !atomic_load(&g.failed);
+    }
+    // Sort and deduplicate by 4 KiB page so repeated tokens/adjacent rows read each page once.
+    ple_gitem *items = n <= UINT32_MAX ? malloc(n * sizeof(*items)) : NULL;
+    uint32_t *grp_off = items != NULL ? malloc((n + 1) * sizeof(*grp_off)) : NULL;
+    if (items != NULL && grp_off != NULL) {
+        for (size_t i = 0; i < n; i++) {
+            uint64_t roff = 0, off = 0;
+            if (__builtin_mul_overflow(rows[i], row_bytes, &roff) ||
+                __builtin_add_overflow(base_off, roff, &off)) {
+                free(items);
+                free(grp_off);
+                return false;
+            }
+            items[i].page = off / PLE_PAGE;
+            items[i].off = (uint32_t)(off % PLE_PAGE);
+            items[i].idx = (uint32_t)i;
+        }
+        qsort(items, n, sizeof(*items), ple_gitem_cmp);
+        size_t ng = 0;
+        for (size_t i = 0; i < n;) {
+            grp_off[ng++] = (uint32_t)i;
+            const uint64_t p = items[i].page;
+            do { i++; } while (i < n && items[i].page == p);
+        }
+        grp_off[ng] = (uint32_t)n;
+        g.items = items;
+        g.grp_off = grp_off;
+        g.n_grps = ng;
+    } else {
+        free(items);
+        free(grp_off);
+        items = NULL;
+        grp_off = NULL;
     }
     uint32_t want_th = PLE_GATHER_THREADS;
     if (sg_cpu_enabled()) {
@@ -676,6 +766,8 @@ bool sg_ple_gather_fd(int fd, uint64_t base_off, uint64_t row_bytes, uint32_t ty
     pthread_attr_destroy(&attr);
     ple_gather_work(&g);   // also when no thread could be started
     for (uint32_t i = 0; i < n_th; i++) pthread_join(th[i], NULL);
+    free(items);
+    free(grp_off);
     return !atomic_load(&g.failed);
 }
 
@@ -699,16 +791,14 @@ void sg_ple_cache_free(sg_ple_cache *pc) {
     }
     pthread_mutex_lock(&pc->mu);
     pc->quit = true;
-    pthread_cond_broadcast(&pc->cv);
+    pthread_cond_signal(&pc->cv);
     pthread_mutex_unlock(&pc->mu);
     pthread_join(pc->th, NULL);
     pthread_mutex_destroy(&pc->mu);
     pthread_cond_destroy(&pc->cv);
     close(pc->fd);
     free(pc->pages);
-    free(pc->key);
-    free(pc->lru_prev);
-    free(pc->lru_next);
+    free(pc->slots);
     free(pc->tab);
     free(pc);
 }
