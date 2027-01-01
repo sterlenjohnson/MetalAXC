@@ -6,6 +6,15 @@ CC      ?= clang
 CFLAGS  ?= -O2 -g
 override CFLAGS += -std=c11 -D_DARWIN_C_SOURCE -Wall -Wextra -Wpedantic -Wshadow -MMD -MP -I$(BUILD_DIR)
 LDFLAGS ?=
+NATIVE  ?= 0
+LTO     ?= 0
+ifeq ($(NATIVE),1)
+override CFLAGS += -march=native
+endif
+ifeq ($(LTO),1)
+override CFLAGS += -flto=thin
+override LDFLAGS += -flto=thin
+endif
 
 METAL      := xcrun -sdk macosx metal
 METALLIB   := xcrun -sdk macosx metallib
@@ -65,9 +74,13 @@ $(BUILD_DIR)/vision_source.h: src/vision.metal tools/embed.py | $(BUILD_DIR)
 
 $(BUILD_DIR)/vision.o: $(BUILD_DIR)/vision_source.h
 
-# AVX2 + FMA + F16C in the CPU expert kernels, dequant, dot, prompt scores, and fast sampler (Haswell and later)
-$(BUILD_DIR)/cpu.o $(BUILD_DIR)/cpu_expert.o $(BUILD_DIR)/skim.o $(BUILD_DIR)/serve_io.o: CFLAGS += -mavx2 -mfma -mf16c -O3
-$(BUILD_DIR)/dequant.o: CFLAGS += -mavx2 -mfma -mf16c
+# Haswell+ SIMD/bit-manip ISA (AVX2 + FMA + F16C + BMI1/2 + POPCNT + LZCNT) for hot C/ObjC TUs
+SIMD_FLAGS := -mavx2 -mfma -mf16c -mbmi -mbmi2 -mpopcnt -mlzcnt
+$(BUILD_DIR)/cpu.o $(BUILD_DIR)/cpu_expert.o $(BUILD_DIR)/skim.o $(BUILD_DIR)/serve_io.o \
+$(BUILD_DIR)/gx_format.o $(BUILD_DIR)/tokenizer.o $(BUILD_DIR)/unified.o $(BUILD_DIR)/ple_cache.o \
+$(BUILD_DIR)/gguf.o $(BUILD_DIR)/forward.o $(BUILD_DIR)/lookup.o $(BUILD_DIR)/dflash.o: CFLAGS += $(SIMD_FLAGS) -O3
+# dequant.o keeps -ffp-contract=off so d*q-m matches ggml bit-for-bit in test-dequant
+$(BUILD_DIR)/dequant.o: CFLAGS += $(SIMD_FLAGS) -O3 -ffp-contract=off
 
 .PHONY: metallib
 
@@ -84,8 +97,8 @@ $(BUILD_DIR)/%.o: src/%.m | $(BUILD_DIR)
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/test_dequant: tests/test_dequant.c src/dequant.c src/dequant.h | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -Isrc $(GGML_INC) -o $@ tests/test_dequant.c src/dequant.c $(GGML_LIB)
+$(BUILD_DIR)/test_dequant: tests/test_dequant.c $(BUILD_DIR)/dequant.o src/dequant.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Isrc $(GGML_INC) -o $@ tests/test_dequant.c $(BUILD_DIR)/dequant.o $(LDFLAGS) $(GGML_LIB)
 
 test-dequant: $(BUILD_DIR)/test_dequant
 	./$(BUILD_DIR)/test_dequant
@@ -168,8 +181,8 @@ test-kvq: $(BUILD_DIR)/test_kvq $(BUILD_DIR)/sengine_inlined.metal
 $(BUILD_DIR)/genx_inlined.metal: src/genx.metal src/quant_tables.h | $(BUILD_DIR)
 	awk '/^\#include "quant_tables.h"/ { while ((getline l < "src/quant_tables.h") > 0) print l; next } { print }' $< > $@
 
-$(BUILD_DIR)/bench_genx: tests/bench_genx.m src/gx_format.c src/gx_format.h src/dequant.c src/gguf.c src/quant_tables.h | $(BUILD_DIR)
-	$(CC) -O2 -Wall -Wextra -Wno-deprecated-declarations -Isrc -fobjc-arc -o $@ tests/bench_genx.m src/gx_format.c src/dequant.c src/gguf.c $(FRAMEWORKS)
+$(BUILD_DIR)/bench_genx: tests/bench_genx.m $(BUILD_DIR)/gx_format.o $(BUILD_DIR)/dequant.o $(BUILD_DIR)/gguf.o src/gx_format.h src/quant_tables.h | $(BUILD_DIR)
+	$(CC) -O2 -Wall -Wextra -Wno-deprecated-declarations -Isrc -fobjc-arc -o $@ tests/bench_genx.m $(BUILD_DIR)/gx_format.o $(BUILD_DIR)/dequant.o $(BUILD_DIR)/gguf.o $(LDFLAGS) $(FRAMEWORKS)
 
 bench-genx: $(BUILD_DIR)/bench_genx $(BUILD_DIR)/genx_inlined.metal
 	lockf /private/tmp/sengine-gpu.lock ./$(BUILD_DIR)/bench_genx $(BUILD_DIR)/genx_inlined.metal $(ARGS)

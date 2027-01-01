@@ -54,18 +54,24 @@ if do == 'start' and len(sys.argv) > 2:
     if r.returncode:
         sys.exit(r.stderr.strip())
     at = os.path.getsize(LOG) if os.path.exists(LOG) else 0
-    for _ in range(120):
-        time.sleep(1)
-        new = ''
+    tail = ''
+    for tick in range(480):
+        time.sleep(0.25)
         if os.path.exists(LOG):
             with open(LOG) as f:
-                f.seek(at if at <= os.path.getsize(LOG) else 0)
-                new = f.read()
-        if 'ready in' in new:
-            sys.exit(print(new.strip().splitlines()[-1]))
-        if ctl('print', f'{where}/{LABEL}').stdout.find('state = running') < 0:
+                sz = os.path.getsize(LOG)
+                if at > sz:
+                    at = 0
+                f.seek(at)
+                chunk = f.read()
+                at = f.tell()
+            if chunk:
+                tail = (tail + chunk)[-4096:]
+                if 'ready in' in tail:
+                    sys.exit(print(tail.strip().splitlines()[-1]))
+        if tick % 4 == 3 and ctl('print', f'{where}/{LABEL}').stdout.find('state = running') < 0:
             ctl('bootout', f'{where}/{LABEL}')
-            sys.exit(f'it did not start, see {LOG}:\n{new[-800:]}')
+            sys.exit(f'it did not start, see {LOG}:\n{tail[-800:]}')
     sys.exit(f'not ready after 2 minutes, see {LOG}')
 elif do == 'stop':
     r = ctl('bootout', f'{where}/{LABEL}')

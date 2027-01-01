@@ -1,5 +1,8 @@
 #include "gx_format.h"
 #include <string.h>
+#if defined(__AVX2__) || defined(__BMI2__)
+#include <immintrin.h>
+#endif
 
 // bytes per 32-weight chunk of A, B, S; bytes of D per superblock of `sb`
 // weights; ggml block size and bytes
@@ -43,125 +46,226 @@ bool gx_layout_of(uint32_t type, uint32_t n_in, gx_layout *l) {
     return true;
 }
 
-static uint8_t bits(const uint8_t *q, uint32_t i, uint32_t n) {   // n-bit field i, n divides 8
-    return (uint8_t)((q[i * n / 8] >> (i * n % 8)) & ((1u << n) - 1));
+// Spread 32 1-bit fields packed in u32 x: bit i goes to byte i%4, bit i/4.
+static inline uint32_t spread1_u32(uint32_t x) {
+#ifdef __BMI2__
+    return _pext_u32(x, 0x11111111u) |
+           (_pext_u32(x, 0x22222222u) << 8) |
+           (_pext_u32(x, 0x44444444u) << 16) |
+           (_pext_u32(x, 0x88888888u) << 24);
+#else
+    uint32_t w = 0;
+    for (uint32_t i = 0; i < 32; i++) w |= ((x >> i) & 1u) << (8 * (i & 3u) + (i >> 2));
+    return w;
+#endif
 }
 
-// Spread 16 or 32 n-bit fields into words: field i of a word goes to byte i%4,
-// bit n*(i/4). Built as whole words: clang 21 -O2 miscompiled the in-place
-// byte |= form of this loop (tests/bench_genx catches it).
-static uint32_t spread(const uint8_t *v, uint32_t cnt, uint32_t n) {
+// Spread 16 2-bit fields packed in u32 x: field i goes to byte i%4, bits 2*(i/4).
+static inline uint32_t spread2_u32(uint32_t x) {
+#ifdef __BMI2__
+    return _pext_u32(x, 0x03030303u) |
+           (_pext_u32(x, 0x0C0C0C0Cu) << 8) |
+           (_pext_u32(x, 0x30303030u) << 16) |
+           (_pext_u32(x, 0xC0C0C0C0u) << 24);
+#else
     uint32_t w = 0;
-    for (uint32_t i = 0; i < cnt; i++) w |= (uint32_t)v[i] << (8 * (i % 4) + n * (i / 4));
+    for (uint32_t i = 0; i < 16; i++) w |= ((x >> (2 * i)) & 3u) << (8 * (i & 3u) + 2 * (i >> 2));
     return w;
+#endif
+}
+
+static inline void pack_nibbles16(const uint8_t *q, uint32_t sh, uint8_t *dst) {
+#ifdef __AVX2__
+    const __m128i mask = _mm_set1_epi8(0x0F);
+    __m128i lo = _mm_loadu_si128((const __m128i *)q);
+    __m128i hi = _mm_loadu_si128((const __m128i *)(q + 16));
+    if (sh) {
+        lo = _mm_srli_epi16(lo, 4);
+        hi = _mm_srli_epi16(hi, 4);
+    }
+    lo = _mm_and_si128(lo, mask);
+    hi = _mm_slli_epi16(_mm_and_si128(hi, mask), 4);
+    _mm_storeu_si128((__m128i *)dst, _mm_or_si128(lo, hi));
+#else
+    for (uint32_t i = 0; i < 16; i++)
+        dst[i] = (uint8_t)(((q[i] >> sh) & 15) | (((q[i + 16] >> sh) & 15) << 4));
+#endif
 }
 
 void gx_repack_row(const gx_layout *l, const uint8_t *src, uint8_t *dst) {
-    const gx_fmt *f = fmt_of(l->type);
-    if (l->type == 0) { memcpy(dst, src, (size_t)l->n_in * 4); return; }
-    memset(dst, 0, l->row_bytes);
+    const uint32_t type = l->type;
+    if (type == 0) { memcpy(dst, src, (size_t)l->n_in * 4); return; }
+    const gx_fmt *f = fmt_of(type);
+    const uint32_t nc = l->n_in / 32, nd = (l->n_in + f->sb - 1) / f->sb;
+    // Zero only the tiny alignment gaps (0-3 B before D, 0-15 B after D) instead of the entire row.
+    const uint32_t s_end = l->off_s + nc * f->s;
+    if (l->off_d > s_end) memset(dst + s_end, 0, l->off_d - s_end);
+    const uint32_t d_end = l->off_d + (f->d ? nd * f->d : 0);
+    if (l->row_bytes > d_end) memset(dst + d_end, 0, l->row_bytes - d_end);
+
     uint8_t *A = dst, *B = dst + l->off_b, *S = dst + l->off_s, *D = dst + l->off_d;
-    for (uint32_t b = 0; b < l->n_in / f->bs; b++, src += f->bb) {
-        const uint8_t *p = src;
-        const uint32_t cpb = f->bs / 32;
-        uint8_t *a = A + (size_t)b * cpb * f->a, *bb = B + (size_t)b * cpb * f->b, *s = S + (size_t)b * cpb * f->s;
-        uint8_t *d = D + (size_t)b * f->d;
-        switch (l->type) {
-        case 2: case 20: case 8:
-            memcpy(d, p, 2); memcpy(a, p + 2, f->bb - 2);
-            break;
-        case 6: {   // the high bits as in Q5_K
-            memcpy(d, p, 2); memcpy(a, p + 6, 16);
-            uint8_t v[32];
-            for (uint32_t i = 0; i < 32; i++) v[i] = bits(p + 2, i, 1);
-            const uint32_t w = spread(v, 32, 1);
-            memcpy(bb, &w, 4);
-            break;
+    const uint32_t nb = l->n_in / f->bs;
+    switch (type) {
+    case 2: case 20:
+        for (uint32_t b = 0; b < nb; b++, src += 18, A += 16, D += 2) {
+            memcpy(D, src, 2); memcpy(A, src + 2, 16);
         }
-        case 41:   // weight 4g+t of a chunk: byte t, bit g
-            memcpy(d, p, 2);
+        break;
+    case 8:
+        for (uint32_t b = 0; b < nb; b++, src += 34, A += 32, D += 2) {
+            memcpy(D, src, 2); memcpy(A, src + 2, 32);
+        }
+        break;
+    case 6:
+        for (uint32_t b = 0; b < nb; b++, src += 22, A += 16, B += 4, D += 2) {
+            memcpy(D, src, 2); memcpy(A, src + 6, 16);
+            uint32_t qh; memcpy(&qh, src + 2, 4);
+            const uint32_t w = spread1_u32(qh);
+            memcpy(B, &w, 4);
+        }
+        break;
+    case 41:
+        for (uint32_t b = 0; b < nb; b++, src += 18, A += 16, D += 2) {
+            memcpy(D, src, 2);
             for (uint32_t c = 0; c < 4; c++) {
-                uint8_t v[32];
-                for (uint32_t i = 0; i < 32; i++) v[i] = bits(p + 2, 32 * c + i, 1);
-                const uint32_t w = spread(v, 32, 1);
-                memcpy(a + 4 * c, &w, 4);
+                uint32_t qh; memcpy(&qh, src + 2 + 4 * c, 4);
+                const uint32_t w = spread1_u32(qh);
+                memcpy(A + 4 * c, &w, 4);
             }
-            break;
-        case 42: case 142:   // weight 16u+4g+t: word u, byte t, bits 2g
-            memcpy(d, p, 2);
-            for (uint32_t c = 0; c < f->bs / 16; c++) {
-                uint8_t v[16];
-                for (uint32_t i = 0; i < 16; i++) v[i] = bits(p + 2, 16 * c + i, 2);
-                const uint32_t w = spread(v, 16, 2);
-                memcpy(a + 4 * c, &w, 4);
-            }
-            break;
-        case 12: case 13: {
-            memcpy(d, p, 4);
-            const uint8_t *sc = p + 4, *qh = p + 16, *qs = p + (l->type == 12 ? 16 : 48);
-            for (uint32_t c = 0; c < 8; c++) {
-                const uint32_t k = c & 3;
-                s[2 * c]     = c < 4 ? sc[k] & 63     : (uint8_t)((sc[k + 8] & 15) | ((sc[k] >> 6) << 4));
-                s[2 * c + 1] = c < 4 ? sc[k + 4] & 63 : (uint8_t)((sc[k + 8] >> 4) | ((sc[k + 4] >> 6) << 4));
-                const uint8_t *q = qs + c / 2 * 32;
-                const uint32_t sh = (c & 1) * 4;
-                for (uint32_t i = 0; i < 16; i++)
-                    a[16 * c + i] = (uint8_t)(((q[i] >> sh) & 15) | (((q[i + 16] >> sh) & 15) << 4));
-                if (l->type == 13) {
-                    uint8_t v[32];
-                    for (uint32_t i = 0; i < 32; i++) v[i] = (qh[i] >> c) & 1;
-                    const uint32_t w = spread(v, 32, 1);
-                    memcpy(bb + 4 * c, &w, 4);
-                }
-            }
-            break;
         }
-        case 14: {
-            memcpy(d, p + 208, 2); memcpy(s, p + 192, 16);
+        break;
+    case 42:
+        for (uint32_t b = 0; b < nb; b++, src += 18, A += 16, D += 2) {
+            memcpy(D, src, 2);
+            for (uint32_t c = 0; c < 4; c++) {
+                uint32_t qh; memcpy(&qh, src + 2 + 4 * c, 4);
+                const uint32_t w = spread2_u32(qh);
+                memcpy(A + 4 * c, &w, 4);
+            }
+        }
+        break;
+    case 142:
+        for (uint32_t b = 0; b < nb; b++, src += 34, A += 32, D += 2) {
+            memcpy(D, src, 2);
             for (uint32_t c = 0; c < 8; c++) {
-                const uint8_t *ql = p + c / 4 * 64 + (c & 1) * 32, *qh = p + 128 + c / 4 * 32;
-                const uint32_t sh = (c & 2) * 2, hs = 2 * (c & 3);
-                for (uint32_t i = 0; i < 16; i++)
-                    a[16 * c + i] = (uint8_t)(((ql[i] >> sh) & 15) | (((ql[i + 16] >> sh) & 15) << 4));
+                uint32_t qh; memcpy(&qh, src + 2 + 4 * c, 4);
+                const uint32_t w = spread2_u32(qh);
+                memcpy(A + 4 * c, &w, 4);
+            }
+        }
+        break;
+    case 12:
+        for (uint32_t b = 0; b < nb; b++, src += 144, A += 128, S += 16, D += 4) {
+            memcpy(D, src, 4);
+            const uint8_t *sc = src + 4, *qs = src + 16;
+            for (uint32_t c = 0; c < 4; c++) {
+                S[2 * c]     = sc[c] & 63;
+                S[2 * c + 1] = sc[c + 4] & 63;
+                S[8 + 2 * c]     = (uint8_t)((sc[c + 8] & 15) | ((sc[c] >> 6) << 4));
+                S[8 + 2 * c + 1] = (uint8_t)((sc[c + 8] >> 4) | ((sc[c + 4] >> 6) << 4));
+            }
+            for (uint32_t c = 0; c < 8; c++) pack_nibbles16(qs + (c >> 1) * 32, (c & 1) * 4, A + 16 * c);
+        }
+        break;
+    case 13:
+        for (uint32_t b = 0; b < nb; b++, src += 176, A += 128, B += 32, S += 16, D += 4) {
+            memcpy(D, src, 4);
+            const uint8_t *sc = src + 4, *qh = src + 16, *qs = src + 48;
+            for (uint32_t c = 0; c < 4; c++) {
+                S[2 * c]     = sc[c] & 63;
+                S[2 * c + 1] = sc[c + 4] & 63;
+                S[8 + 2 * c]     = (uint8_t)((sc[c + 8] & 15) | ((sc[c] >> 6) << 4));
+                S[8 + 2 * c + 1] = (uint8_t)((sc[c + 8] >> 4) | ((sc[c + 4] >> 6) << 4));
+            }
+            for (uint32_t c = 0; c < 8; c++) pack_nibbles16(qs + (c >> 1) * 32, (c & 1) * 4, A + 16 * c);
+#ifdef __AVX2__
+            __m256i qv = _mm256_loadu_si256((const __m256i *)qh);
+            for (int c = 7; c >= 0; c--) {
+                const uint32_t mask = (uint32_t)_mm256_movemask_epi8(qv);
+                const uint32_t w = spread1_u32(mask);
+                memcpy(B + 4 * c, &w, 4);
+                qv = _mm256_add_epi8(qv, qv);
+            }
+#else
+            for (uint32_t c = 0; c < 8; c++) {
+                uint32_t mask = 0;
+                for (uint32_t i = 0; i < 32; i++) mask |= (uint32_t)((qh[i] >> c) & 1u) << i;
+                const uint32_t w = spread1_u32(mask);
+                memcpy(B + 4 * c, &w, 4);
+            }
+#endif
+        }
+        break;
+    case 14:
+        for (uint32_t b = 0; b < nb; b++, src += 210, A += 128, B += 64, S += 16, D += 2) {
+            memcpy(D, src + 208, 2); memcpy(S, src + 192, 16);
+            for (uint32_t c = 0; c < 8; c++) {
+                const uint8_t *ql = src + (c >> 2) * 64 + (c & 1) * 32;
+                const uint8_t *qh = src + 128 + (c >> 2) * 32;
+                pack_nibbles16(ql, (c & 2) * 2, A + 16 * c);
+                const uint32_t hs = 2 * (c & 3);
                 for (uint32_t u = 0; u < 2; u++) {
-                    uint8_t v[16];
-                    for (uint32_t i = 0; i < 16; i++) v[i] = (qh[16 * u + i] >> hs) & 3;
-                    const uint32_t w = spread(v, 16, 2);
-                    memcpy(bb + 8 * c + 4 * u, &w, 4);
+                    const uint8_t *qu = qh + 16 * u;
+                    uint32_t packed = 0;
+                    for (uint32_t i = 0; i < 16; i++) packed |= (uint32_t)((qu[i] >> hs) & 3u) << (2 * i);
+                    const uint32_t w = spread2_u32(packed);
+                    memcpy(B + 8 * c + 4 * u, &w, 4);
                 }
             }
-            break;
         }
-        case 16:
-            memcpy(d, p, 2);
-            for (uint32_t c = 0; c < 8; c++) { memcpy(a + 4 * c, p + 2 + 8 * c, 4); memcpy(bb + 4 * c, p + 6 + 8 * c, 4); }
-            break;
-        case 17: memcpy(d, p, 2); memcpy(a, p + 2, 64); memcpy(s, p + 66, 8); break;
-        case 18: memcpy(d, p, 2); memcpy(a, p + 2, 64); memcpy(bb, p + 66, 32); break;
-        case 22:   // d, qs[32], signs[32], qh[8], scales[8]
-            memcpy(d, p, 2); memcpy(a, p + 2, 32); memcpy(bb, p + 34, 32);
-            for (uint32_t c = 0; c < 8; c++) { s[2 * c] = p[66 + c]; s[2 * c + 1] = p[74 + c]; }
-            break;
-        case 19: memcpy(d, p, 2); memcpy(a, p + 2, 32); memcpy(s, p + 34, 16); break;
-        case 39: s[0] = p[0]; memcpy(a, p + 1, 16); break;
-        case 40:   // a scale for each half chunk; weight i of a chunk: byte i%16, low digit first
+        break;
+    case 16:
+        for (uint32_t b = 0; b < nb; b++, src += 66, A += 32, B += 32, D += 2) {
+            memcpy(D, src, 2);
+            for (uint32_t c = 0; c < 8; c++) { memcpy(A + 4 * c, src + 2 + 8 * c, 4); memcpy(B + 4 * c, src + 6 + 8 * c, 4); }
+        }
+        break;
+    case 17:
+        for (uint32_t b = 0; b < nb; b++, src += 74, A += 64, S += 8, D += 2) {
+            memcpy(D, src, 2); memcpy(A, src + 2, 64); memcpy(S, src + 66, 8);
+        }
+        break;
+    case 18:
+        for (uint32_t b = 0; b < nb; b++, src += 98, A += 64, B += 32, D += 2) {
+            memcpy(D, src, 2); memcpy(A, src + 2, 64); memcpy(B, src + 66, 32);
+        }
+        break;
+    case 22:
+        for (uint32_t b = 0; b < nb; b++, src += 82, A += 32, B += 32, S += 16, D += 2) {
+            memcpy(D, src, 2); memcpy(A, src + 2, 32); memcpy(B, src + 34, 32);
+            for (uint32_t c = 0; c < 8; c++) { S[2 * c] = src[66 + c]; S[2 * c + 1] = src[74 + c]; }
+        }
+        break;
+    case 19:
+        for (uint32_t b = 0; b < nb; b++, src += 50, A += 32, S += 16, D += 2) {
+            memcpy(D, src, 2); memcpy(A, src + 2, 32); memcpy(S, src + 34, 16);
+        }
+        break;
+    case 39:
+        for (uint32_t b = 0; b < nb; b++, src += 17, A += 16, S += 1) {
+            S[0] = src[0]; memcpy(A, src + 1, 16);
+        }
+        break;
+    case 40:
+        for (uint32_t b = 0; b < nb; b++, src += 36, A += 32, S += 4) {
             for (uint32_t c = 0; c < 2; c++) {
-                const uint8_t *q0 = p + 4 + 16 * c, *q1 = q0 + 8;
-                for (uint32_t h = 0; h < 2; h++) s[2 * c + h] = p[2 * c + h] == 0x7F ? 0 : p[2 * c + h];
+                const uint8_t *q0 = src + 4 + 16 * c, *q1 = q0 + 8;
+                for (uint32_t h = 0; h < 2; h++) S[2 * c + h] = src[2 * c + h] == 0x7F ? 0 : src[2 * c + h];
                 for (uint32_t i = 0; i < 8; i++) {
-                    a[16 * c + i]     = (uint8_t)((q0[i] & 15) | ((q1[i] & 15) << 4));
-                    a[16 * c + 8 + i] = (uint8_t)((q0[i] >> 4) | (q1[i] & 0xF0));
+                    A[16 * c + i]     = (uint8_t)((q0[i] & 15) | ((q1[i] & 15) << 4));
+                    A[16 * c + 8 + i] = (uint8_t)((q0[i] >> 4) | (q1[i] & 0xF0));
                 }
             }
-            break;
-        case 23: {
-            memcpy(d, p, 2); memcpy(a, p + 8, 128);
-            uint16_t sh; memcpy(&sh, p + 2, 2);
+        }
+        break;
+    case 23:
+        for (uint32_t b = 0; b < nb; b++, src += 136, A += 128, S += 8, D += 2) {
+            memcpy(D, src, 2); memcpy(A, src + 8, 128);
+            uint16_t sh; memcpy(&sh, src + 2, 2);
             for (uint32_t c = 0; c < 8; c++)
-                s[c] = (uint8_t)(int8_t)((int)(((p[4 + c / 2] >> (4 * (c % 2))) & 15) | (((sh >> (2 * c)) & 3) << 4)) - 32);
-            break;
+                S[c] = (uint8_t)(int8_t)((int)(((src[4 + c / 2] >> (4 * (c % 2))) & 15) | (((sh >> (2 * c)) & 3) << 4)) - 32);
         }
-        }
+        break;
     }
 }
 

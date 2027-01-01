@@ -32,7 +32,7 @@ int main(int argc, char **argv) {
         id<MTLCommandQueue> q = [dev newCommandQueue];
         id<MTLBuffer> (^buf)(size_t) = ^(size_t n) { return [dev newBufferWithLength:n options:MTLResourceStorageModeShared]; };
         id<MTLBuffer> x[2] = { buf(ROWS * KVD * 4), buf(ROWS * KVD * 4) }, y[2] = { buf(ROWS * KVD * 4), buf(ROWS * KVD * 4) };
-        id<MTLBuffer> back = buf(ROWS * KVD * 4), qb = buf(NH * HD * 4), sel = buf(ROWS * 4), out = buf(NH * HD * 4), part = buf(16 * NH * 258 * 4);
+        id<MTLBuffer> back = buf(ROWS * KVD * 4), qb = buf(NH * HD * 4), sel = buf(ROWS * 4), out = buf(NH * HD * 4), part = buf(16 * NH * 260 * 4);
         srand(7);
         for (int t = 0; t < 2; t++) for (int i = 0; i < ROWS * KVD; i++) ((float *)x[t].contents)[i] = rnd() * (1 + i % 5);
         for (int i = 0; i < NH * HD; i++) ((float *)qb.contents)[i] = rnd() * 2;

@@ -2,6 +2,7 @@
 #include "dotmake.h"
 #include "dattn_source.h"
 #include <os/lock.h>
+#include <stdatomic.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,10 +30,10 @@ static void encode(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineState> p
     const NSUInteger sk = sg_dattn_keys(a) / bytes(a->hd) * a->hd, sq = sg_dattn_queries(a) / bytes(a->hd) * a->hd;
     [e setComputePipelineState:g_keys[kind & SG_DA_Q8]];
     [e setBuffer:io.k offset:io.ko atIndex:0]; [e setBuffer:io.zk offset:0 atIndex:1]; [e setBuffer:io.zk offset:sk atIndex:2]; [e setBytes:&k length:sizeof(k) atIndex:3];
-    [e dispatchThreadgroups:MTLSizeMake(n, a->nkv, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [e dispatchThreadgroups:MTLSizeMake((n + 7) / 8, a->nkv, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     [e setComputePipelineState:g_queries];
     [e setBuffer:io.q offset:0 atIndex:0]; [e setBuffer:io.zq offset:0 atIndex:1]; [e setBuffer:io.zq offset:sq atIndex:2]; [e setBytes:&q length:sizeof(q) atIndex:3];
-    [e dispatchThreadgroups:MTLSizeMake(a->T, a->nh, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [e dispatchThreadgroups:MTLSizeMake((a->T + 7) / 8, a->nh, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     [e setComputePipelineState:ps];
     [e setBuffer:io.zq offset:0 atIndex:0]; [e setBuffer:io.zk offset:0 atIndex:1]; [e setBuffer:io.v offset:io.vo atIndex:2]; [e setBuffer:io.y offset:0 atIndex:3];
     [e setBytes:a length:sizeof(*a) atIndex:4];
@@ -105,10 +106,18 @@ static bool right(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLComputePip
     free(want); free(kv);
     return ok;
 }
+static uint64_t da_src_hash(void) {
+    static uint64_t h;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ h = sg_dot_fnv64(DA_MSL_SOURCE); });
+    return h;
+}
 static id<MTLFunction> fn_of(NSString *name, uint32_t kind) {
     MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
     [cv setConstantValue:&kind type:MTLDataTypeUInt atIndex:0];
-    return [g_lib newFunctionWithName:name constantValues:cv error:NULL];
+    id<MTLFunction> f = [g_lib newFunctionWithName:name constantValues:cv error:NULL];
+    if (f != nil) f.label = [NSString stringWithFormat:@"%016llx|k=%u", (unsigned long long)da_src_hash(), kind];
+    return f;
 }
 static bool open_lib(id<MTLDevice> dev, char *why, size_t n) {   // the source, and the kernels that write int8 rows
     if (g_lib == nil) {
@@ -128,17 +137,19 @@ static bool open_lib(id<MTLDevice> dev, char *why, size_t n) {   // the source, 
 static os_unfair_lock g_dattn_lock = OS_UNFAIR_LOCK_INIT;
 
 bool sg_dattn_open(id<MTLDevice> dev, id<MTLCommandQueue> q, uint32_t hd, uint32_t kind) {
-    static bool known[4][16];
+    static _Atomic uint8_t known[4][16];
     const int h = size_of(hd);
     if (h < 0 || kind > 15) return false;
+    const uint8_t k0 = atomic_load_explicit(&known[h][kind], memory_order_acquire);
+    if (k0 != 0) return k0 == 2;
     os_unfair_lock_lock(&g_dattn_lock);
-    if (known[h][kind]) {
-        const bool ok = g_ps[h][kind] != nil;
+    const uint8_t k1 = atomic_load_explicit(&known[h][kind], memory_order_relaxed);
+    if (k1 != 0) {
         os_unfair_lock_unlock(&g_dattn_lock);
-        return ok;
+        return k1 == 2;
     }
     if (getenv("SG_DATTN") != NULL && atoi(getenv("SG_DATTN")) == 0) {
-        known[h][kind] = true;
+        atomic_store_explicit(&known[h][kind], 1, memory_order_release);
         os_unfair_lock_unlock(&g_dattn_lock);
         return false;
     }
@@ -148,7 +159,7 @@ bool sg_dattn_open(id<MTLDevice> dev, id<MTLCommandQueue> q, uint32_t hd, uint32
     if (ps != nil && (ps.maxTotalThreadsPerThreadgroup < THREADS || !right(dev, q, ps, hd, kind))) { ps = nil; snprintf(why, sizeof(why), "wrong results"); }
     if (ps == nil) fprintf(stderr, "no 8-bit attention for heads of %u (%s): the fp16 kernel instead\n", hd, why);
     g_ps[h][kind] = ps;
-    known[h][kind] = true;
+    atomic_store_explicit(&known[h][kind], ps != nil ? 2 : 1, memory_order_release);
     os_unfair_lock_unlock(&g_dattn_lock);
     return ps != nil;
 }
@@ -165,9 +176,9 @@ void sg_dfit_encode(id<MTLComputeCommandEncoder> e, const sg_dfit_args *a, id<MT
     if (n == 0) return;
     [e setComputePipelineState:g_queries];   // fp32 rows of either kind
     [e setBuffer:pool offset:0 atIndex:0]; [e setBuffer:zk offset:0 atIndex:1]; [e setBuffer:zk offset:sk atIndex:2]; [e setBytes:&ka length:sizeof(ka) atIndex:3];
-    [e dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [e dispatchThreadgroups:MTLSizeMake((n + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     [e setBuffer:q offset:0 atIndex:0]; [e setBuffer:zq offset:0 atIndex:1]; [e setBuffer:zq offset:sq atIndex:2]; [e setBytes:&qa length:sizeof(qa) atIndex:3];
-    [e dispatchThreadgroups:MTLSizeMake(a->T * 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [e dispatchThreadgroups:MTLSizeMake((a->T * 4 + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     [e setComputePipelineState:g_fit];
     [e setBuffer:zq offset:0 atIndex:0]; [e setBuffer:zk offset:0 atIndex:1]; [e setBuffer:score offset:0 atIndex:2]; [e setBytes:a length:sizeof(*a) atIndex:3];
     [e setBuffer:zq offset:sq atIndex:4]; [e setBuffer:zk offset:sk atIndex:5];
@@ -200,15 +211,17 @@ static bool fits(id<MTLDevice> dev, id<MTLCommandQueue> queue) {   // the check:
     return ok && off <= 1e-4 * all;   // 1 % of the rms
 }
 bool sg_dfit_open(id<MTLDevice> dev, id<MTLCommandQueue> q) {
-    static bool known;
+    static _Atomic uint8_t known;
+    const uint8_t k0 = atomic_load_explicit(&known, memory_order_acquire);
+    if (k0 != 0) return k0 == 2;
     os_unfair_lock_lock(&g_dattn_lock);
-    if (known) {
-        const bool ok = g_fit != nil;
+    const uint8_t k1 = atomic_load_explicit(&known, memory_order_relaxed);
+    if (k1 != 0) {
         os_unfair_lock_unlock(&g_dattn_lock);
-        return ok;
+        return k1 == 2;
     }
     if (getenv("SG_DATTN") != NULL && atoi(getenv("SG_DATTN")) == 0) {
-        known = true;
+        atomic_store_explicit(&known, 1, memory_order_release);
         os_unfair_lock_unlock(&g_dattn_lock);
         return false;
     }
@@ -216,8 +229,8 @@ bool sg_dfit_open(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     if (open_lib(dev, why, sizeof(why))) g_fit = sg_dot_load(dev, fn_of(@"da_fit", 0), 32 * cw(128), 0, why, sizeof(why));
     if (g_fit != nil && (g_fit.maxTotalThreadsPerThreadgroup < THREADS || !fits(dev, q))) { g_fit = nil; snprintf(why, sizeof(why), "wrong results"); }
     if (g_fit == nil) fprintf(stderr, "no 8-bit block scores (%s): the fp32 kernel instead\n", why);
-    known = true;
     const bool ok = g_fit != nil;
+    atomic_store_explicit(&known, ok ? 2 : 1, memory_order_release);
     os_unfair_lock_unlock(&g_dattn_lock);
     return ok;
 }

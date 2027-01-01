@@ -42,12 +42,22 @@ bool sg_mv(const sg_matrix *m, const float *x, float *y) {
 }
 
 void sg_rmsnorm(float *out, const float *x, const float *w, uint32_t n, float eps) {
-    float sum = 0.0f;
-    for (uint32_t i = 0; i < n; i++) {
-        sum += x[i] * x[i];
-    }
+    const float sum = sg_dot(x, x, n);
     const float scale = 1.0f / sqrtf(sum / (float)n + eps);
-    for (uint32_t i = 0; i < n; i++) {
+    uint32_t i = 0;
+#ifdef __AVX2__
+    const __m256 vs = _mm256_set1_ps(scale);
+    if (w != NULL) {
+        for (; i + 8 <= n; i += 8) {
+            _mm256_storeu_ps(out + i, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(x + i), vs), _mm256_loadu_ps(w + i)));
+        }
+    } else {
+        for (; i + 8 <= n; i += 8) {
+            _mm256_storeu_ps(out + i, _mm256_mul_ps(_mm256_loadu_ps(x + i), vs));
+        }
+    }
+#endif
+    for (; i < n; i++) {
         out[i] = x[i] * scale * (w ? w[i] : 1.0f);
     }
 }
@@ -55,28 +65,23 @@ void sg_rmsnorm(float *out, const float *x, const float *w, uint32_t n, float ep
 void sg_grouped_rmsnorm(float *out, const float *x, const float *w,
                         uint32_t n, uint32_t hc, float eps) {
     for (uint32_t s = 0; s < hc; s++) {
-        const float *xs = x + (size_t)s * n;
-        float *os = out + (size_t)s * n;
-        float sum = 0.0f;
-        for (uint32_t i = 0; i < n; i++) {
-            sum += xs[i] * xs[i];
-        }
-        const float scale = 1.0f / sqrtf(sum / (float)n + eps);
-        for (uint32_t i = 0; i < n; i++) {
-            os[i] = xs[i] * scale * (w ? w[(size_t)s * n + i] : 1.0f);
-        }
+        sg_rmsnorm(out + (size_t)s * n, x + (size_t)s * n, w ? w + (size_t)s * n : NULL, n, eps);
     }
 }
 
 void sg_l2norm(float *out, const float *x, uint32_t n, float eps) {
-    float sum = 0.0f;
-    for (uint32_t i = 0; i < n; i++) {
-        sum += x[i] * x[i];
-    }
+    const float sum = sg_dot(x, x, n);
     // 1 / sqrt(sum + eps), as llama.cpp's build_gdn_l2_norm; ggml's L2_NORM
     // (1 / max(norm, eps)) differs when a head's norm is small
     const float scale = 1.0f / sqrtf(sum + eps);
-    for (uint32_t i = 0; i < n; i++) {
+    uint32_t i = 0;
+#ifdef __AVX2__
+    const __m256 vs = _mm256_set1_ps(scale);
+    for (; i + 8 <= n; i += 8) {
+        _mm256_storeu_ps(out + i, _mm256_mul_ps(_mm256_loadu_ps(x + i), vs));
+    }
+#endif
+    for (; i < n; i++) {
         out[i] = x[i] * scale;
     }
 }
@@ -84,16 +89,34 @@ void sg_l2norm(float *out, const float *x, uint32_t n, float eps) {
 void sg_softmax(float *x, uint32_t n) {
     if (n == 0) return;
     float mx = x[0];
-    for (uint32_t i = 1; i < n; i++) {
+    uint32_t i = 1;
+#ifdef __AVX2__
+    if (n >= 8) {
+        __m256 vm = _mm256_loadu_ps(x);
+        for (i = 8; i + 8 <= n; i += 8) vm = _mm256_max_ps(vm, _mm256_loadu_ps(x + i));
+        __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(vm), _mm256_extractf128_ps(vm, 1));
+        m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+        m4 = _mm_max_ss(m4, _mm_movehdup_ps(m4));
+        mx = _mm_cvtss_f32(m4);
+    }
+#endif
+    for (; i < n; i++) {
         if (x[i] > mx) mx = x[i];
     }
     float sum = 0.0f;
-    for (uint32_t i = 0; i < n; i++) {
+    for (i = 0; i < n; i++) {
         x[i] = expf(x[i] - mx);
         sum += x[i];
     }
     const float inv = 1.0f / sum;
-    for (uint32_t i = 0; i < n; i++) {
+    i = 0;
+#ifdef __AVX2__
+    const __m256 vi = _mm256_set1_ps(inv);
+    for (; i + 8 <= n; i += 8) {
+        _mm256_storeu_ps(x + i, _mm256_mul_ps(_mm256_loadu_ps(x + i), vi));
+    }
+#endif
+    for (; i < n; i++) {
         x[i] *= inv;
     }
 }

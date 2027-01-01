@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef struct { char *buf; size_t n, cap; bool eof; } sg_sv_in;
+typedef struct { char *buf, *raw; size_t off, n, cap; bool eof; } sg_sv_in;
 typedef struct {
     uint32_t max_new, top_k, n_prompt;
     double temp, top_p;

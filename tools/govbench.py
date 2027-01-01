@@ -54,7 +54,7 @@ def main() -> int:
                 seen.append(sample())
             except Exception as e:  # reported below: a blind run is not a clean run
                 errors.append(repr(e))
-            done.wait(0.5)
+            done.wait(1.0)
 
     th = threading.Thread(target=watch)
     th.start()

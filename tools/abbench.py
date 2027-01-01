@@ -34,11 +34,18 @@ def out(*cmd):
     return subprocess.run(cmd, capture_output=True, text=True, timeout=20).stdout
 
 
+_RE_GPU = re.compile(r'"(Core Clock\(MHz\)|Total Power\(W\)|Temperature\(C\)|GPU Activity\(%\))"=(\d+)')
+
+
 def gpu():
     """clock MHz, watts, C and busy % of the discrete GPU (the one that draws the most)"""
     s = out('ioreg', '-rc', 'IOAccelerator', '-l')
-    get = lambda k: [int(x) for x in re.findall(r'"%s"=(\d+)' % re.escape(k), s)] or [0]
-    return max(get('Core Clock(MHz)')), max(get('Total Power(W)')), max(get('Temperature(C)')), max(get('GPU Activity(%)'))
+    vals = {'Core Clock(MHz)': 0, 'Total Power(W)': 0, 'Temperature(C)': 0, 'GPU Activity(%)': 0}
+    for k, v in _RE_GPU.findall(s):
+        iv = int(v)
+        if iv > vals[k]:
+            vals[k] = iv
+    return vals['Core Clock(MHz)'], vals['Total Power(W)'], vals['Temperature(C)'], vals['GPU Activity(%)']
 
 
 def speed_limit():

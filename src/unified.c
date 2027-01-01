@@ -4,10 +4,12 @@
 #include <AudioToolbox/AudioToolbox.h>
 #include <limits.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
 
+#include "cpu_budget.h"
 #include "dequant.h"
 #include "gguf.h"
 
@@ -29,13 +31,32 @@ static void die(const char *what, const char *why) { fprintf(stderr, "projector:
 static float *tensor(const sg_unified *u, const char *name, uint64_t want) {
     const sg_gguf_tensor_info *t = sg_gguf_find_tensor(u->g, name);
     const uint64_t nb = t != NULL ? sg_gguf_tensor_nbytes(t) : UINT64_MAX;
+    const uint8_t *src = t != NULL ? sg_gguf_tensor_data(u->g, t) : NULL;
     if (t == NULL || want == 0 || want > (SIZE_MAX / 4) || sg_gguf_tensor_nelements(t) != want ||
-        t->dims[0] == 0 || (want % t->dims[0]) != 0 || nb == UINT64_MAX || sg_gguf_tensor_data(u->g, t) == NULL)
+        t->dims[0] == 0 || (want % t->dims[0]) != 0 || nb == UINT64_MAX || src == NULL)
         die(name, "missing or of an unexpected size");
     float *f = malloc((size_t)want * 4);
-    const uint64_t rows = want / t->dims[0], rb = nb / rows;
+    const uint64_t rows = want / t->dims[0], rb = nb / rows, n0 = t->dims[0];
     if (f == NULL) die(name, "out of memory");
-    for (uint64_t y = 0; y < rows; y++) if (!sg_dequant_row(t->type, (const uint8_t *)sg_gguf_tensor_data(u->g, t) + y * rb, f + y * t->dims[0], t->dims[0])) die(name, "unsupported type");
+    if (rows >= 256) {
+        const size_t chunks = rows < 64 ? (size_t)rows : 64;
+        const uint64_t step = (rows + chunks - 1) / chunks;
+        __block _Atomic bool bad = false;
+        sg_cpu_apply(SG_CPU_PHASE_LOAD, chunks, ^(size_t c) {
+            const uint64_t y0 = (uint64_t)c * step, y1 = y0 + step < rows ? y0 + step : rows;
+            for (uint64_t y = y0; y < y1; y++) {
+                if (!sg_dequant_row(t->type, src + y * rb, f + y * n0, n0)) {
+                    atomic_store_explicit(&bad, true, memory_order_relaxed);
+                    return;
+                }
+            }
+        });
+        if (atomic_load(&bad)) die(name, "unsupported type");
+    } else {
+        for (uint64_t y = 0; y < rows; y++) {
+            if (!sg_dequant_row(t->type, src + y * rb, f + y * n0, n0)) die(name, "unsupported type");
+        }
+    }
     return f;
 }
 static bool kind(const sg_gguf *g, const char *key, const char *want) {
@@ -78,7 +99,8 @@ static void layernorm(float *y, uint32_t n, uint32_t rows, const float *w, const
         mean = -mean; vDSP_vsadd(y, 1, &mean, y, 1, n);
         vDSP_measqv(y, 1, &var, n);
         const float s = 1.0f / sqrtf(var + 1e-5f);
-        for (uint32_t i = 0; i < n; i++) y[i] = y[i] * s * w[i] + b[i];
+        vDSP_vsmul(y, 1, &s, y, 1, n);
+        vDSP_vma(y, 1, w, 1, b, 1, y, 1, n);
     }
 }
 static void rmsnorm(float *y, uint32_t n, uint32_t rows) {
@@ -125,8 +147,28 @@ static bool from_pixels(sg_unified *u, uint8_t *px, uint32_t W, uint32_t H, doub
     ensure_img_weights(u);
     float *x = malloc((size_t)T * in * 4);
     if (x == NULL) { free(px); return false; }
-    for (uint32_t t = 0; t < T; t++) for (uint32_t c = 0; c < 3; c++) for (uint32_t j = 0; j < p; j++) for (uint32_t i = 0; i < p; i++)
-        x[((size_t)t * 3 + c) * p * p + j * p + i] = (float)px[(((size_t)(t / w) * p + j) * W + (t % w) * p + i) * 3 + c] / 255.0f;
+    static float u8_lut[256];
+    static bool lut_ready = false;
+    if (!lut_ready) {
+        for (int i = 0; i < 256; i++) u8_lut[i] = (float)i / 255.0f;
+        lut_ready = true;
+    }
+    const size_t pp = (size_t)p * p;
+    for (uint32_t ty = 0; ty < h; ty++) {
+        for (uint32_t tx = 0; tx < w; tx++) {
+            const size_t base = ((size_t)ty * w + tx) * in;
+            float *xr = x + base, *xg = xr + pp, *xb = xg + pp;
+            for (uint32_t j = 0; j < p; j++) {
+                const uint8_t *row = px + (((size_t)ty * p + j) * W + (size_t)tx * p) * 3;
+                float *dr = xr + (size_t)j * p, *dg = xg + (size_t)j * p, *db = xb + (size_t)j * p;
+                for (uint32_t i = 0; i < p; i++, row += 3) {
+                    dr[i] = u8_lut[row[0]];
+                    dg[i] = u8_lut[row[1]];
+                    db[i] = u8_lut[row[2]];
+                }
+            }
+        }
+    }
     free(px);
     layernorm(x, in, T, u->pn1_w, u->pn1_b);
     float *y = sgemm_cached(u->pe_w, "v.patch_embd.weight", x, T, in, n);

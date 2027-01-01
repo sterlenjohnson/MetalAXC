@@ -11,12 +11,23 @@ void sg_skim_attend(const float *q, const uint16_t *keys, uint32_t stride, uint3
     float most = -INFINITY;
     for (uint32_t i = 0; i < n; i++) {
         const uint16_t *k = keys + (size_t)i * stride;
-        __m256 s = _mm256_setzero_ps();
+        __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
+        __m256 s2 = _mm256_setzero_ps(), s3 = _mm256_setzero_ps();
         uint32_t e = 0;
-        for (; e + 8 <= hd; e += 8) s = _mm256_fmadd_ps(_mm256_loadu_ps(q + e), _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k + e))), s);
-        float v[8], d = 0;
-        _mm256_storeu_ps(v, s);
-        for (int j = 0; j < 8; j++) d += v[j];
+        for (; e + 32 <= hd; e += 32) {
+            s0 = _mm256_fmadd_ps(_mm256_loadu_ps(q + e),      _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k + e))),      s0);
+            s1 = _mm256_fmadd_ps(_mm256_loadu_ps(q + e + 8),  _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k + e + 8))),  s1);
+            s2 = _mm256_fmadd_ps(_mm256_loadu_ps(q + e + 16), _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k + e + 16))), s2);
+            s3 = _mm256_fmadd_ps(_mm256_loadu_ps(q + e + 24), _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k + e + 24))), s3);
+        }
+        for (; e + 8 <= hd; e += 8) {
+            s0 = _mm256_fmadd_ps(_mm256_loadu_ps(q + e), _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k + e))), s0);
+        }
+        const __m256 s8 = _mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3));
+        __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(s8), _mm256_extractf128_ps(s8, 1));
+        s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+        s4 = _mm_add_ss(s4, _mm_movehdup_ps(s4));
+        float d = _mm_cvtss_f32(s4);
         for (; e < hd; e++) d += q[e] * _cvtsh_ss(k[e]);
         tmp[i] = d * scale;
         if (tmp[i] > most) most = tmp[i];
@@ -24,7 +35,14 @@ void sg_skim_attend(const float *q, const uint16_t *keys, uint32_t stride, uint3
     double z = 0;
     for (uint32_t i = 0; i < n; i++) z += tmp[i] = tmp[i] - most < -30.0f ? 0.0f : expf(tmp[i] - most);
     if (z > 0.0) {
-        for (uint32_t i = 0; i < n_sum && i < n; i++) sum[i] += (float)(tmp[i] / z);
+        const float inv_z = (float)(1.0 / z);
+        const uint32_t lim = n_sum < n ? n_sum : n;
+        uint32_t i = 0;
+        const __m256 viz = _mm256_set1_ps(inv_z);
+        for (; i + 8 <= lim; i += 8) {
+            _mm256_storeu_ps(sum + i, _mm256_fmadd_ps(_mm256_loadu_ps(tmp + i), viz, _mm256_loadu_ps(sum + i)));
+        }
+        for (; i < lim; i++) sum[i] += tmp[i] * inv_z;
     }
 }
 

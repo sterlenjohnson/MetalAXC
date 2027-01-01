@@ -79,6 +79,7 @@ for m in sys.argv[1:]:
             say('NO', f'model {m}: {e}')
     except (OSError, Exception) as e:
         say('NO', f'model {m}: {e}')
-say('ok' if shutil.disk_usage(here).free > 20e9 else '?', f'disk: {shutil.disk_usage(here).free / 1e9:.0f} GB free')
+disk_free = shutil.disk_usage(here).free
+say('ok' if disk_free > 20e9 else '?', f'disk: {disk_free / 1e9:.0f} GB free')
 print('not ready' if bad else 'ready')
 sys.exit(bad > 0)
